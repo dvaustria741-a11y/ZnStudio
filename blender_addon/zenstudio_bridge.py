@@ -74,7 +74,9 @@ class Gone(Exception):
 
 
 def _post(url, token, body, session=None, timeout=60):
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+               # Cloudflare-fronted relays reject urllib's default agent with 403
+               "User-Agent": "ZenStudio-Blender/1.0 (+https://github.com/dvaustria741-a11y/ZnStudio)"}
     if token:
         headers["Authorization"] = "Bearer " + token
     if session:
@@ -86,9 +88,16 @@ def _post(url, token, body, session=None, timeout=60):
             sid = r.headers.get("Mcp-Session-Id")
             ctype = r.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            raise Gone("Wrong token (or not allowed)")
-        raise
+        body_text = ""
+        try:
+            body_text = e.read().decode("utf-8", "replace")[:160].replace("\n", " ")
+        except Exception:
+            pass
+        if e.code == 401:
+            raise Gone("401: wrong token, or the ZenStudio app is not online on this relay URL")
+        if e.code in (403, 429):
+            raise Gone("%d: blocked/limited by the relay: %s" % (e.code, body_text))
+        raise RuntimeError("HTTP %d: %s" % (e.code, body_text))
     if not raw.strip():
         return None, sid
     if "event-stream" in ctype:
@@ -148,7 +157,7 @@ def _worker(url, token):
                 if cmd:
                     _run_command(c, cmd)
         except Gone as e:
-            _state["status"] = str(e) + " (is the ZenStudio app open, MCP on, token right?)"
+            _state["status"] = str(e)
             stop.wait(45)  # the relay rate-limits failed logins
         except Exception as e:  # network, group off, relay restart...
             msg = str(e)

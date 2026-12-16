@@ -60,5 +60,9 @@ while time.time() < end:
     if z._state["status"] != last:
         last = z._state["status"]
         print(time.strftime("%H:%M:%S"), last, flush=True)
+        if last not in ("Connected", "Connecting...", "Disconnected"):
+            print("::warning title=Blender bridge::%s" % last, flush=True)
+        elif last == "Connected":
+            print("::notice title=Blender bridge::Connected", flush=True)
     time.sleep(0.1)
 stop.set()

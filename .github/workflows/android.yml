@@ -49,7 +49,20 @@ jobs:
             "build-tools;35.0.0" \
             "ndk;27.2.12479018"
 
+      - name: Load the permanent signing key
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          test -n "$KS_B64" || { echo "::error::ANDROID_KEYSTORE_B64 secret is missing; refusing to sign with a throwaway key"; exit 1; }
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/zenstudio.p12"
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/zenstudio.p12" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=$(( 1102000 + GITHUB_RUN_NUMBER ))" >> "$GITHUB_ENV"
+
       - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           chmod +x tools/android/build-apk.sh
           case "${{ inputs.abi }}" in
@@ -72,6 +85,11 @@ jobs:
           else
             unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
           fi
+
+      - name: Show signing certificate
+        run: |
+          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
+          "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep -i 'SHA-256'
 
       - uses: actions/upload-artifact@v4
         with:

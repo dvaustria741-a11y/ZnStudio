@@ -1,0 +1,80 @@
+name: Android APK
+
+# Manual trigger only so private repo runs never burn Actions minutes on normal pushes.
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: Target ABI (arm64-v8a for 64-bit devices, armeabi-v7a for 32-bit ARM devices, x86_64 for emulator, universal for arm64+x86_64)
+        required: false
+        default: arm64-v8a
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - universal
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  android-build:
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.abi == 'x86_64' && 'x86_64-linux-android' || (inputs.abi == 'armeabi-v7a' && 'armv7-linux-androideabi' || (inputs.abi == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android')) }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android NDK 27 & SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+      - name: Build Android APK
+        run: |
+          chmod +x tools/android/build-apk.sh
+          case "${{ inputs.abi }}" in
+            armeabi-v7a) tools/android/build-apk.sh --arm32 ;;
+            x86_64)      tools/android/build-apk.sh --x86_64 ;;
+            universal)   tools/android/build-apk.sh --universal ;;
+            *)           tools/android/build-apk.sh --arm64 ;;
+          esac
+
+      - name: Verify APK contents
+        run: |
+          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
+          test -f "$APK"
+          unzip -l "$APK" | grep -q 'classes.dex'
+          unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
+          if [ "${{ inputs.abi }}" = "x86_64" ]; then
+            unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
+          elif [ "${{ inputs.abi }}" = "armeabi-v7a" ]; then
+            unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
+          else
+            unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-android-${{ inputs.abi }}
+          path: target/android/rustudio-*-${{ inputs.abi }}.apk
+          retention-days: 14

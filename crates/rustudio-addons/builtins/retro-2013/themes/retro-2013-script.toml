@@ -1,0 +1,63 @@
+id = "rustudio.retro-2013"
+name = "Retro 2013"
+appearance = "light"
+
+[tokens]
+plain = "#1a1a1a"
+keyword = { color = "#0000ff", bold = true }
+bool_nil = { color = "#0000cc", bold = true }
+type_keyword = { color = "#0000ff", bold = true }
+global = "#004c99"
+function_call = "#2b4d99"
+method_call = "#2b4d99"
+property = "#1e5b8a"
+self_var = { color = "#0000cc", italic = true }
+string = "#800080"
+string_escape = "#a63800"
+number = "#008080"
+comment = { color = "#008000", italic = true }
+operator = "#404854"
+bracket = "#4a5568"
+type_annotation = "#007373"
+
+[chrome]
+background = "#ffffff"
+gutter_bg = "#eceff4"
+gutter_fg = "#6e7889"
+gutter_active_fg = "#1c212b"
+active_line_bg = "#3399ff1a"
+indent_guide = "#00000018"
+indent_guide_active = "#3399ff66"
+bracket_match_bg = "#3399ff38"
+search_match_bg = "#3399ff33"
+search_active_bg = "#f2b82475"
+diag_error_bg = "#c92a2a22"
+diag_warn_bg = "#c4840024"
+diff_added = "#208642"
+diff_modified = "#1d70c7"
+diff_removed = "#c92a2a"
+overview_thumb = "#5c687c64"
+overview_caret = "#1d70c7d8"
+
+[autocomplete]
+menu_bg = "#f7f8fb"
+selected_bg = "#cce4ff"
+primary_text = "#1c212b"
+secondary_text = "#525d70"
+selected_text = "#0f172a"
+kind_keyword = "#0000ff"
+kind_local = "#1e5b8a"
+kind_function = "#2b4d99"
+kind_method = "#6b3fa0"
+kind_property = "#006699"
+kind_event = "#b86b00"
+kind_service = "#1c7c54"
+kind_class = "#00738a"
+kind_enum = "#2e7d32"
+kind_enum_item = "#388e3c"
+kind_instance = "#008080"
+kind_global = "#004c99"
+kind_field = "#1d6396"
+kind_type = "#0055aa"
+kind_plugin = "#800080"
+kind_snippet = "#1a7f64"

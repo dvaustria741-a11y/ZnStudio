@@ -1,0 +1,11 @@
+schema = 1
+id = "rustudio.monokai"
+name = "Monokai Classic"
+version = "1.0.0"
+author = "RusTudio"
+description = "Script Editor syntax theme only — warm charcoal Monokai with magenta keywords, lime functions, and golden strings."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+script_themes = ["themes/monokai-script.toml"]

@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script editor input regression</title>
+<script src="../web/script-editor.js"></script>
+<script>
+window.addEventListener("load", () => {
+  const editor = window.__rswScriptDom;
+  const ta = document.querySelector("#rsw-script-overlay textarea");
+  function check(ok, what) {
+    if (!ok) throw new Error(document.title = "FAIL " + what);
+  }
+  const cfg = {visible: true, scriptId: "test", textVersion: 1, w: 620, h: 330,
+    text: "local n = 1", diagSig: "1", diags: [
+      {line: 1, severity: "warning", message: "Unused n"},
+      {line: 1, severity: "error", message: "Expected <value>"},
+    ]};
+  editor.sync(cfg);
+  ta.focus();
+  const rect = ta.getBoundingClientRect();
+  const hover = () => ta.dispatchEvent(new PointerEvent("pointermove",
+    {bubbles:true, clientX:rect.left + 40, clientY:rect.top + 12}));
+  hover();
+  const tip = document.querySelector(".rsw-se-message");
+  check(!tip.hidden && tip.textContent === "Warning: Unused n\nError: Expected <value>", "messages");
+  editor.sync({...cfg, diagSig:"2", diags:[{line:1, severity:"warning", message:"Changed"}]});
+  hover();
+  check(tip.textContent === "Warning: Changed", "refresh same-line warning");
+  const ac = {...cfg, acOpen:true, acSig:"a", acSelected:0,
+    acItems:Array.from({length:24}, (_,i)=>({label:"suggestion"+i}))};
+  editor.sync(ac);
+  const row = document.querySelector(".rsw-se-ac-item");
+  check(row.offsetHeight >= 20 && document.querySelector(".rsw-se-ac").scrollHeight > 210, "readable suggestion rows");
+  const key = key => ta.dispatchEvent(new KeyboardEvent("keydown", {key,bubbles:true,cancelable:true}));
+  key("ArrowDown");
+  key("Enter");
+  check(editor.takeEvents().some(e=>e.kind==="accept_ac" && e.index===1), "explicit Enter");
+  // Stand-in for the synchronous Rust callback tested separately in web_dom.rs.
+  editor.smartEdit = (value,a,b,key) => {
+    check(a === value.length && a === b, "cursor");
+    check(key === "Enter", "key");
+    return [value+"\n\t\nend",a+2,a+2];
+  };
+  const text = "if ok then";
+  editor.sync({...ac,acSig:"b",text,textVersion:2});
+  ta.setSelectionRange(text.length,text.length);
+  key("Enter");
+  const events = editor.takeEvents();
+  check(!events.some(e=>e.kind==="accept_ac"), "automatic suggestion stole Enter");
+  check(ta.value === text+"\n\t\nend" && ta.selectionStart===text.length+2, "one Enter");
+  check(events.filter(e=>e.kind==="edit").length===1 &&
+    events.find(e=>e.kind==="edit").selStart===ta.selectionStart, "final selection sync");
+  document.title = "PASS";
+});
+</script>

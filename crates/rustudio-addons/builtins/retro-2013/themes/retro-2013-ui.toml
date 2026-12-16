@@ -1,0 +1,41 @@
+id = "rustudio.retro-2013"
+name = "Retro 2013"
+appearance = "light"
+
+[colors]
+bg = "#e8ebf0"
+panel = "#f7f8fb"
+panel_alt = "#d6dce5"
+panel_dark = "#dde2ea"
+menu_bar = "#e1e5ec"
+active_tab = "#ffffff"
+divider = "#b4becd"
+text = "#1c212b"
+text_dim = "#525d70"
+accent = "#1d70c7"
+select = "#3399ff"
+select_bg = "#cce4ff"
+hover_bg = "#dce3ee"
+hover_3d = "#3399ff"
+faint_bg = "#eef1f6"
+info = "#1d70c7"
+warn = "#b87600"
+error = "#c92a2a"
+success = "#208642"
+selection_text = "#ffffff"
+device_bar_bg = "#d6dce5"
+device_pill_bg = "#c6cfdc"
+device_pill_open_bg = "#ffffff"
+device_frame_body = "#111317"
+device_frame_body_grey = "#242830"
+device_side_button = "#464c57"
+device_bezel_feature = "#2b303a"
+device_chip_bg = "#cbd3df"
+
+[metrics]
+corner_radius_window = 2
+corner_radius_widget = 2
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

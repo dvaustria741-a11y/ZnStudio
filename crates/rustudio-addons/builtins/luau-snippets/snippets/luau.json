@@ -1,0 +1,92 @@
+{
+  "Local Function": {
+    "prefix": "lfn",
+    "body": [
+      "local function ${1:name}(${2:args})",
+      "\t$0",
+      "end"
+    ],
+    "description": "Declare a local Luau function"
+  },
+  "Module Function": {
+    "prefix": "mfn",
+    "body": [
+      "function ${1:Module}.${2:name}(${3:args})",
+      "\t$0",
+      "end"
+    ],
+    "description": "Declare a module function"
+  },
+  "Method Function": {
+    "prefix": "method",
+    "body": [
+      "function ${1:Class}:${2:name}(${3:args})",
+      "\t$0",
+      "end"
+    ],
+    "description": "Declare a colon method on a class/table"
+  },
+  "GetService": {
+    "prefix": "svc",
+    "body": [
+      "local ${1:Players} = game:GetService(\"${1:Players}\")$0"
+    ],
+    "description": "Import a Roblox service via game:GetService"
+  },
+  "For Numeric Loop": {
+    "prefix": "fori",
+    "body": [
+      "for ${1:i} = ${2:1}, ${3:10} do",
+      "\t$0",
+      "end"
+    ],
+    "description": "Numeric for loop"
+  },
+  "For Generalized Loop": {
+    "prefix": "forp",
+    "body": [
+      "for ${1:k}, ${2:v} in ${3:tbl} do",
+      "\t$0",
+      "end"
+    ],
+    "description": "Generalized Luau table iteration loop"
+  },
+  "Event Connect": {
+    "prefix": "conn",
+    "body": [
+      "${1:signal}:Connect(function(${2:arg})",
+      "\t$0",
+      "end)"
+    ],
+    "description": "Connect a callback to an RBXScriptSignal"
+  },
+  "Task Spawn": {
+    "prefix": "tspawn",
+    "body": [
+      "task.spawn(function()",
+      "\t$0",
+      "end)"
+    ],
+    "description": "Spawn a new coroutine with task.spawn"
+  },
+  "Task Delay": {
+    "prefix": "tdelay",
+    "body": [
+      "task.delay(${1:1}, function()",
+      "\t$0",
+      "end)"
+    ],
+    "description": "Schedule a delayed callback with task.delay"
+  },
+  "Module Boilerplate": {
+    "prefix": "mod",
+    "body": [
+      "local ${1:Module} = {}",
+      "",
+      "$0",
+      "",
+      "return ${1:Module}"
+    ],
+    "description": "Standard ModuleScript return table"
+  }
+}

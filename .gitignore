@@ -1,0 +1,26 @@
+target/
+dist/
+shots/
+__pycache__/
+web/studio-boot.pack.gz
+web/studio-extra.pack.gz
+web/studio-coreui.pack.gz
+web/DataModelPatch.rbxm
+web/rbx-assets/
+
+# Generated probes and editor lock files
+tools/parity_probe/*/runs/
+*.rbxlx.lock
+tools/fidelity/truss/build.log
+tools/fidelity/truss/tests.log
+
+# Wine prefixes and Studio data folders checks leave behind: their links lead
+# out of the tree (dosdevices/z: is /), and cargo walks every file git doesn't
+# ignore the first time a profile builds ("failed to determine package
+# fingerprint ... Permission denied").
+checks/**/dosdevices/
+checks/**/waxley-data/
+
+
+/compress.sh
+/apply-patch.sh

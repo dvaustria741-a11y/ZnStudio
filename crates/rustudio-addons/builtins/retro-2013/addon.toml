@@ -1,0 +1,13 @@
+schema = 1
+id = "rustudio.retro-2013"
+name = "Retro 2013"
+version = "1.0.0"
+author = "RusTudio"
+description = "2013-era light silver-gray UI theme, royal-blue Luau syntax theme, and classic Explorer class icon colors."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+ui_themes = ["themes/retro-2013-ui.toml"]
+script_themes = ["themes/retro-2013-script.toml"]
+icon_packs = ["icons/retro-2013-icons.toml"]

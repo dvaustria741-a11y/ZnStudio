@@ -1,0 +1,41 @@
+id = "rustudio.studio-light"
+name = "Studio Light"
+appearance = "light"
+
+[colors]
+bg = "#f4f5f7"
+panel = "#ffffff"
+panel_alt = "#eceef2"
+panel_dark = "#e9ecf0"
+menu_bar = "#f2f3f6"
+active_tab = "#dce3f0"
+divider = "#cfd4dc"
+text = "#1b1d22"
+text_dim = "#5c6270"
+accent = "#1d5bff"
+select = "#0074e8"
+select_bg = "#cce2ff"
+hover_bg = "#e4e8f0"
+hover_3d = "#38a3ff"
+faint_bg = "#f7f8fa"
+info = "#1d5bff"
+warn = "#b57400"
+error = "#cc2b2b"
+success = "#1d8a46"
+selection_text = "#ffffff"
+device_bar_bg = "#e4e6eb"
+device_pill_bg = "#d5d8e0"
+device_pill_open_bg = "#ffffff"
+device_frame_body = "#000000"
+device_frame_body_grey = "#161618"
+device_side_button = "#2e2e30"
+device_bezel_feature = "#1e1e1e"
+device_chip_bg = "#d8dce4"
+
+[metrics]
+corner_radius_window = 3
+corner_radius_widget = 2
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

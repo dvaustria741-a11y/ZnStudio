@@ -1,0 +1,19 @@
+[Unit]
+Description=Rustudio Cloudflare Tunnel origin router
+After=network.target
+
+[Service]
+User=rustudio
+Group=rustudio
+ExecStart=/usr/sbin/haproxy -W -db -f /etc/rustudio/router.cfg
+ExecReload=/usr/sbin/haproxy -c -f /etc/rustudio/router.cfg
+ExecReload=/bin/kill -USR2 $MAINPID
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

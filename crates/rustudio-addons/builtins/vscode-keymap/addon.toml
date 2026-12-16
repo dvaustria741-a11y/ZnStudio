@@ -1,0 +1,11 @@
+schema = 1
+id = "rustudio.vscode-keymap"
+name = "VS Code Keymap"
+version = "1.0.0"
+author = "RusTudio"
+description = "Adds VS Code Script Editor shortcuts (Ctrl+/ comment, Alt+Up/Down move lines, Ctrl+D select next, F12 definition) without changing 3D viewport tools."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+keymaps = ["keymaps/vscode.toml"]

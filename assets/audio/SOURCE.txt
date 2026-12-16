@@ -1,0 +1,6 @@
+christmas-hohoho.ogg:
+  Mixed from two CC0 (Public Domain) recordings and encoded as mono 32 kHz Ogg Vorbis:
+  - Santa "Ho Ho Ho": BigSoundBank #2074 ("Santa Claus, Oh Oh Oh #1" by Joseph Sardin, CC0)
+    https://bigsoundbank.com/santa-claus-oh-oh-oh-1-s2074.html
+  - Sleigh bells: Wikimedia Commons "File:Sleigh bells.wav" (CC0 1.0)
+    https://commons.wikimedia.org/wiki/File:Sleigh_bells.wav

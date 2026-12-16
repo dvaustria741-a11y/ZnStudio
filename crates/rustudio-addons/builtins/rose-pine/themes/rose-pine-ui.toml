@@ -1,0 +1,42 @@
+id = "rustudio.rose-pine"
+name = "Rosé Pine"
+appearance = "dark"
+
+[colors]
+bg = "#191724"
+panel = "#1f1d2f"
+panel_alt = "#26233a"
+panel_dark = "#191724"
+menu_bar = "#191724"
+active_tab = "#26233a"
+divider = "#403d52"
+text = "#e0def4"
+text_dim = "#908caa"
+accent = "#ebbcba"
+select = "#c4a7e7"
+select_bg = "#403d52"
+hover_bg = "#2e2b47"
+hover_3d = "#9ccfd8"
+faint_bg = "#21202e"
+info = "#c4a7e7"
+warn = "#f6c177"
+error = "#eb6f92"
+success = "#9ccfd8"
+selection_text = "#e0def4"
+on_accent = "#191724"
+device_bar_bg = "#191724"
+device_pill_bg = "#26233a"
+device_pill_open_bg = "#e0def4"
+device_frame_body = "#111019"
+device_frame_body_grey = "#1f1d2f"
+device_side_button = "#403d52"
+device_bezel_feature = "#2e2b47"
+device_chip_bg = "#26233a"
+
+[metrics]
+corner_radius_window = 4
+corner_radius_widget = 3
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

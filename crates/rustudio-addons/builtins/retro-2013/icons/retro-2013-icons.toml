@@ -1,0 +1,20 @@
+id = "rustudio.retro-2013"
+name = "Classic Class Colors"
+
+[classes]
+Part = { glyph = "lego-filled", color = "#4d7db8" }
+Model = { glyph = "box-multiple-filled", color = "#3b82c4" }
+Folder = { glyph = "folder-filled", color = "#d99b26" }
+Script = { glyph = "file-code-filled", color = "#2e8b57" }
+LocalScript = { glyph = "file-code-2-filled", color = "#2673c2" }
+ModuleScript = { glyph = "puzzle-filled", color = "#7c4dff" }
+Workspace = { glyph = "globe-filled", color = "#2b7de9" }
+Lighting = { glyph = "sun-filled", color = "#e09f1f" }
+StarterGui = { glyph = "app-window-filled", color = "#2f80c2" }
+ReplicatedStorage = { glyph = "archive-filled", color = "#4f73a8" }
+ServerScriptService = { glyph = "code-circle-2-filled", color = "#2d8659" }
+Humanoid = { glyph = "man-filled", color = "#d4792a" }
+Sound = { glyph = "device-speaker-filled", color = "#2f8f83" }
+PointLight = { glyph = "bulb-filled", color = "#e6a817" }
+Camera = { glyph = "camera-filled", color = "#546373" }
+Terrain = { glyph = "mountain-filled", color = "#4c9a3c" }

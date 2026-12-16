@@ -1,0 +1,63 @@
+id = "rustudio.rose-vampire"
+name = "Rose Vampire"
+appearance = "dark"
+
+[tokens]
+plain = "#e6dfe6"
+keyword = { color = "#e03e5c", bold = true }
+bool_nil = { color = "#c986bd", bold = true }
+type_keyword = { color = "#e03e5c", bold = true }
+global = "#f08ca0"
+function_call = "#f4c2cd"
+method_call = "#f4c2cd"
+property = "#8fa8d6"
+self_var = { color = "#c72c48", italic = true }
+string = "#dfa972"
+string_escape = "#e85d75"
+number = "#c986bd"
+comment = { color = "#615f78", italic = true }
+operator = "#9890a8"
+bracket = "#9890a8"
+type_annotation = "#7c98c9"
+
+[chrome]
+background = "#0c0e15"
+gutter_bg = "#0a0b11"
+gutter_fg = "#5f5d75"
+gutter_active_fg = "#e89aa8"
+active_line_bg = "#3b132340"
+indent_guide = "#2c283b80"
+indent_guide_active = "#e03e5c78"
+bracket_match_bg = "#be1e3c4a"
+search_match_bg = "#8f162d55"
+search_active_bg = "#e03e5c7a"
+diag_error_bg = "#ff4d6a2e"
+diag_warn_bg = "#e6a95c24"
+diff_added = "#5ec298"
+diff_modified = "#8fa8d6"
+diff_removed = "#ff4d6a"
+overview_thumb = "#8a869c64"
+overview_caret = "#e03e5cd8"
+
+[autocomplete]
+menu_bg = "#131621"
+selected_bg = "#3b1323"
+primary_text = "#ede6ec"
+secondary_text = "#8a869c"
+selected_text = "#fff5f7"
+kind_keyword = "#e03e5c"
+kind_local = "#ede6ec"
+kind_function = "#f4c2cd"
+kind_method = "#f4c2cd"
+kind_property = "#8fa8d6"
+kind_event = "#e6a95c"
+kind_service = "#5ec298"
+kind_class = "#7c98c9"
+kind_enum = "#dfa972"
+kind_enum_item = "#e89aa8"
+kind_instance = "#f08ca0"
+kind_global = "#f08ca0"
+kind_field = "#8fa8d6"
+kind_type = "#7c98c9"
+kind_plugin = "#c986bd"
+kind_snippet = "#e6a95c"

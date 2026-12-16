@@ -1,0 +1,726 @@
+{
+  "values": {
+    "Studio": {
+      "Camera Speed": [
+        "number",
+        1.5
+      ],
+      "Camera Shift Speed": [
+        "number",
+        0.20000000298023224
+      ],
+      "Camera Mouse Wheel Speed": [
+        "number",
+        15
+      ],
+      "Camera Zoom to Mouse Position": [
+        "boolean",
+        true
+      ],
+      "ActionOnStopSync": [
+        "EnumItem",
+        "ActionOnStopSync",
+        "AlwaysAsk",
+        0
+      ],
+      "Always Save Script Changes": [
+        "boolean",
+        false
+      ],
+      "Auto-Recovery Enabled": [
+        "boolean",
+        true
+      ],
+      "Auto-Recovery Interval (Minutes)": [
+        "number",
+        5
+      ],
+      "Output Layout Mode": [
+        "EnumItem",
+        "OutputLayoutMode",
+        "Vertical",
+        1
+      ],
+      "Clear Output On Start": [
+        "boolean",
+        true
+      ],
+      "Maximum Output Lines": [
+        "number",
+        5000
+      ],
+      "CommandBarLocalState": [
+        "boolean",
+        false
+      ],
+      "ScriptTimeoutLength": [
+        "number",
+        10
+      ],
+      "DeprecatedObjectsShown": [
+        "boolean",
+        false
+      ],
+      "PermissionLevelShown": [
+        "EnumItem",
+        "PermissionLevelShown",
+        "Game",
+        0
+      ],
+      "Show Diagnostics Bar": [
+        "boolean",
+        false
+      ],
+      "Respect Studio shortcuts when game has focus": [
+        "boolean",
+        true
+      ],
+      "Set Pivot of Imported Parts": [
+        "boolean",
+        false
+      ],
+      "Select/Hover Color": [
+        "Color3",
+        0.5,
+        0.5,
+        0.5
+      ],
+      "Line Thickness": [
+        "number",
+        0.03999999910593033
+      ],
+      "Only Play Audio from Window in Focus": [
+        "boolean",
+        true
+      ],
+      "RuntimeUndoBehavior": [
+        "EnumItem",
+        "RuntimeUndoBehavior",
+        "Aggregate",
+        0
+      ],
+      "Show plus button on hover in Explorer": [
+        "boolean",
+        true
+      ],
+      "Show Hidden Objects in Explorer": [
+        "boolean",
+        false
+      ],
+      "Show Core GUI in Explorer while Playing": [
+        "boolean",
+        false
+      ],
+      "Show Plugin GUI Service in Explorer": [
+        "boolean",
+        false
+      ],
+      "Show Navigation Mesh": [
+        "boolean",
+        false
+      ],
+      "Show Hover Over": [
+        "boolean",
+        true
+      ],
+      "Animate Hover Over": [
+        "boolean",
+        false
+      ],
+      "Hover Animate Speed": [
+        "EnumItem",
+        "HoverAnimateSpeed",
+        "Slow",
+        1
+      ],
+      "Select Color": [
+        "Color3",
+        0.10000000149011612,
+        0.6000000238418579,
+        1
+      ],
+      "Hover Over Color": [
+        "Color3",
+        0.699999988079071,
+        0.8999999761581421,
+        1
+      ],
+      "Active Color": [
+        "Color3",
+        1,
+        0.5,
+        0
+      ],
+      "Active Hover Over Color": [
+        "Color3",
+        1,
+        0.800000011920929,
+        0.6000000238418579
+      ],
+      "Tab Width": [
+        "number",
+        4
+      ],
+      "Indent Using Spaces": [
+        "boolean",
+        false
+      ],
+      "Text Wrapping": [
+        "boolean",
+        false
+      ],
+      "Show Whitespace": [
+        "boolean",
+        false
+      ],
+      "Scroll Past Last Line": [
+        "boolean",
+        true
+      ],
+      "Rulers": [
+        "string",
+        ""
+      ],
+      "Format On Type": [
+        "boolean",
+        true
+      ],
+      "Format On Paste": [
+        "boolean",
+        true
+      ],
+      "Auto Indent Rule": [
+        "EnumItem",
+        "AutoIndentRule",
+        "Absolute",
+        1
+      ],
+      "Auto Closing Brackets": [
+        "boolean",
+        true
+      ],
+      "Auto Closing Quotes": [
+        "boolean",
+        true
+      ],
+      "Auto Delete Closing Brackets and Quotes": [
+        "boolean",
+        true
+      ],
+      "Skip Closing Brackets and Quotes": [
+        "boolean",
+        true
+      ],
+      "Auto Clean Empty Line": [
+        "boolean",
+        true
+      ],
+      "Enable Autocomplete": [
+        "boolean",
+        true
+      ],
+      "Highlight Current Line": [
+        "boolean",
+        true
+      ],
+      "Highlight Occurances": [
+        "boolean",
+        true
+      ],
+      "Enable Temporary Tabs": [
+        "boolean",
+        true
+      ],
+      "Enable Temporary Tabs In Explorer": [
+        "boolean",
+        false
+      ],
+      "Script Editor Color Preset": [
+        "EnumItem",
+        "StudioScriptEditorColorPresets",
+        "Custom",
+        3
+      ],
+      "Text Color": [
+        "Color3",
+        0.7372549176216125,
+        0.7450980544090271,
+        0.7843137979507446
+      ],
+      "Background Color": [
+        "Color3",
+        0.125490203499794,
+        0.13333334028720856,
+        0.15294118225574493
+      ],
+      "Selection Color": [
+        "Color3",
+        0,
+        0,
+        0
+      ],
+      "Selection Background Color": [
+        "Color3",
+        0.07450980693101883,
+        0.13725490868091583,
+        0.364705890417099
+      ],
+      "Operator Color": [
+        "Color3",
+        0.7372549176216125,
+        0.7450980544090271,
+        0.7843137979507446
+      ],
+      "Number Color": [
+        "Color3",
+        0.9490196704864502,
+        0.729411780834198,
+        0.16470588743686676
+      ],
+      "String Color": [
+        "Color3",
+        0.5568627715110779,
+        0.9137255549430847,
+        0.7137255072593689
+      ],
+      "Comment Color": [
+        "Color3",
+        0.41568630933761597,
+        0.43529415130615234,
+        0.5058823823928833
+      ],
+      "Keyword Color": [
+        "Color3",
+        0.9215686917304993,
+        0.4745098352432251,
+        0.45098042488098145
+      ],
+      "Error Color": [
+        "Color3",
+        0.874509871006012,
+        0.1568627506494522,
+        0.12156863510608673
+      ],
+      "Warning Color": [
+        "Color3",
+        0.960784375667572,
+        0.46274513006210327,
+        0.1882353127002716
+      ],
+      "InformationColor": [
+        "Color3",
+        0.2862745225429535,
+        0.3019607961177826,
+        0.3529411852359772
+      ],
+      "HintColor": [
+        "Color3",
+        0.20000001788139343,
+        0.37254902720451355,
+        1
+      ],
+      "Find Selection Background Color": [
+        "Color3",
+        0.5921568870544434,
+        0.4235294461250305,
+        0
+      ],
+      "Matching Word Background Color": [
+        "Color3",
+        0.2862745225429535,
+        0.3019607961177826,
+        0.3529411852359772
+      ],
+      "Built-in Function Color": [
+        "Color3",
+        0.5607843399047852,
+        0.7058823704719543,
+        1
+      ],
+      "Whitespace Color": [
+        "Color3",
+        0.2862745225429535,
+        0.3019607961177826,
+        0.3529411852359772
+      ],
+      "Current Line Highlight Color": [
+        "Color3",
+        0.20784315466880798,
+        0.21568629145622253,
+        0.2549019753932953
+      ],
+      "Debugger Current Line Color": [
+        "Color3",
+        0.20784315466880798,
+        0.21568629145622253,
+        0.2549019753932953
+      ],
+      "Debugger Error Line Color": [
+        "Color3",
+        0.20784315466880798,
+        0.21568629145622253,
+        0.2549019753932953
+      ],
+      "Method Color": [
+        "Color3",
+        0.9803922176361084,
+        0.8941177129745483,
+        0.6666666865348816
+      ],
+      "Property Color": [
+        "Color3",
+        0.4392157196998596,
+        0.6274510025978088,
+        1
+      ],
+      "\"nil\" Color": [
+        "Color3",
+        0.9490196704864502,
+        0.729411780834198,
+        0.16470588743686676
+      ],
+      "Bool Color": [
+        "Color3",
+        0.9490196704864502,
+        0.729411780834198,
+        0.16470588743686676
+      ],
+      "\"function\" Color": [
+        "Color3",
+        0.9215686917304993,
+        0.4745098352432251,
+        0.45098042488098145
+      ],
+      "\"local\" Color": [
+        "Color3",
+        0.9215686917304993,
+        0.4745098352432251,
+        0.45098042488098145
+      ],
+      "\"self\" Color": [
+        "Color3",
+        0.9215686917304993,
+        0.4745098352432251,
+        0.45098042488098145
+      ],
+      "Luau Keyword Color": [
+        "Color3",
+        0.9215686917304993,
+        0.4745098352432251,
+        0.45098042488098145
+      ],
+      "Function Name Color": [
+        "Color3",
+        0.9803922176361084,
+        0.8941177129745483,
+        0.6666666865348816
+      ],
+      "\"TODO\" Color": [
+        "Color3",
+        0.41568630933761597,
+        0.43529415130615234,
+        0.5058823823928833
+      ],
+      "Ruler Color": [
+        "Color3",
+        0.41568630933761597,
+        0.43529415130615234,
+        0.5058823823928833
+      ],
+      "Bracket Color": [
+        "Color3",
+        0.7372549176216125,
+        0.7450980544090271,
+        0.7843137979507446
+      ],
+      "TypeColor": [
+        "Color3",
+        0.32156863808631897,
+        0.545098066329956,
+        1
+      ],
+      "Primary Text Color": [
+        "Color3",
+        1,
+        1,
+        1
+      ],
+      "Secondary Text Color": [
+        "Color3",
+        0.41568630933761597,
+        0.43529415130615234,
+        0.5058823823928833
+      ],
+      "Selected Text Color": [
+        "Color3",
+        1,
+        1,
+        1
+      ],
+      "Menu Item Background Color": [
+        "Color3",
+        0.09803922474384308,
+        0.10196079313755035,
+        0.12156863510608673
+      ],
+      "Selected Menu Item Background Color": [
+        "Color3",
+        0,
+        0.15294118225574493,
+        0.7215686440467834
+      ],
+      "Script Editor Scrollbar Background Color": [
+        "Color3",
+        0.09803922474384308,
+        0.10196079313755035,
+        0.12156863510608673
+      ],
+      "Script Editor Scrollbar Handle Color": [
+        "Color3",
+        0.7372549176216125,
+        0.7450980544090271,
+        0.7843137979507446
+      ]
+    },
+    "PhysicsSettings": {
+      "ShowDecompositionGeometry": [
+        "boolean",
+        false
+      ],
+      "AllowSleep": [
+        "boolean",
+        true
+      ],
+      "PhysicsEnvironmentalThrottle": [
+        "EnumItem",
+        "EnviromentalPhysicsThrottle",
+        "DefaultAuto",
+        0
+      ],
+      "ThrottleAdjustTime": [
+        "number",
+        1
+      ],
+      "AreAnchorsShown": [
+        "boolean",
+        false
+      ],
+      "ArePartCoordsShown": [
+        "boolean",
+        false
+      ],
+      "AreUnalignedPartsShown": [
+        "boolean",
+        false
+      ],
+      "AreModelCoordsShown": [
+        "boolean",
+        false
+      ],
+      "AreContactIslandsShown": [
+        "boolean",
+        false
+      ],
+      "AreWorldCoordsShown": [
+        "boolean",
+        false
+      ],
+      "AreTerrainReplicationRegionsShown": [
+        "boolean",
+        false
+      ],
+      "AreOwnersShown": [
+        "boolean",
+        false
+      ],
+      "AreRegionsShown": [
+        "boolean",
+        false
+      ],
+      "AreAwakePartsHighlighted": [
+        "boolean",
+        false
+      ],
+      "AreBodyTypesShown": [
+        "boolean",
+        false
+      ],
+      "IsReceiveAgeShown": [
+        "boolean",
+        false
+      ],
+      "AreContactPointsShown": [
+        "boolean",
+        false
+      ],
+      "DrawShapecast": [
+        "boolean",
+        false
+      ],
+      "AreJointCoordinatesShown": [
+        "boolean",
+        false
+      ],
+      "AreMechanismsShown": [
+        "boolean",
+        false
+      ],
+      "AreAssembliesShown": [
+        "boolean",
+        false
+      ],
+      "IsInterpolationThrottleShown": [
+        "boolean",
+        false
+      ],
+      "IsTreeShown": [
+        "boolean",
+        false
+      ]
+    },
+    "DebugSettings": {
+      "InstanceCount": [
+        "number",
+        781793
+      ],
+      "PlayerCount": [
+        "number",
+        3
+      ],
+      "DataModel": [
+        "number",
+        4
+      ],
+      "JobCount": [
+        "number",
+        0
+      ],
+      "ReportSoundWarnings": [
+        "boolean",
+        false
+      ],
+      "IsScriptStackTracingEnabled": [
+        "boolean",
+        true
+      ],
+      "RobloxVersion": [
+        "string",
+        "0.747.0.7471481"
+      ],
+      "TickCountPreciseOverride": [
+        "EnumItem",
+        "TickCountSampleMethod",
+        "Precise",
+        2
+      ]
+    },
+    "NetworkSettings": {
+      "RenderStreamedRegions": [
+        "boolean",
+        false
+      ],
+      "ShowActiveAnimationAsset": [
+        "boolean",
+        false
+      ],
+      "PrintStreamInstanceQuota": [
+        "boolean",
+        false
+      ],
+      "PrintPhysicsErrors": [
+        "boolean",
+        false
+      ],
+      "PrintJoinSizeBreakdown": [
+        "boolean",
+        false
+      ],
+      "IncomingReplicationLag": [
+        "number",
+        0
+      ],
+      "RandomizeJoinInstanceOrder": [
+        "boolean",
+        true
+      ],
+      "InboundNetworkMinDelayMs": [
+        "number",
+        0
+      ],
+      "OutboundNetworkMinDelayMs": [
+        "number",
+        0
+      ],
+      "InboundNetworkJitterMs": [
+        "number",
+        0
+      ],
+      "OutboundNetworkJitterMs": [
+        "number",
+        0
+      ],
+      "InboundNetworkLossPercent": [
+        "number",
+        0
+      ],
+      "OutboundNetworkLossPercent": [
+        "number",
+        0
+      ]
+    },
+    "RenderSettings": {
+      "EditQualityLevel": [
+        "EnumItem",
+        "QualityLevel",
+        "Level21",
+        21
+      ],
+      "MeshPartDetailLevel": [
+        "EnumItem",
+        "MeshPartDetailLevel",
+        "DistanceBased",
+        0
+      ],
+      "RenderCSGTrianglesDebug": [
+        "boolean",
+        false
+      ],
+      "ShowBoundingBoxes": [
+        "boolean",
+        false
+      ],
+      "AutoFRMLevel": [
+        "number",
+        21
+      ],
+      "ReloadAssets": [
+        "boolean",
+        false
+      ],
+      "GraphicsMode": [
+        "EnumItem",
+        "GraphicsMode",
+        "Automatic",
+        1
+      ],
+      "ExportMergeByMaterial": [
+        "boolean",
+        false
+      ],
+      "FrameRateManager": [
+        "EnumItem",
+        "FramerateManagerMode",
+        "Automatic",
+        0
+      ],
+      "Enable VR Mode": [
+        "boolean",
+        false
+      ],
+      "MeshCacheSize": [
+        "number",
+        33554432
+      ]
+    }
+  }
+}

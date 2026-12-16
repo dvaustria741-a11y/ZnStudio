@@ -1,0 +1,11 @@
+schema = 1
+id = "rustudio.luau-snippets"
+name = "Core Luau Snippets"
+version = "1.0.0"
+author = "RusTudio"
+description = "Adds 10 Luau autocomplete expansions with Tab placeholders (type lfn, mfn, method, svc, fori, forp, conn, tspawn, tdelay, or mod in scripts)."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+snippets = ["snippets/luau.json"]

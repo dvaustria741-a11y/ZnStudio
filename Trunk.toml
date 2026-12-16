@@ -1,0 +1,14 @@
+[build]
+target = "web/index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+
+[watch]
+watch = ["web", "src", "crates/rustudio-web", "crates/rustudio-core", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-physics", "crates/rustudio-profiler-ui", "vendor/egui-wgpu"]
+ignore = ["dist", "target", "web/studio-boot.pack.gz", "web/studio-extra.pack.gz", "web/rbx-assets"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8088
+open = false

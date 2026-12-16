@@ -1,0 +1,16 @@
+[package]
+name = "rustudio-android"
+description = "Android NativeActivity entry point (cdylib) for rustudio (packaged by tools/android/build-apk.sh)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "rustudio_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+rustudio = { path = "../.." }
+rustudio-core = { path = "../rustudio-core" }
+android-activity = { version = "0.6", features = ["native-activity"] }
+log = "0.4"

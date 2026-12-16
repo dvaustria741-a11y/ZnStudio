@@ -1,0 +1,212 @@
+ROBLOX_VERSION=0.744.0.7441077
+=== SECTION 1: ATTACHMENTS & BONES ===
+-- Node A1 (Attachment, parent=P)
+  A1.WorldCFrame = pos(13,22,29) r0(0,0,1) r1(1,0,0) r2(0,1,0)
+  A1.WorldPosition = (13,22,29)
+  A1.WorldAxis = (0,1,0)
+  A1.WorldSecondaryAxis = (0,0,1)
+  A1.Position = (1,2,3)
+  A1.Axis = (0,1,0)
+  A1.SecondaryAxis = (-1,0,0)
+  A1.Rotation = (0,0,90)
+  A1.WorldRotation = (90,90,0)
+  A1.Orientation = (0,0,90)
+  A1.WorldOrientation = (0,90,90)
+-- Node A2 (Attachment, parent=A1)
+  A2.WorldCFrame = pos(13,22,33) r0(0,0,1) r1(1,0,0) r2(0,1,0)
+  A2.WorldPosition = (13,22,33)
+  A2.WorldAxis = (0,1,0)
+  A2.WorldSecondaryAxis = (0,0,1)
+  A2.Position = (0,4,0)
+  A2.Axis = (1,0,0)
+  A2.SecondaryAxis = (0,1,0)
+  A2.Rotation = (0,0,0)
+  A2.WorldRotation = (90,90,0)
+  A2.Orientation = (0,0,0)
+  A2.WorldOrientation = (0,90,90)
+-- Node B1 (Bone, parent=P)
+  B1.WorldCFrame = pos(10,21,30) r0(0,0,1) r1(0,1,0) r2(-1,0,0)
+  B1.WorldPosition = (10,21,30)
+  B1.WorldAxis = (0,0,-1)
+  B1.WorldSecondaryAxis = (0,1,0)
+  B1.Position = (0,1,0)
+  B1.Axis = (1,0,0)
+  B1.SecondaryAxis = (0,1,0)
+  B1.Rotation = (0,0,0)
+  B1.WorldRotation = (0,90,0)
+  B1.Orientation = (0,0,0)
+  B1.WorldOrientation = (0,90,0)
+  B1.TransformedCFrame = pos(0,1,5) r0(1,0,0) r1(0,0,-1) r2(0,1,0)
+  B1.TransformedWorldCFrame = pos(15,21,30) r0(0,1,0) r1(0,0,-1) r2(-1,0,0)
+-- Node B2 (Bone, parent=B1)
+  B2.WorldCFrame = pos(17,21,30) r0(0,1,0) r1(0,0,-1) r2(-1,0,0)
+  B2.WorldPosition = (17,21,30)
+  B2.WorldAxis = (0,0,-1)
+  B2.WorldSecondaryAxis = (1,0,0)
+  B2.Position = (0,2,0)
+  B2.Axis = (1,0,0)
+  B2.SecondaryAxis = (0,1,0)
+  B2.Rotation = (0,0,0)
+  B2.WorldRotation = (90,-2.50448e-06,-90)
+  B2.Orientation = (0,0,0)
+  B2.WorldOrientation = (90,90,0)
+  B2.TransformedCFrame = pos(3,2,0) r0(1,0,0) r1(0,1,0) r2(0,0,1)
+  B2.TransformedWorldCFrame = pos(17,21,27) r0(0,1,0) r1(0,0,-1) r2(-1,0,0)
+-- Node A3 (Attachment, parent=B2)
+  A3.WorldCFrame = pos(17,20,27) r0(0,1,0) r1(0,0,-1) r2(-1,0,0)
+  A3.WorldPosition = (17,20,27)
+  A3.WorldAxis = (0,0,-1)
+  A3.WorldSecondaryAxis = (1,0,0)
+  A3.Position = (0,0,1)
+  A3.Axis = (1,0,0)
+  A3.SecondaryAxis = (0,1,0)
+  A3.Rotation = (0,0,0)
+  A3.WorldRotation = (90,-2.50448e-06,-90)
+  A3.Orientation = (0,0,0)
+  A3.WorldOrientation = (90,90,0)
+-- Methods on Attachment vs Bone
+  Attachment(MethodAtt):GetConstraints() ok=true res=[RodConstraint:MethodRod]
+  Attachment(MethodAtt):GetAxis() ok=true res=(1,0,0)
+  Attachment(MethodAtt):GetSecondaryAxis() ok=true res=(0,1,0)
+  Attachment(MethodAtt):SetAxis(0,1,0) ok=true err=nil -> Axis=(0,1,0) SecondaryAxis=(-1,0,0)
+  Attachment(MethodAtt):SetSecondaryAxis(0,0,1) ok=true err=nil -> Axis=(0,1,0) SecondaryAxis=(0,0,1)
+  Bone(MethodBone):GetConstraints() ok=true res=[RodConstraint:MethodRod]
+  Bone(MethodBone):GetAxis() ok=true res=(1,0,0)
+  Bone(MethodBone):GetSecondaryAxis() ok=true res=(0,1,0)
+  Bone(MethodBone):SetAxis(0,1,0) ok=true err=nil -> Axis=(0,1,0) SecondaryAxis=(-1,0,0)
+  Bone(MethodBone):SetSecondaryAxis(0,0,1) ok=true err=nil -> Axis=(0,1,0) SecondaryAxis=(0,0,1)
+-- Attachment.Changed listener
+  Workspace.SignalBehavior = ERR(SignalBehavior is not a valid member of Workspace "Workspace")
+  set CFrame: ok=true err=nil fired=[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, Position, WorldPosition, CFrame, WorldCFrame]
+  set Position: ok=true err=nil fired=[Position, WorldPosition, CFrame, WorldCFrame]
+  set Orientation: ok=true err=nil fired=[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]
+  set WorldCFrame: ok=true err=nil fired=[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, Position, WorldPosition, CFrame, WorldCFrame]
+  set WorldPosition: ok=true err=nil fired=[Position, WorldPosition, CFrame, WorldCFrame]
+  set WorldOrientation: ok=true err=nil fired=[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]
+  set Axis: ok=true err=nil fired=[Axis, WorldAxis, SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]
+  set SecondaryAxis: ok=true err=nil fired=[SecondaryAxis, WorldSecondaryAxis, Orientation, WorldOrientation, CFrame, WorldCFrame]
+-- Constraints on nested A2 (under Attachment) and A3 (under Bone->Bone)
+  RodConstraint att0=A2 att1=QA: Active=false CurrentDistance=9.05539 P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+  HingeConstraint att0=A2 att1=QA: Active=false CurrentAngle=180 P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+  RigidConstraint att0=A2 att1=QA: Active=true P.AssemblyRootPart=P Q.AssemblyRootPart=P
+  AnimationConstraint att0=A2 att1=QA: Active=false IsKinematic=false P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+  RodConstraint att0=A3 att1=QA: Active=false CurrentDistance=12.5698 P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+  HingeConstraint att0=A3 att1=QA: Active=false CurrentAngle=-90 P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+  RigidConstraint att0=A3 att1=QA: Active=true P.AssemblyRootPart=P Q.AssemblyRootPart=P
+  AnimationConstraint att0=A3 att1=QA: Active=false IsKinematic=false P.AssemblyRootPart=P Q.AssemblyRootPart=Q
+=== SECTION 2: 10x10 SURFACETYPE MATRIX & BREAKJOINTS ===
+-- Surface Matrix Mode: MakeJoints
+  Summary MakeJoints: created=82 empty=18 errors=0
+  Group1 (count=11): Glue(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] F0=(-2,-2,0) F1=(-2,2,0) F2=(2,2,0) F3=(2,-2,0))
+    pairs: Smooth/Glue, Glue/Smooth, Glue/Glue, Glue/Studs, Glue/Inlet, Glue/Universal, Glue/SmoothNoOutlines, Studs/Glue, Inlet/Glue, Universal/Glue, SmoothNoOutlines/Glue
+  Group2 (count=13): Weld(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/Weld, Glue/Weld, Weld/Smooth, Weld/Glue, Weld/Weld, Weld/Studs, Weld/Inlet, Weld/Universal, Weld/SmoothNoOutlines, Studs/Weld, Inlet/Weld, Universal/Weld, SmoothNoOutlines/Weld
+  Group3 (count=10): Rotate(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/Hinge, Glue/Hinge, Weld/Hinge, Studs/Hinge, Inlet/Hinge, Universal/Hinge, Hinge/Hinge, Motor/Hinge, SteppingMotor/Hinge, SmoothNoOutlines/Hinge
+  Group4 (count=10): RotateV(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/Motor, Glue/Motor, Weld/Motor, Studs/Motor, Inlet/Motor, Universal/Motor, Hinge/Motor, Motor/Motor, SteppingMotor/Motor, SmoothNoOutlines/Motor
+  Group5 (count=10): RotateP(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/SteppingMotor, Glue/SteppingMotor, Weld/SteppingMotor, Studs/SteppingMotor, Inlet/SteppingMotor, Universal/SteppingMotor, Hinge/SteppingMotor, Motor/SteppingMotor, SteppingMotor/SteppingMotor, SmoothNoOutlines/SteppingMotor
+  Group6 (count=7): Snap(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Studs/Inlet, Studs/Universal, Inlet/Studs, Inlet/Universal, Universal/Studs, Universal/Inlet, Universal/Universal
+  Group7 (count=7): Rotate(parent=A P0=A P1=B C0=[pos(0,2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)] C1=[pos(0,-2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)])
+    pairs: Hinge/Smooth, Hinge/Glue, Hinge/Weld, Hinge/Studs, Hinge/Inlet, Hinge/Universal, Hinge/SmoothNoOutlines
+  Group8 (count=7): RotateV(parent=A P0=A P1=B C0=[pos(0,2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)] C1=[pos(0,-2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)])
+    pairs: Motor/Smooth, Motor/Glue, Motor/Weld, Motor/Studs, Motor/Inlet, Motor/Universal, Motor/SmoothNoOutlines
+  Group9 (count=7): RotateP(parent=A P0=A P1=B C0=[pos(0,2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)] C1=[pos(0,-2,0) r0(-1,0,0) r1(0,0,1) r2(0,1,0)])
+    pairs: SteppingMotor/Smooth, SteppingMotor/Glue, SteppingMotor/Weld, SteppingMotor/Studs, SteppingMotor/Inlet, SteppingMotor/Universal, SteppingMotor/SmoothNoOutlines
+-- Surface Matrix Mode: JoinToOutsiders.Surface
+  Summary JoinToOutsiders.Surface: created=100 empty=0 errors=0
+  Group1 (count=100): Weld(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/Smooth, Smooth/Glue, Smooth/Weld, Smooth/Studs, Smooth/Inlet, Smooth/Universal, Smooth/Hinge, Smooth/Motor, Smooth/SteppingMotor, Smooth/SmoothNoOutlines, Glue/Smooth, Glue/Glue, Glue/Weld, Glue/Studs, Glue/Inlet, Glue/Universal, Glue/Hinge, Glue/Motor, Glue/SteppingMotor, Glue/SmoothNoOutlines, Weld/Smooth, Weld/Glue, Weld/Weld, Weld/Studs, Weld/Inlet, Weld/Universal, Weld/Hinge, Weld/Motor, Weld/SteppingMotor, Weld/SmoothNoOutlines, Studs/Smooth, Studs/Glue, Studs/Weld, Studs/Studs, Studs/Inlet, Studs/Universal, Studs/Hinge, Studs/Motor, Studs/SteppingMotor, Studs/SmoothNoOutlines, Inlet/Smooth, Inlet/Glue, Inlet/Weld, Inlet/Studs, Inlet/Inlet, Inlet/Universal, Inlet/Hinge, Inlet/Motor, Inlet/SteppingMotor, Inlet/SmoothNoOutlines, Universal/Smooth, Universal/Glue, Universal/Weld, Universal/Studs, Universal/Inlet, Universal/Universal, Universal/Hinge, Universal/Motor, Universal/SteppingMotor, Universal/SmoothNoOutlines, Hinge/Smooth, Hinge/Glue, Hinge/Weld, Hinge/Studs, Hinge/Inlet, Hinge/Universal, Hinge/Hinge, Hinge/Motor, Hinge/SteppingMotor, Hinge/SmoothNoOutlines, Motor/Smooth, Motor/Glue, Motor/Weld, Motor/Studs, Motor/Inlet, Motor/Universal, Motor/Hinge, Motor/Motor, Motor/SteppingMotor, Motor/SmoothNoOutlines, SteppingMotor/Smooth, SteppingMotor/Glue, SteppingMotor/Weld, SteppingMotor/Studs, SteppingMotor/Inlet, SteppingMotor/Universal, SteppingMotor/Hinge, SteppingMotor/Motor, SteppingMotor/SteppingMotor, SteppingMotor/SmoothNoOutlines, SmoothNoOutlines/Smooth, SmoothNoOutlines/Glue, SmoothNoOutlines/Weld, SmoothNoOutlines/Studs, SmoothNoOutlines/Inlet, SmoothNoOutlines/Universal, SmoothNoOutlines/Hinge, SmoothNoOutlines/Motor, SmoothNoOutlines/SteppingMotor, SmoothNoOutlines/SmoothNoOutlines
+-- Surface Matrix Mode: JoinToOutsiders.All
+  Summary JoinToOutsiders.All: created=100 empty=0 errors=0
+  Group1 (count=100): Weld(parent=B P0=B P1=A C0=[pos(0,-2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)] C1=[pos(0,2,0) r0(1,0,0) r1(0,0,-1) r2(0,1,0)])
+    pairs: Smooth/Smooth, Smooth/Glue, Smooth/Weld, Smooth/Studs, Smooth/Inlet, Smooth/Universal, Smooth/Hinge, Smooth/Motor, Smooth/SteppingMotor, Smooth/SmoothNoOutlines, Glue/Smooth, Glue/Glue, Glue/Weld, Glue/Studs, Glue/Inlet, Glue/Universal, Glue/Hinge, Glue/Motor, Glue/SteppingMotor, Glue/SmoothNoOutlines, Weld/Smooth, Weld/Glue, Weld/Weld, Weld/Studs, Weld/Inlet, Weld/Universal, Weld/Hinge, Weld/Motor, Weld/SteppingMotor, Weld/SmoothNoOutlines, Studs/Smooth, Studs/Glue, Studs/Weld, Studs/Studs, Studs/Inlet, Studs/Universal, Studs/Hinge, Studs/Motor, Studs/SteppingMotor, Studs/SmoothNoOutlines, Inlet/Smooth, Inlet/Glue, Inlet/Weld, Inlet/Studs, Inlet/Inlet, Inlet/Universal, Inlet/Hinge, Inlet/Motor, Inlet/SteppingMotor, Inlet/SmoothNoOutlines, Universal/Smooth, Universal/Glue, Universal/Weld, Universal/Studs, Universal/Inlet, Universal/Universal, Universal/Hinge, Universal/Motor, Universal/SteppingMotor, Universal/SmoothNoOutlines, Hinge/Smooth, Hinge/Glue, Hinge/Weld, Hinge/Studs, Hinge/Inlet, Hinge/Universal, Hinge/Hinge, Hinge/Motor, Hinge/SteppingMotor, Hinge/SmoothNoOutlines, Motor/Smooth, Motor/Glue, Motor/Weld, Motor/Studs, Motor/Inlet, Motor/Universal, Motor/Hinge, Motor/Motor, Motor/SteppingMotor, Motor/SmoothNoOutlines, SteppingMotor/Smooth, SteppingMotor/Glue, SteppingMotor/Weld, SteppingMotor/Studs, SteppingMotor/Inlet, SteppingMotor/Universal, SteppingMotor/Hinge, SteppingMotor/Motor, SteppingMotor/SteppingMotor, SteppingMotor/SmoothNoOutlines, SmoothNoOutlines/Smooth, SmoothNoOutlines/Glue, SmoothNoOutlines/Weld, SmoothNoOutlines/Studs, SmoothNoOutlines/Inlet, SmoothNoOutlines/Universal, SmoothNoOutlines/Hinge, SmoothNoOutlines/Motor, SmoothNoOutlines/SteppingMotor, SmoothNoOutlines/SmoothNoOutlines
+-- Model:BreakJoints() unrelated-weld survival test
+  W_InsideBoth(P0=X,P1=Y,parent=X): survived=false parent=nil
+  W_UnrelatedInModel(P0=Out1,P1=Out2,parent=Model): survived=true parent=TestModel
+  W_CrossParentedOutside(P0=X,P1=Out1,parent=Out1): survived=false parent=nil
+=== SECTION 3: RIGID JOINT MUTATIONS (Position/Orientation/Rotation/CFrame/PivotTo) ===
+  Weld            Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0)
+  Weld            Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0)
+  Weld            Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0)
+  Weld            CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Weld            PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Snap            Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0)
+  Snap            Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0)
+  Snap            Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0)
+  Snap            CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Snap            PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Glue            Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0)
+  Glue            Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0)
+  Glue            Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0)
+  Glue            CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Glue            PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Motor6D         Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0)
+  Motor6D         Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0)
+  Motor6D         Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0)
+  Motor6D         CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  Motor6D         PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  WeldConstraint  Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(10,54,0) Bori=(0,0,0)
+  WeldConstraint  Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,90,0)
+  WeldConstraint  Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,45,0)
+  WeldConstraint  CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  WeldConstraint  PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  RigidConstraint Position    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0)
+  RigidConstraint Orientation ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0)
+  RigidConstraint Rotation    ok=true preAct=true | imm: surv=true en=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(0,50,0) B=(0,54,0) Bori=(0,0,0)
+  RigidConstraint CFrame      ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+  RigidConstraint PivotTo     ok=true preAct=true | imm: surv=true en=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0) | +2ticks: surv=true act=true A=(10,50,0) B=(10,54,0) Bori=(0,0,0)
+=== SECTION 4: ASSEMBLY GRAPH, ROOT PRIORITY & ACTIVE MATRIX ===
+-- Main Active & Graph Matrix (A=4x4x4, B=2x2x2)
+  Columns: class | act(au,aa,uu,dis,jRS,p1RS) | conn(F,T) inJoints | au_BRoot au_AMass | uu_BRoot uu_AMass
+  Weld                       | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  ManualWeld                 | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  Snap                       | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  Glue                       | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  ManualGlue                 | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  WeldConstraint             | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  RigidConstraint            | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  Motor                      | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  Motor6D                    | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  AnimationConstraint(Kin=T) | au=true  aa=false uu=true  dis=false jRS=false p1RS=false | connF=true  connT=true  inJ=true  | auRoot=A   auMass=inf     | uuRoot=A   uuMass=50.4   
+  AnimationConstraint(Kin=F) | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  Rotate                     | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  RotateV                    | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  RotateP                    | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  VelocityMotor              | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=false | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  HingeConstraint            | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  BallSocketConstraint       | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  PrismaticConstraint        | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  CylindricalConstraint      | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  UniversalConstraint        | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  PlaneConstraint            | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  Plane                      | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  RodConstraint              | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  RopeConstraint             | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  SpringConstraint           | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  TorsionSpringConstraint    | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  AlignPosition              | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  AlignOrientation           | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  LinearVelocity             | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  AngularVelocity            | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  VectorForce                | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  Torque                     | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  LineForce                  | au=false aa=false uu=false dis=false jRS=false p1RS=false | connF=false connT=false inJ=true  | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+  NoCollisionConstraint      | au=ERR(Active is not a valid member of NoCollisionConstraint "Workspace._JointProbeDOM.Sec4.Case.A.J") aa=ERR(Active is not a valid member of NoCollisionConstraint "Workspace._JointProbeDOM.Sec4.Case.A.J") uu=ERR(Active is not a valid member of NoCollisionConstraint "Workspace._JointProbeDOM.Sec4.Case.A.J") dis=ERR(Active is not a valid member of NoCollisionConstraint "Workspace._JointProbeDOM.Sec4.Case.A.J") jRS=ERR(Active is not a valid member of NoCollisionConstraint "ReplicatedStorage._JointProbeDOM_RS.J") p1RS=ERR(Active is not a valid member of NoCollisionConstraint "Workspace._JointProbeDOM.Sec4.Case.A.J") | connF=false connT=false inJ=false | auRoot=B   auMass=inf     | uuRoot=B   uuMass=44.8   
+-- OneAttachment Mode Active Matrix (Attachment0 on single Part P)
+  AlignPosition(1Att)      | unanch=false anch=false dis=false cRS=false pRS=false
+  AlignOrientation(1Att)   | unanch=false anch=false dis=false cRS=false pRS=false
+  LinearVelocity(1Att)     | unanch=false anch=false dis=false cRS=false pRS=false
+  AngularVelocity(1Att)    | unanch=false anch=false dis=false cRS=false pRS=false
+  VectorForce(1Att)        | unanch=false anch=false dis=false cRS=false pRS=false
+  Torque(1Att)             | unanch=false anch=false dis=false cRS=false pRS=false
+-- Assembly Root Tie-Breaker Tests
+  1. Anchored small(1,1,1) vs Unanch huge(10,10,10)        -> P1(AnchSmall).Root=AnchSmall        P2(UnanchHuge).Root=AnchSmall        Mass1=inf      Mass2=inf     
+  2. RootPriority=5 small(1) vs RP=0 huge(10)              -> P1(RP5Small).Root=RP5Small         P2(RP0Huge).Root=RP5Small         Mass1=700.7    Mass2=700.7   
+  3. Massless=true huge(10) vs Massless=false small(1)     -> P1(MasslessHuge).Root=SolidSmall       P2(SolidSmall).Root=SolidSmall       Mass1=0.7      Mass2=0.7     
+  4a. Massless=T+RP=10 huge(10) vs Massless=F+RP=0 small(1) -> P1(ML_RP10_Huge).Root=Solid_RP0_Small  P2(Solid_RP0_Small).Root=Solid_RP0_Small  Mass1=0.7      Mass2=0.7     
+  4b. Massless=T+RP=10 (4,4,4) vs Massless=F+RP=0 (4,4,4)  -> P1(ML_RP10).Root=Solid_RP0        P2(Solid_RP0).Root=Solid_RP0        Mass1=44.8     Mass2=44.8    
+  5a. Humanoid Model: HRP(2,2,1) vs Torso(4,4,4) [Weld]    -> P1(HumanoidRootPart).Root=Torso            P2(Torso).Root=Torso            Mass1=47.6     Mass2=47.6    
+  5b. Humanoid Model: HRP(2,2,1) vs Torso(4,4,4) [Motor6D] -> P1(HumanoidRootPart).Root=Torso            P2(Torso).Root=Torso            Mass1=47.6     Mass2=47.6    

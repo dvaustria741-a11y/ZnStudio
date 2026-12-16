@@ -1,0 +1,41 @@
+id = "rustudio.high-contrast"
+name = "High Contrast"
+appearance = "dark"
+
+[colors]
+bg = "#000000"
+panel = "#0a0a0d"
+panel_alt = "#1c1e26"
+panel_dark = "#121318"
+menu_bar = "#101116"
+active_tab = "#283044"
+divider = "#6e778c"
+text = "#ffffff"
+text_dim = "#c4c8d4"
+accent = "#4da3ff"
+select = "#66d9ff"
+select_bg = "#184688"
+hover_bg = "#252b3b"
+hover_3d = "#80f0ff"
+faint_bg = "#14161d"
+info = "#66d9ff"
+warn = "#ffd84d"
+error = "#ff6b6b"
+success = "#5ce68a"
+selection_text = "#ffffff"
+device_bar_bg = "#08080a"
+device_pill_bg = "#1f222c"
+device_pill_open_bg = "#ffffff"
+device_frame_body = "#000000"
+device_frame_body_grey = "#121212"
+device_side_button = "#3c3c3c"
+device_bezel_feature = "#2a2a2a"
+device_chip_bg = "#262a36"
+
+[metrics]
+corner_radius_window = 3
+corner_radius_widget = 2
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

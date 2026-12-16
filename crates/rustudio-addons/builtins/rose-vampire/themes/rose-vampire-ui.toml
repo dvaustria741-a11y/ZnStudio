@@ -1,0 +1,42 @@
+id = "rustudio.rose-vampire"
+name = "Rose Vampire"
+appearance = "dark"
+
+[colors]
+bg = "#0b0c12"
+panel = "#131621"
+panel_alt = "#1b1f2e"
+panel_dark = "#0f1119"
+menu_bar = "#11131d"
+active_tab = "#222638"
+divider = "#2c283b"
+text = "#ede6ec"
+text_dim = "#8a869c"
+accent = "#be1e3c"
+select = "#e03e5c"
+select_bg = "#3b1323"
+hover_bg = "#262033"
+hover_3d = "#f5cdd6"
+faint_bg = "#171a27"
+info = "#8fa8d6"
+warn = "#e6a95c"
+error = "#ff4d6a"
+success = "#5ec298"
+selection_text = "#fff5f7"
+on_accent = "#fff5f7"
+device_bar_bg = "#0b0c12"
+device_pill_bg = "#1b1f2e"
+device_pill_open_bg = "#ede6ec"
+device_frame_body = "#06070b"
+device_frame_body_grey = "#10121b"
+device_side_button = "#2c283b"
+device_bezel_feature = "#1b1f2e"
+device_chip_bg = "#222638"
+
+[metrics]
+corner_radius_window = 4
+corner_radius_widget = 3
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

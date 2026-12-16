@@ -1,0 +1,12 @@
+schema = 1
+id = "rustudio.one-dark"
+name = "One Dark Pro"
+version = "1.0.0"
+author = "RusTudio"
+description = "Dark slate UI and Luau syntax theme inspired by One Dark Pro with sky-blue accents."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+ui_themes = ["themes/one-dark-ui.toml"]
+script_themes = ["themes/one-dark-script.toml"]

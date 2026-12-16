@@ -1,0 +1,41 @@
+id = "rustudio.catppuccin-mocha"
+name = "Catppuccin Mocha"
+appearance = "dark"
+
+[colors]
+bg = "#11111b"
+panel = "#1e1e2e"
+panel_alt = "#313244"
+panel_dark = "#181825"
+menu_bar = "#181825"
+active_tab = "#313244"
+divider = "#45475a"
+text = "#cdd6f4"
+text_dim = "#a6adc8"
+accent = "#89b4fa"
+select = "#cba6f7"
+select_bg = "#353954"
+hover_bg = "#36384d"
+hover_3d = "#b4befe"
+faint_bg = "#242538"
+info = "#89b4fa"
+warn = "#f9e2af"
+error = "#f38ba8"
+success = "#a6e3a1"
+selection_text = "#ffffff"
+device_bar_bg = "#11111b"
+device_pill_bg = "#313244"
+device_pill_open_bg = "#cdd6f4"
+device_frame_body = "#0b0b12"
+device_frame_body_grey = "#181825"
+device_side_button = "#45475a"
+device_bezel_feature = "#262638"
+device_chip_bg = "#313244"
+
+[metrics]
+corner_radius_window = 4
+corner_radius_widget = 3
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

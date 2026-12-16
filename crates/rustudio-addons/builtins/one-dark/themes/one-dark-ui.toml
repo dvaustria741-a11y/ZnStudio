@@ -1,0 +1,41 @@
+id = "rustudio.one-dark"
+name = "One Dark Pro"
+appearance = "dark"
+
+[colors]
+bg = "#21252b"
+panel = "#282c34"
+panel_alt = "#2c313a"
+panel_dark = "#21252b"
+menu_bar = "#21252b"
+active_tab = "#323842"
+divider = "#3b4048"
+text = "#abb2bf"
+text_dim = "#7f848e"
+accent = "#61afef"
+select = "#528bff"
+select_bg = "#2c3e5e"
+hover_bg = "#323842"
+hover_3d = "#7cc4fa"
+faint_bg = "#252931"
+info = "#61afef"
+warn = "#e5c07b"
+error = "#e06c75"
+success = "#98c379"
+selection_text = "#ffffff"
+device_bar_bg = "#1b1e23"
+device_pill_bg = "#2c313a"
+device_pill_open_bg = "#e6e9ef"
+device_frame_body = "#000000"
+device_frame_body_grey = "#121417"
+device_side_button = "#3b4048"
+device_bezel_feature = "#21252b"
+device_chip_bg = "#323842"
+
+[metrics]
+corner_radius_window = 3
+corner_radius_widget = 2
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

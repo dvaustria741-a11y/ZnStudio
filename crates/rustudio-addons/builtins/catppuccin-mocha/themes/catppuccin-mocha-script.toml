@@ -1,0 +1,63 @@
+id = "rustudio.catppuccin-mocha"
+name = "Catppuccin Mocha"
+appearance = "dark"
+
+[tokens]
+plain = "#cdd6f4"
+keyword = { color = "#cba6f7", bold = true }
+bool_nil = { color = "#fab387", bold = true }
+type_keyword = { color = "#cba6f7", bold = true }
+global = "#f38ba8"
+function_call = "#89b4fa"
+method_call = "#89b4fa"
+property = "#b4befe"
+self_var = { color = "#f5e0dc", italic = true }
+string = "#a6e3a1"
+string_escape = "#f5c2e7"
+number = "#fab387"
+comment = { color = "#7f849c", italic = true }
+operator = "#89dceb"
+bracket = "#9399b2"
+type_annotation = "#f9e2af"
+
+[chrome]
+background = "#1e1e2e"
+gutter_bg = "#181825"
+gutter_fg = "#6c7086"
+gutter_active_fg = "#b4befe"
+active_line_bg = "#31324466"
+indent_guide = "#45475a66"
+indent_guide_active = "#cba6f788"
+bracket_match_bg = "#89b4fa3d"
+search_match_bg = "#89dceb38"
+search_active_bg = "#fab38766"
+diag_error_bg = "#f38ba828"
+diag_warn_bg = "#f9e2af24"
+diff_added = "#a6e3a1"
+diff_modified = "#89b4fa"
+diff_removed = "#f38ba8"
+overview_thumb = "#9399b264"
+overview_caret = "#cba6f7d8"
+
+[autocomplete]
+menu_bg = "#181825"
+selected_bg = "#353954"
+primary_text = "#cdd6f4"
+secondary_text = "#a6adc8"
+selected_text = "#ffffff"
+kind_keyword = "#cba6f7"
+kind_local = "#cdd6f4"
+kind_function = "#89b4fa"
+kind_method = "#74c7ec"
+kind_property = "#b4befe"
+kind_event = "#fab387"
+kind_service = "#94e2d5"
+kind_class = "#f9e2af"
+kind_enum = "#a6e3a1"
+kind_enum_item = "#94e2d5"
+kind_instance = "#89dceb"
+kind_global = "#f38ba8"
+kind_field = "#b4befe"
+kind_type = "#f9e2af"
+kind_plugin = "#f5c2e7"
+kind_snippet = "#a6e3a1"

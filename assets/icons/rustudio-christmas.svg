@@ -1,0 +1,335 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="-512 -512 1024 1024">
+<defs>
+ <linearGradient id="ga" x1="-280" y1="-320" x2="200" y2="80" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#8ff0ff"/>
+  <stop offset=".45" stop-color="#2cc4ff"/>
+  <stop offset="1" stop-color="#0b93f0"/>
+ </linearGradient>
+ <linearGradient id="gb" x1="-200" y1="0" x2="260" y2="340" gradientUnits="userSpaceOnUse">
+  <stop stop-color="#139df5"/>
+  <stop offset=".55" stop-color="#0a74e0"/>
+  <stop offset="1" stop-color="#0650bf"/>
+ </linearGradient>
+ <!-- Santa hat gradients -->
+ <linearGradient id="hatRed" x1="-140" y1="-730" x2="220" y2="-490" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#ff4d4d"/>
+  <stop offset=".42" stop-color="#e31922"/>
+  <stop offset=".82" stop-color="#b50c15"/>
+  <stop offset="1" stop-color="#8c060e"/>
+ </linearGradient>
+ <linearGradient id="hatTailShade" x1="80" y1="-640" x2="235" y2="-500" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#7c050c" stop-opacity=".55"/>
+  <stop offset=".55" stop-color="#9e0811" stop-opacity=".18"/>
+  <stop offset="1" stop-color="#9e0811" stop-opacity="0"/>
+ </linearGradient>
+ <linearGradient id="fur" x1="-180" y1="-575" x2="180" y2="-470" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#ffffff"/>
+  <stop offset=".62" stop-color="#f2f7fc"/>
+  <stop offset="1" stop-color="#cfe0f0"/>
+ </linearGradient>
+ <radialGradient id="pom" cx="36%" cy="30%" r="68%">
+  <stop offset="0" stop-color="#ffffff"/>
+  <stop offset=".62" stop-color="#eef5fc"/>
+  <stop offset="1" stop-color="#c4d8ec"/>
+ </radialGradient>
+ <!-- Holly gradients -->
+ <linearGradient id="hollyLeaf" x1="0%" y1="0%" x2="100%" y2="100%">
+  <stop offset="0" stop-color="#3cc96b"/>
+  <stop offset=".52" stop-color="#1d9144"/>
+  <stop offset="1" stop-color="#0e5a28"/>
+ </linearGradient>
+ <radialGradient id="berry" cx="34%" cy="28%" r="68%">
+  <stop offset="0" stop-color="#ff6666"/>
+  <stop offset=".42" stop-color="#dc1420"/>
+  <stop offset="1" stop-color="#87060f"/>
+ </radialGradient>
+ <!-- Sparkle & Snowflake gradients -->
+ <linearGradient id="goldStar" x1="0%" y1="0%" x2="100%" y2="100%">
+  <stop offset="0" stop-color="#fff07a"/>
+  <stop offset=".45" stop-color="#ffd02b"/>
+  <stop offset="1" stop-color="#f09b00"/>
+ </linearGradient>
+ <filter id="decorSh" x="-30%" y="-30%" width="160%" height="160%">
+  <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#0a2b5c" flood-opacity=".22"/>
+ </filter>
+ <!-- Snow gradients -->
+ <linearGradient id="snowGrad" x1="0" y1="-264" x2="0" y2="-182" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#ffffff"/>
+  <stop offset=".62" stop-color="#eef8ff"/>
+  <stop offset="1" stop-color="#c3e3fb"/>
+ </linearGradient>
+ <linearGradient id="snowLedge" x1="0" y1="67" x2="0" y2="112" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#f9fdff"/>
+  <stop offset=".58" stop-color="#e5f4ff"/>
+  <stop offset="1" stop-color="#b6dcf9"/>
+ </linearGradient>
+ <!-- Candy cane gradients & clip -->
+ <linearGradient id="caneWhite" x1="-24" y1="0" x2="48" y2="0" gradientUnits="userSpaceOnUse">
+  <stop offset="0" stop-color="#ffffff"/>
+  <stop offset=".68" stop-color="#f3f7fb"/>
+  <stop offset="1" stop-color="#d2dce8"/>
+ </linearGradient>
+ <linearGradient id="caneRed" x1="0%" y1="0%" x2="100%" y2="0%">
+  <stop offset="0" stop-color="#ff4048"/>
+  <stop offset=".55" stop-color="#dc1420"/>
+  <stop offset="1" stop-color="#9e0912"/>
+ </linearGradient>
+ <clipPath id="caneClip">
+  <path d="M-14,48 L-14,-46 C-14,-90 48,-90 48,-46 L48,-22 C48,-12 32,-12 32,-22 L32,-46 C32,-70 2,-70 2,-46 L2,48 C2,56 -14,56 -14,48 Z"/>
+ </clipPath>
+ <!-- Masks & filters -->
+ <mask id="round">
+  <rect x="-512" y="-512" width="1024" height="1024" fill="#000"/>
+  <rect x="-255" y="-255" width="510" height="510" rx="64" fill="#fff"/>
+ </mask>
+ <filter id="sh" x="-30%" y="-30%" width="160%" height="160%">
+  <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity=".3"/>
+ </filter>
+ <filter id="hatSh" x="-30%" y="-30%" width="160%" height="160%">
+  <feDropShadow dx="0" dy="8" stdDeviation="9" flood-color="#4d0d00" flood-opacity=".34"/>
+ </filter>
+ <filter id="softSh" x="-30%" y="-30%" width="160%" height="160%">
+  <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#042661" flood-opacity=".28"/>
+ </filter>
+ <filter id="lip" x="-30%" y="-30%" width="160%" height="160%">
+  <feDropShadow dx="0" dy="-5" stdDeviation="8" flood-color="#000" flood-opacity=".35"/>
+ </filter>
+</defs>
+
+<!-- Big, bold festive snowflakes & warm gold sparkles -->
+<g filter="url(#decorSh)">
+ <!-- Top-left big snowflake -->
+ <g transform="translate(-400 -342) scale(2.45)" stroke="#5bc9ff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <line x1="0" y1="-31" x2="0" y2="31"/>
+  <line x1="-26.8" y1="-15.5" x2="26.8" y2="15.5"/>
+  <line x1="-26.8" y1="15.5" x2="26.8" y2="-15.5"/>
+  <path d="M-8,-22.5 L0,-14.5 L8,-22.5 M-8,22.5 L0,14.5 L8,22.5"/>
+  <path d="M-23.5,-4.5 L-12.5,-7 L-15.5,-18 M23.5,4.5 L12.5,7 L15.5,18"/>
+  <path d="M-15.5,18 L-12.5,7 L-23.5,4.5 M15.5,-18 L12.5,-7 L23.5,-4.5"/>
+  <polygon points="0,-7.5 6.5,-3.75 6.5,3.75 0,7.5 -6.5,3.75 -6.5,-3.75" fill="#d9f4ff" stroke="#5bc9ff" stroke-width="2.6"/>
+ </g>
+ <!-- Bottom-left big snowflake -->
+ <g transform="translate(-390 156) scale(2.25)" stroke="#48bdff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <line x1="0" y1="-31" x2="0" y2="31"/>
+  <line x1="-26.8" y1="-15.5" x2="26.8" y2="15.5"/>
+  <line x1="-26.8" y1="15.5" x2="26.8" y2="-15.5"/>
+  <path d="M-8,-22.5 L0,-14.5 L8,-22.5 M-8,22.5 L0,14.5 L8,22.5"/>
+  <path d="M-23.5,-4.5 L-12.5,-7 L-15.5,-18 M23.5,4.5 L12.5,7 L15.5,18"/>
+  <path d="M-15.5,18 L-12.5,7 L-23.5,4.5 M15.5,-18 L12.5,-7 L23.5,-4.5"/>
+  <polygon points="0,-7.5 6.5,-3.75 6.5,3.75 0,7.5 -6.5,3.75 -6.5,-3.75" fill="#d9f4ff" stroke="#48bdff" stroke-width="2.6"/>
+ </g>
+ <!-- Mid-right big snowflake -->
+ <g transform="translate(384 128) scale(2.4)" stroke="#5bc9ff" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+  <line x1="0" y1="-31" x2="0" y2="31"/>
+  <line x1="-26.8" y1="-15.5" x2="26.8" y2="15.5"/>
+  <line x1="-26.8" y1="15.5" x2="26.8" y2="-15.5"/>
+  <path d="M-8,-22.5 L0,-14.5 L8,-22.5 M-8,22.5 L0,14.5 L8,22.5"/>
+  <path d="M-23.5,-4.5 L-12.5,-7 L-15.5,-18 M23.5,4.5 L12.5,7 L15.5,18"/>
+  <path d="M-15.5,18 L-12.5,7 L-23.5,4.5 M15.5,-18 L12.5,-7 L23.5,-4.5"/>
+  <polygon points="0,-7.5 6.5,-3.75 6.5,3.75 0,7.5 -6.5,3.75 -6.5,-3.75" fill="#d9f4ff" stroke="#5bc9ff" stroke-width="2.6"/>
+ </g>
+ <!-- Big warm gold 4-point holiday sparkles -->
+ <g>
+  <!-- Top-right large sparkle -->
+  <path d="M378,-434 Q392,-362 464,-348 Q392,-334 378,-262 Q364,-334 292,-348 Q364,-362 378,-434 Z" fill="url(#goldStar)"/>
+  <path d="M378,-390 Q385,-355 420,-348 Q385,-341 378,-306 Q371,-341 336,-348 Q371,-355 378,-390 Z" fill="#fff7c2" opacity=".72"/>
+  <!-- Top-left large sparkle -->
+  <path d="M-212,-496 Q-202,-448 -154,-438 Q-202,-428 -212,-380 Q-222,-428 -270,-438 Q-222,-448 -212,-496 Z" fill="url(#goldStar)"/>
+  <path d="M-212,-467 Q-207,-443 -183,-438 Q-207,-433 -212,-409 Q-217,-433 -241,-438 Q-217,-443 -212,-467 Z" fill="#fff7c2" opacity=".72"/>
+  <!-- Bottom-right large sparkle -->
+  <path d="M348,284 Q360,344 420,356 Q360,368 348,428 Q336,368 276,356 Q336,344 348,284 Z" fill="url(#goldStar)"/>
+  <path d="M348,319 Q354,350 385,356 Q354,362 348,393 Q342,362 311,356 Q342,350 348,319 Z" fill="#fff7c2" opacity=".72"/>
+ </g>
+</g>
+
+<g transform="translate(-22 184) scale(0.92) rotate(10)">
+ <!-- Ferris + Candy Cane + Santa Hat -->
+ <g filter="url(#sh)">
+  <!-- Candy cane cleanly held inside Ferris's left claw (no stub sticking out below!) -->
+  <g transform="translate(-334 -468) rotate(-30) scale(1.22)">
+   <!-- Cane base -->
+   <path d="M-14,48 L-14,-46 C-14,-90 48,-90 48,-46 L48,-22 C48,-12 32,-12 32,-22 L32,-46 C32,-70 2,-70 2,-46 L2,48 C2,56 -14,56 -14,48 Z" fill="url(#caneWhite)"/>
+   <!-- Diagonal candy stripes -->
+   <g clip-path="url(#caneClip)" fill="url(#caneRed)">
+    <polygon points="-24,38 24,12 24,28 -24,54"/>
+    <polygon points="-24,2 24,-24 24,-8 -24,18"/>
+    <polygon points="-24,-34 24,-60 24,-44 -24,-18"/>
+    <polygon points="-16,-68 38,-96 46,-82 -8,-54"/>
+    <polygon points="18,-50 58,-70 58,-54 18,-34"/>
+    <polygon points="20,-18 58,-38 58,-22 20,-2"/>
+   </g>
+   <!-- Specular glossy highlight -->
+   <path d="M-8,42 L-8,-46 C-8,-78 39,-78 39,-46" fill="none" stroke="#fff" stroke-opacity=".58" stroke-width="3" stroke-linecap="round"/>
+   <!-- Crisp subtle outline for readability on white backgrounds -->
+   <path d="M-14,48 L-14,-46 C-14,-90 48,-90 48,-46 L48,-22 C48,-12 32,-12 32,-22 L32,-46 C32,-70 2,-70 2,-46 L2,48 C2,56 -14,56 -14,48 Z" fill="none" stroke="#9e0912" stroke-opacity=".22" stroke-width="1.8"/>
+  </g>
+
+  <!-- Original Ferris -->
+  <g transform="translate(-396.0 -651.0) scale(0.66)">
+   <g id="Layer-1">
+    <g transform="matrix(1,0,0,1,1009.4,506.362)">
+     <path d="M0,-7.203L-12.072,-32.209C-12.009,-33.156 -11.961,-34.107 -11.961,-35.062C-11.961,-63.408 -41.439,-89.533 -91.03,-110.451L-91.03,-93.058C-95.866,-94.977 -100.901,-96.845 -106.147,-98.651L-106.147,-106.759C-177.021,-132.319 -282.53,-148.537 -400.388,-148.537C-503.361,-148.537 -596.917,-136.157 -666.179,-115.983L-666.179,-87.737L-666.181,-87.737L-666.181,-121.925C-737.141,-99.375 -781.135,-68.048 -781.135,-33.41C-781.135,-27.95 -780.034,-22.572 -777.918,-17.297L-785.146,-4.43C-785.146,-4.43 -790.938,3.082 -780.74,18.932C-771.746,32.909 -726.692,87.617 -702.913,116.267C-692.699,130.954 -685.772,140.001 -685.167,139.126C-684.212,137.74 -691.518,110.165 -711.802,78.703C-721.268,61.808 -732.57,39.42 -739.356,22.884C-720.414,34.874 -609.126,90.913 -382.124,90.685C-150.13,90.453 -47.009,17.834 -35.691,7.948C-39.646,23.837 -53.159,55.981 -63.936,78.586C-81.642,110.917 -88.056,139.064 -87.232,140.456C-86.708,141.334 -80.667,132.015 -71.756,116.913C-51.025,87.37 -11.739,30.974 -3.889,16.608C5.007,0.323 0,-7.203 0,-7.203" style="fill:rgb(165,43,0);fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,1079.49,294.885)">
+     <path d="M0,204.135L-79.343,145.689C-80.088,143.089 -80.833,140.488 -81.603,137.908L-55.541,100.154C-52.881,96.314 -52.345,91.322 -54.072,86.943C-55.803,82.585 -59.587,79.461 -64.062,78.696L-108.128,71.217C-109.837,67.732 -111.626,64.301 -113.422,60.898L-94.907,18.51C-93.004,14.193 -93.402,9.175 -95.929,5.256C-98.446,1.319 -102.715,-0.981 -107.267,-0.802L-151.991,0.823C-154.306,-2.193 -156.658,-5.18 -159.058,-8.114L-148.78,-53.546C-147.738,-58.158 -149.054,-62.989 -152.267,-66.34C-155.462,-69.679 -160.105,-71.062 -164.52,-69.979L-208.082,-59.27C-210.902,-61.763 -213.77,-64.223 -216.67,-66.635L-215.103,-113.276C-214.935,-117.997 -217.136,-122.484 -220.915,-125.105C-224.692,-127.741 -229.485,-128.137 -233.616,-126.179L-274.254,-106.858C-277.527,-108.736 -280.819,-110.595 -284.146,-112.395L-291.327,-158.356C-292.056,-163.012 -295.051,-166.968 -299.246,-168.774C-303.431,-170.591 -308.222,-170.002 -311.894,-167.238L-348.126,-140.053C-351.695,-141.238 -355.279,-142.373 -358.905,-143.46L-374.522,-187.045C-376.11,-191.488 -379.772,-194.751 -384.238,-195.669C-388.688,-196.578 -393.266,-195.037 -396.352,-191.589L-426.851,-157.47C-430.536,-157.893 -434.228,-158.28 -437.927,-158.601L-461.476,-198.277C-463.86,-202.295 -468.073,-204.741 -472.615,-204.741C-477.144,-204.741 -481.365,-202.295 -483.733,-198.277L-507.288,-158.601C-510.989,-158.28 -514.696,-157.893 -518.376,-157.47L-548.875,-191.589C-551.965,-195.037 -556.559,-196.578 -560.997,-195.669C-565.457,-194.739 -569.125,-191.488 -570.704,-187.045L-586.333,-143.46C-589.954,-142.373 -593.538,-141.23 -597.113,-140.053L-633.333,-167.238C-637.016,-170.012 -641.811,-170.599 -646.001,-168.774C-650.182,-166.968 -653.189,-163.012 -653.914,-158.356L-661.1,-112.395C-664.422,-110.595 -667.714,-108.746 -670.995,-106.858L-711.629,-126.179C-715.756,-128.145 -720.574,-127.741 -724.333,-125.105C-728.106,-122.484 -730.313,-117.997 -730.143,-113.276L-728.581,-66.635C-731.475,-64.223 -734.337,-61.763 -737.172,-59.27L-780.726,-69.979C-785.149,-71.053 -789.788,-69.679 -792.991,-66.34C-796.212,-62.989 -797.517,-58.158 -796.482,-53.546L-786.225,-8.114C-788.603,-5.169 -790.958,-2.193 -793.267,0.823L-837.991,-0.802C-842.504,-0.937 -846.812,1.319 -849.334,5.256C-851.861,9.175 -852.244,14.193 -850.363,18.51L-831.835,60.898C-833.634,64.301 -835.421,67.732 -837.144,71.217L-881.207,78.696C-885.686,79.45 -889.459,82.572 -891.201,86.943C-892.929,91.322 -892.368,96.314 -889.727,100.154L-863.661,137.908C-863.862,138.575 -864.048,139.247 -864.248,139.916L-937.944,218.201C-937.944,218.201 -949.24,227.052 -932.797,247.855C-918.297,266.206 -843.846,338.951 -804.526,377.06C-787.92,396.408 -776.542,408.389 -775.354,407.353C-773.478,405.708 -783.326,370.506 -816.036,329.204C-841.252,292.148 -873.977,235.155 -866.303,228.586C-866.303,228.586 -857.574,217.505 -840.061,209.529C-839.42,210.041 -840.723,209.022 -840.061,209.529C-840.061,209.529 -470.466,380.02 -127.632,212.413C-88.468,205.388 -64.759,226.368 -64.759,226.368C-56.583,231.108 -77.755,289.712 -95.166,328.505C-118.845,372.555 -122.317,406.927 -120.31,408.119C-119.042,408.876 -110.427,395.766 -98.138,374.902C-67.814,332.649 -10.492,252.1 0,232.534C11.895,210.352 0,204.135 0,204.135" style="fill:rgb(247,76,0);fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,917.896,244.679)">
+     <path d="M0,232.466C0,232.466 53.179,230 123.032,159.004L132.93,137.025C132.93,137.025 24.513,29.177 193.048,-45.266C193.048,-45.266 178.293,-21.154 182.622,72.006C182.622,72.006 233.437,54.357 248.336,-27.934C248.336,-27.934 322.456,69.79 167.834,161.443C167.834,161.443 95.294,277.732 -6.971,266.593L0,232.466Z" style="fill:rgb(247,76,0);fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,676.997,488.361)">
+     <path d="M0,-78.192C0,-78.192 36.935,-118.635 73.871,-78.192C73.871,-78.192 102.893,-24.265 73.871,2.695C73.871,2.695 26.384,40.443 0,2.695C0,2.695 -31.658,-26.964 0,-78.192" style="fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,719.761,425.169)">
+     <path d="M0,0.004C0,15.75 -9.282,28.518 -20.732,28.518C-32.18,28.518 -41.462,15.75 -41.462,0.004C-41.462,-15.746 -32.18,-28.514 -20.732,-28.514C-9.282,-28.514 0,-15.746 0,0.004" style="fill:white;fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,512.148,482.736)">
+     <path d="M0,-83.609C0,-83.609 63.355,-111.661 80.648,-49.047C80.648,-49.047 98.762,23.933 28.618,28.052C28.618,28.052 -60.826,10.824 0,-83.609" style="fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,543.968,426.204)">
+     <path d="M0,0.002C0,16.241 -9.572,29.411 -21.381,29.411C-33.185,29.411 -42.76,16.241 -42.76,0.002C-42.76,-16.242 -33.185,-29.409 -21.381,-29.409C-9.572,-29.409 0,-16.242 0,0.002" style="fill:white;fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,593.317,576.574)">
+     <path d="M0,-40.271L80.796,-46.755C80.796,-46.755 78.058,-33.749 67.517,-23.986C67.517,-23.986 39.727,6.484 7.844,-26.519C7.844,-26.519 2.627,-32.148 0,-40.271" style="fill-rule:nonzero;"/>
+    </g>
+    <g transform="matrix(1,0,0,1,269.796,270.778)">
+     <path d="M0,190.741C-0.667,190.741 -1.321,190.79 -1.973,190.842C-28.207,184.871 -101.946,165.657 -121.437,134.479C-121.437,134.479 -22.21,21.607 -177.297,-50.54L-159.24,74.338C-159.24,74.338 -207.049,42.389 -217.366,-27.008C-217.366,-27.008 -333.789,57.486 -165.982,138.466C-165.982,138.466 -150.762,195.653 -4.633,241.281L-4.526,240.846C-3.055,241.118 -1.549,241.281 0,241.281C13.808,241.281 25.003,229.969 25.003,216.01C25.003,202.054 13.808,190.741 0,190.741" style="fill:rgb(247,76,0);fill-rule:nonzero;"/>
+    </g>
+   </g>
+  </g>
+
+  <!-- Jaunty Santa Hat perched snugly on Ferris's spiky head -->
+  <g filter="url(#hatSh)" transform="translate(8 -3) rotate(5 0 -540)">
+   <!-- Seamless plush red Santa hat body with classic slouchy curve drooping right -->
+   <path d="M-164,-522
+     C-144,-632 -66,-722 36,-724
+     C128,-726 218,-654 252,-526
+     C230,-510 198,-514 182,-540
+     C160,-576 126,-604 82,-610
+     C118,-584 142,-552 156,-514 Z" fill="url(#hatRed)"/>
+   <!-- Soft inner crease shadow where the slouching tail drapes over the crown -->
+   <path d="M78,-614
+     C124,-606 164,-576 184,-538
+     C196,-522 214,-516 232,-520
+     C210,-572 162,-628 96,-640
+     C78,-642 66,-622 78,-614 Z" fill="url(#hatTailShade)"/>
+   <!-- Soft velvet highlight along upper-left crown -->
+   <path d="M-128,-564 C-102,-644 -34,-698 42,-700" fill="none" stroke="#ff9a9a" stroke-opacity=".55" stroke-width="10.5" stroke-linecap="round"/>
+   <!-- Subtle crease accent line -->
+   <path d="M78,-612 C114,-596 146,-568 164,-534" fill="none" stroke="#6b040b" stroke-opacity=".35" stroke-width="6.5" stroke-linecap="round"/>
+
+   <!-- Fluffy white pom-pom hanging playfully at drooping tip -->
+   <g transform="translate(236 -498)">
+    <path d="M-38,-8 C-44,-26 -28,-44 -10,-40 C0,-52 22,-48 28,-32 C44,-30 50,-10 38,6 C46,24 30,44 10,38 C-4,50 -26,44 -30,26 C-46,22 -50,2 -38,-8 Z" fill="url(#pom)" stroke="#9fc4e6" stroke-opacity=".28" stroke-width="2"/>
+    <path d="M-20,-22 C-10,-34 10,-34 20,-22" fill="none" stroke="#ffffff" stroke-opacity=".85" stroke-width="5" stroke-linecap="round"/>
+   </g>
+
+   <!-- Fluffy scalloped white fur brim -->
+   <path d="M-182,-518
+     C-196,-538 -176,-564 -150,-560
+     C-136,-578 -102,-584 -80,-572
+     C-54,-592 -12,-596 16,-580
+     C44,-596 86,-592 110,-572
+     C134,-582 166,-572 174,-548
+     C192,-536 188,-504 164,-498
+     C148,-482 114,-482 92,-496
+     C66,-482 26,-482 0,-496
+     C-28,-482 -68,-482 -96,-496
+     C-120,-482 -156,-486 -170,-502
+     C-180,-504 -184,-512 -182,-518 Z" fill="url(#fur)" stroke="#9fc4e6" stroke-opacity=".26" stroke-width="2"/>
+   <!-- Soft top highlight on fur brim -->
+   <path d="M-150,-546 C-76,-576 66,-576 146,-544" fill="none" stroke="#ffffff" stroke-opacity=".82" stroke-width="6" stroke-linecap="round"/>
+
+   <!-- Classic spiky scalloped holly sprig tucked into the left-center of the fur brim -->
+   <g transform="translate(-108 -538) rotate(-12)">
+    <!-- Left classic holly leaf with scalloped points -->
+    <path d="M2,0
+      C-10,-12 -18,-22 -24,-32
+      C-34,-20 -46,-20 -58,-28
+      C-56,-14 -64,-4 -78,4
+      C-62,10 -54,18 -54,32
+      C-42,22 -30,20 -18,28
+      C-14,16 -8,8 2,0 Z" fill="url(#hollyLeaf)"/>
+    <path d="M-4,1 Q-36,2 -68,4" fill="none" stroke="#82eda6" stroke-opacity=".62" stroke-width="2.5" stroke-linecap="round"/>
+    <!-- Right-up classic holly leaf with scalloped points -->
+    <path d="M2,-2
+      C-4,-16 -4,-28 2,-42
+      C12,-40 20,-48 26,-62
+      C32,-48 42,-44 56,-44
+      C46,-32 46,-22 52,-10
+      C38,-14 28,-10 18,-2
+      C12,-4 6,-4 2,-2 Z" fill="url(#hollyLeaf)"/>
+    <path d="M5,-6 Q22,-30 34,-50" fill="none" stroke="#82eda6" stroke-opacity=".62" stroke-width="2.5" stroke-linecap="round"/>
+    <!-- Three glossy red berries -->
+    <circle cx="-6" cy="4" r="14.5" fill="url(#berry)"/>
+    <circle cx="14" cy="10" r="14.5" fill="url(#berry)"/>
+    <circle cx="8" cy="-10" r="15" fill="url(#berry)"/>
+    <!-- Berry specular highlights -->
+    <circle cx="-11" cy="-1" r="4" fill="#fff" opacity=".85"/>
+    <circle cx="9" cy="5" r="4" fill="#fff" opacity=".85"/>
+    <circle cx="3" cy="-15" r="4.2" fill="#fff" opacity=".88"/>
+   </g>
+  </g>
+ </g>
+
+ <!-- Blue Studio Rounded Square (exact original geometry) -->
+ <g filter="url(#lip)">
+  <g transform="translate(0 28)" mask="url(#round)" fill="#04307a">
+   <path d="M-255 -255 L255 -255 L255 -87 L-74 -87 L-74 61 L-255 61Z"/>
+   <path d="M-255 255 L-255 87 L74 87 L74 -61 L255 -61 L255 255Z"/>
+  </g>
+  <g transform="translate(0 18.48)" mask="url(#round)" fill="#063c94">
+   <path d="M-255 -255 L255 -255 L255 -87 L-74 -87 L-74 61 L-255 61Z"/>
+   <path d="M-255 255 L-255 87 L74 87 L74 -61 L255 -61 L255 255Z"/>
+  </g>
+  <g transform="translate(0 9.24)" mask="url(#round)" fill="#0846a8">
+   <path d="M-255 -255 L255 -255 L255 -87 L-74 -87 L-74 61 L-255 61Z"/>
+   <path d="M-255 255 L-255 87 L74 87 L74 -61 L255 -61 L255 255Z"/>
+  </g>
+  <g mask="url(#round)">
+   <g fill="url(#ga)">
+    <path d="M-255 -255 L255 -255 L255 -87 L-74 -87 L-74 61 L-255 61Z"/>
+   </g>
+   <g fill="url(#gb)">
+    <path d="M-255 255 L-255 87 L74 87 L74 -61 L255 -61 L255 255Z"/>
+   </g>
+  </g>
+ </g>
+
+ <!-- Top rim highlight (left side vertical edge below snow) -->
+ <path d="M-250 -93 V-186" fill="none" stroke="#fff" stroke-opacity=".42" stroke-width="5" stroke-linecap="round"/>
+
+ <!-- Fresh Snow Drift on Top Edge of the Blue Studio Square -->
+ <g filter="url(#softSh)">
+  <!-- Main snow cap hugging the exact rx=64 top corners, dipping cleanly under Ferris's chin -->
+  <path d="M-256,-186
+    Q-256,-258 -188,-258
+    L-114,-258
+    C-82,-258 -62,-253 -30,-253
+    C14,-253 58,-258 116,-258
+    L188,-258
+    Q256,-258 256,-186
+    C256,-169 238,-161 228,-173
+    C218,-185 212,-210 194,-210
+    C176,-210 174,-182 152,-182
+    C132,-182 126,-212 96,-212
+    C68,-212 58,-192 34,-192
+    C10,-192 -4,-218 -34,-218
+    C-64,-218 -78,-194 -104,-194
+    C-128,-194 -138,-218 -164,-218
+    C-188,-218 -196,-178 -220,-176
+    C-238,-174 -256,-169 -256,-186 Z" fill="url(#snowGrad)" stroke="#92cbf4" stroke-opacity=".28" stroke-width="2.2"/>
+  <!-- Glossy top highlight on snow cap -->
+  <path d="M-220,-244 Q-196,-252 -152,-252 M92,-252 Q174,-252 216,-242" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round" opacity=".92"/>
+
+  <!-- Small cozy snow puff sitting naturally inside the inner bottom sill of the square cutout -->
+  <path d="M-73,88
+    C-73,74 -56,69 -36,75
+    C-18,67 14,67 32,76
+    C52,70 73,74 73,88
+    C73,99 58,105 44,100
+    C28,95 18,110 -2,108
+    C-20,106 -30,95 -46,100
+    C-59,105 -73,98 -73,88 Z" fill="url(#snowLedge)" stroke="#8ec7f2" stroke-opacity=".35" stroke-width="2"/>
+ </g>
+</g>
+</svg>

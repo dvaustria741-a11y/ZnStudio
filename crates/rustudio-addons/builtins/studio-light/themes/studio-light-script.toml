@@ -1,0 +1,40 @@
+id = "rustudio.studio-light"
+name = "Studio Light"
+appearance = "light"
+
+[tokens]
+plain = "#1f2328"
+keyword = { color = "#005cc5", bold = true }
+bool_nil = { color = "#0074a6", bold = true }
+type_keyword = { color = "#8250df", bold = true }
+global = "#0550ae"
+function_call = "#6f42c1"
+method_call = "#6f42c1"
+property = "#11638b"
+self_var = { color = "#b02a37", italic = true }
+string = "#117a41"
+string_escape = "#b36200"
+number = "#007680"
+comment = { color = "#6a737d", italic = true }
+operator = "#57606a"
+bracket = "#626a74"
+type_annotation = "#0b7285"
+
+[chrome]
+background = "#ffffff"
+gutter_bg = "#f3f5f8"
+gutter_fg = "#7a828e"
+gutter_active_fg = "#1b1d22"
+active_line_bg = "#1d5bff0e"
+indent_guide = "#00000016"
+indent_guide_active = "#1d5bff4c"
+bracket_match_bg = "#1d5bff2a"
+search_match_bg = "#1d78ff28"
+search_active_bg = "#eba0145f"
+diag_error_bg = "#cc2b2b1c"
+diag_warn_bg = "#c484001c"
+diff_added = "#22964a"
+diff_modified = "#1d72e8"
+diff_removed = "#cc3030"
+overview_thumb = "#3c485f5f"
+overview_caret = "#1d5bffd2"

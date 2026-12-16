@@ -1,0 +1,63 @@
+id = "rustudio.rose-pine"
+name = "Rosé Pine"
+appearance = "dark"
+
+[tokens]
+plain = "#e0def4"
+keyword = { color = "#31748f", bold = true }
+bool_nil = { color = "#ebbcba", bold = true }
+type_keyword = { color = "#31748f", bold = true }
+global = "#eb6f92"
+function_call = "#ebbcba"
+method_call = "#ebbcba"
+property = "#9ccfd8"
+self_var = { color = "#eb6f92", italic = true }
+string = "#f6c177"
+string_escape = "#c4a7e7"
+number = "#f6c177"
+comment = { color = "#6e6a86", italic = true }
+operator = "#908caa"
+bracket = "#908caa"
+type_annotation = "#9ccfd8"
+
+[chrome]
+background = "#191724"
+gutter_bg = "#191724"
+gutter_fg = "#6e6a86"
+gutter_active_fg = "#e0def4"
+active_line_bg = "#26233a80"
+indent_guide = "#403d5266"
+indent_guide_active = "#c4a7e788"
+bracket_match_bg = "#9ccfd83d"
+search_match_bg = "#f6c17738"
+search_active_bg = "#ebbcba66"
+diag_error_bg = "#eb6f9228"
+diag_warn_bg = "#f6c17724"
+diff_added = "#9ccfd8"
+diff_modified = "#c4a7e7"
+diff_removed = "#eb6f92"
+overview_thumb = "#908caa64"
+overview_caret = "#ebbcbad8"
+
+[autocomplete]
+menu_bg = "#1f1d2f"
+selected_bg = "#403d52"
+primary_text = "#e0def4"
+secondary_text = "#908caa"
+selected_text = "#ffffff"
+kind_keyword = "#31748f"
+kind_local = "#e0def4"
+kind_function = "#ebbcba"
+kind_method = "#ebbcba"
+kind_property = "#9ccfd8"
+kind_event = "#f6c177"
+kind_service = "#c4a7e7"
+kind_class = "#9ccfd8"
+kind_enum = "#f6c177"
+kind_enum_item = "#ebbcba"
+kind_instance = "#c4a7e7"
+kind_global = "#eb6f92"
+kind_field = "#9ccfd8"
+kind_type = "#9ccfd8"
+kind_plugin = "#c4a7e7"
+kind_snippet = "#f6c177"

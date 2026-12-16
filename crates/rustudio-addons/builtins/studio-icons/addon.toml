@@ -1,0 +1,11 @@
+schema = 1
+id = "rustudio.studio-icons"
+name = "Roblox Studio Icons"
+version = "1.0.0"
+author = "RusTudio"
+description = "Official modern Roblox Studio class and ribbon icons, loaded live from your local Studio installation with automatic Dark and Light theme support."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+icon_packs = ["icons/studio-icons.toml"]

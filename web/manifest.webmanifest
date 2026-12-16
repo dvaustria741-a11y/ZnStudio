@@ -1,0 +1,21 @@
+{
+  "name": "Rustudio",
+  "short_name": "Rustudio",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#191a1f",
+  "theme_color": "#191a1f",
+  "icons": [
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "./rustudio-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

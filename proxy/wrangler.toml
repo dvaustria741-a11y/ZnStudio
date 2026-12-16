@@ -1,0 +1,31 @@
+name = "rustudio-rbx-proxy"
+main = "src/worker.js"
+compatibility_date = "2025-10-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+# Comma-separated browser origins allowed to call this proxy cross-origin.
+# Same-origin requests (e.g. web.rustudio.org -> web.rustudio.org/__rbx/*) are always allowed.
+ALLOWED_ORIGINS = "https://web.rustudio.org,https://rustudio.org"
+# Optional: set to a hostname (e.g. "web.rustudio.org") to pass auth/authenticated requests
+# through to the static-IP origin instead of handling them at the Cloudflare edge.
+# Leave unset so authenticated requests stay in the user's nearest Cloudflare PoP.
+
+# Mounted directly on web.rustudio.org (same-origin with Rustudio Web, zero frontend URL changes):
+[[routes]]
+pattern = "web.rustudio.org/__rbx/*"
+zone_name = "rustudio.org"
+
+[[routes]]
+pattern = "web.rustudio.org/__rbx_health"
+zone_name = "rustudio.org"
+
+[[routes]]
+pattern = "web.rustudio.org/__diag"
+zone_name = "rustudio.org"
+
+# Or, if you ever want a dedicated subdomain instead of mounting on web.rustudio.org:
+# [[routes]]
+# pattern = "proxy.rustudio.org/*"
+# custom_domain = true

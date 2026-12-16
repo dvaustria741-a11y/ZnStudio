@@ -1,0 +1,14 @@
+schema = 1
+id = "rustudio.vim-mode"
+name = "Vim Mode"
+version = "1.0.0"
+author = "RusTudio"
+description = "Adds modal Vim editing to the Script Editor — Normal/Insert/Visual modes, motions, operators (d/c/y/p), counts, registers, and a block cursor."
+
+[runtime]
+engine = "luau"
+entry = "src/init.luau"
+activation_events = ["onStartup"]
+
+[permissions]
+capabilities = ["commands", "ui", "script_editor.edit", "notifications"]

@@ -1,0 +1,1034 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#191a1f" />
+  <meta name="color-scheme" content="dark" />
+  <title>__TITLE__</title>
+  <meta name="description" content="__DESCRIPTION__" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Rustudio" />
+  <meta property="og:title" content="__TITLE__" />
+  <meta property="og:description" content="__DESCRIPTION__" />
+  <meta property="og:url" content="__CANONICAL_URL__" />
+  <meta property="og:image" content="__OG_IMAGE__" />
+  <meta property="og:image:width" content="__OG_WIDTH__" />
+  <meta property="og:image:height" content="__OG_HEIGHT__" />
+  <meta name="twitter:card" content="__TWITTER_CARD__" />
+  <meta name="twitter:title" content="__TITLE__" />
+  <meta name="twitter:description" content="__DESCRIPTION__" />
+  <meta name="twitter:image" content="__OG_IMAGE__" />
+  <link rel="icon" href="/rustudio-512.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <style>
+    :root {
+      --bg: #131418;
+      --surface: #191a1f;
+      --surface-2: #202227;
+      --surface-3: #272930;
+      --surface-hover: #2c2d34;
+      --thumb: #33353e;
+      --border: #2c2e37;
+      --border-soft: rgba(255, 255, 255, 0.06);
+      --text: #e6e7eb;
+      --text-dim: #8b8e97;
+      --text-muted: #5f626b;
+      --accent: #335fff;
+      --accent-hover: #426bff;
+      --ok: #4ec978;
+      --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+      --ease-smooth: cubic-bezier(0.25, 1, 0.5, 1);
+      --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: max(28px, env(safe-area-inset-top)) 16px max(32px, env(safe-area-inset-bottom));
+    }
+
+    .sheet {
+      width: 100%;
+      max-width: 460px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+      animation: sheetIn 0.42s var(--ease-smooth) both;
+    }
+
+    @keyframes sheetIn {
+      from { opacity: 0; transform: translateY(10px) scale(0.985); }
+      to   { opacity: 1; transform: translateY(0) scale(1); }
+    }
+
+    /* Header */
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    .identity {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .app-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: block;
+      flex-shrink: 0;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      transition: transform 0.32s var(--ease-spring);
+    }
+
+    .app-icon:hover {
+      transform: scale(1.05);
+    }
+
+    .title-wrap {
+      min-width: 0;
+    }
+
+    .title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      color: var(--text);
+    }
+
+    .subtitle {
+      margin: 2px 0 0;
+      font-size: 12.5px;
+      color: var(--text-dim);
+      line-height: 1.2;
+    }
+
+    /* Version Dropdown */
+    .ver {
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .ver-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 10px 0 11px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.18s var(--ease-spring);
+    }
+
+    .ver-btn:hover {
+      background: var(--surface-3);
+      border-color: #3a3d49;
+    }
+
+    .ver-btn:active {
+      transform: scale(0.96);
+    }
+
+    .ver-btn svg {
+      width: 13px;
+      height: 13px;
+      color: var(--text-dim);
+      transition: transform 0.28s var(--ease-spring);
+    }
+
+    .ver.open .ver-btn svg {
+      transform: rotate(180deg);
+    }
+
+    .ver-pop {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      min-width: 184px;
+      padding: 4px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid #353844;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+      z-index: 20;
+      opacity: 0;
+      transform: translateY(-4px) scale(0.96);
+      transform-origin: top right;
+      pointer-events: none;
+      transition: opacity 0.16s ease, transform 0.28s var(--ease-spring);
+    }
+
+    .ver.open .ver-pop {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      pointer-events: auto;
+    }
+
+    .ver-opt {
+      width: 100%;
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 7px 9px;
+      border-radius: 7px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      text-align: left;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .ver-opt:hover {
+      background: var(--surface-3);
+      color: var(--text);
+    }
+
+    .ver-opt.active {
+      background: rgba(51, 95, 255, 0.16);
+      color: #ffffff;
+    }
+
+    .ver-meta {
+      font-family: var(--font);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .ver-opt.active .ver-meta {
+      color: #93afff;
+    }
+
+    /* Segmented Platform Control */
+    .seg {
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-soft);
+      margin-bottom: 14px;
+    }
+
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      bottom: 3px;
+      border-radius: 7px;
+      background: var(--thumb);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+      transition: transform 0.36s var(--ease-spring), width 0.36s var(--ease-spring);
+      pointer-events: none;
+      will-change: transform, width;
+    }
+
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 560;
+      height: 34px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      cursor: pointer;
+      transition: color 0.18s ease, transform 0.16s var(--ease-spring);
+    }
+
+    .seg-btn[aria-selected="true"] {
+      color: var(--text);
+    }
+
+    .seg-btn:active {
+      transform: scale(0.97);
+    }
+
+    .seg-btn svg {
+      width: 14px;
+      height: 14px;
+      opacity: 0.72;
+      transition: opacity 0.18s ease;
+    }
+
+    .seg-btn[aria-selected="true"] svg {
+      opacity: 1;
+    }
+
+    /* Height-morphing stage */
+    .stage-clip {
+      overflow: hidden;
+      transition: height 0.36s var(--ease-smooth);
+      will-change: height;
+    }
+
+    .stage-inner {
+      will-change: transform, opacity;
+    }
+
+    .anim-left {
+      animation: slideLeft 0.32s var(--ease-smooth) both;
+    }
+
+    .anim-right {
+      animation: slideRight 0.32s var(--ease-smooth) both;
+    }
+
+    .anim-fade {
+      animation: fadeSwap 0.24s var(--ease-smooth) both;
+    }
+
+    @keyframes slideLeft {
+      from { opacity: 0; transform: translateX(-14px); }
+      to   { opacity: 1; transform: translateX(0); }
+    }
+
+    @keyframes slideRight {
+      from { opacity: 0; transform: translateX(14px); }
+      to   { opacity: 1; transform: translateX(0); }
+    }
+
+    @keyframes fadeSwap {
+      from { opacity: 0; transform: translateY(5px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Grouped build list */
+    .list {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 13px 14px;
+      transition: background 0.14s ease;
+      animation: rowIn 0.32s var(--ease-smooth) calc(var(--i, 0) * 40ms) both;
+    }
+
+    @keyframes rowIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+
+    .row + .row {
+      border-top: 1px solid var(--border-soft);
+    }
+
+    .row:hover {
+      background: rgba(255, 255, 255, 0.022);
+    }
+
+    .row-main {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .row-top {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .row-name {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .row-arch {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text-dim);
+    }
+
+    .row-sub {
+      margin-top: 3px;
+      font-size: 12.2px;
+      color: var(--text-dim);
+      line-height: 1.35;
+    }
+
+    .row-meta {
+      margin-top: 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .sha {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      padding: 2px 5px;
+      margin: -2px -5px;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-family: var(--mono);
+      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      transition: color 0.14s ease, background 0.14s ease, transform 0.16s var(--ease-spring);
+    }
+
+    .sha:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .sha:active {
+      transform: scale(0.95);
+    }
+
+    .sha.copied {
+      color: var(--ok);
+    }
+
+    .sha svg {
+      width: 11px;
+      height: 11px;
+    }
+
+    /* Action button */
+    .btn {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 13px;
+      border-radius: 8px;
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition:
+        background 0.15s ease,
+        border-color 0.15s ease,
+        color 0.15s ease,
+        transform 0.2s var(--ease-spring);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn.primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn.ghost {
+      background: var(--surface-3);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .btn.ghost:hover {
+      background: var(--surface-hover);
+      border-color: #3c3f4c;
+    }
+
+    .btn:active {
+      transform: scale(0.95);
+    }
+
+    .btn svg {
+      width: 13px;
+      height: 13px;
+      transition: transform 0.26s var(--ease-spring);
+    }
+
+    .btn:hover .ico-dl {
+      transform: translateY(1.5px);
+    }
+
+    .btn.done {
+      background: #224231;
+      border-color: rgba(78, 201, 120, 0.35);
+      color: #7ee3a0;
+    }
+
+    .upgrade-warning {
+      margin: 0 0 12px;
+      padding: 12px 14px;
+      border-left: 3px solid #eeb35a;
+      border-radius: 4px;
+      background: rgba(238, 179, 90, .09);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+
+    .upgrade-warning strong {
+      display: block;
+      color: #ffcf87;
+      margin-bottom: 3px;
+    }
+
+    /* Quiet inline hint */
+    .hint {
+      margin-top: 10px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-dim);
+      padding: 0 2px;
+    }
+
+    .hint strong {
+      color: var(--text);
+      font-weight: 560;
+    }
+
+    /* Expandable notes */
+    .notes-wrap {
+      margin-top: 12px;
+      border-top: 1px solid var(--border-soft);
+      padding-top: 10px;
+    }
+
+    .notes-toggle {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      width: 100%;
+      padding: 4px 2px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      color: var(--text-dim);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: color 0.14s ease;
+    }
+
+    .notes-toggle:hover {
+      color: var(--text);
+    }
+
+    .notes-toggle svg {
+      width: 13px;
+      height: 13px;
+      transition: transform 0.28s var(--ease-spring);
+    }
+
+    .notes-wrap.open .notes-toggle svg {
+      transform: rotate(180deg);
+    }
+
+    .notes-body {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 0.3s var(--ease-smooth);
+    }
+
+    .notes-wrap.open .notes-body {
+      grid-template-rows: 1fr;
+    }
+
+    .notes-inner {
+      overflow: hidden;
+    }
+
+    .notes-text {
+      margin: 6px 2px 2px;
+      font-size: 12.2px;
+      line-height: 1.5;
+      color: var(--text-dim);
+    }
+
+    /* Footer */
+    .foot {
+      width: 100%;
+      max-width: 460px;
+      margin-top: 14px;
+      padding: 0 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .foot-links {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .foot a {
+      color: var(--text-dim);
+      text-decoration: none;
+      transition: color 0.14s ease;
+    }
+
+    .foot a:hover {
+      color: var(--text);
+    }
+
+    @media (max-width: 420px) {
+      .sheet {
+        padding: 16px;
+        border-radius: 14px;
+      }
+      .row {
+        padding: 12px;
+      }
+      .btn {
+        padding: 0 11px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="sheet">
+    <header class="head">
+      <div class="identity">
+        <img class="app-icon" src="/rustudio-512.png" alt="Rustudio" />
+        <div class="title-wrap">
+          <h1 class="title">Rustudio Mobile</h1>
+          <p class="subtitle" id="subLine">Android &amp; iOS builds</p>
+        </div>
+      </div>
+
+      <div class="ver" id="verBox">
+        <button class="ver-btn" id="verBtn" type="button" aria-haspopup="listbox" aria-expanded="false">
+          <span id="verLabel">v0.10.4</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div class="ver-pop" id="verPop" role="listbox"></div>
+      </div>
+    </header>
+
+    <div class="seg" role="tablist" aria-label="Platform" id="seg">
+      <div class="seg-thumb" id="segThumb"></div>
+      <button class="seg-btn" role="tab" data-os="android" aria-selected="true" type="button">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.6 9.48l1.84-3.18a.48.48 0 0 0-.17-.65.48.48 0 0 0-.65.17l-1.86 3.22a11.4 11.4 0 0 0-9.52 0L5.38 5.82a.48.48 0 0 0-.65-.17.48.48 0 0 0-.17.65L6.4 9.48A10.78 10.78 0 0 0 1 18.5h22a10.78 10.78 0 0 0-5.4-9.02zM7 15.25a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5zm10 0a1.25 1.25 0 1 1 0-2.5 1.25 1.25 0 0 1 0 2.5z"/></svg>
+        <span>Android</span>
+      </button>
+      <button class="seg-btn" role="tab" data-os="ios" aria-selected="false" type="button">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.67-.81 1.12-1.94 1-3.08-.96.04-2.13.64-2.82 1.45-.62.71-1.16 1.86-1.01 2.97 1.07.08 2.16-.54 2.83-1.34z"/></svg>
+        <span>iOS / iPadOS</span>
+      </button>
+    </div>
+
+    <div class="stage-clip" id="stageClip">
+      <div class="stage-inner" id="stage"></div>
+    </div>
+
+    <div class="notes-wrap" id="notesWrap" hidden>
+      <button class="notes-toggle" id="notesToggle" type="button" aria-expanded="false">
+        <span id="notesHeading">Release notes</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <div class="notes-body">
+        <div class="notes-inner">
+          <p class="notes-text" id="notesText"></p>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer class="foot">
+    <span>rustudio-org/rustudio</span>
+    <div class="foot-links">
+      <a href="/">Web Studio</a>
+      <a href="https://github.com/rustudio-org/rustudio/releases" target="_blank" rel="noopener">All releases</a>
+    </div>
+  </footer>
+
+  <script>
+    window.__RUSTUDIO_MOBILE__ = __INITIAL_DATA__;
+  </script>
+  <script>
+    (() => {
+      const releases = Array.isArray(window.__RUSTUDIO_MOBILE__?.releases)
+        ? window.__RUSTUDIO_MOBILE__.releases
+        : [];
+
+      const ua = navigator.userAgent || "";
+      const isIOS = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+      let os = isIOS ? "ios" : "android";
+      let idx = 0;
+
+      const seg = document.getElementById("seg");
+      const thumb = document.getElementById("segThumb");
+      const clip = document.getElementById("stageClip");
+      const stage = document.getElementById("stage");
+      const subLine = document.getElementById("subLine");
+      const verBox = document.getElementById("verBox");
+      const verBtn = document.getElementById("verBtn");
+      const verLabel = document.getElementById("verLabel");
+      const verPop = document.getElementById("verPop");
+      const notesWrap = document.getElementById("notesWrap");
+      const notesToggle = document.getElementById("notesToggle");
+      const notesHeading = document.getElementById("notesHeading");
+      const notesText = document.getElementById("notesText");
+
+      const ABIS = [
+        { key: "arm64-v8a", name: "64-bit ARM", sub: "Most Android phones & tablets", primary: true },
+        { key: "armeabi-v7a", name: "32-bit ARM", sub: "Older or 32-bit Android devices", primary: false },
+        { key: "x86_64", name: "Intel / AMD", sub: "x86-64 devices & Android emulators", primary: false },
+      ];
+
+      const ICO_DL = `<svg class="ico-dl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M5 19.5h14"/></svg>`;
+      const ICO_CHK = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`;
+      const ICO_CP = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+      const esc = (s) =>
+        String(s || "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+
+      const mb = (n) => (Number.isFinite(n) && n > 0 ? `${(n / 1048576).toFixed(1)} MB` : "");
+      const fmtDate = (iso) => {
+        if (!iso) return "";
+        const d = new Date(iso);
+        return Number.isNaN(d.getTime())
+          ? ""
+          : d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      };
+
+      function moveThumb(instant) {
+        const btn = seg.querySelector(`[data-os="${os}"]`);
+        if (!btn) return;
+        if (instant) thumb.style.transition = "none";
+        thumb.style.width = `${btn.offsetWidth}px`;
+        thumb.style.transform = `translateX(${btn.offsetLeft - 3}px)`;
+        if (instant) {
+          thumb.getBoundingClientRect();
+          thumb.style.transition = "";
+        }
+      }
+
+      function renderVersions() {
+        const cur = releases[idx] || releases[0];
+        if (!cur) {
+          verBox.hidden = true;
+          return;
+        }
+        verBox.hidden = false;
+        verLabel.textContent = cur.label || `v${cur.version}`;
+        const dateStr = fmtDate(cur.published_at);
+        subLine.textContent = dateStr ? `Updated ${dateStr}` : "Android & iOS builds";
+
+        verPop.innerHTML = releases
+          .map((r, i) => {
+            const tag = i === 0 ? "latest" : fmtDate(r.published_at);
+            return `<button class="ver-opt${i === idx ? " active" : ""}" role="option" aria-selected="${i === idx}" data-i="${i}" type="button">
+              <span>${esc(r.label || "v" + r.version)}</span>
+              ${tag ? `<span class="ver-meta">${esc(tag)}</span>` : ""}
+            </button>`;
+          })
+          .join("");
+      }
+
+      function renderAndroid(rel) {
+        const apks = { ...rel?.android };
+        const changedKey = rel?.version === "0.11.0";
+        // This APK was published after the ARM builds. Older catalogs can omit it.
+        if (changedKey && !apks.x86_64?.url) {
+          apks.x86_64 = {
+            url: "https://github.com/rustudio-org/rustudio/releases/download/v0.11.0/rustudio-0.11.0-x86_64.apk",
+            size: 42425393,
+            sha256: "afe80c8da7db985d31659cd7ae1f798d08b3cfcf1dbc2b229af502d30d4bc461",
+          };
+        }
+        const items = ABIS.filter((a) => apks[a.key]?.url);
+        if (!items.length) {
+          return `<div class="list"><div class="row">
+            <div class="row-main">
+              <div class="row-name">No Android APK in ${esc(rel?.label || "this release")}</div>
+              <div class="row-sub">Pick another version above or check GitHub Releases.</div>
+            </div>
+            <a class="btn ghost" href="${esc(rel?.html_url || "https://github.com/rustudio-org/rustudio/releases")}" target="_blank" rel="noopener">GitHub</a>
+          </div></div>`;
+        }
+        const rows = items.map((a, i) => {
+          const item = apks[a.key];
+          const sizeStr = mb(item.size);
+          const shaShort = item.sha256 ? item.sha256.slice(0, 10) : "";
+          return `<div class="row" style="--i:${i}">
+            <div class="row-main">
+              <div class="row-top">
+                <span class="row-name">${esc(a.name)}</span>
+                <span class="row-arch">${esc(a.key)}</span>
+              </div>
+              <div class="row-sub">${esc(a.sub)}</div>
+              <div class="row-meta">
+                ${sizeStr ? `<span>${esc(sizeStr)}</span>` : ""}
+                ${shaShort ? `<button class="sha" type="button" data-sha="${esc(item.sha256)}" title="Copy SHA-256">${ICO_CP}<span>${esc(shaShort)}</span></button>` : ""}
+              </div>
+            </div>
+            <a class="btn ${a.primary ? "primary" : "ghost"}" href="${esc(item.url)}" download>
+              ${ICO_DL}<span>APK</span>
+            </a>
+          </div>`;
+        }).join("");
+        const warning = changedKey ? `<aside class="upgrade-warning">
+          <strong>Upgrading from v0.10.4?</strong>
+          The signing certificate changed, so Android cannot update in place.
+          Back up your projects and app data outside Rustudio and verify the backup
+          before uninstalling v0.10.4. Then install the v0.11.0 APK for your device.
+        </aside>` : "";
+        return `${warning}<div class="list">${rows}</div>
+          <p class="hint">Unsure? Try <strong>64-bit ARM</strong> first. Use <strong>32-bit ARM</strong> if Android reports incompatible architecture.</p>`;
+      }
+
+      function renderIOS(rel) {
+        let ios = rel?.ios || null;
+        let iosRel = rel;
+        let fallback = false;
+        if (!ios) {
+          const hit = releases.find((r) => r.ios?.url);
+          if (hit) {
+            ios = hit.ios;
+            iosRel = hit;
+            fallback = true;
+          }
+        }
+        if (!ios?.url) {
+          return `<div class="list"><div class="row">
+            <div class="row-main">
+              <div class="row-name">iOS .ipa building</div>
+              <div class="row-sub">Check GitHub Releases shortly for the signed IPA.</div>
+            </div>
+            <a class="btn ghost" href="https://github.com/rustudio-org/rustudio/releases" target="_blank" rel="noopener">GitHub</a>
+          </div></div>`;
+        }
+        const sizeStr = mb(ios.size);
+        const shaShort = ios.sha256 ? ios.sha256.slice(0, 10) : "";
+        return `<div class="list">
+          <div class="row" style="--i:0">
+            <div class="row-main">
+              <div class="row-top">
+                <span class="row-name">iPhone &amp; iPad</span>
+                <span class="row-arch">${fallback ? esc(iosRel.label || "v" + iosRel.version) + " · " : ""}arm64</span>
+              </div>
+              <div class="row-sub">${fallback
+                ? `Latest published IPA (${esc(iosRel.label)}). ${esc(rel?.label || "Newer")} IPA appears once published.`
+                : "Ad-hoc signed universal IPA for iOS 15+."}</div>
+              <div class="row-meta">
+                ${sizeStr ? `<span>${esc(sizeStr)}</span>` : ""}
+                ${shaShort ? `<button class="sha" type="button" data-sha="${esc(ios.sha256)}" title="Copy SHA-256">${ICO_CP}<span>${esc(shaShort)}</span></button>` : ""}
+              </div>
+            </div>
+            <a class="btn primary" href="${esc(ios.url)}" download>
+              ${ICO_DL}<span>IPA</span>
+            </a>
+          </div>
+        </div>
+        <p class="hint">Sideload with <strong>SideStore</strong>, <strong>AltStore</strong>, <strong>Sideloadly</strong>, <strong>KSign</strong>, or <strong>Feather</strong>. No JIT required.</p>`;
+      }
+
+      function bindInteractions() {
+        stage.querySelectorAll(".sha").forEach((b) => {
+          b.addEventListener("click", async () => {
+            const sha = b.getAttribute("data-sha");
+            if (!sha) return;
+            try {
+              await navigator.clipboard.writeText(sha);
+            } catch {
+              const ta = document.createElement("textarea");
+              ta.value = sha;
+              ta.style.position = "fixed";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand("copy");
+              ta.remove();
+            }
+            const orig = b.innerHTML;
+            b.classList.add("copied");
+            b.innerHTML = `${ICO_CHK}<span>copied</span>`;
+            setTimeout(() => {
+              b.classList.remove("copied");
+              b.innerHTML = orig;
+            }, 1400);
+          });
+        });
+
+        stage.querySelectorAll(".btn[download]").forEach((a) => {
+          a.addEventListener("click", () => {
+            const orig = a.innerHTML;
+            a.classList.add("done");
+            a.innerHTML = `${ICO_CHK}<span>Saving</span>`;
+            setTimeout(() => {
+              a.classList.remove("done");
+              a.innerHTML = orig;
+            }, 1800);
+          });
+        });
+      }
+
+      function render(animClass, animateHeight) {
+        const rel = releases[idx] || releases[0] || null;
+        renderVersions();
+
+        const prevH = clip.offsetHeight;
+        if (animateHeight && prevH > 0) {
+          clip.style.height = `${prevH}px`;
+        }
+
+        stage.className = "stage-inner";
+        stage.innerHTML = os === "ios" ? renderIOS(rel) : renderAndroid(rel);
+        bindInteractions();
+
+        if (animClass) {
+          stage.getBoundingClientRect();
+          stage.classList.add(animClass);
+        }
+
+        if (animateHeight && prevH > 0) {
+          const nextH = stage.scrollHeight;
+          requestAnimationFrame(() => {
+            clip.style.height = `${nextH}px`;
+          });
+          clearTimeout(clip._t);
+          clip._t = setTimeout(() => {
+            clip.style.height = "";
+          }, 380);
+        }
+
+        const note = (rel?.notes || "").trim();
+        if (note) {
+          notesWrap.hidden = false;
+          notesHeading.textContent = `Notes · ${rel.label || "v" + rel.version}`;
+          notesText.textContent = note;
+        } else {
+          notesWrap.hidden = true;
+        }
+      }
+
+      seg.querySelectorAll(".seg-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const next = btn.getAttribute("data-os");
+          if (next === os) return;
+          const dir = next === "ios" ? "anim-right" : "anim-left";
+          os = next;
+          seg.querySelectorAll(".seg-btn").forEach((b) => {
+            b.setAttribute("aria-selected", String(b.getAttribute("data-os") === os));
+          });
+          moveThumb(false);
+          render(dir, true);
+        });
+      });
+
+      verBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const open = verBox.classList.toggle("open");
+        verBtn.setAttribute("aria-expanded", String(open));
+      });
+
+      verPop.addEventListener("click", (e) => {
+        const opt = e.target.closest(".ver-opt");
+        if (!opt) return;
+        const next = Number(opt.getAttribute("data-i"));
+        verBox.classList.remove("open");
+        verBtn.setAttribute("aria-expanded", "false");
+        if (Number.isInteger(next) && next !== idx) {
+          idx = next;
+          render("anim-fade", true);
+        }
+      });
+
+      document.addEventListener("click", (e) => {
+        if (!verBox.contains(e.target)) {
+          verBox.classList.remove("open");
+          verBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+
+      notesToggle.addEventListener("click", () => {
+        const open = notesWrap.classList.toggle("open");
+        notesToggle.setAttribute("aria-expanded", String(open));
+      });
+
+      seg.querySelectorAll(".seg-btn").forEach((b) => {
+        b.setAttribute("aria-selected", String(b.getAttribute("data-os") === os));
+      });
+      render("", false);
+      requestAnimationFrame(() => moveThumb(true));
+      new ResizeObserver(() => moveThumb(true)).observe(seg);
+    })();
+  </script>
+</body>
+</html>

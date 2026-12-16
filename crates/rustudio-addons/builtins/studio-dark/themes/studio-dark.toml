@@ -1,0 +1,41 @@
+id = "rustudio.studio-dark"
+name = "Studio Dark"
+appearance = "dark"
+
+[colors]
+bg = "#191a1f"
+panel = "#191a1f"
+panel_alt = "#2c2d33"
+panel_dark = "#202227"
+menu_bar = "#121215"
+active_tab = "#33343a"
+divider = "#353741"
+text = "#f7f7f8"
+text_dim = "#a5a7ae"
+accent = "#335fff"
+select = "#1999ff"
+select_bg = "#263e78"
+hover_bg = "#2c2d33"
+hover_3d = "#b3e6ff"
+faint_bg = "#1e1f25"
+info = "#8fb4ff"
+warn = "#f0c85a"
+error = "#f06056"
+success = "#4ec978"
+selection_text = "#ffffff"
+device_bar_bg = "#131215"
+device_pill_bg = "#282a2f"
+device_pill_open_bg = "#edeef1"
+device_frame_body = "#000000"
+device_frame_body_grey = "#0b0b0b"
+device_side_button = "#2a2a2a"
+device_bezel_feature = "#1e1e1e"
+device_chip_bg = "#2c2e34"
+
+[metrics]
+corner_radius_window = 3
+corner_radius_widget = 2
+item_spacing = [6.0, 4.0]
+button_padding = [6.0, 2.0]
+tab_bar_height = 24.0
+dock_separator_width = 2.0

@@ -1,0 +1,12 @@
+schema = 1
+id = "rustudio.catppuccin-mocha"
+name = "Catppuccin Mocha"
+version = "1.0.0"
+author = "RusTudio"
+description = "Pastel dark UI and Luau syntax theme built on the Catppuccin Mocha palette."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+ui_themes = ["themes/catppuccin-mocha-ui.toml"]
+script_themes = ["themes/catppuccin-mocha-script.toml"]

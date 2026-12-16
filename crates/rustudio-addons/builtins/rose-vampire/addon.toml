@@ -1,0 +1,12 @@
+schema = 1
+id = "rustudio.rose-vampire"
+name = "Rose Vampire"
+version = "1.0.0"
+author = "RusTudio"
+description = "Gothic dark UI and Luau syntax theme pairing nocturnal blue-tinted obsidian with deep blood-rose crimson."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+ui_themes = ["themes/rose-vampire-ui.toml"]
+script_themes = ["themes/rose-vampire-script.toml"]

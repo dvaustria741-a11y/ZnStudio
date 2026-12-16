@@ -1,0 +1,71 @@
+name: iOS IPA
+
+# Manual trigger only so private repo runs never burn macOS Actions minutes on normal pushes.
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Build target (device .ipa or simulator .app)
+        required: false
+        default: device
+        type: choice
+        options:
+          - device
+          - simulator
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  ios-build:
+    timeout-minutes: 45
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target == 'simulator' && 'aarch64-apple-ios-sim' || 'aarch64-apple-ios' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build iOS bundle
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x tools/ios/bundle.sh
+          if [ "${{ inputs.target }}" = "simulator" ]; then
+            tools/ios/bundle.sh --sim
+          else
+            tools/ios/bundle.sh
+          fi
+
+      - name: Verify bundle
+        run: |
+          if [ "${{ inputs.target }}" = "simulator" ]; then
+            file target/ios/Rustudio-sim.app/Rustudio | grep -q 'arm64'
+            test -f target/ios/Rustudio-sim.app/api-dump.json
+            test -f target/ios/Rustudio-sim.app/Info.plist
+            (cd target/ios && ditto -c -k --keepParent Rustudio-sim.app rustudio-ios-sim.zip)
+          else
+            IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+            test -f "$IPA"
+            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
+            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
+            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
+            PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
+            echo "$PLIST" | grep -q 'UILaunchStoryboardName'
+            echo "$PLIST" | grep -q 'UIFileSharingEnabled'
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.target == 'simulator' && 'rustudio-ios-simulator' || 'rustudio-ios-ipa' }}
+          path: ${{ inputs.target == 'simulator' && 'target/ios/rustudio-ios-sim.zip' || 'target/ios/rustudio-*-ios.ipa' }}
+          retention-days: 14

@@ -1,0 +1,11 @@
+schema = 1
+id = "rustudio.enhanced-forcefield"
+name = "Enhanced ForceField"
+version = "1.0.0"
+author = "RusTudio"
+description = "Replaces Roblox Studio's default particle ForceField with a procedural Fresnel energy bubble, swirling vortex ribbons, and rising star sparkles."
+min_rustudio = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes.visuals]
+forcefield_style = "enhanced"

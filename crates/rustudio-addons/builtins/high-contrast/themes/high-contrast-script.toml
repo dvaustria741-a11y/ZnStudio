@@ -1,0 +1,47 @@
+id = "rustudio.high-contrast"
+name = "High Contrast"
+appearance = "dark"
+
+[tokens]
+plain = "#ffffff"
+keyword = { color = "#ff7b9c", bold = true }
+bool_nil = { color = "#ffd84d", bold = true }
+type_keyword = { color = "#7cc6ff", bold = true }
+global = "#5ce1ff"
+function_call = "#fff07c"
+method_call = "#fff07c"
+property = "#80c8ff"
+self_var = { color = "#ff7b9c", italic = true }
+string = "#7ef59a"
+string_escape = { color = "#ffb84d", bold = true }
+number = "#ffd84d"
+comment = { color = "#a8b3c2", italic = true }
+operator = "#ffffff"
+bracket = "#ffe066"
+type_annotation = "#7cc6ff"
+
+[chrome]
+background = "#000000"
+gutter_bg = "#0c0d10"
+gutter_fg = "#b8c0cc"
+gutter_active_fg = "#ffffff"
+active_line_bg = "#ffffff18"
+indent_guide = "#ffffff28"
+indent_guide_active = "#ffd84d88"
+bracket_match_bg = "#00b7ff66"
+search_match_bg = "#00b7ff55"
+search_active_bg = "#ffd84daa"
+diag_error_bg = "#ff4d4d38"
+diag_warn_bg = "#ffd84d30"
+diff_added = "#4dff88"
+diff_modified = "#4dc3ff"
+diff_removed = "#ff5c5c"
+overview_thumb = "#ffffff88"
+overview_caret = "#ffd84dff"
+
+[autocomplete]
+menu_bg = "#0a0b0e"
+selected_bg = "#005cc5"
+primary_text = "#ffffff"
+secondary_text = "#c0c8d4"
+selected_text = "#ffffff"

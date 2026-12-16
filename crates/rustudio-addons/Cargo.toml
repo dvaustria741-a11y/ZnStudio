@@ -1,0 +1,13 @@
+[package]
+name = "rustudio-addons"
+description = "Manifest schema, declarative themes, icon/font/keymap/snippet packs, archive reader and discovery registry for rustudio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1"
+rustudio-core = { path = "../rustudio-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"

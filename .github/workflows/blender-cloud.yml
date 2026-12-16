@@ -47,7 +47,13 @@ jobs:
           pip install --quiet bpy
       - name: Self-test
         if: ${{ inputs.selftest }}
-        run: python blender_addon/headless_runner.py --selftest
+        run: |
+          set +e
+          python blender_addon/headless_runner.py --selftest > selftest.log 2>&1
+          code=$?
+          tail -n 12 selftest.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' > tail.txt
+          if [ $code -ne 0 ]; then echo "::error title=Selftest failed::$(cat tail.txt)"; else echo "::notice title=Selftest::$(cat tail.txt)"; fi
+          exit $code
       - name: Run the bridge
         if: ${{ !inputs.selftest }}
         env:

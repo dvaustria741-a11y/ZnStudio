@@ -14,7 +14,20 @@ Blender cannot run on a phone, so it runs on a PC or server. The add-on connects
 MCP URL (it is just another MCP client), so there is no port forwarding and it works through the mobile
 relay the same way as on the desktop server.
 
-## Set up
+## Phone only (no computer)
+
+Blender runs headless in GitHub's cloud and connects to your MCP URL:
+
+1. rustudio: MCP > Permissions > turn on **Blender**, plus **Edit the place** and **Open and save places**.
+2. GitHub (mobile browser or app): repo > Actions > **Blender Cloud** > Run workflow. Paste the endpoint URL and
+   token from MCP > Connect, choose minutes (max 340), Run. Use "selftest" to just check Blender works there.
+3. About a minute later the MCP > **Blender** tab shows Connected and the live view. Ask the AI for models.
+
+The cloud Blender has no screen, so views are software (Workbench) renders and the scene lives only for that run
+(models you import are uploaded to Roblox and placed, so they stay). The endpoint must be reachable from the
+internet (the mobile relay URL is).
+
+## Set up with a computer
 
 1. rustudio: MCP > Permissions > turn on **Blender (3D models and VFX)**. It is off by default.
    Importing also needs **Edit the place** and **Open and save places**, and a signed-in Roblox account

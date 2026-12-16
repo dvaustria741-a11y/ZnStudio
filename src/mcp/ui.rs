@@ -790,7 +790,7 @@ impl Editor {
             section_divider(ui);
             ui.add_space(8.0);
             ui.label(
-                RichText::new("In Blender, install blender_addon/zenstudio_bridge.py, then paste this MCP endpoint URL and token (Connect tab) into 3D View > sidebar > ZenStudio and press Connect. Blender runs on a computer; this phone shows it live.")
+                RichText::new("Phone only? On GitHub: Actions > Blender Cloud > Run workflow, paste this MCP endpoint URL and token (Connect tab). A cloud Blender joins in about a minute and shows here. With a computer, install blender_addon/zenstudio_bridge.py in Blender instead.")
                     .size(12.0)
                     .color(Color32::from_gray(170)),
             );

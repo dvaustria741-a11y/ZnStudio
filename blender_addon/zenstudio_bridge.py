@@ -1,0 +1,479 @@
+bl_info = {
+    "name": "ZenStudio Bridge",
+    "author": "ZenStudio",
+    "version": (1, 0, 0),
+    "blender": (3, 6, 0),
+    "location": "3D View > Sidebar > ZenStudio",
+    "description": "Lets an AI connected to your ZenStudio (rustudio) MCP endpoint build in Blender, shows its "
+                   "viewport live in ZenStudio, and sends finished models into the open place.",
+    "category": "Import-Export",
+}
+
+# Blender runs on a computer; ZenStudio (the phone/tablet/desktop app) is the MCP server. This add-on is
+# just another MCP client of the SAME endpoint URL: it long-polls `blender_bridge_poll` for commands and
+# answers with `blender_bridge_result` / `_chunk` / `_frame`. Nothing listens on this computer, so no
+# port forwarding is needed. The "Blender" tool group must be on in ZenStudio (top bar > MCP > Permissions).
+
+import ast
+import base64
+import contextlib
+import io
+import json
+import os
+import queue
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+import bpy
+from bpy.props import BoolProperty, StringProperty
+from mathutils import Matrix, Vector
+
+CHUNK = 384 * 1024          # raw bytes per file chunk
+FRAME_EVERY = 2.5           # seconds between live frames at most
+FRAME_WIDTH = 480           # live frames are small; blender_view can ask for more
+
+_state = {
+    "thread": None, "stop": threading.Event(), "status": "Disconnected", "last": "",
+    "jobs": queue.Queue(), "dirty": True, "last_frame": 0.0, "frames": queue.Queue(maxsize=1),
+    "busy": False,
+}
+
+
+# ----------------------------------------------------------------------------------------- preferences
+class ZSPrefs(bpy.types.AddonPreferences):
+    bl_idname = __name__
+    endpoint: StringProperty(name="Endpoint URL", description="The MCP endpoint URL shown in ZenStudio (Connect tab)", default="")
+    token: StringProperty(name="Token", description="The MCP token from ZenStudio (leave empty if none)", default="", subtype="PASSWORD")
+    allow_execute: BoolProperty(name="Allow Python from AI", description="Let the AI run Python in this Blender", default=True)
+    live_view: BoolProperty(name="Live view", description="Send small viewport frames so ZenStudio can show what is being built", default=True)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "endpoint")
+        col.prop(self, "token")
+        col.prop(self, "allow_execute")
+        col.prop(self, "live_view")
+
+
+def prefs():
+    return bpy.context.preferences.addons[__name__].preferences
+
+
+# ----------------------------------------------------------------------------------------- MCP client
+class Gone(Exception):
+    pass
+
+
+def _post(url, token, body, session=None, timeout=60):
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if session:
+        headers["Mcp-Session-Id"] = session
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+            sid = r.headers.get("Mcp-Session-Id")
+            ctype = r.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise Gone("Wrong token (or not allowed)")
+        raise
+    if not raw.strip():
+        return None, sid
+    if "event-stream" in ctype:
+        data = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")]
+        raw = data[-1] if data else "{}"
+    return json.loads(raw), sid
+
+
+class Client:
+    def __init__(self, url, token):
+        self.url, self.token, self.session, self.n = url, token, None, 0
+
+    def start(self):
+        res, self.session = _post(self.url, self.token, {
+            "jsonrpc": "2.0", "id": self._id(), "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                       "clientInfo": {"name": "ZenStudio Blender add-on", "version": "1.0"}}}, None)
+        _post(self.url, self.token, {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.session)
+
+    def _id(self):
+        self.n += 1
+        return self.n
+
+    def call(self, name, args, timeout=60):
+        res, _ = _post(self.url, self.token, {
+            "jsonrpc": "2.0", "id": self._id(), "method": "tools/call",
+            "params": {"name": name, "arguments": args}}, self.session, timeout)
+        if res is None:
+            raise RuntimeError("empty reply")
+        if "error" in res:
+            raise RuntimeError(res["error"].get("message", "MCP error"))
+        r = res["result"]
+        text = next((c.get("text", "") for c in r.get("content", []) if c.get("type") == "text"), "")
+        if r.get("isError"):
+            raise RuntimeError(text or "tool error")
+        return text
+
+
+def _info():
+    return {"version": bpy.app.version_string, "file": bpy.data.filepath or "", "scene": bpy.context.scene.name if bpy.context.scene else ""}
+
+
+def _worker(url, token):
+    stop = _state["stop"]
+    backoff = 2
+    while not stop.is_set():
+        try:
+            _state["status"] = "Connecting..."
+            c = Client(url, token)
+            c.start()
+            _state["status"] = "Connected"
+            backoff = 2
+            while not stop.is_set():
+                _send_pending_frame(c)
+                text = c.call("blender_bridge_poll", {"info": _info()}, timeout=45)
+                cmd = (json.loads(text) if text else {}).get("cmd")
+                if cmd:
+                    _run_command(c, cmd)
+        except Gone as e:
+            _state["status"] = str(e)
+            stop.wait(10)
+        except Exception as e:  # network, group off, relay restart...
+            msg = str(e)
+            _state["status"] = ("ZenStudio: " + msg[:120]) if "tool group is off" in msg else "Retrying: " + msg[:100]
+            stop.wait(backoff)
+            backoff = min(backoff * 2, 20)
+    _state["status"] = "Disconnected"
+
+
+def _run_command(c, cmd):
+    cid, op, args = cmd["id"], cmd["op"], cmd.get("args") or {}
+    _state["last"] = op
+    job = {"op": op, "args": args, "done": threading.Event(), "out": None}
+    _state["jobs"].put(job)
+    if not job["done"].wait(170):
+        c.call("blender_bridge_result", {"id": cid, "ok": False, "error": "Blender took too long (is a dialog open?)"})
+        return
+    out = job["out"]
+    if out.get("error"):
+        c.call("blender_bridge_result", {"id": cid, "ok": False, "error": out["error"]})
+        return
+    result, file = out["result"], out.get("file")
+    if file:
+        name, data = file
+        for i in range(0, max(len(data), 1), CHUNK):
+            piece = data[i:i + CHUNK]
+            c.call("blender_bridge_chunk", {"id": cid, "name": name, "data": base64.b64encode(piece).decode(),
+                                             "last": i + CHUNK >= len(data)}, timeout=120)
+    if "data" in result and op == "capture":
+        pass  # the image is in the result itself
+    c.call("blender_bridge_result", {"id": cid, "ok": True, "result": result}, timeout=60)
+
+
+def _send_pending_frame(c):
+    try:
+        frame = _state["frames"].get_nowait()
+    except queue.Empty:
+        return
+    try:
+        c.call("blender_bridge_frame", frame, timeout=30)
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------------------- main-thread work
+def _pump():
+    """Runs on Blender's main thread every 0.1 s: executes queued commands, schedules live frames."""
+    try:
+        job = _state["jobs"].get_nowait()
+    except queue.Empty:
+        job = None
+    if job:
+        _state["busy"] = True
+        try:
+            fn = HANDLERS.get(job["op"])
+            if not fn:
+                raise RuntimeError("Unknown Blender command " + job["op"])
+            job["out"] = fn(job["args"])
+        except Exception:
+            job["out"] = {"error": traceback.format_exc(limit=6)}
+        finally:
+            _state["busy"] = False
+            _state["dirty"] = True
+            job["done"].set()
+    elif (_state["thread"] and prefs().live_view and _state["dirty"] and not _state["busy"]
+          and time.time() - _state["last_frame"] > FRAME_EVERY and _state["frames"].empty()):
+        _state["dirty"] = False
+        _state["last_frame"] = time.time()
+        try:
+            r = _capture({"width": FRAME_WIDTH, "view": "current"})
+            _state["frames"].put_nowait({"data": r["data"], "width": r["width"], "height": r["height"], "label": r["label"]})
+        except Exception:
+            pass
+    return 0.1
+
+
+def _mark_dirty(*_):
+    _state["dirty"] = True
+
+
+def _view3d():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if region:
+                    return win, area, region, area.spaces.active
+    return None
+
+
+def _scene_info(_args):
+    sc = bpy.context.scene
+    objs = []
+    for o in sc.objects:
+        d = {"name": o.name, "type": o.type, "location": [round(v, 4) for v in o.location],
+             "dimensions": [round(v, 4) for v in o.dimensions], "visible": o.visible_get(),
+             "materials": [s.material.name for s in getattr(o, "material_slots", []) if s.material]}
+        if o.type == "MESH":
+            d["triangles"] = sum(len(p.vertices) - 2 for p in o.data.polygons)
+        objs.append(d)
+    return {"result": {"file": bpy.data.filepath, "scene": sc.name, "unit_scale": sc.unit_settings.scale_length,
+                       "frame": [sc.frame_start, sc.frame_end, sc.frame_current],
+                       "selected": [o.name for o in bpy.context.selected_objects],
+                       "active": bpy.context.view_layer.objects.active.name if bpy.context.view_layer.objects.active else None,
+                       "objects": objs[:500], "object_count": len(objs)}}
+
+
+def _exec(args):
+    if not prefs().allow_execute:
+        return {"error": "Python from the AI is turned off in the add-on (Preferences > ZenStudio Bridge)."}
+    code = args["code"]
+    out = io.StringIO()
+    result = None
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        tree = ast.parse(code)
+        last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
+        env = {"bpy": bpy, "__name__": "__main__"}
+        exec(compile(tree, "<ai>", "exec"), env)
+        if last is not None:
+            result = eval(compile(ast.Expression(last.value), "<ai>", "eval"), env)
+    text = out.getvalue()
+    return {"result": {"stdout": text[-20000:], "result": None if result is None else repr(result)[:20000]}}
+
+
+def _capture(args):
+    width = max(160, min(int(args.get("width") or 960), 1280))
+    height = width * 9 // 16
+    sc = bpy.context.scene
+    v3 = _view3d()
+    path = os.path.join(tempfile.gettempdir(), "zenstudio_view.jpg")
+    r = sc.render
+    saved = (r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format,
+             r.image_settings.quality, r.image_settings.color_mode)
+    label = ""
+    try:
+        r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100
+        r.image_settings.file_format, r.image_settings.quality, r.image_settings.color_mode = "JPEG", 80, "RGB"
+        if v3:
+            win, area, region, space = v3
+            rv3d = space.region_3d
+            keep = (rv3d.view_perspective, rv3d.view_location.copy(), rv3d.view_rotation.copy(), rv3d.view_distance,
+                    space.shading.type)
+            with bpy.context.temp_override(window=win, area=area, region=region):
+                view = args.get("view") or "current"
+                if view in ("front", "back", "left", "right", "top", "bottom"):
+                    bpy.ops.view3d.view_axis(type=view.upper())
+                elif view == "camera":
+                    bpy.ops.view3d.view_camera()
+                elif view == "perspective":
+                    rv3d.view_perspective = "PERSP"
+                if args.get("shading") in ("solid", "material", "rendered"):
+                    space.shading.type = args["shading"].upper()
+                if args.get("frame") == "selected" and bpy.context.selected_objects:
+                    bpy.ops.view3d.view_selected()
+                elif args.get("frame") == "all" or (view not in ("current", "camera") and args.get("frame") != "selected"):
+                    bpy.ops.view3d.view_all()
+                bpy.ops.render.opengl(view_context=True)
+                label = "%s, %s" % (view, space.shading.type.title())
+                if view != "current" or args.get("shading") or args.get("frame"):
+                    rv3d.view_perspective, rv3d.view_location, rv3d.view_rotation, rv3d.view_distance = keep[:4]
+                    space.shading.type = keep[4]
+        else:  # background Blender: Workbench render through the scene camera
+            engine = sc.render.engine
+            sc.render.engine = "BLENDER_WORKBENCH"
+            try:
+                bpy.ops.render.render()
+            finally:
+                sc.render.engine = engine
+            label = "workbench render"
+        img = bpy.data.images["Render Result"]
+        img.save_render(path)
+    finally:
+        (r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format,
+         r.image_settings.quality, r.image_settings.color_mode) = saved
+    with open(path, "rb") as f:
+        data = f.read()
+    return {"data": base64.b64encode(data).decode(), "width": width, "height": height, "label": label}
+
+
+def _capture_cmd(args):
+    return {"result": _capture(args)}
+
+
+def _export(args):
+    """Joins copies of the objects into one mesh centred on the origin and exports it as GLB.
+    The scene is left untouched. Returns the bounding-box size in glTF axes (x, y up, z)."""
+    names = args.get("objects") or []
+    objs = [bpy.data.objects[n] for n in names] if names else list(bpy.context.selected_objects)
+    if not objs:
+        objs = [o for o in bpy.context.scene.objects if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and o.visible_get()]
+    # children come along
+    seen, stack = {}, list(objs)
+    while stack:
+        o = stack.pop()
+        if o.name not in seen:
+            seen[o.name] = o
+            stack.extend(o.children)
+    objs = [o for o in seen.values() if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"}]
+    if not objs:
+        return {"error": "No mesh objects to export. Name them in `objects`, select them, or make some first."}
+    dg = bpy.context.evaluated_depsgraph_get()
+    apply_mods = args.get("apply_modifiers", True)
+    coll = bpy.context.scene.collection
+    temps = []
+    try:
+        for o in objs:
+            ev = o.evaluated_get(dg) if apply_mods else o
+            me = bpy.data.meshes.new_from_object(ev, depsgraph=dg) if apply_mods else o.data.copy()
+            me.transform(o.matrix_world)
+            t = bpy.data.objects.new(o.name + "_zs", me)
+            coll.objects.link(t)
+            temps.append(t)
+        # apply the transform first, then join, so every part keeps its world position
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+        for t in temps:
+            t.select_set(True)
+        bpy.context.view_layer.objects.active = temps[0]
+        if len(temps) > 1:
+            bpy.ops.object.join()
+        obj = bpy.context.view_layer.objects.active
+        corners = [Vector(c) for c in obj.bound_box]
+        lo = Vector((min(c.x for c in corners), min(c.y for c in corners), min(c.z for c in corners)))
+        hi = Vector((max(c.x for c in corners), max(c.y for c in corners), max(c.z for c in corners)))
+        centre = (lo + hi) / 2
+        obj.data.transform(Matrix.Translation(-centre))
+        size_b = hi - lo
+        name = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (args.get("name") or objs[0].name))[:48] or "export"
+        path = os.path.join(tempfile.gettempdir(), name + ".glb")
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+        obj.select_set(True)
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True, export_apply=False, export_yup=True)
+        with open(path, "rb") as f:
+            data = f.read()
+        tris = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+    finally:
+        for t in temps:
+            me = t.data if t.name in bpy.data.objects else None
+            if t.name in bpy.data.objects:
+                bpy.data.objects.remove(t, do_unlink=True)
+            if me and me.users == 0:
+                bpy.data.meshes.remove(me)
+        for o in list(bpy.data.objects):
+            if o.name.endswith("_zs") and o.users == 0:
+                bpy.data.objects.remove(o)
+    return {"result": {"name": name, "objects": [o.name for o in objs], "size": [size_b.x, size_b.z, size_b.y],
+                       "triangles": tris, "bytes": len(data)}, "file": (name + ".glb", data)}
+
+
+HANDLERS = {"exec": _exec, "scene": _scene_info, "capture": _capture_cmd, "export_glb": _export}
+
+
+# ----------------------------------------------------------------------------------------- UI
+class ZS_OT_connect(bpy.types.Operator):
+    bl_idname = "zenstudio.connect"
+    bl_label = "Connect"
+
+    def execute(self, context):
+        p = prefs()
+        if not p.endpoint.strip():
+            self.report({"ERROR"}, "Paste the MCP endpoint URL from ZenStudio first")
+            return {"CANCELLED"}
+        _disconnect()
+        _state["stop"] = threading.Event()
+        t = threading.Thread(target=_worker, args=(p.endpoint.strip(), p.token.strip()), daemon=True)
+        _state["thread"] = t
+        t.start()
+        return {"FINISHED"}
+
+
+class ZS_OT_disconnect(bpy.types.Operator):
+    bl_idname = "zenstudio.disconnect"
+    bl_label = "Disconnect"
+
+    def execute(self, context):
+        _disconnect()
+        return {"FINISHED"}
+
+
+def _disconnect():
+    _state["stop"].set()
+    _state["thread"] = None
+    _state["status"] = "Disconnected"
+
+
+class ZS_PT_panel(bpy.types.Panel):
+    bl_label = "ZenStudio"
+    bl_idname = "ZS_PT_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "ZenStudio"
+
+    def draw(self, context):
+        p = prefs()
+        col = self.layout.column()
+        col.prop(p, "endpoint", text="URL")
+        col.prop(p, "token", text="Token")
+        row = col.row()
+        if _state["thread"]:
+            row.operator("zenstudio.disconnect", icon="UNLINKED")
+        else:
+            row.operator("zenstudio.connect", icon="LINKED")
+        col.label(text=_state["status"])
+        if _state["last"]:
+            col.label(text="Last AI command: " + _state["last"])
+        col.prop(p, "live_view")
+        col.prop(p, "allow_execute")
+        col.label(text="The AI uses Blender only when you ask.")
+
+
+CLASSES = (ZSPrefs, ZS_OT_connect, ZS_OT_disconnect, ZS_PT_panel)
+
+
+def register():
+    for c in CLASSES:
+        bpy.utils.register_class(c)
+    bpy.app.timers.register(_pump, persistent=True)
+    bpy.app.handlers.depsgraph_update_post.append(_mark_dirty)
+
+
+def unregister():
+    _disconnect()
+    if _mark_dirty in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_mark_dirty)
+    if bpy.app.timers.is_registered(_pump):
+        bpy.app.timers.unregister(_pump)
+    for c in reversed(CLASSES):
+        bpy.utils.unregister_class(c)
+
+
+if __name__ == "__main__":
+    register()

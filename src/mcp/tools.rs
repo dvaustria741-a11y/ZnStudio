@@ -231,6 +231,33 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("team_create_wait", Live, false, false,
         "Waits until the live session has had no edit sent for `quiet` seconds (default 3) and no pending script commits, or `timeout` (default 30). Reports whether the connection is still up, edits that failed or were not sent since `since` (a seq from team_create_status), and the drafts left. Use after a batch of writes before verifying.",
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
+    // ---- Blender (group "blender": off until the person turns it on)
+    tool!("blender_status", Blender, false, false,
+        "Whether a Blender is connected through the rustudio Blender add-on (and which: version, open file), and how old its latest viewport frame is. Use Blender ONLY when the person asked for it: it exists for models and VFX that are hard to build from parts in Studio. If not connected, tell the person to open the add-on panel in Blender and press Connect.",
+        "{}", []),
+    tool!("blender_execute", Blender, true, false,
+        "Runs Python (bpy) in the connected Blender's main thread and returns what it printed and the value of the last expression, or the traceback. Build, edit, material, rig and animate there. Units are metres, Z up; the export converts to Y up. Keep objects as meshes with applied modifiers and simple materials (Roblox imports one texture per mesh well). Look at the result with blender_view after each big step.",
+        r#"{"code":{"type":"string","description":"Python to run in Blender"}}"#, ["code"]),
+    tool!("blender_scene", Blender, false, false,
+        "The open Blender scene: objects (name, type, location, dimensions, triangles, materials), selection, active object, frame range and file path.",
+        "{}", []),
+    tool!("blender_view", Blender, false, false,
+        "A JPEG of Blender's 3D viewport so you (and the person, who also sees it live in rustudio's MCP panel) can check the model. Optional view: perspective, front, back, left, right, top, bottom, camera; shading: solid, material, rendered; frame: all, selected; width up to 1280.",
+        r#"{"view":{"enum":["current","perspective","front","back","left","right","top","bottom","camera"]},"shading":{"enum":["solid","material","rendered"]},"frame":{"enum":["all","selected"]},"width":{"type":"integer","minimum":160,"maximum":1280}}"#, []),
+    tool!("blender_export", Blender, true, false,
+        "Exports objects from Blender to a .glb on this device (path returned, with the bounding-box size). No upload, nothing changes in the place. blender_import does export + upload + placement in one go.",
+        r#"{"objects":{"type":"array","items":{"type":"string"},"description":"Object names (their children are included). Default: the selection, else every visible mesh."},"name":{"type":"string"},"apply_modifiers":{"type":"boolean","description":"Default true"}}"#, []),
+    tool!("blender_import", Blender, true, true,
+        "One call from Blender into the open place: exports the objects as GLB, uploads the mesh with the person's signed-in Roblox account, and creates an anchored MeshPart in Workspace (or `parent`) at `position` (default: in front of the editor camera), sized from the model's bounding box times `scale` (default 1 stud per Blender unit; pass size [x,y,z] in studs to set it). Needs the Edit and Places groups and edit mode. Returns the asset id and the new part's path. Use for hero props, characters' meshes, VFX meshes; for textured particles upload an image and use a ParticleEmitter instead.",
+        r#"{"objects":{"type":"array","items":{"type":"string"}},"name":{"type":"string","description":"Name of the MeshPart"},"position":VEC3,"size":VEC3,"scale":{"type":"number","exclusiveMinimum":0,"description":"Studs per Blender unit, default 1"},"parent":PATH,"apply_modifiers":{"type":"boolean"}}"#, []),
+    tool!("blender_place_mesh", Edit, true, true,
+        "Uploads a model file on this device (.glb/.fbx/.obj, e.g. from blender_export) with the signed-in Roblox account and creates an anchored MeshPart from it in the open place. Same placement arguments as blender_import.",
+        r#"{"file":{"type":"string","description":"Absolute path of the model file"},"name":{"type":"string"},"position":VEC3,"size":VEC3,"parent":PATH}"#, ["file"]),
+    // The add-on's own calls (not listed to clients).
+    tool!("blender_bridge_poll", Blender, false, false, "Internal: the Blender add-on's command long-poll.", r#"{"info":{"type":"object"}}"#, []),
+    tool!("blender_bridge_result", Blender, false, false, "Internal: the Blender add-on's answer to a command.", r#"{"id":{"type":"integer"},"ok":{"type":"boolean"},"result":{},"error":{"type":"string"}}"#, ["id", "ok"]),
+    tool!("blender_bridge_chunk", Blender, false, false, "Internal: a base64 piece of an exported file.", r#"{"id":{"type":"integer"},"name":{"type":"string"},"data":{"type":"string"},"last":{"type":"boolean"}}"#, ["id", "data"]),
+    tool!("blender_bridge_frame", Blender, false, false, "Internal: a viewport frame for the live view.", r#"{"data":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"label":{"type":"string"}}"#, ["data"]),
 ];
 
 /// Tools that require native disk/plugin access are hidden on `wasm32`.
@@ -256,7 +283,8 @@ pub fn available_on_target(name: &str) -> bool {
                 | "save_place"
                 | "upload_asset"
                 | "upload_assets"
-        )
+                | "blender_place_mesh"
+        ) && !name.starts_with("blender_")
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -273,7 +301,7 @@ pub fn find(name: &str) -> Option<&'static ToolDef> {
 pub fn list() -> Vec<J> {
     TOOLS
         .iter()
-        .filter(|t| available_on_target(t.name))
+        .filter(|t| available_on_target(t.name) && !t.name.starts_with("blender_bridge_"))
         .map(|t| {
             let props: J = serde_json::from_str(&t.props.replace("PATH", PATH).replace("VEC3", r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
@@ -301,7 +329,7 @@ mod tests {
     #[test]
     fn every_schema_parses_and_names_are_unique() {
         let list = list();
-        assert_eq!(list.len(), TOOLS.len());
+        assert_eq!(list.len(), TOOLS.iter().filter(|t| !t.name.starts_with("blender_bridge_")).count());
         let mut names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
@@ -315,5 +343,9 @@ mod tests {
         // Read tools never write; live tools are the live group's.
         assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
+        // Blender tools are the blender group's, and the add-on's own calls stay unlisted.
+        assert!(find("blender_execute").is_some_and(|t| t.group == Group::Blender));
+        assert!(list.iter().all(|t| !t["name"].as_str().unwrap().starts_with("blender_bridge_")));
+        assert!(!crate::mcp::settings::Groups::default().allows(Group::Blender));
     }
 }

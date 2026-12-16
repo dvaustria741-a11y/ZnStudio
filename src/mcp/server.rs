@@ -436,7 +436,9 @@ fn instructions(info: &J) -> String {
          Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
          automatically in Live Scripting mode or become drafts to commit (team_create_commit_drafts) when Collaborative \
          Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a \
-         message saying so. session_info lists the other rustudio windows.",
+         message saying so. session_info lists the other rustudio windows. Blender tools (blender_*) work only when the \
+         person turned the Blender group on and a Blender is connected; use them ONLY when the person asks for Blender \
+         (models, VFX). blender_import sends the result into this open place as a MeshPart.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)
     )
 }

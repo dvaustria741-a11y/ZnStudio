@@ -1,0 +1,53 @@
+# Blender in ZenStudio (rustudio)
+
+An AI connected to the rustudio MCP endpoint can drive a Blender, build models and VFX meshes
+there, and send them straight into the **open place**. Use it for things that are hard to make
+from parts in Studio. The AI only touches Blender when the person turns it on and asks.
+
+```
+AI client ──MCP (one endpoint URL)──▶ rustudio (phone / tablet / desktop)
+                                         ▲   │ live viewport frames shown in MCP panel > Blender
+ Blender add-on (a computer) ──same URL──┘   └─ blender_import: upload GLB + make MeshPart in the open place
+```
+
+Blender cannot run on a phone, so it runs on a PC or server. The add-on connects **outward** to the same
+MCP URL (it is just another MCP client), so there is no port forwarding and it works through the mobile
+relay the same way as on the desktop server.
+
+## Set up
+
+1. rustudio: MCP > Permissions > turn on **Blender (3D models and VFX)**. It is off by default.
+   Importing also needs **Edit the place** and **Open and save places**, and a signed-in Roblox account
+   (the mesh is uploaded with it).
+2. Blender: Edit > Preferences > Add-ons > Install... > `blender_addon/zenstudio_bridge.py`, enable it.
+3. In Blender's 3D View sidebar (N) > **ZenStudio**: paste the endpoint URL and token from rustudio's
+   MCP > Connect tab, press **Connect**. Over the mobile relay, use the relay URL and token the app shows.
+4. MCP > **Blender** tab in rustudio shows the connection and the live 3D view.
+
+## Tools (group `blender`)
+
+| Tool | What it does |
+|---|---|
+| `blender_status` | Connected? Blender version, open file, frame age |
+| `blender_execute` | Run Python (`bpy`) in Blender, returns stdout + last expression |
+| `blender_scene` | Objects, dimensions, triangles, materials, selection |
+| `blender_view` | JPEG of the viewport (view, shading, framing options) |
+| `blender_export` | Export objects to a `.glb` on the rustudio device |
+| `blender_import` | Export, upload to Roblox and create an anchored MeshPart in the open place |
+| `blender_place_mesh` | Same upload and MeshPart step for an existing model file (Edit group) |
+
+`blender_import` joins copies of the objects into one mesh centred on the origin (the scene is left
+untouched), exports GLB (Y up), uploads it, and creates a MeshPart in `Workspace` (or `parent`) at
+`position` (default: 25 studs in front of the editor camera), `Anchored`, sized from the bounding box
+times `scale` (default 1 stud per Blender unit; pass `size` to set it).
+
+## Limits
+
+- Placement is in **edit mode** of the open place (stop Play first). Team Create places also need the
+  live group on, like any edit.
+- The default position is in front of the editor camera, not a player's character.
+- Meshes are static. Skinned or animated Blender content, and particle effects, are not converted;
+  for particles, build textures/flipbooks in Blender and use a ParticleEmitter in the place.
+- `blender_execute` runs arbitrary Python on the Blender computer. The group is off by default, the
+  add-on has an "Allow Python from AI" switch, and "Confirmation Prompt" in rustudio applies.
+- Uploads go through your Roblox account and may be moderated or cost nothing but quota; check results.

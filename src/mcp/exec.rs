@@ -137,6 +137,13 @@ impl Editor {
             "file_sync_apply" => self.mcp_writable().and_then(|_| self.file_sync_mcp_apply(a)).map(|j| ToolResult::json(&j).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "file_sync_detach" => self.file_sync_mcp_detach(a).map(|j| ToolResult::json(&j).into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            t if super::blender::is_blender_tool(t) => super::blender::start(t, a).map(|st| match st {
+                super::blender::Start::Now(r) => r.into(),
+                super::blender::Start::Wait(w, d) => Step::Wait(Op::Blender(w), d),
+            }),
+            #[cfg(not(target_arch = "wasm32"))]
+            "blender_place_mesh" => self.mcp_writable().and_then(|_| self.mcp_blender_place(a)),
             _ => Err(format!("Unknown tool {tool}")),
         };
         r.unwrap_or_else(|e| Step::Done(ToolResult::error(e)))
@@ -869,6 +876,56 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>() })))
     }
 
+    /// `blender_place_mesh`: uploads an exported model (GLB / FBX / OBJ) with
+    /// the person's Roblox account, then makes a MeshPart from it in the open
+    /// place when the upload finishes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_blender_place(&mut self, a: &J) -> R<Step> {
+        let g = &self.mcp.settings.groups;
+        if !g.edit || !g.places {
+            return Err("Importing from Blender edits the place and uploads to Roblox: turn on \"Edit the place\" and \"Open and save places\" (top bar > MCP > Allowed tools).".into());
+        }
+        let up = json!({ "file": req(a, "file")?, "display_name": s(a, "name").unwrap_or("BlenderMesh") });
+        match self.mcp_upload_asset(&up)? {
+            Step::Wait(Op::Upload { rx, mut meta }, d) => {
+                meta.place = Some(a.clone());
+                Ok(Step::Wait(Op::Upload { rx, meta }, d))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// The MeshPart for an uploaded model: anchored, sized from the export,
+    /// in front of the editor camera unless `position` says where.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_place_mesh(&mut self, asset_id: u64, image_id: Option<u64>, p: &J) -> R<J> {
+        let pos: Vec<f64> = p.get("position").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+        let pos = if pos.len() == 3 {
+            pos
+        } else {
+            let c = &self.game.cam;
+            let f = c.pos + c.forward() * 25.0;
+            vec![f.x as f64, f.y as f64, f.z as f64]
+        };
+        let mut props = serde_json::Map::new();
+        props.insert("MeshId".into(), json!(format!("rbxassetid://{asset_id}")));
+        props.insert("CFrame".into(), json!([pos[0], pos[1], pos[2], 1, 0, 0, 0, 1, 0, 0, 0, 1]));
+        props.insert("Anchored".into(), json!(true));
+        if let Some(size) = p.get("size").filter(|v| v.is_array()) {
+            props.insert("Size".into(), size.clone());
+        }
+        if let Some(img) = image_id {
+            props.insert("TextureID".into(), json!(format!("rbxassetid://{img}")));
+        }
+        let r = self.mcp_create(&json!({
+            "parent": s(p, "parent").unwrap_or("game.Workspace"),
+            "class": "MeshPart",
+            "name": s(p, "name").unwrap_or("BlenderMesh"),
+            "properties": props,
+        }))?;
+        Ok(serde_json::from_str(&r.summary()).unwrap_or(J::Null))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_apply_project(&mut self, a: &J) -> R<ToolResult> {
         let dry = flag(a, "dry_run", true);
@@ -1204,6 +1261,7 @@ impl Editor {
             group_id,
             user_id,
             updated: asset_id.is_some(),
+            place: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -1611,6 +1669,21 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Op::Blender(w) => match w.poll() {
+                super::blender::Poll::Pending => None,
+                super::blender::Poll::Done(r) => Some(r),
+                // The export has arrived: upload it and make the MeshPart. The
+                // same pending call carries on as the upload.
+                super::blender::Poll::Place(args) => match self.mcp_writable().and_then(|_| self.mcp_blender_place(&args)) {
+                    Ok(Step::Wait(next, _)) => {
+                        *op = next;
+                        None
+                    }
+                    Ok(Step::Done(r)) => Some(r),
+                    Err(e) => Some(ToolResult::error(e)),
+                },
+            },
+            #[cfg(not(target_arch = "wasm32"))]
             Op::Upload { rx, meta } => match rx.try_recv() {
                 Ok(Ok(uploaded)) => {
                     let asset_id = uploaded.asset_id;
@@ -1644,6 +1717,12 @@ impl Editor {
                     if let Some(img_id) = uploaded.image_asset_id {
                         body["image_asset_id"] = json!(img_id);
                         body["image_content_id"] = json!(format!("rbxassetid://{img_id}"));
+                    }
+                    if let Some(place) = meta.place.clone() {
+                        match self.mcp_place_mesh(asset_id, uploaded.image_asset_id, &place) {
+                            Ok(j) => body["placed"] = j,
+                            Err(e) => body["place_error"] = json!(e),
+                        }
                     }
                     Some(ToolResult::json(&body))
                 }
@@ -1842,6 +1921,8 @@ impl Editor {
                 r.is_error = true;
                 r
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::Blender(_) => ToolResult::error("Blender didn't answer in time. Check that it is still open and connected (blender_status)."),
             #[cfg(not(target_arch = "wasm32"))]
             Op::Upload { .. } => ToolResult::error("Asset upload timed out after 3 minutes"),
             #[cfg(not(target_arch = "wasm32"))]

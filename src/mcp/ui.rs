@@ -46,17 +46,19 @@ pub enum Tab {
     Settings,
     Permissions,
     Connect,
+    Blender,
     Activity,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Settings, Tab::Permissions, Tab::Connect, Tab::Activity];
+    pub const ALL: [Tab; 5] = [Tab::Settings, Tab::Permissions, Tab::Connect, Tab::Blender, Tab::Activity];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Settings => "General",
             Tab::Permissions => "Permissions",
             Tab::Connect => "Connect",
+            Tab::Blender => "Blender",
             Tab::Activity => "Activity",
         }
     }
@@ -66,6 +68,7 @@ impl Tab {
             Tab::Settings => "settings",
             Tab::Permissions => "shield",
             Tab::Connect => "plug",
+            Tab::Blender => "plug",
             Tab::Activity => "terminal",
         }
     }
@@ -731,7 +734,67 @@ impl Editor {
             Tab::Settings => self.mcp_settings_ui(ui, narrow),
             Tab::Permissions => self.mcp_permissions_ui(ui, narrow),
             Tab::Connect => self.mcp_connect_ui(ui, touch_sized),
+            Tab::Blender => self.mcp_blender_ui(ui),
             Tab::Activity => self.mcp_activity_ui(ui, touch_sized),
+        }
+    }
+
+    /// The Blender tab: whether the add-on is connected and a live view of
+    /// Blender's viewport (what the AI is building), sized for a phone.
+    fn mcp_blender_ui(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.label("Blender isn't available in the browser build.");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use super::blender;
+            section_heading(ui, "Blender");
+            ui.add_space(6.0);
+            if !self.mcp.settings.groups.allows(Group::Blender) {
+                warning_banner(ui, "The Blender tool group is off. Turn it on under Permissions when you want the AI to use Blender.");
+                ui.add_space(8.0);
+            }
+            let (connected, line) = blender::panel_line();
+            ui.horizontal_wrapped(|ui| {
+                let color = if connected { Color32::from_rgb(90, 200, 120) } else { Color32::from_gray(150) };
+                ui.colored_label(color, if connected { "Connected" } else { "Offline" });
+                ui.label(RichText::new(line).color(Color32::from_gray(190)));
+            });
+            ui.add_space(10.0);
+            if let Some((seq, jpeg, label)) = blender::frame_since(self.mcp.blender_view.seen) {
+                if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    self.mcp.blender_view.tex = Some(ui.ctx().load_texture("blender-view", color, egui::TextureOptions::LINEAR));
+                    self.mcp.blender_view.label = label;
+                }
+                self.mcp.blender_view.seen = seq;
+            }
+            match &self.mcp.blender_view.tex {
+                Some(tex) => {
+                    let w = ui.available_width();
+                    let sz = tex.size_vec2();
+                    let h = w * sz.y / sz.x.max(1.0);
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), egui::vec2(w, h))).corner_radius(CornerRadius::same(6)));
+                    if !self.mcp.blender_view.label.is_empty() {
+                        ui.label(RichText::new(self.mcp.blender_view.label.clone()).size(12.0).color(Color32::from_gray(150)));
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("No viewport frame yet. Once Blender is connected, its 3D view shows here live while the AI builds.").color(Color32::from_gray(150)));
+                }
+            }
+            ui.add_space(12.0);
+            section_divider(ui);
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("In Blender, install blender_addon/zenstudio_bridge.py, then paste this MCP endpoint URL and token (Connect tab) into 3D View > sidebar > ZenStudio and press Connect. Blender runs on a computer; this phone shows it live.")
+                    .size(12.0)
+                    .color(Color32::from_gray(170)),
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
 
@@ -945,6 +1008,10 @@ impl Editor {
                 if g == Group::Live && *on {
                     ui.add_space(4.0);
                     warning_banner(ui, "Edits replicate to all Team Create collaborators.");
+                }
+                if g == Group::Blender && *on {
+                    ui.add_space(4.0);
+                    warning_banner(ui, "The AI can run Python on the computer that runs Blender. Turn this off when you are not using Blender.");
                 }
             });
         }

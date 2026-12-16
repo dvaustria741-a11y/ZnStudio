@@ -26,6 +26,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod bee;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod blender;
 mod exec;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native_relay;
@@ -163,6 +165,9 @@ pub(crate) struct UploadMeta {
     pub group_id: Option<u64>,
     pub user_id: u64,
     pub updated: bool,
+    /// Make a MeshPart from the upload in the open place when it finishes
+    /// (the arguments of `blender_place_mesh`).
+    pub place: Option<J>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -251,6 +256,15 @@ impl Drop for ProfileGuard {
     }
 }
 
+/// The Blender tab's drawn frame: which one, the texture and its caption.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct BlenderView {
+    pub seen: u64,
+    pub tex: Option<egui::TextureHandle>,
+    pub label: String,
+}
+
 pub(crate) enum Op {
     /// Luau running; `side` None = the edit DataModel.
     /// `done`: the outcome and frames since (prints arrive a frame or two later).
@@ -275,6 +289,10 @@ pub(crate) enum Op {
     /// Batch asset upload running in a worker pool on background threads.
     #[cfg(not(target_arch = "wasm32"))]
     UploadBatch { rx: Receiver<BatchUploadOutcome> },
+    /// A Blender bridge call waiting on the add-on (or, for an import,
+    /// on the upload that follows the export).
+    #[cfg(not(target_arch = "wasm32"))]
+    Blender(blender::Wait),
     /// Live MicroProfiler + optional Script Profiler recording.
     Profile {
         started: Instant,
@@ -326,6 +344,9 @@ pub struct Mcp {
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
+    /// The Blender tab's latest viewport frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) blender_view: BlenderView,
     started: bool,
     /// `RUSTUDIO_MCP=<port>`: on for this run whatever the settings say.
     pub(crate) env_port: Option<u16>,
@@ -373,6 +394,8 @@ impl Default for Mcp {
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             session_t: None,
             doc_rev: (0, 0, Instant::now()),
+            #[cfg(not(target_arch = "wasm32"))]
+            blender_view: BlenderView::default(),
         }
     }
 }

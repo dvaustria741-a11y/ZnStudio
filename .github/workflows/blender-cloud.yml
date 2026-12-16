@@ -1,0 +1,62 @@
+name: Blender Cloud
+
+# Runs a headless Blender in GitHub's cloud and connects it to your ZenStudio MCP endpoint, so the
+# AI can use Blender without a computer. Start it from the GitHub mobile site/app: Actions > Blender Cloud > Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      endpoint:
+        description: ZenStudio MCP endpoint URL (MCP panel > Connect)
+        required: false
+        type: string
+      token:
+        description: MCP token (leave empty if none)
+        required: false
+        type: string
+      minutes:
+        description: How long to stay connected (max 340)
+        required: false
+        default: '120'
+        type: string
+      selftest:
+        description: Only test that Blender works here (no endpoint needed)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blender-cloud
+  cancel-in-progress: true
+
+jobs:
+  blender:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Blender as a Python module
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libxi6 libxrender1 libxkbcommon0 libsm6 libxxf86vm1 libxfixes3 libegl1
+          pip install --quiet bpy
+      - name: Self-test
+        if: ${{ inputs.selftest }}
+        run: python blender_addon/headless_runner.py --selftest
+      - name: Run the bridge
+        if: ${{ !inputs.selftest }}
+        env:
+          ENDPOINT: ${{ inputs.endpoint }}
+          TOKEN: ${{ inputs.token }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          test -n "$ENDPOINT" || { echo "Paste the endpoint URL"; exit 1; }
+          [ -z "$TOKEN" ] || echo "::add-mask::$TOKEN"
+          echo "::add-mask::$ENDPOINT"
+          M=$(python3 -c "import os;print(min(340,max(1,float(os.environ['MINUTES']))))")
+          python blender_addon/headless_runner.py --endpoint "$ENDPOINT" --token "$TOKEN" --minutes "$M"

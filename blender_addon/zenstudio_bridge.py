@@ -59,7 +59,12 @@ class ZSPrefs(bpy.types.AddonPreferences):
         col.prop(self, "live_view")
 
 
+HEADLESS_PREFS = None  # set by blender_addon/headless_runner.py (Blender as a module, no UI)
+
+
 def prefs():
+    if HEADLESS_PREFS is not None:
+        return HEADLESS_PREFS
     return bpy.context.preferences.addons[__name__].preferences
 
 
@@ -305,14 +310,23 @@ def _capture(args):
                 if view != "current" or args.get("shading") or args.get("frame"):
                     rv3d.view_perspective, rv3d.view_location, rv3d.view_rotation, rv3d.view_distance = keep[:4]
                     space.shading.type = keep[4]
-        else:  # background Blender: Workbench render through the scene camera
-            engine = sc.render.engine
+        else:  # no UI (cloud / background Blender): Workbench render from a temporary camera
+            engine, cam_before = sc.render.engine, sc.camera
+            temp_cam = None
             sc.render.engine = "BLENDER_WORKBENCH"
             try:
+                view = args.get("view") or "current"
+                if sc.camera is None or view not in ("current", "camera"):
+                    temp_cam = _temp_camera(sc, view)
+                    sc.camera = temp_cam
                 bpy.ops.render.render()
             finally:
-                sc.render.engine = engine
-            label = "workbench render"
+                sc.render.engine, sc.camera = engine, cam_before
+                if temp_cam is not None:
+                    cam_data = temp_cam.data
+                    bpy.data.objects.remove(temp_cam, do_unlink=True)
+                    bpy.data.cameras.remove(cam_data)
+            label = "workbench, " + view
         img = bpy.data.images["Render Result"]
         img.save_render(path)
     finally:
@@ -321,6 +335,33 @@ def _capture(args):
     with open(path, "rb") as f:
         data = f.read()
     return {"data": base64.b64encode(data).decode(), "width": width, "height": height, "label": label}
+
+
+_DIRS = {"front": (0, -1, 0), "back": (0, 1, 0), "left": (-1, 0, 0), "right": (1, 0, 0), "top": (0, 0, 1),
+         "bottom": (0, 0, -1)}
+
+
+def _temp_camera(sc, view):
+    """A camera that frames every visible mesh-like object (used when there is no 3D view)."""
+    pts = []
+    for o in sc.objects:
+        if o.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"} and o.visible_get():
+            pts += [o.matrix_world @ Vector(c) for c in o.bound_box]
+    if pts:
+        lo = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+        hi = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    else:
+        lo, hi = Vector((-1, -1, -1)), Vector((1, 1, 1))
+    centre, radius = (lo + hi) / 2, max((hi - lo).length / 2, 0.5)
+    d = Vector(_DIRS.get(view, (1, -1, 0.7))).normalized()
+    cam = bpy.data.cameras.new("zs_cam")
+    cam.clip_end = 10000
+    obj = bpy.data.objects.new("zs_cam", cam)
+    sc.collection.objects.link(obj)
+    obj.location = centre + d * radius * 3.0
+    up = "Y" if abs(d.z) < 0.99 else "Z"
+    obj.rotation_euler = (centre - obj.location).to_track_quat("-Z", up).to_euler()
+    return obj
 
 
 def _capture_cmd(args):

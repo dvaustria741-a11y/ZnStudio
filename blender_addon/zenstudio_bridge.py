@@ -148,8 +148,8 @@ def _worker(url, token):
                 if cmd:
                     _run_command(c, cmd)
         except Gone as e:
-            _state["status"] = str(e)
-            stop.wait(10)
+            _state["status"] = str(e) + " (is the ZenStudio app open, MCP on, token right?)"
+            stop.wait(45)  # the relay rate-limits failed logins
         except Exception as e:  # network, group off, relay restart...
             msg = str(e)
             _state["status"] = ("ZenStudio: " + msg[:120]) if "tool group is off" in msg else "Retrying: " + msg[:100]

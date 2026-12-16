@@ -277,7 +277,7 @@ def _capture(args):
     width = max(160, min(int(args.get("width") or 960), 1280))
     height = width * 9 // 16
     sc = bpy.context.scene
-    v3 = _view3d()
+    v3 = None if bpy.app.background else _view3d()  # no OpenGL context in background/cloud Blender
     path = os.path.join(tempfile.gettempdir(), "zenstudio_view.jpg")
     r = sc.render
     saved = (r.resolution_x, r.resolution_y, r.resolution_percentage, r.image_settings.file_format,

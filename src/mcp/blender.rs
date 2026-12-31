@@ -393,7 +393,7 @@ pub fn request_scene() -> Result<(), String> {
 /// Asks Blender for its own render of the current view, `width` pixels wide; it arrives as the
 /// panel's picture (`frame_since`).
 pub fn request_shot(width: u32) -> Result<(), String> {
-    let id = enqueue("capture", json!({ "width": width, "view": "current" }))?;
+    let id = enqueue("capture", json!({ "width": width, "view": "current", "shading": "material" }))?;
     hub().quiet.insert(id, Quiet::Shot);
     Ok(())
 }

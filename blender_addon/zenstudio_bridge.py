@@ -1,7 +1,7 @@
 bl_info = {
     "name": "ZenStudio Bridge",
     "author": "ZenStudio",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (3, 6, 0),
     "location": "3D View > Sidebar > ZenStudio",
     "description": "Lets an AI connected to your ZenStudio (rustudio) MCP endpoint build in Blender, shows the "
@@ -228,6 +228,483 @@ def _pusher(c, stop, link_up):
             _state["dirty"] = True  # try again with fresh geometry
 
 
+
+# ----------------------------------------------------------------------------------------- texturing helper
+_MESH_TYPES = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+_PROC_NODES = {"TEX_NOISE", "TEX_VORONOI", "TEX_BRICK", "TEX_CHECKER", "TEX_WAVE", "TEX_MUSGRAVE", "TEX_MAGIC",
+               "TEX_GRADIENT", "TEX_WHITE_NOISE"}
+
+ZS_HELP = """zs: texturing helpers (preloaded in blender_execute). Units: metres, Z up. Everything returns the
+Blender data it made, so you can keep using it.
+
+IMAGES
+  zs.fetch(url_or_path, name=None)        -> Image   download http(s) (<=64 MB) or load a file; packed into the .blend
+  zs.image_from_b64(b64, name, ext="png") -> Image   an image you generated yourself
+  zs.new_image(name, w=1024, h=1024, color=(.8,.8,.8,1), alpha=False) -> Image
+  zs.save(image, path=None) -> path       writes a PNG/JPG (default: temp folder)
+  zs.textures() -> list                   every image: name, size, users, source
+MATERIALS
+  zs.material(name, color=(r,g,b)|None, image=None, normal=None, roughness=0.5|None, metallic=0.0|None,
+              rough_map=None, metal_map=None, emission=None, emission_strength=1.0, alpha_map=None,
+              scale=(1,1), offset=(0,0), uv_map=None, assign=None, double_sided=True) -> Material
+      image/normal/rough_map/metal_map/alpha_map take an Image, an image name, a path or an http(s) URL.
+      `scale` tiles the texture. `assign` takes an object name/object or a list.
+  zs.procedural(name, kind, colors=((.1,.1,.1),(.9,.9,.9)), scale=5.0, detail=8.0, bump=0.0, assign=None) -> Material
+      kind: checker | bricks | noise | voronoi | wood | marble. Procedural nodes are NOT exported to Roblox:
+      run zs.bake(...) afterwards.
+  zs.assign(objects, material, slot=None)  -> number of objects   (slot=None: replaces all slots)
+UVS
+  zs.unwrap(objects=None, method="smart", margin=0.02, angle=66)   smart | cube | sphere | cylinder | angle | lightmap
+  zs.uv_layout(obj, size=1024) -> image name   draw the UV layout; look at it with blender_view(image=name)
+BAKING (procedural / many materials -> ONE texture per mesh, which is what Roblox imports)
+  zs.bake(objects=None, maps=("color",), size=1024, samples=16, margin=16, unwrap="auto", apply=True)
+      -> {object name: {"color": Image, "normal": Image, ...}}
+      maps: color | normal | roughness | emit | ao. unwrap="auto" unwraps only meshes without UVs.
+      apply=True replaces the object's materials with one simple material using the baked images.
+
+WORKFLOW: build mesh -> zs.unwrap -> zs.material / zs.procedural -> blender_view(shading="material" or "rendered")
+-> zs.bake -> blender_view(image="<name>_color") to check the texture -> blender_import.
+"""
+
+
+class _ZS:
+    help_text = ZS_HELP
+
+    def help(self):
+        print(ZS_HELP)
+        return ZS_HELP
+
+    # ---- helpers
+    def _objs(self, objects):
+        if objects is None:
+            objs = list(bpy.context.selected_objects) or [o for o in bpy.context.scene.objects if o.type in _MESH_TYPES]
+        elif isinstance(objects, (str, bpy.types.Object)):
+            objs = [objects]
+        else:
+            objs = list(objects)
+        out = []
+        for o in objs:
+            ob = bpy.data.objects[o] if isinstance(o, str) else o
+            if ob.type in _MESH_TYPES:
+                out.append(ob)
+        return out
+
+    def _tmpdir(self):
+        d = os.path.join(tempfile.gettempdir(), "zs_tex")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def _img(self, src, name=None):
+        """An Image from an Image, a datablock name, a file path or an http(s) URL."""
+        if src is None:
+            return None
+        if isinstance(src, bpy.types.Image):
+            return src
+        if isinstance(src, str):
+            if src in bpy.data.images:
+                return bpy.data.images[src]
+            return self.fetch(src, name)
+        raise TypeError("Expected an Image, an image name, a path or a URL, got %r" % (src,))
+
+    def _set_cs(self, img, non_color):
+        try:
+            img.colorspace_settings.name = "Non-Color" if non_color else "sRGB"
+        except Exception:
+            pass
+
+    # ---- images
+    def fetch(self, src, name=None):
+        path = src
+        if src.lower().startswith(("http://", "https://")):
+            import hashlib
+            ext = os.path.splitext(src.split("?")[0])[1].lower()
+            ext = ext if ext in (".png", ".jpg", ".jpeg", ".webp", ".exr", ".hdr", ".tga", ".bmp", ".tif", ".tiff") else ".png"
+            path = os.path.join(self._tmpdir(), hashlib.sha1(src.encode()).hexdigest()[:16] + ext)
+            if not os.path.exists(path):
+                req = urllib.request.Request(src, headers={"User-Agent": "ZenStudio-Blender/1.1"})
+                with urllib.request.urlopen(req, timeout=60) as r, open(path + ".part", "wb") as f:
+                    total = 0
+                    while True:
+                        chunk = r.read(1 << 16)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > 64 << 20:
+                            f.close()
+                            os.remove(path + ".part")
+                            raise ValueError("Image is bigger than 64 MB")
+                        f.write(chunk)
+                os.replace(path + ".part", path)
+        elif not os.path.exists(path):
+            raise FileNotFoundError("No image file at %s" % path)
+        img = bpy.data.images.load(path, check_existing=True)
+        if name:
+            img.name = name
+        try:
+            img.pack()
+        except Exception:
+            pass
+        return img
+
+    def image_from_b64(self, b64, name, ext="png"):
+        path = os.path.join(self._tmpdir(), "".join(c if c.isalnum() or c in "-_" else "_" for c in name) + "." + ext.lstrip("."))
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(b64))
+        img = bpy.data.images.load(path, check_existing=False)
+        img.name = name
+        img.pack()
+        return img
+
+    def new_image(self, name, w=1024, h=1024, color=(0.8, 0.8, 0.8, 1.0), alpha=False):
+        c = tuple(color) + (1.0,) * (4 - len(color))
+        img = bpy.data.images.new(name, int(w), int(h), alpha=alpha)
+        img.generated_color = c
+        return img
+
+    def save(self, image, path=None):
+        img = self._img(image)
+        if path is None:
+            path = os.path.join(self._tmpdir(), "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in img.name) + ".png")
+        sc = bpy.context.scene
+        keep = sc.view_settings.view_transform
+        try:
+            sc.view_settings.view_transform = "Standard"
+            img.save_render(path, scene=sc)
+        finally:
+            sc.view_settings.view_transform = keep
+        return path
+
+    def textures(self):
+        out = []
+        for im in bpy.data.images:
+            if im.name in ("Render Result", "Viewer Node"):
+                continue
+            out.append({"name": im.name, "size": [im.size[0], im.size[1]], "users": im.users,
+                        "source": im.source, "file": im.filepath or None, "packed": bool(im.packed_file),
+                        "colorspace": im.colorspace_settings.name})
+        return out
+
+    # ---- materials
+    def _principled(self, nt):
+        for n in nt.nodes:
+            if n.type == "BSDF_PRINCIPLED":
+                return n
+        return None
+
+    def material(self, name, color=None, image=None, normal=None, roughness=0.5, metallic=0.0, rough_map=None,
+                 metal_map=None, emission=None, emission_strength=1.0, alpha_map=None, scale=(1, 1), offset=(0, 0),
+                 uv_map=None, assign=None, double_sided=True):
+        mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        out.location = (600, 0)
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (300, 0)
+        nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        if color is not None:
+            c = tuple(color) + (1.0,) * (4 - len(color))
+            bsdf.inputs["Base Color"].default_value = c
+            mat.diffuse_color = c
+        if roughness is not None:
+            bsdf.inputs["Roughness"].default_value = float(roughness)
+        if metallic is not None:
+            bsdf.inputs["Metallic"].default_value = float(metallic)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-900, 0)
+        src = tc.outputs["UV"]
+        if uv_map:
+            um = nt.nodes.new("ShaderNodeUVMap")
+            um.uv_map = uv_map
+            um.location = (-900, -160)
+            src = um.outputs["UV"]
+        coord = src
+        if tuple(scale) != (1, 1) or tuple(offset) != (0, 0):
+            mp = nt.nodes.new("ShaderNodeMapping")
+            mp.location = (-700, 0)
+            mp.inputs["Scale"].default_value = (scale[0], scale[1], 1.0)
+            mp.inputs["Location"].default_value = (offset[0], offset[1], 0.0)
+            nt.links.new(src, mp.inputs["Vector"])
+            coord = mp.outputs["Vector"]
+        y = [300]
+
+        def tex(img_src, non_color):
+            im = self._img(img_src)
+            self._set_cs(im, non_color)
+            n = nt.nodes.new("ShaderNodeTexImage")
+            n.image = im
+            n.location = (-450, y[0])
+            y[0] -= 300
+            nt.links.new(coord, n.inputs["Vector"])
+            return n
+
+        if image is not None:
+            n = tex(image, False)
+            nt.links.new(n.outputs["Color"], bsdf.inputs["Base Color"])
+            nt.nodes.active = n  # Workbench "texture" shading shows the active image node
+        if normal is not None:
+            n = tex(normal, True)
+            nm = nt.nodes.new("ShaderNodeNormalMap")
+            nm.location = (0, -300)
+            nt.links.new(n.outputs["Color"], nm.inputs["Color"])
+            nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+        if rough_map is not None:
+            n = tex(rough_map, True)
+            nt.links.new(n.outputs["Color"], bsdf.inputs["Roughness"])
+        if metal_map is not None:
+            n = tex(metal_map, True)
+            nt.links.new(n.outputs["Color"], bsdf.inputs["Metallic"])
+        if alpha_map is not None:
+            n = tex(alpha_map, True)
+            nt.links.new(n.outputs["Color"], bsdf.inputs["Alpha"])
+            try:
+                mat.blend_method = "BLEND"
+            except Exception:
+                pass
+        if emission is not None:
+            e = bsdf.inputs.get("Emission Color") or bsdf.inputs.get("Emission")
+            if isinstance(emission, (tuple, list)):
+                e.default_value = tuple(emission) + (1.0,) * (4 - len(emission))
+            else:
+                n = tex(emission, False)
+                nt.links.new(n.outputs["Color"], e)
+            bsdf.inputs["Emission Strength"].default_value = float(emission_strength)
+        try:
+            mat.use_backface_culling = not double_sided
+        except Exception:
+            pass
+        if assign is not None:
+            self.assign(assign, mat)
+        return mat
+
+    def procedural(self, name, kind, colors=((0.08, 0.08, 0.08), (0.9, 0.9, 0.9)), scale=5.0, detail=8.0, bump=0.0,
+                   assign=None):
+        kind = kind.lower()
+        mat = self.material(name, color=colors[0], roughness=0.6)
+        nt = mat.node_tree
+        bsdf = self._principled(nt)
+        tc = next(n for n in nt.nodes if n.type == "TEX_COORD")
+        c0 = tuple(colors[0]) + (1.0,) * (4 - len(colors[0]))
+        c1 = tuple(colors[1]) + (1.0,) * (4 - len(colors[1]))
+        mp = nt.nodes.new("ShaderNodeMapping")
+        mp.location = (-700, 0)
+        nt.links.new(tc.outputs["UV"] if kind not in ("wood", "marble") else tc.outputs["Object"], mp.inputs["Vector"])
+        fac = None
+        color_out = None
+        if kind == "checker":
+            n = nt.nodes.new("ShaderNodeTexChecker")
+            n.inputs["Scale"].default_value = scale
+            n.inputs["Color1"].default_value = c0
+            n.inputs["Color2"].default_value = c1
+            nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+            color_out, fac = n.outputs["Color"], n.outputs["Fac"]
+        elif kind == "bricks":
+            n = nt.nodes.new("ShaderNodeTexBrick")
+            n.inputs["Scale"].default_value = scale
+            n.inputs["Color1"].default_value = c1
+            n.inputs["Color2"].default_value = tuple(x * 0.8 for x in c1[:3]) + (1.0,)
+            n.inputs["Mortar"].default_value = c0
+            nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+            color_out, fac = n.outputs["Color"], n.outputs["Fac"]
+        elif kind in ("noise", "voronoi", "wood", "marble"):
+            if kind == "voronoi":
+                n = nt.nodes.new("ShaderNodeTexVoronoi")
+                n.inputs["Scale"].default_value = scale
+                nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+                f = n.outputs["Distance"]
+            elif kind == "noise":
+                n = nt.nodes.new("ShaderNodeTexNoise")
+                n.inputs["Scale"].default_value = scale
+                n.inputs["Detail"].default_value = detail
+                nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+                f = n.outputs["Fac"]
+            else:  # wood / marble: waves distorted by noise
+                n = nt.nodes.new("ShaderNodeTexWave")
+                n.wave_type = "BANDS" if kind == "marble" else "RINGS"
+                n.inputs["Scale"].default_value = scale
+                n.inputs["Distortion"].default_value = 6.0 if kind == "marble" else 3.0
+                n.inputs["Detail"].default_value = min(detail, 8.0)
+                nt.links.new(mp.outputs["Vector"], n.inputs["Vector"])
+                f = n.outputs["Fac"]
+            ramp = nt.nodes.new("ShaderNodeValToRGB")
+            ramp.location = (-300, 0)
+            ramp.color_ramp.elements[0].color = c0
+            ramp.color_ramp.elements[1].color = c1
+            nt.links.new(f, ramp.inputs["Fac"])
+            color_out, fac = ramp.outputs["Color"], f
+        else:
+            raise ValueError("kind must be checker, bricks, noise, voronoi, wood or marble")
+        nt.links.new(color_out, bsdf.inputs["Base Color"])
+        if bump:
+            b = nt.nodes.new("ShaderNodeBump")
+            b.inputs["Strength"].default_value = float(bump)
+            nt.links.new(fac, b.inputs["Height"])
+            nt.links.new(b.outputs["Normal"], bsdf.inputs["Normal"])
+        if assign is not None:
+            self.assign(assign, mat)
+        return mat
+
+    def assign(self, objects, material, slot=None):
+        mat = bpy.data.materials[material] if isinstance(material, str) else material
+        n = 0
+        for ob in self._objs(objects):
+            if ob.type == "META":
+                continue
+            data = ob.data
+            if slot is None:
+                data.materials.clear()
+                data.materials.append(mat)
+            else:
+                while len(data.materials) <= slot:
+                    data.materials.append(None)
+                data.materials[slot] = mat
+            n += 1
+        return n
+
+    # ---- UVs
+    def _only(self, ob):
+        for o in bpy.context.view_layer.objects:
+            o.select_set(False)
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+
+    def unwrap(self, objects=None, method="smart", margin=0.02, angle=66.0):
+        import math
+        done = []
+        for ob in self._objs(objects):
+            if ob.type != "MESH":
+                continue
+            self._only(ob)
+            if bpy.context.object.mode != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            bpy.ops.object.mode_set(mode="EDIT")
+            try:
+                bpy.ops.mesh.select_all(action="SELECT")
+                if method == "smart":
+                    bpy.ops.uv.smart_project(angle_limit=math.radians(angle), island_margin=margin)
+                elif method == "cube":
+                    bpy.ops.uv.cube_project(cube_size=1.0)
+                elif method == "sphere":
+                    bpy.ops.uv.sphere_project()
+                elif method == "cylinder":
+                    bpy.ops.uv.cylinder_project()
+                elif method == "angle":
+                    bpy.ops.uv.unwrap(method="ANGLE_BASED", margin=margin)
+                elif method == "lightmap":
+                    bpy.ops.uv.lightmap_pack(PREF_MARGIN_DIV=max(margin, 0.01))
+                else:
+                    raise ValueError("method must be smart, cube, sphere, cylinder, angle or lightmap")
+            finally:
+                bpy.ops.object.mode_set(mode="OBJECT")
+            done.append(ob.name)
+        return done
+
+    def uv_layout(self, obj, size=1024):
+        """Draws the UV edges (no GPU needed, works in headless Blender)."""
+        ob = self._objs(obj)[0]
+        if ob.type != "MESH":
+            raise ValueError("uv_layout needs a mesh")
+        if not ob.data.uv_layers:
+            self.unwrap(ob)
+        me, n = ob.data, int(size)
+        uv = np.empty(len(me.loops) * 2, dtype=np.float32)
+        me.uv_layers.active.uv.foreach_get("vector", uv)
+        uv = uv.reshape(-1, 2)
+        buf = np.zeros((n, n, 4), dtype=np.float32)
+        buf[..., :3] = 0.08
+        buf[..., 3] = 1.0
+        for k in range(0, n + 1, n // 8):  # light 1/8 grid
+            j = min(k, n - 1)
+            buf[j, :, :3] = 0.16
+            buf[:, j, :3] = 0.16
+        for poly in me.polygons:
+            ids = list(poly.loop_indices)
+            for i in range(len(ids)):
+                p0, p1 = uv[ids[i]], uv[ids[(i + 1) % len(ids)]]
+                steps = int(max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1])) * n) + 2
+                t = np.linspace(0.0, 1.0, steps)
+                x = np.clip(((p0[0] + (p1[0] - p0[0]) * t) * (n - 1)).astype(int), 0, n - 1)
+                y = np.clip(((p0[1] + (p1[1] - p0[1]) * t) * (n - 1)).astype(int), 0, n - 1)
+                buf[y, x, :3] = (0.35, 0.85, 1.0)
+        name = "UV_" + ob.name
+        old = bpy.data.images.get(name)
+        if old is not None:
+            bpy.data.images.remove(old)
+        img = bpy.data.images.new(name, n, n, alpha=False)
+        img.pixels.foreach_set(buf.ravel())
+        img.pack()
+        return img.name
+
+    # ---- baking
+    def bake(self, objects=None, maps=("color",), size=1024, samples=16, margin=16, unwrap="auto", apply=True):
+        sc = bpy.context.scene
+        kinds = {"color": ("DIFFUSE", {"COLOR"}, False), "normal": ("NORMAL", set(), True),
+                 "roughness": ("ROUGHNESS", set(), True), "emit": ("EMIT", set(), False), "ao": ("AO", set(), True)}
+        for m in maps:
+            if m not in kinds:
+                raise ValueError("maps may contain color, normal, roughness, emit, ao")
+        saved_engine = sc.render.engine
+        results = {}
+        try:
+            sc.render.engine = "CYCLES"
+            try:
+                sc.cycles.device = "CPU"
+            except Exception:
+                pass
+            sc.cycles.samples = int(samples)
+            for ob in self._objs(objects):
+                if ob.type != "MESH":
+                    continue
+                if unwrap is True or (unwrap == "auto" and not ob.data.uv_layers):
+                    self.unwrap(ob)
+                if not ob.data.materials:
+                    ob.data.materials.append(bpy.data.materials.new(ob.name + "_mat"))
+                for i, sl in enumerate(ob.material_slots):
+                    if sl.material is None:
+                        ob.data.materials[i] = bpy.data.materials.new(ob.name + "_mat")
+                made = {}
+                for m in maps:
+                    btype, passes, non_color = kinds[m]
+                    img = bpy.data.images.new("%s_%s" % (ob.name, m), int(size), int(size), alpha=False)
+                    self._set_cs(img, non_color)
+                    temps = []
+                    for sl in ob.material_slots:
+                        nt = sl.material.node_tree if sl.material and sl.material.use_nodes else None
+                        if nt is None:
+                            sl.material.use_nodes = True
+                            nt = sl.material.node_tree
+                        n = nt.nodes.new("ShaderNodeTexImage")
+                        n.image = img
+                        nt.nodes.active = n
+                        temps.append((nt, n))
+                    self._only(ob)
+                    try:
+                        kw = dict(type=btype, margin=int(margin), use_clear=True)
+                        if passes:
+                            kw["pass_filter"] = passes
+                        if btype == "NORMAL":
+                            kw["normal_space"] = "TANGENT"
+                        bpy.ops.object.bake(**kw)
+                    finally:
+                        for nt, n in temps:
+                            nt.nodes.remove(n)
+                    img.pack()
+                    made[m] = img
+                results[ob.name] = made
+                if apply:
+                    mat = self.material(ob.name + "_baked", color=None, image=made.get("color"), normal=made.get("normal"),
+                                        rough_map=made.get("roughness"), roughness=None if "roughness" in made else 0.6,
+                                        metallic=0.0, emission=made.get("emit"))
+                    ob.data.materials.clear()
+                    ob.data.materials.append(mat)
+        finally:
+            sc.render.engine = saved_engine
+        return results
+
+
+zs = _ZS()
+
 # ----------------------------------------------------------------------------------------- main-thread work
 def _pump():
     """Runs on Blender's main thread every 0.1 s: executes queued commands, schedules live frames."""
@@ -299,7 +776,7 @@ def _exec(args):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
         tree = ast.parse(code)
         last = tree.body.pop() if tree.body and isinstance(tree.body[-1], ast.Expr) else None
-        env = {"bpy": bpy, "__name__": "__main__"}
+        env = {"bpy": bpy, "zs": zs, "np": np, "__name__": "__main__"}
         exec(compile(tree, "<ai>", "exec"), env)
         if last is not None:
             result = eval(compile(ast.Expression(last.value), "<ai>", "eval"), env)
@@ -307,7 +784,28 @@ def _exec(args):
     return {"result": {"stdout": text[-20000:], "result": None if result is None else repr(result)[:20000]}}
 
 
+def _show_image(args):
+    """blender_view(image="Name"): returns a Blender image datablock (a baked texture, a UV layout) as JPEG."""
+    img = bpy.data.images.get(args["image"])
+    if img is None:
+        return {"error": "No image called %r. Images: %s" % (args["image"], ", ".join(i.name for i in bpy.data.images))}
+    sc = bpy.context.scene
+    path = os.path.join(tempfile.gettempdir(), "zenstudio_image.jpg")
+    keep = (sc.render.image_settings.file_format, sc.render.image_settings.quality, sc.view_settings.view_transform)
+    try:
+        sc.render.image_settings.file_format, sc.render.image_settings.quality = "JPEG", 90
+        sc.view_settings.view_transform = "Standard"
+        img.save_render(path, scene=sc)
+    finally:
+        sc.render.image_settings.file_format, sc.render.image_settings.quality, sc.view_settings.view_transform = keep
+    with open(path, "rb") as f:
+        data = f.read()
+    return {"data": base64.b64encode(data).decode(), "width": img.size[0], "height": img.size[1], "label": "image " + img.name}
+
+
 def _capture(args):
+    if args.get("image"):
+        return _show_image(args)
     width = max(160, min(int(args.get("width") or 1280), 2560))
     height = max(90, min(int(args.get("height") or width * 9 // 16), 1600))
     sc = bpy.context.scene
@@ -346,8 +844,30 @@ def _capture(args):
                     space.shading.type = keep[4]
         else:  # no UI (cloud / background Blender): Workbench render from a temporary camera
             engine, cam_before = sc.render.engine, sc.camera
-            temp_cam = None
-            sc.render.engine = "BLENDER_WORKBENCH"
+            temp_cam = temp_light = None
+            shading = args.get("shading") or "solid"
+            if shading == "rendered":
+                sc.render.engine = "CYCLES"
+                keep_samples = sc.cycles.samples
+                sc.cycles.samples = 24
+                if not any(o.type == "LIGHT" for o in sc.objects):  # an unlit scene would render black
+                    ld = bpy.data.lights.new("zs_tmp_sun", "SUN")
+                    ld.energy = 3.0
+                    sun = bpy.data.objects.new("zs_tmp_sun", ld)
+                    sc.collection.objects.link(sun)
+                    sun.rotation_euler = (0.9, 0.2, 0.6)
+                    temp_light = sun
+                try:
+                    sc.cycles.device = "CPU"
+                except Exception:
+                    pass
+            else:
+                sc.render.engine = "BLENDER_WORKBENCH"
+                keep_samples = None
+                sh = sc.display.shading
+                keep_sh = (sh.light, sh.color_type)
+                sh.light = "STUDIO"
+                sh.color_type = "TEXTURE" if shading == "material" else "MATERIAL"
             try:
                 view = args.get("view") or "current"
                 if sc.camera is None or view not in ("current", "camera"):
@@ -356,11 +876,19 @@ def _capture(args):
                 bpy.ops.render.render()
             finally:
                 sc.render.engine, sc.camera = engine, cam_before
+                if temp_light is not None:
+                    ld = temp_light.data
+                    bpy.data.objects.remove(temp_light, do_unlink=True)
+                    bpy.data.lights.remove(ld)
+                if keep_samples is not None:
+                    sc.cycles.samples = keep_samples
+                else:
+                    sh.light, sh.color_type = keep_sh
                 if temp_cam is not None:
                     cam_data = temp_cam.data
                     bpy.data.objects.remove(temp_cam, do_unlink=True)
                     bpy.data.cameras.remove(cam_data)
-            label = "workbench, " + view
+            label = "%s, %s" % ("cycles" if shading == "rendered" else "workbench " + shading, view)
         img = bpy.data.images["Render Result"]
         img.save_render(path)
     finally:
@@ -558,7 +1086,7 @@ def _export(args):
     dg = bpy.context.evaluated_depsgraph_get()
     apply_mods = args.get("apply_modifiers", True)
     coll = bpy.context.scene.collection
-    temps = []
+    temps, temp_names = [], []
     try:
         for o in objs:
             ev = o.evaluated_get(dg) if apply_mods else o
@@ -567,6 +1095,7 @@ def _export(args):
             t = bpy.data.objects.new(o.name + "_zs", me)
             coll.objects.link(t)
             temps.append(t)
+            temp_names.append(t.name)
         # apply the transform first, then join, so every part keeps its world position
         for o in bpy.context.view_layer.objects:
             o.select_set(False)
@@ -592,15 +1121,13 @@ def _export(args):
             data = f.read()
         tris = sum(len(p.vertices) - 2 for p in obj.data.polygons)
     finally:
-        for t in temps:
-            me = t.data if t.name in bpy.data.objects else None
-            if t.name in bpy.data.objects:
+        for nm in temp_names:  # join() frees all but one temp object, so go by name
+            t = bpy.data.objects.get(nm)
+            if t is not None:
+                me = t.data
                 bpy.data.objects.remove(t, do_unlink=True)
-            if me and me.users == 0:
-                bpy.data.meshes.remove(me)
-        for o in list(bpy.data.objects):
-            if o.name.endswith("_zs") and o.users == 0:
-                bpy.data.objects.remove(o)
+                if me is not None and me.users == 0:
+                    bpy.data.meshes.remove(me)
     return {"result": {"name": name, "objects": [o.name for o in objs], "size": [size_b.x, size_b.z, size_b.y],
                        "triangles": tris, "bytes": len(data)}, "file": (name + ".glb", data)}
 

@@ -54,6 +54,24 @@ untouched), exports GLB (Y up), uploads it, and creates a MeshPart in `Workspace
 `position` (default: 25 studs in front of the editor camera), `Anchored`, sized from the bounding box
 times `scale` (default 1 stud per Blender unit; pass `size` to set it).
 
+## Texturing (for AI clients)
+
+`blender_execute` preloads a helper called `zs` (and `np`). `zs.help()` prints the cheat sheet.
+
+```python
+img = zs.fetch("https://example.com/brick.png")          # or zs.image_from_b64(b64, "name")
+zs.unwrap(["Wall"], method="smart")                       # smart | cube | sphere | cylinder | angle | lightmap
+zs.material("Brick", image=img, scale=(3, 3), roughness=0.8, assign="Wall")
+zs.procedural("Rust", "noise", colors=((.2,.1,.05),(.6,.3,.1)), assign="Barrel")
+zs.bake(["Wall", "Barrel"], maps=("color", "normal"), size=1024)   # one texture per mesh
+```
+
+Check with `blender_view(shading="material")` (image textures), `shading="rendered"` (Cycles) or
+`blender_view(image="Wall_color")` / `zs.uv_layout("Wall")` for the flat image. Roblox takes one
+texture per mesh, so bake before `blender_import`; the GLB carries the baked image and the MeshPart gets
+it as its TextureID. Works in headless cloud Blender too (no GPU needed). The viewer's own preview still
+shows flat colours; "Render shot" uses material shading and shows textures.
+
 ## The fullscreen viewer
 
 The **Blender** button in the top bar (left of MCP; on phones: the menu) opens a fullscreen, movable 3D view of

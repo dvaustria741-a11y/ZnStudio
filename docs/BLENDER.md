@@ -6,7 +6,7 @@ from parts in Studio. The AI only touches Blender when the person turns it on an
 
 ```
 AI client ──MCP (one endpoint URL)──▶ rustudio (phone / tablet / desktop)
-                                         ▲   │ live viewport frames shown in MCP panel > Blender
+                                         ▲   │ live scene shown in the fullscreen Blender viewer
  Blender add-on (a computer) ──same URL──┘   └─ blender_import: upload GLB + make MeshPart in the open place
 ```
 
@@ -21,7 +21,7 @@ Blender runs headless in GitHub's cloud and connects to your MCP URL:
 1. rustudio: MCP > Permissions > turn on **Blender**, plus **Edit the place** and **Open and save places**.
 2. GitHub (mobile browser or app): repo > Actions > **Blender Cloud** > Run workflow. Paste the endpoint URL and
    token from MCP > Connect, choose minutes (max 340), Run. Use "selftest" to just check Blender works there.
-3. About a minute later the MCP > **Blender** tab shows Connected and the live view. Ask the AI for models.
+3. About a minute later the MCP > **Blender** tab shows Connected. Press the **Blender** button in the top bar for the viewer. Ask the AI for models.
 
 The cloud Blender has no screen, so views are software (Workbench) renders and the scene lives only for that run
 (models you import are uploaded to Roblox and placed, so they stay). The endpoint must be reachable from the
@@ -35,7 +35,7 @@ internet (the mobile relay URL is).
 2. Blender: Edit > Preferences > Add-ons > Install... > `blender_addon/zenstudio_bridge.py`, enable it.
 3. In Blender's 3D View sidebar (N) > **ZenStudio**: paste the endpoint URL and token from rustudio's
    MCP > Connect tab, press **Connect**. Over the mobile relay, use the relay URL and token the app shows.
-4. MCP > **Blender** tab in rustudio shows the connection and the live 3D view.
+4. MCP > **Blender** tab in rustudio shows the connection; the **Blender** button in the top bar (visible while the Blender tool group is on) opens the viewer.
 
 ## Tools (group `blender`)
 
@@ -53,6 +53,23 @@ internet (the mobile relay URL is).
 untouched), exports GLB (Y up), uploads it, and creates a MeshPart in `Workspace` (or `parent`) at
 `position` (default: 25 studs in front of the editor camera), `Anchored`, sized from the bounding box
 times `scale` (default 1 stud per Blender unit; pass `size` to set it).
+
+## The fullscreen viewer
+
+The **Blender** button in the top bar (left of MCP; on phones: the menu) opens a fullscreen, movable 3D view of
+the Blender scene standing on a baseplate with a grid and X/Y axes, like Roblox Studio.
+
+- The add-on sends the scene's triangles (with smooth normals and material colours) whenever it changes, so the
+  view is drawn here and the camera follows your finger with no round trip to Blender. It works with the cloud
+  Blender too (no screen or GPU needed).
+- **Move:** drag to orbit, two fingers to pan, pinch to zoom, double-tap to frame the scene. On touch screens a
+  joystick flies the camera and two buttons go up and down; with a keyboard use W A S D Q E, scroll to zoom,
+  right/middle or Shift+drag to pan.
+- **Views** gives Front/Back/Left/Right/Top/Bottom; **Persp/Ortho** switches the projection.
+- **Render shot** asks Blender for its own 1920 px render of its current view and shows it fullscreen (**3D view**
+  returns). **Refresh** pulls the scene again.
+- Scenes over 150,000 triangles are cut and the bottom label says how many were left out. Materials show their
+  Principled base colour, or the viewport colour; textures are not drawn here.
 
 ## Limits
 

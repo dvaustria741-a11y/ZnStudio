@@ -15,11 +15,12 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as J};
 
+use super::blender_view::Scene;
 use super::server::ToolResult;
 
 /// How long one `blender_bridge_poll` waits for a command.
@@ -46,8 +47,34 @@ struct Frame {
     at: Instant,
 }
 
+/// The newest complete scene the add-on pushed.
+struct SceneSlot {
+    seq: u64,
+    scene: Arc<Scene>,
+    label: String,
+    at: Instant,
+}
+
+/// A scene push still arriving in pieces.
+struct SceneAsm {
+    sid: u64,
+    parts: Vec<Option<String>>,
+    label: String,
+}
+
+/// What a command nobody waits for (the viewer's own) does with its answer.
+#[derive(Clone, Copy)]
+enum Quiet {
+    Scene,
+    Shot,
+}
+
 #[derive(Default)]
 struct Hub {
+    scene: Option<SceneSlot>,
+    scene_seq: u64,
+    asm: Option<SceneAsm>,
+    quiet: HashMap<u64, Quiet>,
     next: u64,
     cmds: VecDeque<Cmd>,
     results: HashMap<u64, Result<J, String>>,
@@ -138,8 +165,21 @@ pub fn start(tool: &str, a: &J) -> Result<Start, String> {
             }
             Ok(Start::Wait(Wait { id: 0, kind: Kind::Poll, until: Instant::now() + POLL_WAIT, args: J::Null }, POLL_WAIT + Duration::from_secs(10)))
         }
+        "blender_bridge_scene" => {
+            store_scene_part(a)?;
+            Ok(Start::Now(ToolResult::text("ok")))
+        }
         "blender_bridge_result" => {
             let id = a.get("id").and_then(|v| v.as_u64()).ok_or("id: a command id")?;
+            let quiet = hub().quiet.remove(&id);
+            if let Some(kind) = quiet {
+                // The viewer asked, nobody waits: a shot becomes the picture, a scene push has
+                // already arrived through blender_bridge_scene.
+                if let (Quiet::Shot, true, Some(data)) = (kind, a.get("ok").and_then(|v| v.as_bool()).unwrap_or(false), a.get("result").and_then(|r| s(r, "data"))) {
+                    store_frame(data.to_string(), a.get("result").unwrap_or(&J::Null));
+                }
+                return Ok(Start::Now(ToolResult::text("ok")));
+            }
             let r = if a.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
                 Ok(a.get("result").cloned().unwrap_or(J::Null))
             } else {
@@ -297,6 +337,67 @@ pub fn frame_since(seen: u64) -> Option<(u64, Vec<u8>, String)> {
     Some((f.seq, b64_decode(&f.b64)?, f.label.clone()))
 }
 
+const MAX_PART: usize = 1 << 20;
+
+/// One piece of a scene push; the last piece to arrive decodes the whole.
+fn store_scene_part(a: &J) -> Result<(), String> {
+    let num = |k: &str| a.get(k).and_then(|v| v.as_u64()).ok_or(format!("{k}: a number"));
+    let (sid, part, parts) = (num("sid")?, num("part")? as usize, num("parts")? as usize);
+    let data = s(a, "data").ok_or("data: base64")?;
+    if parts == 0 || parts > 256 || part >= parts || data.len() > MAX_PART {
+        return Err("bad scene part".into());
+    }
+    let mut h = hub();
+    if h.asm.as_ref().is_none_or(|m| m.sid != sid || m.parts.len() != parts) {
+        h.asm = Some(SceneAsm { sid, parts: vec![None; parts], label: String::new() });
+    }
+    let asm = h.asm.as_mut().expect("just set");
+    asm.parts[part] = Some(data.to_string());
+    if let Some(l) = s(a, "label") {
+        asm.label = l.to_string();
+    }
+    if !asm.parts.iter().all(|p| p.is_some()) {
+        return Ok(());
+    }
+    let asm = h.asm.take().expect("complete");
+    drop(h);
+    let b64: String = asm.parts.into_iter().flatten().collect();
+    let raw = b64_decode(&b64).ok_or("the scene isn't base64")?;
+    let scene = Scene::decode(&raw)?;
+    let mut h = hub();
+    h.scene_seq += 1;
+    let seq = h.scene_seq;
+    h.scene = Some(SceneSlot { seq, scene: Arc::new(scene), label: asm.label, at: Instant::now() });
+    Ok(())
+}
+
+/// The viewer's geometry: the newest scene if it is newer than `seen`.
+pub fn scene_since(seen: u64) -> Option<(u64, Arc<Scene>, String)> {
+    let h = hub();
+    let f = h.scene.as_ref().filter(|f| f.seq != seen)?;
+    Some((f.seq, f.scene.clone(), f.label.clone()))
+}
+
+/// Seconds since the last scene push, if any.
+pub fn scene_age_secs() -> Option<u64> {
+    hub().scene.as_ref().map(|f| f.at.elapsed().as_secs())
+}
+
+/// Asks the add-on for fresh geometry now (the viewer's Refresh).
+pub fn request_scene() -> Result<(), String> {
+    let id = enqueue("scene_mesh", json!({}))?;
+    hub().quiet.insert(id, Quiet::Scene);
+    Ok(())
+}
+
+/// Asks Blender for its own render of the current view, `width` pixels wide; it arrives as the
+/// panel's picture (`frame_since`).
+pub fn request_shot(width: u32) -> Result<(), String> {
+    let id = enqueue("capture", json!({ "width": width, "view": "current" }))?;
+    hub().quiet.insert(id, Quiet::Shot);
+    Ok(())
+}
+
 /// One line for the panel: connected or not, and what Blender it is.
 pub fn panel_line() -> (bool, String) {
     let h = hub();
@@ -357,8 +458,12 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn reset() {
+    /// The hub is one per process: tests take turns and start from an empty one.
+    fn reset() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
         *hub() = Hub::default();
+        g
     }
 
     #[test]
@@ -377,14 +482,14 @@ mod tests {
 
     #[test]
     fn tools_need_the_addon_first() {
-        reset();
+        let _turn = reset();
         let Err(e) = start("blender_execute", &json!({ "code": "print(1)" })) else { panic!("should fail") };
         assert!(e.contains("isn't connected"));
     }
 
     #[test]
     fn command_round_trip() {
-        reset();
+        let _turn = reset();
         let mut poll = match start("blender_bridge_poll", &json!({ "info": { "version": "4.2" } })).unwrap() {
             Start::Wait(w, _) => w,
             _ => panic!(),
@@ -406,7 +511,7 @@ mod tests {
 
     #[test]
     fn import_waits_for_the_file_then_places() {
-        reset();
+        let _turn = reset();
         start("blender_bridge_poll", &json!({})).unwrap();
         let Start::Wait(mut w, _) = start("blender_import", &json!({ "name": "Rock", "scale": 2.0 })).unwrap() else { panic!() };
         let id = w.id;
@@ -419,9 +524,61 @@ mod tests {
         assert!(std::fs::read(p["file"].as_str().unwrap()).unwrap().starts_with(b"glTF"));
     }
 
+    fn cube_b64() -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = include_bytes!("testdata/cube.zsm");
+        let mut out = String::new();
+        for c in raw.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_scene_arrives_in_pieces_and_reaches_the_viewer_once() {
+        let _turn = reset();
+        let b = cube_b64();
+        let (x, y) = b.split_at(b.len() / 2);
+        // out of order, and an older push that never finishes is dropped
+        start("blender_bridge_scene", &json!({ "sid": 1, "part": 0, "parts": 2, "data": "AAAA" })).unwrap();
+        start("blender_bridge_scene", &json!({ "sid": 2, "part": 1, "parts": 2, "data": y, "label": "12 triangles" })).unwrap();
+        assert!(scene_since(0).is_none());
+        start("blender_bridge_scene", &json!({ "sid": 2, "part": 0, "parts": 2, "data": x })).unwrap();
+        let (seq, scene, label) = scene_since(0).expect("complete");
+        assert_eq!((scene.tris(), label.as_str()), (12, "12 triangles"));
+        assert!(scene_since(seq).is_none());
+        assert!(start("blender_bridge_scene", &json!({ "sid": 3, "part": 5, "parts": 2, "data": "A" })).is_err());
+    }
+
+    #[test]
+    fn the_viewers_own_commands_leave_no_trace() {
+        let _turn = reset();
+        assert!(request_scene().is_err(), "not connected yet");
+        start("blender_bridge_poll", &json!({})).unwrap();
+        request_scene().unwrap();
+        request_shot(1920).unwrap();
+        let Start::Wait(mut poll, _) = start("blender_bridge_poll", &json!({})).unwrap() else { panic!() };
+        let Poll::Done(r) = poll.poll() else { panic!() };
+        let v: J = serde_json::from_str(&r.summary()).unwrap();
+        assert_eq!(v["cmd"]["op"], "scene_mesh");
+        let Start::Wait(mut poll, _) = start("blender_bridge_poll", &json!({})).unwrap() else { panic!() };
+        let Poll::Done(r) = poll.poll() else { panic!() };
+        let v: J = serde_json::from_str(&r.summary()).unwrap();
+        assert_eq!((v["cmd"]["op"].as_str(), v["cmd"]["args"]["width"].as_u64()), (Some("capture"), Some(1920)));
+        let id = v["cmd"]["id"].as_u64().unwrap();
+        start("blender_bridge_result", &json!({ "id": id, "ok": true, "result": { "data": "aGk=", "width": 8, "height": 4, "label": "current, Solid" } })).unwrap();
+        assert_eq!(frame_since(0).unwrap().1, b"hi");
+        assert!(hub().results.is_empty() && hub().quiet.len() == 1, "only the unanswered scene request is left");
+    }
+
     #[test]
     fn frames_reach_the_panel_once() {
-        reset();
+        let _turn = reset();
         start("blender_bridge_frame", &json!({ "data": "aGk=", "width": 4, "height": 2, "label": "Solid" })).unwrap();
         let (seq, bytes, label) = frame_since(0).unwrap();
         assert_eq!((bytes.as_slice(), label.as_str()), (&b"hi"[..], "Solid"));

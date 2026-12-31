@@ -13295,6 +13295,16 @@ impl Editor {
                                                 close = true;
                                             }
                                         });
+                                        #[cfg(not(target_arch = "wasm32"))]
+                                        if self.mcp.settings.groups.blender {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = gap;
+                                                if menu_tile(ui, col_w, th, "cube", "Blender") {
+                                                    self.blender_viewer_toggle();
+                                                    close = true;
+                                                }
+                                            });
+                                        }
                                     }
                                     MobileMenuTab::Controls => {
                                         section_hdr(ui, "TOUCH");

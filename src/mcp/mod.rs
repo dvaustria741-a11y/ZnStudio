@@ -30,6 +30,9 @@ pub mod bridge;
 mod bee;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod blender;
+pub mod blender_view;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod blender_ui;
 mod exec;
 mod import;
 #[cfg(not(target_arch = "wasm32"))]
@@ -277,6 +280,8 @@ pub(crate) struct BlenderView {
     pub seen: u64,
     pub tex: Option<egui::TextureHandle>,
     pub label: String,
+    /// The fullscreen viewer (the top bar's Blender button).
+    pub viewer: blender_ui::Viewer,
 }
 
 pub(crate) enum Op {

@@ -435,6 +435,7 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("blender_bridge_poll", Blender, false, false, "Internal: the Blender add-on's command long-poll.", r#"{"info":{"type":"object"}}"#, []),
     tool!("blender_bridge_result", Blender, false, false, "Internal: the Blender add-on's answer to a command.", r#"{"id":{"type":"integer"},"ok":{"type":"boolean"},"result":{},"error":{"type":"string"}}"#, ["id", "ok"]),
     tool!("blender_bridge_chunk", Blender, false, false, "Internal: a base64 piece of an exported file.", r#"{"id":{"type":"integer"},"name":{"type":"string"},"data":{"type":"string"},"last":{"type":"boolean"}}"#, ["id", "data"]),
+    tool!("blender_bridge_scene", Blender, false, false, "Internal: a piece of the scene geometry for the fullscreen viewer.", r#"{"sid":{"type":"integer"},"part":{"type":"integer"},"parts":{"type":"integer"},"data":{"type":"string"},"label":{"type":"string"}}"#, ["sid", "part", "parts", "data"]),
     tool!("blender_bridge_frame", Blender, false, false, "Internal: a viewport frame for the live view.", r#"{"data":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"label":{"type":"string"}}"#, ["data"]),
 ];
 

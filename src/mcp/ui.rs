@@ -365,6 +365,8 @@ impl Editor {
     /// The Experience-Settings-style MCP dialog plus confirmation modals.
     pub fn mcp_windows(&mut self, ctx: &egui::Context) {
         self.mcp_ensure_init();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.blender_viewer_window(ctx);
         if self.mcp.panel_open {
             let screen = ctx.content_rect();
             let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_for(ctx);
@@ -762,6 +764,13 @@ impl Editor {
                 ui.label(RichText::new(line).color(Color32::from_gray(190)));
             });
             ui.add_space(10.0);
+            if ui.button(RichText::new("Open fullscreen viewer").strong()).on_hover_text("A movable 3D view of the Blender scene on a baseplate (also the Blender button in the top bar)").clicked() {
+                self.mcp.panel_open = false;
+                if !self.mcp.blender_view.viewer.open {
+                    self.blender_viewer_toggle();
+                }
+            }
+            ui.add_space(8.0);
             if let Some((seq, jpeg, label)) = blender::frame_since(self.mcp.blender_view.seen) {
                 if let Ok(img) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) {
                     let rgba = img.to_rgba8();
@@ -783,7 +792,7 @@ impl Editor {
                     }
                 }
                 None => {
-                    ui.label(RichText::new("No viewport frame yet. Once Blender is connected, its 3D view shows here live while the AI builds.").color(Color32::from_gray(150)));
+                    ui.label(RichText::new("No Blender render yet. Open the viewer and press Render shot, or let the AI call blender_view.").color(Color32::from_gray(150)));
                 }
             }
             ui.add_space(12.0);

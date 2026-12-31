@@ -425,6 +425,13 @@ impl Editor {
             collab_w,
             self.mcp_top_button_width(ui, compact_extras),
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bw = self.blender_top_button_width(ui, compact_extras);
+            if bw > 0.0 {
+                items.push(bw);
+            }
+        }
         if !rustudio_core::rustudio_settings::hide_ai_features() {
             items.push(self.assistant_top_button_width(ui, compact_extras));
         }
@@ -1491,6 +1498,9 @@ impl Editor {
         }
         // (right to left: the MCP button sits left of Collaborate)
         self.mcp_top_button(ui, compact_extras);
+        // (the Blender viewer button sits left of MCP, only while the Blender tool group is on)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.blender_top_button(ui, compact_extras);
         // (and File Sync left of MCP)
         self.file_sync_top_button(ui, compact_extras);
         // (and Roblox AI Assistant left of File Sync)

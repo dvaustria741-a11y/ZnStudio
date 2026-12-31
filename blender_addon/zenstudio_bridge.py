@@ -1,11 +1,11 @@
 bl_info = {
     "name": "ZenStudio Bridge",
     "author": "ZenStudio",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (3, 6, 0),
     "location": "3D View > Sidebar > ZenStudio",
-    "description": "Lets an AI connected to your ZenStudio (rustudio) MCP endpoint build in Blender, shows its "
-                   "viewport live in ZenStudio, and sends finished models into the open place.",
+    "description": "Lets an AI connected to your ZenStudio (rustudio) MCP endpoint build in Blender, shows the "
+                   "scene live in ZenStudio's fullscreen 3D viewer, and sends finished models into the open place.",
     "category": "Import-Export",
 }
 
@@ -21,25 +21,29 @@ import io
 import json
 import os
 import queue
+import struct
 import tempfile
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
+import zlib
 
 import bpy
+import numpy as np
 from bpy.props import BoolProperty, StringProperty
 from mathutils import Matrix, Vector
 
 CHUNK = 384 * 1024          # raw bytes per file chunk
-FRAME_EVERY = 2.5           # seconds between live frames at most
-FRAME_WIDTH = 480           # live frames are small; blender_view can ask for more
+FRAME_EVERY = 0.8           # seconds between live scene pushes at most
+SCENE_TRIS = 150000         # triangles per live push (a bigger scene is cut and says so)
+PART = 160 * 1024           # base64 characters per scene part
 
 _state = {
     "thread": None, "stop": threading.Event(), "status": "Disconnected", "last": "",
-    "jobs": queue.Queue(), "dirty": True, "last_frame": 0.0, "frames": queue.Queue(maxsize=1),
-    "busy": False,
+    "jobs": queue.Queue(), "dirty": True, "last_frame": 0.0, "scenes": queue.Queue(maxsize=1),
+    "busy": False, "sid": 0,
 }
 
 
@@ -49,7 +53,7 @@ class ZSPrefs(bpy.types.AddonPreferences):
     endpoint: StringProperty(name="Endpoint URL", description="The MCP endpoint URL shown in ZenStudio (Connect tab)", default="")
     token: StringProperty(name="Token", description="The MCP token from ZenStudio (leave empty if none)", default="", subtype="PASSWORD")
     allow_execute: BoolProperty(name="Allow Python from AI", description="Let the AI run Python in this Blender", default=True)
-    live_view: BoolProperty(name="Live view", description="Send small viewport frames so ZenStudio can show what is being built", default=True)
+    live_view: BoolProperty(name="Live view", description="Send the scene geometry so ZenStudio can show a movable 3D view of what is being built", default=True)
 
     def draw(self, context):
         col = self.layout.column()
@@ -109,6 +113,7 @@ def _post(url, token, body, session=None, timeout=60):
 class Client:
     def __init__(self, url, token):
         self.url, self.token, self.session, self.n = url, token, None, 0
+        self._lock = threading.Lock()
 
     def start(self):
         res, self.session = _post(self.url, self.token, {
@@ -118,8 +123,9 @@ class Client:
         _post(self.url, self.token, {"jsonrpc": "2.0", "method": "notifications/initialized"}, self.session)
 
     def _id(self):
-        self.n += 1
-        return self.n
+        with self._lock:
+            self.n += 1
+            return self.n
 
     def call(self, name, args, timeout=60):
         res, _ = _post(self.url, self.token, {
@@ -150,18 +156,22 @@ def _worker(url, token):
             c.start()
             _state["status"] = "Connected"
             backoff = 2
+            link_up = threading.Event()
+            threading.Thread(target=_pusher, args=(c, stop, link_up), daemon=True).start()
+            _state["dirty"] = True
             while not stop.is_set():
-                _send_pending_frame(c)
                 text = c.call("blender_bridge_poll", {"info": _info()}, timeout=45)
                 cmd = (json.loads(text) if text else {}).get("cmd")
                 if cmd:
                     _run_command(c, cmd)
         except Gone as e:
             _state["status"] = str(e)
+            _end_link()
             stop.wait(45)  # the relay rate-limits failed logins
         except Exception as e:  # network, group off, relay restart...
             msg = str(e)
             _state["status"] = ("ZenStudio: " + msg[:120]) if "tool group is off" in msg else "Retrying: " + msg[:100]
+            _end_link()
             stop.wait(backoff)
             backoff = min(backoff * 2, 20)
     _state["status"] = "Disconnected"
@@ -191,15 +201,31 @@ def _run_command(c, cmd):
     c.call("blender_bridge_result", {"id": cid, "ok": True, "result": result}, timeout=60)
 
 
-def _send_pending_frame(c):
-    try:
-        frame = _state["frames"].get_nowait()
-    except queue.Empty:
-        return
-    try:
-        c.call("blender_bridge_frame", frame, timeout=30)
-    except Exception:
-        pass
+_link = {"up": None}
+
+
+def _end_link():
+    """Stops the pusher thread of the connection that just ended."""
+    ev = _link.get("up")
+    if ev is not None:
+        ev.set()
+
+
+def _pusher(c, stop, link_up):
+    """Sends queued scene pushes on its own thread: the command thread sits in a 20 s long-poll."""
+    _link["up"] = link_up
+    while not stop.is_set() and not link_up.is_set():
+        try:
+            msgs = _state["scenes"].get(timeout=0.4)
+        except queue.Empty:
+            continue
+        try:
+            for m in msgs:
+                c.call("blender_bridge_scene", m, timeout=60)
+        except Gone:
+            return
+        except Exception:
+            _state["dirty"] = True  # try again with fresh geometry
 
 
 # ----------------------------------------------------------------------------------------- main-thread work
@@ -223,12 +249,11 @@ def _pump():
             _state["dirty"] = True
             job["done"].set()
     elif (_state["thread"] and prefs().live_view and _state["dirty"] and not _state["busy"]
-          and time.time() - _state["last_frame"] > FRAME_EVERY and _state["frames"].empty()):
+          and time.time() - _state["last_frame"] > FRAME_EVERY and _state["scenes"].empty()):
         _state["dirty"] = False
         _state["last_frame"] = time.time()
         try:
-            r = _capture({"width": FRAME_WIDTH, "view": "current"})
-            _state["frames"].put_nowait({"data": r["data"], "width": r["width"], "height": r["height"], "label": r["label"]})
+            _queue_scene()
         except Exception:
             pass
     return 0.1
@@ -283,8 +308,8 @@ def _exec(args):
 
 
 def _capture(args):
-    width = max(160, min(int(args.get("width") or 960), 1280))
-    height = width * 9 // 16
+    width = max(160, min(int(args.get("width") or 1280), 2560))
+    height = max(90, min(int(args.get("height") or width * 9 // 16), 1600))
     sc = bpy.context.scene
     v3 = None if bpy.app.background else _view3d()  # no OpenGL context in background/cloud Blender
     path = os.path.join(tempfile.gettempdir(), "zenstudio_view.jpg")
@@ -294,7 +319,7 @@ def _capture(args):
     label = ""
     try:
         r.resolution_x, r.resolution_y, r.resolution_percentage = width, height, 100
-        r.image_settings.file_format, r.image_settings.quality, r.image_settings.color_mode = "JPEG", 80, "RGB"
+        r.image_settings.file_format, r.image_settings.quality, r.image_settings.color_mode = "JPEG", 92, "RGB"
         if v3:
             win, area, region, space = v3
             rv3d = space.region_3d
@@ -344,6 +369,142 @@ def _capture(args):
     with open(path, "rb") as f:
         data = f.read()
     return {"data": base64.b64encode(data).decode(), "width": width, "height": height, "label": label}
+
+
+# ----------------------------------------------------------------------------------------- live scene
+_MESHY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
+
+
+def pack_scene(pos, nrm, col, seen, truncated):
+    """Triangle soup for ZenStudio's viewer, zlib-compressed. `pos` (3n,3) float, `nrm` (3n,3) unit
+    vectors, `col` (n,3) 0-1 sRGB. Layout: b"ZSM1", u32 tris, u32 tris in the scene, u32 flags (1 = cut),
+    then float32 positions, int8 normals (x127) and uint8 colours."""
+    n = int(len(col))
+    head = b"ZSM1" + struct.pack("<III", n, int(seen), 1 if truncated else 0)
+    body = (np.ascontiguousarray(pos, dtype="<f4").tobytes()
+            + np.clip(np.rint(nrm * 127.0), -127, 127).astype(np.int8).tobytes()
+            + np.clip(np.rint(col * 255.0), 0, 255).astype(np.uint8).tobytes())
+    return zlib.compress(head + body, 4)
+
+
+def _srgb(c):
+    return np.power(np.clip(np.asarray(c, dtype=np.float32), 0.0, 1.0), 1.0 / 2.2)
+
+
+def _mat_rgb(mat, cache):
+    if mat is None:
+        return None
+    key = mat.name
+    if key in cache:
+        return cache[key]
+    c = None
+    try:
+        if mat.use_nodes and mat.node_tree:
+            for node in mat.node_tree.nodes:
+                if node.type == "BSDF_PRINCIPLED":
+                    sock = node.inputs.get("Base Color")
+                    if sock is not None and not sock.is_linked:
+                        c = tuple(sock.default_value[:3])
+                    break
+    except Exception:
+        c = None
+    if c is None:
+        c = tuple(mat.diffuse_color[:3])
+    cache[key] = c
+    return c
+
+
+def _scene_arrays(limit=SCENE_TRIS):
+    """Everything visible in the viewport as world-space triangles: (pos, nrm, col, seen, cut)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    P, N, C = [], [], []
+    total = seen = 0
+    cut = False
+    cache = {}
+    for inst in dg.object_instances:
+        ob = inst.object
+        if ob.type not in _MESHY or not getattr(inst, "show_self", True):
+            continue
+        try:
+            me = ob.to_mesh()
+        except Exception:
+            continue
+        if me is None:
+            continue
+        try:
+            me.calc_loop_triangles()
+            n = len(me.loop_triangles)
+            if n == 0:
+                continue
+            seen += n
+            if total + n > limit:
+                cut = True
+                continue
+            nv, nl = len(me.vertices), len(me.loops)
+            co = np.empty(nv * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            tl = np.empty(n * 3, np.int32)
+            me.loop_triangles.foreach_get("loops", tl)
+            lv = np.empty(nl, np.int32)
+            me.loops.foreach_get("vertex_index", lv)
+            p = co[lv[tl]]
+            try:
+                if not hasattr(me, "corner_normals"):
+                    me.calc_normals_split()
+                nn = np.empty(n * 9, np.float32)
+                me.loop_triangles.foreach_get("split_normals", nn)
+                nn = nn.reshape(-1, 3)
+            except Exception:
+                a, b, c2 = p[0::3], p[1::3], p[2::3]
+                fn = np.cross(b - a, c2 - a)
+                nn = np.repeat(fn, 3, axis=0)
+            m = np.array(inst.matrix_world, dtype=np.float32)
+            rot = m[:3, :3]
+            p = p @ rot.T + m[:3, 3]
+            try:
+                nn = nn @ np.linalg.inv(rot)
+            except np.linalg.LinAlgError:
+                nn = nn @ rot.T
+            ln = np.linalg.norm(nn, axis=1, keepdims=True)
+            nn = nn / np.maximum(ln, 1e-8)
+            mi = np.empty(n, np.int32)
+            me.loop_triangles.foreach_get("material_index", mi)
+            slots = [_mat_rgb(sl.material, cache) for sl in ob.material_slots]
+            base = (0.8, 0.8, 0.8)
+            lut = np.array([(c or base) for c in slots] + [base], dtype=np.float32)
+            col = _srgb(lut[np.clip(mi, 0, len(lut) - 1)] if len(slots) else np.tile(np.array(base, np.float32), (n, 1)))
+            P.append(p)
+            N.append(nn)
+            C.append(col)
+            total += n
+        finally:
+            ob.to_mesh_clear()
+    if not P:
+        z = np.zeros((0, 3), np.float32)
+        return z, z, z, 0, False
+    return np.concatenate(P), np.concatenate(N), np.concatenate(C), seen, cut
+
+
+def _queue_scene():
+    pos, nrm, col, seen, cut = _scene_arrays()
+    raw = pack_scene(pos, nrm, col, seen, cut)
+    b64 = base64.b64encode(raw).decode()
+    parts = [b64[i:i + PART] for i in range(0, max(len(b64), 1), PART)]
+    _state["sid"] += 1
+    label = "%d triangles" % len(col) + (" of %d" % seen if cut else "")
+    msgs = [{"sid": _state["sid"], "part": i, "parts": len(parts), "data": d, "label": label}
+            for i, d in enumerate(parts)]
+    try:
+        _state["scenes"].get_nowait()
+    except queue.Empty:
+        pass
+    _state["scenes"].put_nowait(msgs)
+    return {"tris": int(len(col)), "seen": int(seen), "cut": bool(cut), "bytes": len(raw)}
+
+
+def _scene_mesh_cmd(_args):
+    return {"result": _queue_scene()}
 
 
 _DIRS = {"front": (0, -1, 0), "back": (0, 1, 0), "left": (-1, 0, 0), "right": (1, 0, 0), "top": (0, 0, 1),
@@ -444,7 +605,8 @@ def _export(args):
                        "triangles": tris, "bytes": len(data)}, "file": (name + ".glb", data)}
 
 
-HANDLERS = {"exec": _exec, "scene": _scene_info, "capture": _capture_cmd, "export_glb": _export}
+HANDLERS = {"exec": _exec, "scene": _scene_info, "capture": _capture_cmd, "export_glb": _export,
+            "scene_mesh": _scene_mesh_cmd}
 
 
 # ----------------------------------------------------------------------------------------- UI

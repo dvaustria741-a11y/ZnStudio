@@ -32,7 +32,7 @@ pub fn generate(size: Vec3, style: u32) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec2>) {
     }
     let along = Vec3::AXES[axis];
     let (a, b) = match axis {
-        0 => (-Vec3::Z, Vec3::Y),
+        0 => (Vec3::Z, Vec3::Y),
         1 => (Vec3::X, Vec3::Z),
         _ => (Vec3::X, -Vec3::Y),
     };
@@ -131,6 +131,41 @@ mod tests {
                 assert!(p
                     .iter()
                     .all(|p| p.is_finite() && p.abs().max_element() < 0.501));
+            }
+        }
+    }
+
+    #[test]
+    fn all_axes_emit_consistent_outward_normals_and_winding() {
+        for size in [
+            Vec3::new(8., 2., 2.),
+            Vec3::new(2., 8., 2.),
+            Vec3::new(2., 2., 8.),
+        ] {
+            for style in 0..3 {
+                let (p, n, _) = generate(size, style);
+                assert!(!p.is_empty());
+                let mut signed_volume = 0.0_f64;
+                for i in (0..p.len()).step_by(3) {
+                    let a = p[i] * size;
+                    let b = p[i + 1] * size;
+                    let c = p[i + 2] * size;
+                    let face_n = (b - a).cross(c - a);
+                    assert!(
+                        face_n.length_squared() > 1e-10,
+                        "degenerate triangle for size={size:?} style={style}"
+                    );
+                    let emitted_n = (n[i] / size).normalize_or_zero();
+                    assert!(
+                        face_n.normalize().dot(emitted_n) > 0.99,
+                        "winding/normal mismatch for size={size:?} style={style}: face={face_n:?} emitted={emitted_n:?}"
+                    );
+                    signed_volume += a.as_dvec3().dot(b.as_dvec3().cross(c.as_dvec3())) / 6.0;
+                }
+                assert!(
+                    signed_volume > 0.0,
+                    "inverted (inside-out) truss for size={size:?} style={style}: vol={signed_volume}"
+                );
             }
         }
     }

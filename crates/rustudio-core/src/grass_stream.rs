@@ -14,6 +14,25 @@ pub fn fold(u: f32, v: f32) -> (f32, f32) {
     let excess = (u + v - 1.0).max(0.0);
     (u - excess, v - excess)
 }
+/// Stack-allocated slot permutation for small counts (<= 64), avoiding heap
+/// allocation per grass triangle domain while falling back to a `Vec` for
+/// larger counts.
+pub enum SmallSlots {
+    Inline { buf: [usize; 64], len: usize },
+    Heap(Vec<usize>),
+}
+
+impl std::ops::Deref for SmallSlots {
+    type Target = [usize];
+    #[inline]
+    fn deref(&self) -> &[usize] {
+        match self {
+            SmallSlots::Inline { buf, len } => &buf[..*len],
+            SmallSlots::Heap(v) => v,
+        }
+    }
+}
+
 pub struct Stream(u64);
 impl Stream {
     pub fn from_seed(seed: u64) -> Self {
@@ -37,12 +56,22 @@ impl Stream {
         ((1.0 - unit) * lo + unit * hi).clamp(lo, hi) as f32
     }
     pub fn shuffle(&mut self, count: usize) {
-        self.shuffled_slots(count);
-    }
-    /// Native output permutation, without changing the geometry PRNG stream.
-    pub fn shuffled_slots(&mut self, count: usize) -> Vec<usize> {
-        let mut slots: Vec<_> = (0..count).collect();
         for i in 1..count {
+            let n = (i + 1) as u64;
+            loop {
+                let v = self.next() as u64;
+                if u32::MAX as u64 / n > v / n || u32::MAX as u64 % n == i as u64 {
+                    break;
+                }
+            }
+        }
+    }
+    #[inline]
+    fn fill_shuffled_slots(&mut self, slots: &mut [usize]) {
+        for (i, s) in slots.iter_mut().enumerate() {
+            *s = i;
+        }
+        for i in 1..slots.len() {
             let n = (i + 1) as u64;
             loop {
                 let v = self.next() as u64;
@@ -52,6 +81,21 @@ impl Stream {
                 }
             }
         }
+    }
+    /// Native output permutation without heap allocation for small counts (<= 64).
+    pub fn shuffled_slots_small(&mut self, count: usize) -> SmallSlots {
+        if count <= 64 {
+            let mut buf = [0usize; 64];
+            self.fill_shuffled_slots(&mut buf[..count]);
+            SmallSlots::Inline { buf, len: count }
+        } else {
+            SmallSlots::Heap(self.shuffled_slots(count))
+        }
+    }
+    /// Native output permutation, without changing the geometry PRNG stream.
+    pub fn shuffled_slots(&mut self, count: usize) -> Vec<usize> {
+        let mut slots = vec![0usize; count];
+        self.fill_shuffled_slots(&mut slots);
         slots
     }
     pub fn blade(&mut self) -> (f32, f32, usize) {

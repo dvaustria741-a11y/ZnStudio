@@ -2487,6 +2487,9 @@ mod tests {
         assert!(!ed.collaborate.saving);
         assert_eq!(ed.collaborate.join_after_load, Some(111));
 
+        // That load is real: signed out, it soon answers with an error, which
+        // must count as an old load's and not end the one answered below.
+        ed.collaborate.load_gen += 1;
         let next_gen = ed.collaborate.load_gen;
         ed.collaborate
             .tx

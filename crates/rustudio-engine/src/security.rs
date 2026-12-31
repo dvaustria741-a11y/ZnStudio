@@ -76,9 +76,10 @@ const SANDBOX: [(u8, &str); 4] = [
 /// (RobloxEngine).
 fn legacy_granted(id: u8) -> u8 {
     match id {
-        // WritePlayer for the command bar is unmeasured (harness tests make
-        // Players); game scripts measured without it.
-        COMMAND => PLUGIN | LOCAL_USER | WRITE_PLAYER,
+        // The command bar holds no WritePlayer (REE identity_four "new Player
+        // error The current thread cannot create 'Player' (lacking capability
+        // WritePlayer)").
+        COMMAND => PLUGIN | LOCAL_USER,
         CORE | BUILTIN_PLUGIN => PLUGIN | LOCAL_USER | WRITE_PLAYER | ROBLOX_SCRIPT,
         // Measured for a plugin: settings(), PluginManager, CoreGui,
         // StudioService, RobloxLocked, GetDebugId (Plugin) are granted;
@@ -229,12 +230,7 @@ fn parse(text: &str) -> Option<Rules> {
                 }
                 None => (0, 0),
             };
-            // Studio 0.747 capability overrides for properties & methods that drifted from older API dumps.
-            let (mut rc, mut wc) = if class == "GeometryService" && name == "CreateBasicMeshPart" {
-                (rc & !SB_INTERNAL_TEST, wc & !SB_INTERNAL_TEST)
-            } else {
-                (rc, wc)
-            };
+            let (mut rc, mut wc) = (rc, wc);
             let (mut rs, mut ws) = (rs, ws);
             let mut not_scriptable = not_scriptable;
             match (class, name) {
@@ -522,7 +518,7 @@ pub fn member_write_secured(class: &str, name: &str) -> bool {
 /// Per-VM table mapping owning script `Ref`s to compact 1-based slots packed
 /// into the upper bits of Luau's per-thread `threaddata` alongside identity.
 /// This keeps `userthread` allocation-free and portable across 32-bit wasm32
-/// (22-bit slot space = 4M scripts per VM; bit 30 = sandboxed; bit 31 = exposed).
+/// (22-bit slot space = 4M scripts per VM; bit 30 = sandboxed).
 #[derive(Default)]
 struct ScriptOwners {
     by_ref: FxHashMap<Ref, u32>,
@@ -537,14 +533,10 @@ fn state_of(th: &Thread) -> *mut ffi::lua_State {
     th.to_pointer() as *mut ffi::lua_State
 }
 
-/// Thread data bit: the thread was handed to a script (`coroutine.running`),
-/// so a reference to it may be kept; packed in bit 31 beside the sandboxed flag
-/// (bit 30), owning-script slot (bits 8..30), and identity (bits 0..8, `id + 1`)
-/// so all four fit in 32-bit `usize` (wasm32) without overlapping.
-/// A spare handler thread is reused only without `EXPOSED` (scene::recycle).
-const EXPOSED: usize = 1 << 31;
 /// Thread data bit: the owning script runs inside an `Instance.Sandboxed = true`
 /// container and must pass runtime `SecurityCapabilities` & sandbox-boundary checks.
+/// Packed in bit 30 beside the owning-script slot (bits 8..30) and identity
+/// (bits 0..8, `id + 1`) so all three fit in 32-bit `usize` (wasm32).
 const SANDBOXED_BIT: usize = 1 << 30;
 const SLOT_SHIFT: usize = 8;
 const SLOT_MASK: usize = (SCRIPT_SLOT_MAX as usize) << SLOT_SHIFT;
@@ -601,7 +593,7 @@ unsafe fn ident_of(l: *mut ffi::lua_State) -> u8 {
     }
 }
 
-/// Changes `l`'s identity, keeping its exposed/sandboxed bits and owning-script slot.
+/// Changes `l`'s identity, keeping its sandboxed bit and owning-script slot.
 unsafe fn set_ident(l: *mut ffi::lua_State, id: u8) {
     let cur = unsafe { ffi::lua_getthreaddata(l) } as usize;
     let next = (cur & !0xFF) | ((id as usize) + 1);
@@ -729,31 +721,6 @@ fn resolve_sandbox_caps(lua: &Lua, slot: u32) -> Option<u64> {
     owners.sandbox_caps.get((slot - 1) as usize).copied().flatten()
 }
 
-/// `coroutine.running`, as Luau's (`corunning`: the thread, nil on the main
-/// thread), marking the thread exposed first.
-unsafe extern "C-unwind" fn running(l: *mut ffi::lua_State) -> std::ffi::c_int {
-    unsafe {
-        if ffi::lua_pushthread(l) != 0 {
-            ffi::lua_pushnil(l);
-        } else {
-            let data = ffi::lua_getthreaddata(l) as usize;
-            ffi::lua_setthreaddata(l, (data | EXPOSED) as *mut std::ffi::c_void);
-        }
-        1
-    }
-}
-
-/// Whether a script may hold `th` (it called `coroutine.running` on it).
-pub fn exposed(th: &Thread) -> bool {
-    unsafe { ffi::lua_getthreaddata(state_of(th)) as usize & EXPOSED != 0 }
-}
-
-/// Whether a script may hold the raw thread state `state` (`coroutine.running` was called on it).
-#[inline]
-pub unsafe fn exposed_state(state: *mut ffi::lua_State) -> bool {
-    unsafe { ffi::lua_getthreaddata(state) as usize & EXPOSED != 0 }
-}
-
 /// Identity of a raw Luau thread state.
 #[inline]
 pub unsafe fn ident_of_state(state: *mut ffi::lua_State) -> u8 {
@@ -794,35 +761,44 @@ pub fn is_restricted_event(name: &str) -> bool {
 }
 
 /// Luau's thread-creation callback: a new thread takes its parent's identity
-/// and owning script (not its exposed bit: nothing has handed the new thread out yet).
+/// and owning script, and coroutine.create / wrap its environment.
 unsafe extern "C-unwind" fn userthread(parent: *mut ffi::lua_State, child: *mut ffi::lua_State) {
     if !parent.is_null() {
-        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize & !EXPOSED;
+        let data = unsafe { ffi::lua_getthreaddata(parent) } as usize;
         unsafe { ffi::lua_setthreaddata(child, data as *mut std::ffi::c_void) }
         crate::globals_parity::inherit_memory_category(parent as usize, child as usize);
+        unsafe { crate::globals_parity::inherit_if_coroutine(parent) }
     } else {
         // Destroyed: drop it from the per-script thread map and memory-category table.
         crate::runtime::domains::assets_cloud::scene::thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
         crate::globals_parity::forget_memory_category(child as usize);
+        awaited_thread_died(unsafe { ffi::lua_callbacks(child) } as usize, child as usize);
     }
 }
 
-/// Installs the inheritance callback and the exposure-marking
-/// `coroutine.running` (once per VM, before any script or prelude runs:
-/// `coroutine.running` is the only way Luau hands out the running thread).
+/// Installs the inheritance callback (once per VM, before any script or
+/// prelude runs).
 pub fn install_thread_hook(lua: &Lua) -> mlua::Result<()> {
     unsafe {
         lua.exec_raw::<()>((), |state| {
             (*ffi::lua_callbacks(state)).userthread = Some(userthread);
         })?;
     }
-    let f = unsafe { lua.exec_raw::<mlua::Function>((), |l| ffi::lua_pushcclosurek(l, running, c"running".as_ptr(), 0, None))? };
-    lua.globals().get::<mlua::Table>("coroutine")?.raw_set("running", f)
+    crate::globals_parity::note_coroutine_makers(lua)
 }
 
 /// The running thread's identity.
 pub fn current(lua: &Lua) -> u8 {
     unsafe { ident_of(lua.exec_raw_lua(|raw| raw.state())) }
+}
+
+/// Whether the running thread is a Studio plugin's (a local plugin's
+/// identity, or a built-in plugin's): rules a game script meets on the
+/// wrong side of a play test (RenderStepped on a server, OnServerInvoke on
+/// a client, TextService on a play server) leave plugin code alone, which
+/// Studio loads into every play-test DataModel.
+pub fn plugin_caller(lua: &Lua) -> bool {
+    matches!(current(lua), PLUGIN_IDENT | BUILTIN_PLUGIN)
 }
 
 pub fn set_current(lua: &Lua, id: u8) {
@@ -837,7 +813,7 @@ pub fn set(th: &Thread, id: u8) {
     unsafe { set_ident(state_of(th), id) }
 }
 
-/// A reused spare thread's identity, with no exposed bit (scene::recycle).
+/// A new handler or callback thread's identity, its other data cleared.
 pub(crate) fn set_fresh(th: &Thread, id: u8) {
     unsafe { ffi::lua_setthreaddata(state_of(th), (id as usize + 1) as *mut std::ffi::c_void) }
 }
@@ -1685,7 +1661,7 @@ fn maybe_restricted(key: &str) -> bool {
 /// checked by the prelude's Signal.
 pub fn index_hook(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
     if !maybe_restricted(key) {
-        return Ok(None);
+        return lower_alias_gate(lua, r, key);
     }
     let (class, _) = inst_class(lua, r)?;
     let Some(rule) = rule(class.as_str(), key) else { return Ok(None) };
@@ -1767,8 +1743,9 @@ fn event_check(lua: &Lua, (inst, name, verb): (LInst, String, String)) -> mlua::
     checked(lua, r.map(|_| MultiValue::new()))
 }
 
-/// A restricted method as a script sees it: an unnamed C function that
-/// checks whoever calls it, then calls the real member.
+/// A restricted method as a script sees it: a C function named after the
+/// method (`debug.info(f, "n")`, REE tools/parity/expected/selection_terrain.txt
+/// `sel Get`) that checks whoever calls it, then calls the real member.
 fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
     let cache_key = format!("{}.{}", rule.class, key);
     let cache: Table = match lua.named_registry_value::<Table>("rs_sec_gates") {
@@ -1798,9 +1775,53 @@ fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
         })();
         checked(lua, r)
     })?;
-    let f = crate::cmeta::wrap(lua, inner, true)?;
+    let f = crate::cmeta::wrap_named_with(lua, key, inner, true)?;
     cache.raw_set(cache_key, f.clone())?;
     Ok(f)
+}
+
+/// `inst.getPlatform`: a key whose first letter is lower case reaches the
+/// capitalized method when the class has no member of its own by that name,
+/// so a restricted method is gated under its own name and is the same
+/// function (`Selection.get` is `Selection.Get`, `UserInputService.getPlatform`
+/// is `GetPlatform`; `Selection.remove` stays Instance's `remove`: REE
+/// tools/parity/expected/selection_terrain.txt, user_input_platform.txt).
+fn lower_alias_gate(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
+    let (class, _) = inst_class(lua, r)?;
+    let mut buf = [0u8; 64];
+    let Some((cap, rule)) = lower_alias_rule(class.as_str(), key, &mut buf) else { return Ok(None) };
+    if check(lua, "call", cap, None, rule.read).is_ok() {
+        return Ok(None);
+    }
+    gate(lua, rule, cap).map(|f| Some(Value::Function(f)))
+}
+
+/// Whether `class.key` is such a lower-case name of a restricted method (the
+/// member routes mark it restricted so the index hook sees it).
+pub fn lower_alias_restricted(class: &str, key: &str) -> bool {
+    lower_alias_rule(class, key, &mut [0u8; 64]).is_some()
+}
+
+/// The capitalized name (in `buf`) and restricted method rule `key` reaches.
+fn lower_alias_rule<'a>(class: &str, key: &str, buf: &'a mut [u8; 64]) -> Option<(&'a str, &'static Rule)> {
+    let bytes = key.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_lowercase) || bytes.len() > buf.len() {
+        return None;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    buf[0] = buf[0].to_ascii_uppercase();
+    let cap = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    if !maybe_restricted(cap) {
+        return None;
+    }
+    let rule = rule(class, cap)?;
+    if rule.not_scriptable || !matches!(rule.kind, MKind::Function) {
+        return None;
+    }
+    if rustudio_core::api::get().is_some_and(|api| api.lookup(class, key).is_some()) {
+        return None;
+    }
+    Some((cap, rule))
 }
 
 /// Globals for the prelude and library (captured into locals there, then
@@ -1809,6 +1830,21 @@ fn gate(lua: &Lua, rule: &'static Rule, key: &str) -> mlua::Result<Function> {
 pub fn install_globals(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set("__rs_identity", lua.create_function(|lua, ()| Ok(current(lua)))?)?;
+    g.set(
+        "__rs_print_identity",
+        lua.create_function(|lua, ()| {
+            let id = current(lua);
+            if id == COMMAND
+                && lua
+                    .app_data_ref::<crate::runtime::World>()
+                    .is_some_and(|w| w.display_command_as_4)
+            {
+                Ok(4u8)
+            } else {
+                Ok(id)
+            }
+        })?,
+    )?;
     g.set("__rs_sec_event", lua.create_function(event_check)?)?;
     let names = lua.create_table()?;
     if let Some(r) = rules() {
@@ -1870,7 +1906,7 @@ pub fn seal(lua: &Lua) -> mlua::Result<()> {
         checked(lua, r)
     })?;
     g.set("DebuggerManager", crate::cmeta::wrap(lua, debugger_manager, true)?)?;
-    for k in ["__rs_identity", "__rs_sec_event", "__rs_sec_event_names", "__rs_plugin_asset"] {
+    for k in ["__rs_identity", "__rs_print_identity", "__rs_sec_event", "__rs_sec_event_names", "__rs_plugin_asset"] {
         g.raw_set(k, Value::Nil)?;
     }
     Ok(())

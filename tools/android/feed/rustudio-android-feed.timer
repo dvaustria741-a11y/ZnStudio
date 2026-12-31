@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for stable Rustudio Android releases every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

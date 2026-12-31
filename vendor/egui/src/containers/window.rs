@@ -628,7 +628,13 @@ impl Window<'_> {
 
         // We get or create the Frame for the title and content
         let window_frame = frame.unwrap_or_else(|| Frame::window(&style));
-        let window_title_frame = title_frame.unwrap_or(window_frame);
+        let window_title_frame = title_frame.unwrap_or_else(|| {
+            Frame::NONE
+                .fill(style.visuals.extreme_bg_color)
+                .corner_radius(window_frame.corner_radius)
+                .stroke(window_frame.stroke)
+                .inner_margin(Margin::symmetric(8, 4))
+        });
 
         // We apply the window margin by using the `ScrollArea::content_margin`.
         let window_content_margin = window_frame.inner_margin;
@@ -1304,23 +1310,25 @@ fn title_ui(
 
     let mut atoms = Atoms::default();
 
-    let button_size = Vec2::splat(ui.spacing().icon_width);
+    let button_size = Vec2::splat(11.0);
 
-    // Since the heading height is higher than the button size, we need to allocate the buttons
-    // with the headers height as size, otherwise they'd look slightly off-center.
-    // The shrink is then used to render the buttons with the right size.
-    let heading_font_height =
-        ui.fonts_mut(|f| f.row_height(&TextStyle::Heading.resolve(ui.style())));
-    let button_allocation_size = Vec2::splat(heading_font_height);
-    let button_shrink = (button_allocation_size - button_size) / 2.0;
+    // Match Studio's compact dock/floating panel top bar (Body font, ~24px total
+    // height) instead of egui's oversized Heading title bar.
+    let title_font_height =
+        ui.fonts_mut(|f| f.row_height(&TextStyle::Body.resolve(ui.style())));
+    let button_allocation_size = Vec2::splat(title_font_height);
+    let button_shrink = ((button_allocation_size - button_size) / 2.0).max(Vec2::ZERO);
 
     let collapse_atom_id = Id::new("__window_collapse_button");
+    let left_spacer_id = Id::new("__window_title_left_spacer");
     let close_atom_id = Id::new("__window_close_button");
 
     let expanded = collapsing.openness(ui.ctx()) > 0.0;
 
     if collapsible {
         atoms.push_right(Atom::custom(collapse_atom_id, button_allocation_size));
+    } else if open.is_some() {
+        atoms.push_right(Atom::custom(left_spacer_id, button_allocation_size));
     }
 
     atoms.push_right(Atom::grow());
@@ -1347,11 +1355,12 @@ fn title_ui(
 
     let mut layout = AtomLayout::new(atoms)
         .gap(spacing)
-        .fallback_font(TextStyle::Heading)
+        .fallback_font(TextStyle::Body)
         .wrap_mode(TextWrapMode::Truncate)
         .frame(Frame::NONE.inner_margin(frame.inner_margin));
 
-    let frame = frame.inner_margin(0); // Only applied to the atoms; done above.
+    let divider_stroke = frame.stroke;
+    let frame = frame.inner_margin(0).stroke(Stroke::NONE); // Outer window_frame paints the border; divider_stroke paints the bottom hairline.
 
     if expanded {
         let min_width = if auto_sized {
@@ -1422,16 +1431,21 @@ fn title_ui(
     }
 
     {
+        let _ = active;
         let mut header_frame = frame.shadow(Shadow::NONE);
-        if active {
-            header_frame = header_frame.fill(ui.visuals().widgets.open.weak_bg_fill);
-        }
         if expanded {
             header_frame.corner_radius.sw = 0;
             header_frame.corner_radius.se = 0;
         }
         ui.painter()
             .set(shape_idx, header_frame.paint(layout_response.rect));
+        if expanded && divider_stroke != Stroke::NONE {
+            ui.painter().hline(
+                layout_response.rect.x_range(),
+                layout_response.rect.bottom(),
+                divider_stroke,
+            );
+        }
     }
 
     let mut advance_rect = child_ui.min_rect();
@@ -1442,9 +1456,9 @@ fn title_ui(
         advance_rect = advance_rect.with_max_x(advance_rect.min.x);
     }
     if expanded {
-        // Account for the margin of the title frame + the margin of the window contents
-        // - the default ui spacing egui would add on this call
-        advance_rect.max.y += frame.total_margin().bottom + frame.inner_margin.top as f32
+        // Sit content flush below the 1px divider hairline (removing egui's
+        // default item_spacing gap so window_content_margin controls padding).
+        advance_rect.max.y = layout_response.rect.max.y + divider_stroke.width
             - child_ui.spacing().item_spacing.y;
     }
 
@@ -1465,15 +1479,21 @@ fn title_ui(
 /// Returns the result of a click on a button if it was pressed
 fn close_button(ui: &mut Ui, rect: Rect) -> Response {
     let close_id = ui.auto_id_with("window_close_button");
-    let response = ui.interact(rect, close_id, Sense::click());
+    let response = ui
+        .interact(rect, close_id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     response
         .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Close window"));
 
     ui.expand_to_include_rect(response.rect);
 
-    let visuals = ui.style().interact(&response);
-    let rect = rect.shrink(2.0).expand(visuals.expansion);
-    let stroke = visuals.fg_stroke;
+    let color = if response.hovered() || response.has_focus() {
+        ui.visuals().widgets.hovered.fg_stroke.color
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let rect = rect.shrink(1.0);
+    let stroke = Stroke::new(1.25, color);
     ui.painter() // paints \
         .line_segment([rect.left_top(), rect.right_bottom()], stroke);
     ui.painter() // paints /

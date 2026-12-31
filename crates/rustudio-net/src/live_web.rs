@@ -13,8 +13,8 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::BytesMut;
@@ -26,9 +26,9 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 use crate::error::{NetError, Result};
 use crate::handshake;
 use crate::live::{
-    initial_stream_request, reserve_seen_ids, templates, EditGate,
-    InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE, BYTES_PER_TICK,
-    EDITS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
+    initial_stream_request, maybe_compress_outgoing, reserve_seen_ids, templates, BandwidthPacer,
+    EditGate, InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, WakeSlot,
+    BATCH_SIZE, DATA_SENDER_MAX_ITEMS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
 };
 use crate::matchmaker::{LiveJoinConsent, Matchmaker, PollBudget};
 use crate::pure_crypto::{pure_endpoint_config, pure_provider, PureQuicClientConfig};
@@ -38,17 +38,42 @@ use crate::rupp::RuppFramer;
 use crate::sessioncrypto::Hello;
 use crate::transport::{build_rbx_tls_config, build_transport_config, QuicTarget};
 
+#[derive(Clone)]
+struct WebEventTx {
+    tx: mpsc::Sender<LiveEvent>,
+    wake: WakeSlot,
+}
+
+impl WebEventTx {
+    fn send(&self, event: LiveEvent) -> std::result::Result<(), mpsc::SendError<LiveEvent>> {
+        self.tx.send(event)?;
+        self.wake.notify();
+        Ok(())
+    }
+}
+
 /// Spawn the browser Team Create live session task on the JS microtask queue.
 pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Result<LiveSession> {
     if universe == 0 || place == 0 {
         return Err(NetError::Other("A universe and place are required".into()));
     }
-    let (tx, events) = mpsc::channel();
+    let (raw_tx, events) = mpsc::channel();
+    let wake = WakeSlot::new();
+    let tx = WebEventTx {
+        tx: raw_tx,
+        wake: wake.clone(),
+    };
     let (commands, command_rx) = mpsc::channel();
+    let latest_camera = Arc::new(Mutex::new(None));
+    let worker_camera = latest_camera.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let next_id = Arc::new(AtomicU64::new(0));
     let worker_id = next_id.clone();
+    let pending_edits = Arc::new(AtomicUsize::new(0));
+    let worker_pending_edits = pending_edits.clone();
+    let pending_bytes = Arc::new(AtomicUsize::new(0));
+    let worker_pending_bytes = pending_bytes.clone();
 
     wasm_bindgen_futures::spawn_local(async move {
         log::info!("Team Create (web) join started (place={place}, universe={universe})");
@@ -59,7 +84,10 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
             &tx,
             worker_cancel.clone(),
             command_rx,
+            worker_camera,
             worker_id,
+            worker_pending_edits,
+            worker_pending_bytes,
         )
         .await;
         if let Err(error) = result {
@@ -74,10 +102,15 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
         events,
         cancel,
         commands,
+        latest_camera,
+        wake,
         next_id,
         rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
         transport_closed: Arc::new(AtomicBool::new(false)),
+        read_only: Arc::new(AtomicBool::new(false)),
+        pending_edits,
+        pending_bytes,
     })
 }
 
@@ -617,14 +650,18 @@ fn handle_incoming_datagrams(
 // Matchmaker + QUIC connect + replication event loop
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_run_web(
     universe: u64,
     place: u64,
     account: Option<u64>,
-    tx: &mpsc::Sender<LiveEvent>,
+    tx: &WebEventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
+    pending_edits: Arc<AtomicUsize>,
+    pending_bytes: Arc<AtomicUsize>,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -701,7 +738,10 @@ async fn prepare_and_run_web(
         tx,
         cancel,
         commands,
+        latest_camera,
         next_id,
+        pending_edits,
+        pending_bytes,
         session.profile.id,
     )
     .await
@@ -807,14 +847,18 @@ async fn connect_target_web(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_web(
     place: u64,
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
-    tx: &mpsc::Sender<LiveEvent>,
+    tx: &WebEventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
+    pending_edits: Arc<AtomicUsize>,
+    pending_bytes: Arc<AtomicUsize>,
     local_user: u64,
 ) -> Result<()> {
     let _ = tx.send(LiveEvent::Stage(JoinStage::Connecting));
@@ -912,8 +956,13 @@ async fn run_web(
         ..InitialState::default()
     };
     let shared_sent = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
+    let shared_received = Arc::new(std::sync::Mutex::new(crate::writer::SharedReceived::default()));
     decoder.set_sent_shared(shared_sent.clone());
-    let mut gate = EditGate::with_shared(shared_sent);
+    decoder.set_received_shared(shared_received.clone());
+    let mut gate = EditGate::with_shared_and_received(shared_sent, shared_received);
+    let mut pacer = BandwidthPacer::studio_default(Instant::now());
+    let mut packetizer = crate::writer::ItemPacketizer::default();
+    let mut out_packets: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
     let mut last_ping = Instant::now();
     let mut dgram_ping_seq: u64 = 1;
@@ -1112,12 +1161,23 @@ async fn run_web(
                                 let _ = tx.send(LiveEvent::Batch(ops));
                             }
                         }
-                    } else if is_rep_ctrl && frame.first() == Some(&0x01) {
-                        let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
-                        log::warn!(
-                            "Team Create (web) control stream notice (place={place}, len={}, head={hex})",
-                            frame.len()
-                        );
+                    } else if is_rep_ctrl {
+                        if let Some(notice) = rtcio::decode_control_notice(&frame) {
+                            let name = rtcio::disconnect_reason_name(notice.reason).unwrap_or("Unknown");
+                            log::warn!(
+                                "Team Create (web) control stream notice (place={place}, kind={}, channel={}, reason={name} ({:#x} / {}))",
+                                notice.kind,
+                                notice.channel,
+                                notice.reason,
+                                notice.reason
+                            );
+                        } else if frame.first() == Some(&0x01) {
+                            let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                            log::warn!(
+                                "Team Create (web) control stream notice (place={place}, len={}, head={hex})",
+                                frame.len()
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1358,13 +1418,33 @@ async fn run_web(
             );
         }
 
-        let mut written = 0;
-        for _ in 0..EDITS_PER_TICK {
-            if written >= BYTES_PER_TICK {
-                break;
-            }
-            let Ok(edit) = commands.try_recv() else {
-                break;
+        pacer.replenish(Instant::now());
+        let mut items_this_tick = 0usize;
+        out_packets.clear();
+        while items_this_tick < DATA_SENDER_MAX_ITEMS_PER_TICK && pacer.can_send(items_this_tick) {
+            let edit = match commands.try_recv() {
+                Ok(edit) => {
+                    let est = edit.estimated_bytes();
+                    let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+                    let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(est))
+                    });
+                    edit
+                }
+                Err(_) => {
+                    let Some((id, value)) = latest_camera.lock().ok().and_then(|mut g| g.take())
+                    else {
+                        break;
+                    };
+                    LiveEdit::Property {
+                        id,
+                        class: "Player".into(),
+                        name: "CloudEditCameraCoordinateFrame".into(),
+                        value,
+                    }
+                }
             };
             if rejected_document_edit
                 && matches!(
@@ -1385,12 +1465,17 @@ async fn run_web(
             for outcome in outcomes {
                 match outcome {
                     Outcome::Frame(frame) => {
-                        written += frame.len();
+                        items_this_tick += 1;
                         if recent.len() == RECENT_EDITS {
                             recent.pop_front();
                         }
                         recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
-                        enqueue_msg(&mut writers, replication, &frame);
+                        packetizer.push(frame, &mut out_packets);
+                        for pkt in out_packets.drain(..) {
+                            let wire = maybe_compress_outgoing(pkt);
+                            pacer.consume(wire.len() + 4);
+                            enqueue_msg(&mut writers, replication, &wire);
+                        }
                     }
                     Outcome::Failed { id, error } => {
                         rejected_document_edit = true;
@@ -1404,6 +1489,12 @@ async fn run_web(
                     }
                 }
             }
+        }
+        packetizer.flush(&mut out_packets);
+        for pkt in out_packets.drain(..) {
+            let wire = maybe_compress_outgoing(pkt);
+            pacer.consume(wire.len() + 4);
+            enqueue_msg(&mut writers, replication, &wire);
         }
 
         if last_ping.elapsed() >= Duration::from_secs(1) {

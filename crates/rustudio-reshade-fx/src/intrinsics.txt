@@ -1,0 +1,728 @@
+# ReShade FX intrinsic overloads: name, implementation, return type, parameters.
+# Derived from ReShade (effect_symbol_table_intrinsics.inl),
+# Copyright (C) 2014 Patrick Mours, BSD-3-Clause: see LICENSE-RESHADE.
+# The names at the end are ones older ReShade versions had and effects still use.
+abs abs.0 int int
+abs abs.0 int2 int2
+abs abs.0 int3 int3
+abs abs.0 int4 int4
+abs abs.1 float float
+abs abs.1 float2 float2
+abs abs.1 float3 float3
+abs abs.1 float4 float4
+all all.0 bool bool
+all all.1 bool bool2
+all all.1 bool bool3
+all all.1 bool bool4
+any any.0 bool bool
+any any.1 bool bool2
+any any.1 bool bool3
+any any.1 bool bool4
+asin asin.0 float float
+asin asin.0 float2 float2
+asin asin.0 float3 float3
+asin asin.0 float4 float4
+acos acos.0 float float
+acos acos.0 float2 float2
+acos acos.0 float3 float3
+acos acos.0 float4 float4
+atan atan.0 float float
+atan atan.0 float2 float2
+atan atan.0 float3 float3
+atan atan.0 float4 float4
+atan2 atan2.0 float float float
+atan2 atan2.0 float2 float2 float2
+atan2 atan2.0 float3 float3 float3
+atan2 atan2.0 float4 float4 float4
+sin sin.0 float float
+sin sin.0 float2 float2
+sin sin.0 float3 float3
+sin sin.0 float4 float4
+sinh sinh.0 float float
+sinh sinh.0 float2 float2
+sinh sinh.0 float3 float3
+sinh sinh.0 float4 float4
+cos cos.0 float float
+cos cos.0 float2 float2
+cos cos.0 float3 float3
+cos cos.0 float4 float4
+cosh cosh.0 float float
+cosh cosh.0 float2 float2
+cosh cosh.0 float3 float3
+cosh cosh.0 float4 float4
+tan tan.0 float float
+tan tan.0 float2 float2
+tan tan.0 float3 float3
+tan tan.0 float4 float4
+tanh tanh.0 float float
+tanh tanh.0 float2 float2
+tanh tanh.0 float3 float3
+tanh tanh.0 float4 float4
+sincos sincos.0 void float out_float out_float
+sincos sincos.0 void float2 out_float2 out_float2
+sincos sincos.0 void float3 out_float3 out_float3
+sincos sincos.0 void float4 out_float4 out_float4
+asint asint.0 int float
+asint asint.0 int2 float2
+asint asint.0 int3 float3
+asint asint.0 int4 float4
+asuint asuint.0 uint float
+asuint asuint.0 uint2 float2
+asuint asuint.0 uint3 float3
+asuint asuint.0 uint4 float4
+asfloat asfloat.0 float int
+asfloat asfloat.0 float2 int2
+asfloat asfloat.0 float3 int3
+asfloat asfloat.0 float4 int4
+asfloat asfloat.1 float uint
+asfloat asfloat.1 float2 uint2
+asfloat asfloat.1 float3 uint3
+asfloat asfloat.1 float4 uint4
+f16tof32 f16tof32.0 float uint
+f16tof32 f16tof32.0 float2 uint2
+f16tof32 f16tof32.0 float3 uint3
+f16tof32 f16tof32.0 float4 uint4
+f32tof16 f32tof16.0 uint float
+f32tof16 f32tof16.0 uint2 float2
+f32tof16 f32tof16.0 uint3 float3
+f32tof16 f32tof16.0 uint4 float4
+firstbitlow firstbitlow.0 uint uint
+firstbitlow firstbitlow.0 uint2 uint2
+firstbitlow firstbitlow.0 uint3 uint3
+firstbitlow firstbitlow.0 uint4 uint4
+firstbithigh firstbithigh.0 int int
+firstbithigh firstbithigh.0 int2 int2
+firstbithigh firstbithigh.0 int3 int3
+firstbithigh firstbithigh.0 int4 int4
+firstbithigh firstbithigh.1 uint uint
+firstbithigh firstbithigh.1 uint2 uint2
+firstbithigh firstbithigh.1 uint3 uint3
+firstbithigh firstbithigh.1 uint4 uint4
+countbits countbits.0 uint uint
+countbits countbits.0 uint2 uint2
+countbits countbits.0 uint3 uint3
+countbits countbits.0 uint4 uint4
+reversebits reversebits.0 uint uint
+reversebits reversebits.0 uint2 uint2
+reversebits reversebits.0 uint3 uint3
+reversebits reversebits.0 uint4 uint4
+ceil ceil.0 float float
+ceil ceil.0 float2 float2
+ceil ceil.0 float3 float3
+ceil ceil.0 float4 float4
+floor floor.0 float float
+floor floor.0 float2 float2
+floor floor.0 float3 float3
+floor floor.0 float4 float4
+clamp clamp.0 int int int int
+clamp clamp.0 int2 int2 int2 int2
+clamp clamp.0 int3 int3 int3 int3
+clamp clamp.0 int4 int4 int4 int4
+clamp clamp.1 uint uint uint uint
+clamp clamp.1 uint2 uint2 uint2 uint2
+clamp clamp.1 uint3 uint3 uint3 uint3
+clamp clamp.1 uint4 uint4 uint4 uint4
+clamp clamp.2 float float float float
+clamp clamp.2 float2 float2 float2 float2
+clamp clamp.2 float3 float3 float3 float3
+clamp clamp.2 float4 float4 float4 float4
+saturate saturate.0 float float
+saturate saturate.0 float2 float2
+saturate saturate.0 float3 float3
+saturate saturate.0 float4 float4
+mad mad.0 float float float float
+mad mad.0 float2 float2 float2 float2
+mad mad.0 float3 float3 float3 float3
+mad mad.0 float4 float4 float4 float4
+rcp rcp.0 float float
+rcp rcp.0 float2 float2
+rcp rcp.0 float3 float3
+rcp rcp.0 float4 float4
+pow pow.0 float float float
+pow pow.0 float2 float2 float2
+pow pow.0 float3 float3 float3
+pow pow.0 float4 float4 float4
+exp exp.0 float float
+exp exp.0 float2 float2
+exp exp.0 float3 float3
+exp exp.0 float4 float4
+exp2 exp2.0 float float
+exp2 exp2.0 float2 float2
+exp2 exp2.0 float3 float3
+exp2 exp2.0 float4 float4
+log log.0 float float
+log log.0 float2 float2
+log log.0 float3 float3
+log log.0 float4 float4
+log2 log2.0 float float
+log2 log2.0 float2 float2
+log2 log2.0 float3 float3
+log2 log2.0 float4 float4
+log10 log10.0 float float
+log10 log10.0 float2 float2
+log10 log10.0 float3 float3
+log10 log10.0 float4 float4
+sign sign.0 int int
+sign sign.0 int2 int2
+sign sign.0 int3 int3
+sign sign.0 int4 int4
+sign sign.1 float float
+sign sign.1 float2 float2
+sign sign.1 float3 float3
+sign sign.1 float4 float4
+sqrt sqrt.0 float float
+sqrt sqrt.0 float2 float2
+sqrt sqrt.0 float3 float3
+sqrt sqrt.0 float4 float4
+rsqrt rsqrt.0 float float
+rsqrt rsqrt.0 float2 float2
+rsqrt rsqrt.0 float3 float3
+rsqrt rsqrt.0 float4 float4
+lerp lerp.0 float float float float
+lerp lerp.0 float2 float2 float2 float2
+lerp lerp.0 float3 float3 float3 float3
+lerp lerp.0 float4 float4 float4 float4
+step step.0 float float float
+step step.0 float2 float2 float2
+step step.0 float3 float3 float3
+step step.0 float4 float4 float4
+smoothstep smoothstep.0 float float float float
+smoothstep smoothstep.0 float2 float2 float2 float2
+smoothstep smoothstep.0 float3 float3 float3 float3
+smoothstep smoothstep.0 float4 float4 float4 float4
+frac frac.0 float float
+frac frac.0 float2 float2
+frac frac.0 float3 float3
+frac frac.0 float4 float4
+ldexp ldexp.0 float float int
+ldexp ldexp.0 float2 float2 int2
+ldexp ldexp.0 float3 float3 int3
+ldexp ldexp.0 float4 float4 int4
+modf modf.0 float float out_float
+modf modf.0 float2 float2 out_float2
+modf modf.0 float3 float3 out_float3
+modf modf.0 float4 float4 out_float4
+frexp frexp.0 float float out_int
+frexp frexp.0 float2 float2 out_int2
+frexp frexp.0 float3 float3 out_int3
+frexp frexp.0 float4 float4 out_int4
+trunc trunc.0 float float
+trunc trunc.0 float2 float2
+trunc trunc.0 float3 float3
+trunc trunc.0 float4 float4
+round round.0 float float
+round round.0 float2 float2
+round round.0 float3 float3
+round round.0 float4 float4
+min min.0 int int int
+min min.0 int2 int2 int2
+min min.0 int3 int3 int3
+min min.0 int4 int4 int4
+min min.1 uint uint uint
+min min.1 uint2 uint2 uint2
+min min.1 uint3 uint3 uint3
+min min.1 uint4 uint4 uint4
+min min.2 float float float
+min min.2 float2 float2 float2
+min min.2 float3 float3 float3
+min min.2 float4 float4 float4
+max max.0 int int int
+max max.0 int2 int2 int2
+max max.0 int3 int3 int3
+max max.0 int4 int4 int4
+max max.1 uint uint uint
+max max.1 uint2 uint2 uint2
+max max.1 uint3 uint3 uint3
+max max.1 uint4 uint4 uint4
+max max.2 float float float
+max max.2 float2 float2 float2
+max max.2 float3 float3 float3
+max max.2 float4 float4 float4
+degrees degrees.0 float float
+degrees degrees.0 float2 float2
+degrees degrees.0 float3 float3
+degrees degrees.0 float4 float4
+radians radians.0 float float
+radians radians.0 float2 float2
+radians radians.0 float3 float3
+radians radians.0 float4 float4
+ddx ddx.0 float float
+ddx ddx.0 float2 float2
+ddx ddx.0 float3 float3
+ddx ddx.0 float4 float4
+ddx_coarse ddx_coarse.0 float float
+ddx_coarse ddx_coarse.0 float2 float2
+ddx_coarse ddx_coarse.0 float3 float3
+ddx_coarse ddx_coarse.0 float4 float4
+ddx_fine ddx_fine.0 float float
+ddx_fine ddx_fine.0 float2 float2
+ddx_fine ddx_fine.0 float3 float3
+ddx_fine ddx_fine.0 float4 float4
+ddy ddy.0 float float
+ddy ddy.0 float2 float2
+ddy ddy.0 float3 float3
+ddy ddy.0 float4 float4
+ddy_coarse ddy_coarse.0 float float
+ddy_coarse ddy_coarse.0 float2 float2
+ddy_coarse ddy_coarse.0 float3 float3
+ddy_coarse ddy_coarse.0 float4 float4
+ddy_fine ddy_fine.0 float float
+ddy_fine ddy_fine.0 float2 float2
+ddy_fine ddy_fine.0 float3 float3
+ddy_fine ddy_fine.0 float4 float4
+fwidth fwidth.0 float float
+fwidth fwidth.0 float2 float2
+fwidth fwidth.0 float3 float3
+fwidth fwidth.0 float4 float4
+dot dot.0 float float float
+dot dot.1 float float2 float2
+dot dot.1 float float3 float3
+dot dot.1 float float4 float4
+cross cross.0 float3 float3 float3
+length length.0 float float
+length length.0 float float2
+length length.0 float float3
+length length.0 float float4
+distance distance.0 float float float
+distance distance.0 float float2 float2
+distance distance.0 float float3 float3
+distance distance.0 float float4 float4
+normalize normalize.0 float2 float2
+normalize normalize.0 float3 float3
+normalize normalize.0 float4 float4
+transpose transpose.0 float2x2 float2x2
+transpose transpose.0 float2x3 float3x2
+transpose transpose.0 float2x4 float4x2
+transpose transpose.0 float3x2 float2x3
+transpose transpose.0 float3x3 float3x3
+transpose transpose.0 float3x4 float4x3
+transpose transpose.0 float4x2 float2x4
+transpose transpose.0 float4x3 float3x4
+transpose transpose.0 float4x4 float4x4
+determinant determinant.0 float float2x2
+determinant determinant.0 float float3x3
+determinant determinant.0 float float4x4
+reflect reflect.0 float2 float2 float2
+reflect reflect.0 float3 float3 float3
+reflect reflect.0 float4 float4 float4
+refract refract.0 float2 float2 float2 float
+refract refract.0 float3 float3 float3 float
+refract refract.0 float4 float4 float4 float
+faceforward faceforward.0 float float float float
+faceforward faceforward.0 float2 float2 float2 float2
+faceforward faceforward.0 float3 float3 float3 float3
+faceforward faceforward.0 float4 float4 float4 float4
+mul mul.0 float2 float float2
+mul mul.0 float3 float float3
+mul mul.0 float4 float float4
+mul mul.1 float2 float2 float
+mul mul.1 float3 float3 float
+mul mul.1 float4 float4 float
+mul mul.2 float2x2 float float2x2
+mul mul.2 float2x3 float float2x3
+mul mul.2 float2x4 float float2x4
+mul mul.2 float3x2 float float3x2
+mul mul.2 float3x3 float float3x3
+mul mul.2 float3x4 float float3x4
+mul mul.2 float4x2 float float4x2
+mul mul.2 float4x3 float float4x3
+mul mul.2 float4x4 float float4x4
+mul mul.3 float2x2 float2x2 float
+mul mul.3 float2x3 float2x3 float
+mul mul.3 float2x4 float2x4 float
+mul mul.3 float3x2 float3x2 float
+mul mul.3 float3x3 float3x3 float
+mul mul.3 float3x4 float3x4 float
+mul mul.3 float4x2 float4x2 float
+mul mul.3 float4x3 float4x3 float
+mul mul.3 float4x4 float4x4 float
+mul mul.4 float2 float2 float2x2
+mul mul.4 float3 float2 float2x3
+mul mul.4 float4 float2 float2x4
+mul mul.4 float2 float3 float3x2
+mul mul.4 float3 float3 float3x3
+mul mul.4 float4 float3 float3x4
+mul mul.4 float2 float4 float4x2
+mul mul.4 float3 float4 float4x3
+mul mul.4 float4 float4 float4x4
+mul mul.5 float2 float2x2 float2
+mul mul.5 float2 float2x3 float3
+mul mul.5 float2 float2x4 float4
+mul mul.5 float3 float3x2 float2
+mul mul.5 float3 float3x3 float3
+mul mul.5 float3 float3x4 float4
+mul mul.5 float4 float4x2 float2
+mul mul.5 float4 float4x3 float3
+mul mul.5 float4 float4x4 float4
+mul mul.6 float2x2 float2x2 float2x2
+mul mul.6 float2x3 float2x2 float2x3
+mul mul.6 float2x4 float2x2 float2x4
+mul mul.6 float2x2 float2x3 float3x2
+mul mul.6 float2x3 float2x3 float3x3
+mul mul.6 float2x4 float2x3 float3x4
+mul mul.6 float2x2 float2x4 float4x2
+mul mul.6 float2x3 float2x4 float4x3
+mul mul.6 float2x4 float2x4 float4x4
+mul mul.6 float3x2 float3x2 float2x2
+mul mul.6 float3x3 float3x2 float2x3
+mul mul.6 float3x4 float3x2 float2x4
+mul mul.6 float3x2 float3x3 float3x2
+mul mul.6 float3x3 float3x3 float3x3
+mul mul.6 float3x4 float3x3 float3x4
+mul mul.6 float3x2 float3x4 float4x2
+mul mul.6 float3x3 float3x4 float4x3
+mul mul.6 float3x4 float3x4 float4x4
+mul mul.6 float4x2 float4x2 float2x2
+mul mul.6 float4x3 float4x2 float2x3
+mul mul.6 float4x4 float4x2 float2x4
+mul mul.6 float4x2 float4x3 float3x2
+mul mul.6 float4x3 float4x3 float3x3
+mul mul.6 float4x4 float4x3 float3x4
+mul mul.6 float4x2 float4x4 float4x2
+mul mul.6 float4x3 float4x4 float4x3
+mul mul.6 float4x4 float4x4 float4x4
+isfinite isfinite.0 bool float
+isfinite isfinite.0 bool2 float2
+isfinite isfinite.0 bool3 float3
+isfinite isfinite.0 bool4 float4
+isinf isinf.0 bool float
+isinf isinf.0 bool2 float2
+isinf isinf.0 bool3 float3
+isinf isinf.0 bool4 float4
+isnan isnan.0 bool float
+isnan isnan.0 bool2 float2
+isnan isnan.0 bool3 float3
+isnan isnan.0 bool4 float4
+tex1D tex1D.0 int sampler1d_int float
+tex1D tex1D.0 int4 sampler1d_int4 float
+tex1D tex1D.0 uint sampler1d_uint float
+tex1D tex1D.0 uint4 sampler1d_uint4 float
+tex1D tex1D.0 float sampler1d_float float
+tex1D tex1D.0 float4 sampler1d_float4 float
+tex1D tex1D.1 int sampler1d_int float int
+tex1D tex1D.1 int4 sampler1d_int4 float int
+tex1D tex1D.1 uint sampler1d_uint float int
+tex1D tex1D.1 uint4 sampler1d_uint4 float int
+tex1D tex1D.1 float sampler1d_float float int
+tex1D tex1D.1 float4 sampler1d_float4 float int
+tex2D tex2D.0 int sampler2d_int float2
+tex2D tex2D.0 int4 sampler2d_int4 float2
+tex2D tex2D.0 uint sampler2d_uint float2
+tex2D tex2D.0 uint4 sampler2d_uint4 float2
+tex2D tex2D.0 float sampler2d_float float2
+tex2D tex2D.0 float4 sampler2d_float4 float2
+tex2D tex2D.1 int sampler2d_int float2 int2
+tex2D tex2D.1 int4 sampler2d_int4 float2 int2
+tex2D tex2D.1 uint sampler2d_uint float2 int2
+tex2D tex2D.1 uint4 sampler2d_uint4 float2 int2
+tex2D tex2D.1 float sampler2d_float float2 int2
+tex2D tex2D.1 float4 sampler2d_float4 float2 int2
+tex3D tex3D.0 int sampler3d_int float3
+tex3D tex3D.0 int4 sampler3d_int4 float3
+tex3D tex3D.0 uint sampler3d_uint float3
+tex3D tex3D.0 uint4 sampler3d_uint4 float3
+tex3D tex3D.0 float sampler3d_float float3
+tex3D tex3D.0 float4 sampler3d_float4 float3
+tex3D tex3D.1 int sampler3d_int float3 int3
+tex3D tex3D.1 int4 sampler3d_int4 float3 int3
+tex3D tex3D.1 uint sampler3d_uint float3 int3
+tex3D tex3D.1 uint4 sampler3d_uint4 float3 int3
+tex3D tex3D.1 float sampler3d_float float3 int3
+tex3D tex3D.1 float4 sampler3d_float4 float3 int3
+tex1Dgrad tex1Dgrad.0 int sampler1d_int float float float
+tex1Dgrad tex1Dgrad.0 int4 sampler1d_int4 float float float
+tex1Dgrad tex1Dgrad.0 uint sampler1d_uint float float float
+tex1Dgrad tex1Dgrad.0 uint4 sampler1d_uint4 float float float
+tex1Dgrad tex1Dgrad.0 float sampler1d_float float float float
+tex1Dgrad tex1Dgrad.0 float4 sampler1d_float4 float float float
+tex1Dgrad tex1Dgrad.1 int sampler1d_int float float float int
+tex1Dgrad tex1Dgrad.1 int4 sampler1d_int4 float float float int
+tex1Dgrad tex1Dgrad.1 uint sampler1d_uint float float float int
+tex1Dgrad tex1Dgrad.1 uint4 sampler1d_uint4 float float float int
+tex1Dgrad tex1Dgrad.1 float sampler1d_float float float float int
+tex1Dgrad tex1Dgrad.1 float4 sampler1d_float4 float float float int
+tex2Dgrad tex2Dgrad.0 int sampler2d_int float2 float2 float2
+tex2Dgrad tex2Dgrad.0 int4 sampler2d_int4 float2 float2 float2
+tex2Dgrad tex2Dgrad.0 uint sampler2d_uint float2 float2 float2
+tex2Dgrad tex2Dgrad.0 uint4 sampler2d_uint4 float2 float2 float2
+tex2Dgrad tex2Dgrad.0 float sampler2d_float float2 float2 float2
+tex2Dgrad tex2Dgrad.0 float4 sampler2d_float4 float2 float2 float2
+tex2Dgrad tex2Dgrad.1 int sampler2d_int float2 float2 float2 int2
+tex2Dgrad tex2Dgrad.1 int4 sampler2d_int4 float2 float2 float2 int2
+tex2Dgrad tex2Dgrad.1 uint sampler2d_uint float2 float2 float2 int2
+tex2Dgrad tex2Dgrad.1 uint4 sampler2d_uint4 float2 float2 float2 int2
+tex2Dgrad tex2Dgrad.1 float sampler2d_float float2 float2 float2 int2
+tex2Dgrad tex2Dgrad.1 float4 sampler2d_float4 float2 float2 float2 int2
+tex3Dgrad tex3Dgrad.0 int sampler3d_int float3 float3 float3
+tex3Dgrad tex3Dgrad.0 int4 sampler3d_int4 float3 float3 float3
+tex3Dgrad tex3Dgrad.0 uint sampler3d_uint float3 float3 float3
+tex3Dgrad tex3Dgrad.0 uint4 sampler3d_uint4 float3 float3 float3
+tex3Dgrad tex3Dgrad.0 float sampler3d_float float3 float3 float3
+tex3Dgrad tex3Dgrad.0 float4 sampler3d_float4 float3 float3 float3
+tex3Dgrad tex3Dgrad.1 int sampler3d_int float3 float3 float3 int2
+tex3Dgrad tex3Dgrad.1 int4 sampler3d_int4 float3 float3 float3 int2
+tex3Dgrad tex3Dgrad.1 uint sampler3d_uint float3 float3 float3 int2
+tex3Dgrad tex3Dgrad.1 uint4 sampler3d_uint4 float3 float3 float3 int2
+tex3Dgrad tex3Dgrad.1 float sampler3d_float float3 float3 float3 int2
+tex3Dgrad tex3Dgrad.1 float4 sampler3d_float4 float3 float3 float3 int2
+tex1Dlod tex1Dlod.0 int sampler1d_int float4
+tex1Dlod tex1Dlod.0 int4 sampler1d_int4 float4
+tex1Dlod tex1Dlod.0 uint sampler1d_uint float4
+tex1Dlod tex1Dlod.0 uint4 sampler1d_uint4 float4
+tex1Dlod tex1Dlod.0 float sampler1d_float float4
+tex1Dlod tex1Dlod.0 float4 sampler1d_float4 float4
+tex1Dlod tex1Dlod.1 int sampler1d_int float4 int
+tex1Dlod tex1Dlod.1 int4 sampler1d_int4 float4 int
+tex1Dlod tex1Dlod.1 uint sampler1d_uint float4 int
+tex1Dlod tex1Dlod.1 uint4 sampler1d_uint4 float4 int
+tex1Dlod tex1Dlod.1 float sampler1d_float float4 int
+tex1Dlod tex1Dlod.1 float4 sampler1d_float4 float4 int
+tex2Dlod tex2Dlod.0 int sampler2d_int float4
+tex2Dlod tex2Dlod.0 int4 sampler2d_int4 float4
+tex2Dlod tex2Dlod.0 uint sampler2d_uint float4
+tex2Dlod tex2Dlod.0 uint4 sampler2d_uint4 float4
+tex2Dlod tex2Dlod.0 float sampler2d_float float4
+tex2Dlod tex2Dlod.0 float4 sampler2d_float4 float4
+tex2Dlod tex2Dlod.1 int sampler2d_int float4 int2
+tex2Dlod tex2Dlod.1 int4 sampler2d_int4 float4 int2
+tex2Dlod tex2Dlod.1 uint sampler2d_uint float4 int2
+tex2Dlod tex2Dlod.1 uint4 sampler2d_uint4 float4 int2
+tex2Dlod tex2Dlod.1 float sampler2d_float float4 int2
+tex2Dlod tex2Dlod.1 float4 sampler2d_float4 float4 int2
+tex3Dlod tex3Dlod.0 int sampler3d_int float4
+tex3Dlod tex3Dlod.0 int4 sampler3d_int4 float4
+tex3Dlod tex3Dlod.0 uint sampler3d_uint float4
+tex3Dlod tex3Dlod.0 uint4 sampler3d_uint4 float4
+tex3Dlod tex3Dlod.0 float sampler3d_float float4
+tex3Dlod tex3Dlod.0 float4 sampler3d_float4 float4
+tex3Dlod tex3Dlod.1 int sampler3d_int float4 int2
+tex3Dlod tex3Dlod.1 int4 sampler3d_int4 float4 int2
+tex3Dlod tex3Dlod.1 uint sampler3d_uint float4 int2
+tex3Dlod tex3Dlod.1 uint4 sampler3d_uint4 float4 int2
+tex3Dlod tex3Dlod.1 float sampler3d_float float4 int2
+tex3Dlod tex3Dlod.1 float4 sampler3d_float4 float4 int2
+tex1Dfetch tex1Dfetch.0 int sampler1d_int int
+tex1Dfetch tex1Dfetch.0 int4 sampler1d_int4 int
+tex1Dfetch tex1Dfetch.0 uint sampler1d_uint int
+tex1Dfetch tex1Dfetch.0 uint4 sampler1d_uint4 int
+tex1Dfetch tex1Dfetch.0 float sampler1d_float int
+tex1Dfetch tex1Dfetch.0 float4 sampler1d_float4 int
+tex1Dfetch tex1Dfetch.1 int sampler1d_int int int
+tex1Dfetch tex1Dfetch.1 int4 sampler1d_int4 int int
+tex1Dfetch tex1Dfetch.1 uint sampler1d_uint int int
+tex1Dfetch tex1Dfetch.1 uint4 sampler1d_uint4 int int
+tex1Dfetch tex1Dfetch.1 float sampler1d_float int int
+tex1Dfetch tex1Dfetch.1 float4 sampler1d_float4 int int
+tex1Dfetch tex1Dfetch.2 int storage1d_int int
+tex1Dfetch tex1Dfetch.2 int4 storage1d_int4 int
+tex1Dfetch tex1Dfetch.2 uint storage1d_uint int
+tex1Dfetch tex1Dfetch.2 uint4 storage1d_uint4 int
+tex1Dfetch tex1Dfetch.2 float storage1d_float int
+tex1Dfetch tex1Dfetch.2 float4 storage1d_float4 int
+tex2Dfetch tex2Dfetch.0 int sampler2d_int int2
+tex2Dfetch tex2Dfetch.0 int4 sampler2d_int4 int2
+tex2Dfetch tex2Dfetch.0 uint sampler2d_uint int2
+tex2Dfetch tex2Dfetch.0 uint4 sampler2d_uint4 int2
+tex2Dfetch tex2Dfetch.0 float sampler2d_float int2
+tex2Dfetch tex2Dfetch.0 float4 sampler2d_float4 int2
+tex2Dfetch tex2Dfetch.1 int sampler2d_int int2 int
+tex2Dfetch tex2Dfetch.1 int4 sampler2d_int4 int2 int
+tex2Dfetch tex2Dfetch.1 uint sampler2d_uint int2 int
+tex2Dfetch tex2Dfetch.1 uint4 sampler2d_uint4 int2 int
+tex2Dfetch tex2Dfetch.1 float sampler2d_float int2 int
+tex2Dfetch tex2Dfetch.1 float4 sampler2d_float4 int2 int
+tex2Dfetch tex2Dfetch.2 int storage2d_int int2
+tex2Dfetch tex2Dfetch.2 int4 storage2d_int4 int2
+tex2Dfetch tex2Dfetch.2 uint storage2d_uint int2
+tex2Dfetch tex2Dfetch.2 uint4 storage2d_uint4 int2
+tex2Dfetch tex2Dfetch.2 float storage2d_float int2
+tex2Dfetch tex2Dfetch.2 float4 storage2d_float4 int2
+tex3Dfetch tex3Dfetch.0 int sampler3d_int int3
+tex3Dfetch tex3Dfetch.0 int4 sampler3d_int4 int3
+tex3Dfetch tex3Dfetch.0 uint sampler3d_uint int3
+tex3Dfetch tex3Dfetch.0 uint4 sampler3d_uint4 int3
+tex3Dfetch tex3Dfetch.0 float sampler3d_float int3
+tex3Dfetch tex3Dfetch.0 float4 sampler3d_float4 int3
+tex3Dfetch tex3Dfetch.1 int sampler3d_int int3 int
+tex3Dfetch tex3Dfetch.1 int4 sampler3d_int4 int3 int
+tex3Dfetch tex3Dfetch.1 uint sampler3d_uint int3 int
+tex3Dfetch tex3Dfetch.1 uint4 sampler3d_uint4 int3 int
+tex3Dfetch tex3Dfetch.1 float sampler3d_float int3 int
+tex3Dfetch tex3Dfetch.1 float4 sampler3d_float4 int3 int
+tex3Dfetch tex3Dfetch.2 int storage3d_int int3
+tex3Dfetch tex3Dfetch.2 int4 storage3d_int4 int3
+tex3Dfetch tex3Dfetch.2 uint storage3d_uint int3
+tex3Dfetch tex3Dfetch.2 uint4 storage3d_uint4 int3
+tex3Dfetch tex3Dfetch.2 float storage3d_float int3
+tex3Dfetch tex3Dfetch.2 float4 storage3d_float4 int3
+tex2DgatherR tex2DgatherR.0 float4 sampler2d_float4 float2
+tex2DgatherR tex2DgatherR.1 float4 sampler2d_float4 float2 int2
+tex2DgatherR tex2DgatherR.2 float4 sampler2d_float4 float2 int2 int2 int2 int2
+tex2DgatherG tex2DgatherG.0 float4 sampler2d_float4 float2
+tex2DgatherG tex2DgatherG.1 float4 sampler2d_float4 float2 int2
+tex2DgatherG tex2DgatherG.2 float4 sampler2d_float4 float2 int2 int2 int2 int2
+tex2DgatherB tex2DgatherB.0 float4 sampler2d_float4 float2
+tex2DgatherB tex2DgatherB.1 float4 sampler2d_float4 float2 int2
+tex2DgatherB tex2DgatherB.2 float4 sampler2d_float4 float2 int2 int2 int2 int2
+tex2DgatherA tex2DgatherA.0 float4 sampler2d_float4 float2
+tex2DgatherA tex2DgatherA.1 float4 sampler2d_float4 float2 int2
+tex2DgatherA tex2DgatherA.2 float4 sampler2d_float4 float2 int2 int2 int2 int2
+tex1Dstore tex1Dstore.0 void storage1d_int int int
+tex1Dstore tex1Dstore.0 void storage1d_uint int uint
+tex1Dstore tex1Dstore.0 void storage1d_float int float
+tex1Dstore tex1Dstore.0 void storage1d_float4 int float4
+tex2Dstore tex2Dstore.0 void storage2d_int int2 int
+tex2Dstore tex2Dstore.0 void storage2d_int4 int2 int4
+tex2Dstore tex2Dstore.0 void storage2d_uint int2 uint
+tex2Dstore tex2Dstore.0 void storage2d_uint4 int2 uint4
+tex2Dstore tex2Dstore.0 void storage2d_float int2 float
+tex2Dstore tex2Dstore.0 void storage2d_float4 int2 float4
+tex3Dstore tex3Dstore.0 void storage3d_int int3 int
+tex3Dstore tex3Dstore.0 void storage3d_int4 int3 int4
+tex3Dstore tex3Dstore.0 void storage3d_uint int3 uint
+tex3Dstore tex3Dstore.0 void storage3d_uint4 int3 uint4
+tex3Dstore tex3Dstore.0 void storage3d_float int3 float
+tex3Dstore tex3Dstore.0 void storage3d_float4 int3 float4
+tex1Dsize tex1Dsize.0 int sampler1d_int
+tex1Dsize tex1Dsize.0 int sampler1d_int4
+tex1Dsize tex1Dsize.0 int sampler1d_uint
+tex1Dsize tex1Dsize.0 int sampler1d_uint4
+tex1Dsize tex1Dsize.0 int sampler1d_float
+tex1Dsize tex1Dsize.0 int sampler1d_float4
+tex1Dsize tex1Dsize.1 int sampler1d_int int
+tex1Dsize tex1Dsize.1 int sampler1d_int4 int
+tex1Dsize tex1Dsize.1 int sampler1d_uint int
+tex1Dsize tex1Dsize.1 int sampler1d_uint4 int
+tex1Dsize tex1Dsize.1 int sampler1d_float int
+tex1Dsize tex1Dsize.1 int sampler1d_float4 int
+tex1Dsize tex1Dsize.2 int storage1d_int
+tex1Dsize tex1Dsize.2 int storage1d_int4
+tex1Dsize tex1Dsize.2 int storage1d_uint
+tex1Dsize tex1Dsize.2 int storage1d_uint4
+tex1Dsize tex1Dsize.2 int storage1d_float
+tex1Dsize tex1Dsize.2 int storage1d_float4
+tex2Dsize tex2Dsize.0 int2 sampler2d_int
+tex2Dsize tex2Dsize.0 int2 sampler2d_int4
+tex2Dsize tex2Dsize.0 int2 sampler2d_uint
+tex2Dsize tex2Dsize.0 int2 sampler2d_uint4
+tex2Dsize tex2Dsize.0 int2 sampler2d_float
+tex2Dsize tex2Dsize.0 int2 sampler2d_float4
+tex2Dsize tex2Dsize.1 int2 sampler2d_int int
+tex2Dsize tex2Dsize.1 int2 sampler2d_int4 int
+tex2Dsize tex2Dsize.1 int2 sampler2d_uint int
+tex2Dsize tex2Dsize.1 int2 sampler2d_uint4 int
+tex2Dsize tex2Dsize.1 int2 sampler2d_float int
+tex2Dsize tex2Dsize.1 int2 sampler2d_float4 int
+tex2Dsize tex2Dsize.2 int2 storage2d_int
+tex2Dsize tex2Dsize.2 int2 storage2d_int4
+tex2Dsize tex2Dsize.2 int2 storage2d_uint
+tex2Dsize tex2Dsize.2 int2 storage2d_uint4
+tex2Dsize tex2Dsize.2 int2 storage2d_float
+tex2Dsize tex2Dsize.2 int2 storage2d_float4
+tex3Dsize tex3Dsize.0 int3 sampler3d_int
+tex3Dsize tex3Dsize.0 int3 sampler3d_int4
+tex3Dsize tex3Dsize.0 int3 sampler3d_uint
+tex3Dsize tex3Dsize.0 int3 sampler3d_uint4
+tex3Dsize tex3Dsize.0 int3 sampler3d_float
+tex3Dsize tex3Dsize.0 int3 sampler3d_float4
+tex3Dsize tex3Dsize.1 int3 sampler3d_int int
+tex3Dsize tex3Dsize.1 int3 sampler3d_int4 int
+tex3Dsize tex3Dsize.1 int3 sampler3d_uint int
+tex3Dsize tex3Dsize.1 int3 sampler3d_uint4 int
+tex3Dsize tex3Dsize.1 int3 sampler3d_float int
+tex3Dsize tex3Dsize.1 int3 sampler3d_float4 int
+tex3Dsize tex3Dsize.2 int3 storage3d_int
+tex3Dsize tex3Dsize.2 int3 storage3d_int4
+tex3Dsize tex3Dsize.2 int3 storage3d_uint
+tex3Dsize tex3Dsize.2 int3 storage3d_uint4
+tex3Dsize tex3Dsize.2 int3 storage3d_float
+tex3Dsize tex3Dsize.2 int3 storage3d_float4
+barrier barrier.0 void
+memoryBarrier memoryBarrier.0 void
+groupMemoryBarrier groupMemoryBarrier.0 void
+atomicAdd atomicAdd.0 int inout_int int
+atomicAdd atomicAdd.0 uint inout_uint uint
+atomicAdd atomicAdd.1 int inout_storage1d_int int int
+atomicAdd atomicAdd.1 int inout_storage2d_int int2 int
+atomicAdd atomicAdd.1 int inout_storage3d_int int3 int
+atomicAdd atomicAdd.1 uint inout_storage1d_uint int uint
+atomicAdd atomicAdd.1 uint inout_storage2d_uint int2 uint
+atomicAdd atomicAdd.1 uint inout_storage3d_uint int3 uint
+atomicAnd atomicAnd.0 int inout_int int
+atomicAnd atomicAnd.0 uint inout_uint uint
+atomicAnd atomicAnd.1 int inout_storage1d_int int int
+atomicAnd atomicAnd.1 int inout_storage2d_int int2 int
+atomicAnd atomicAnd.1 int inout_storage3d_int int3 int
+atomicAnd atomicAnd.1 uint inout_storage1d_uint int uint
+atomicAnd atomicAnd.1 uint inout_storage2d_uint int2 uint
+atomicAnd atomicAnd.1 uint inout_storage3d_uint int3 uint
+atomicOr atomicOr.0 int inout_int int
+atomicOr atomicOr.0 uint inout_uint uint
+atomicOr atomicOr.1 int inout_storage1d_int int int
+atomicOr atomicOr.1 int inout_storage2d_int int2 int
+atomicOr atomicOr.1 int inout_storage3d_int int3 int
+atomicOr atomicOr.1 uint inout_storage1d_uint int uint
+atomicOr atomicOr.1 uint inout_storage2d_uint int2 uint
+atomicOr atomicOr.1 uint inout_storage3d_uint int3 uint
+atomicXor atomicXor.0 int inout_int int
+atomicXor atomicXor.0 uint inout_uint uint
+atomicXor atomicXor.1 int inout_storage1d_int int int
+atomicXor atomicXor.1 int inout_storage2d_int int2 int
+atomicXor atomicXor.1 int inout_storage3d_int int3 int
+atomicXor atomicXor.1 uint inout_storage1d_uint int uint
+atomicXor atomicXor.1 uint inout_storage2d_uint int2 uint
+atomicXor atomicXor.1 uint inout_storage3d_uint int3 uint
+atomicMin atomicMin.0 int inout_int int
+atomicMin atomicMin.1 uint inout_uint uint
+atomicMin atomicMin.2 int inout_storage1d_int int int
+atomicMin atomicMin.2 int inout_storage2d_int int2 int
+atomicMin atomicMin.2 int inout_storage3d_int int3 int
+atomicMin atomicMin.3 uint inout_storage1d_uint int uint
+atomicMin atomicMin.3 uint inout_storage2d_uint int2 uint
+atomicMin atomicMin.3 uint inout_storage3d_uint int3 uint
+atomicMax atomicMax.0 int inout_int int
+atomicMax atomicMax.1 uint inout_uint uint
+atomicMax atomicMax.2 int inout_storage1d_int int int
+atomicMax atomicMax.2 int inout_storage2d_int int2 int
+atomicMax atomicMax.2 int inout_storage3d_int int3 int
+atomicMax atomicMax.3 uint inout_storage1d_uint int uint
+atomicMax atomicMax.3 uint inout_storage2d_uint int2 uint
+atomicMax atomicMax.3 uint inout_storage3d_uint int3 uint
+atomicExchange atomicExchange.0 int inout_int int
+atomicExchange atomicExchange.0 uint inout_uint uint
+atomicExchange atomicExchange.1 int inout_storage1d_int int int
+atomicExchange atomicExchange.1 int inout_storage2d_int int2 int
+atomicExchange atomicExchange.1 int inout_storage3d_int int3 int
+atomicExchange atomicExchange.1 uint inout_storage1d_uint int uint
+atomicExchange atomicExchange.1 uint inout_storage2d_uint int2 uint
+atomicExchange atomicExchange.1 uint inout_storage3d_uint int3 uint
+atomicCompareExchange atomicCompareExchange.0 int inout_int int int
+atomicCompareExchange atomicCompareExchange.0 uint inout_uint uint uint
+atomicCompareExchange atomicCompareExchange.1 int inout_storage1d_int int int int
+atomicCompareExchange atomicCompareExchange.1 int inout_storage2d_int int2 int int
+atomicCompareExchange atomicCompareExchange.1 int inout_storage3d_int int3 int int
+atomicCompareExchange atomicCompareExchange.1 uint inout_storage1d_uint int uint uint
+atomicCompareExchange atomicCompareExchange.1 uint inout_storage2d_uint int2 uint uint
+atomicCompareExchange atomicCompareExchange.1 uint inout_storage3d_uint int3 uint uint
+tex2Doffset tex2D.1 int sampler2d_int float2 int2
+tex2Doffset tex2D.1 int4 sampler2d_int4 float2 int2
+tex2Doffset tex2D.1 uint sampler2d_uint float2 int2
+tex2Doffset tex2D.1 uint4 sampler2d_uint4 float2 int2
+tex2Doffset tex2D.1 float sampler2d_float float2 int2
+tex2Doffset tex2D.1 float4 sampler2d_float4 float2 int2
+tex2Dgradoffset tex2Dgrad.1 int sampler2d_int float2 float2 float2 int2
+tex2Dgradoffset tex2Dgrad.1 int4 sampler2d_int4 float2 float2 float2 int2
+tex2Dgradoffset tex2Dgrad.1 uint sampler2d_uint float2 float2 float2 int2
+tex2Dgradoffset tex2Dgrad.1 uint4 sampler2d_uint4 float2 float2 float2 int2
+tex2Dgradoffset tex2Dgrad.1 float sampler2d_float float2 float2 float2 int2
+tex2Dgradoffset tex2Dgrad.1 float4 sampler2d_float4 float2 float2 float2 int2
+tex2Dlodoffset tex2Dlod.1 int sampler2d_int float4 int2
+tex2Dlodoffset tex2Dlod.1 int4 sampler2d_int4 float4 int2
+tex2Dlodoffset tex2Dlod.1 uint sampler2d_uint float4 int2
+tex2Dlodoffset tex2Dlod.1 uint4 sampler2d_uint4 float4 int2
+tex2Dlodoffset tex2Dlod.1 float sampler2d_float float4 int2
+tex2Dlodoffset tex2Dlod.1 float4 sampler2d_float4 float4 int2
+tex2Dgather tex2DgatherN.0 float4 sampler2d_float4 float2 int
+tex2Dgather tex2DgatherR.0 float4 sampler2d_float4 float2
+tex2Dgatheroffset tex2DgatherN.1 float4 sampler2d_float4 float2 int2 int
+tex2Dgatheroffset tex2DgatherR.1 float4 sampler2d_float4 float2 int2

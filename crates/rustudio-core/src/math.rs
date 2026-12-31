@@ -175,6 +175,10 @@ pub fn cf_inv(a: &Xform) -> Xform {
 
 /// Roblox single-precision CFrame / rotation arithmetic, matching Roblox's
 /// float32 operation order (adapted from roblox-engine-emulator).
+///
+/// Subnormal results are the calling thread's float mode's: a script that
+/// flushes them does so here too, and in a client's render step, which keeps
+/// them, a turn too small to square in the other mode is still a turn.
 pub mod cf32 {
     use super::{Mat3, Vec3, Xform};
 
@@ -200,21 +204,16 @@ pub mod cf32 {
     }
 
     #[inline]
-    fn ftz(x: f32) -> f32 {
-        if x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
-    }
-
-    #[inline]
     pub fn dot3(a: V3, b: V3) -> f32 {
-        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(a[2] * b[2]))
+        (a[0] * b[0] + a[1] * b[1]) + a[2] * b[2]
     }
 
     #[inline]
     pub fn cross3(a: V3, b: V3) -> V3 {
         [
-            ftz(ftz(a[1] * b[2]) - ftz(a[2] * b[1])),
-            ftz(ftz(a[2] * b[0]) - ftz(a[0] * b[2])),
-            ftz(ftz(a[0] * b[1]) - ftz(a[1] * b[0])),
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
         ]
     }
 
@@ -319,7 +318,7 @@ pub mod cf32 {
                 b'Y' => y,
                 _ => z,
             };
-            elementary(axis, angle.sin(), angle.cos())
+            elementary(axis, crate::crt32::sin(angle), crate::crt32::cos(angle))
         };
         let axes = order.as_bytes();
         let product = sparse_mul(&sparse_mul(&factor(axes[0]), &factor(axes[1])), &factor(axes[2]));
@@ -327,78 +326,79 @@ pub mod cf32 {
     }
 
     pub fn to_euler(order: &str, r: &Rot) -> (f32, f32, f32) {
+        use crate::crt32::{asin, atan2};
         let (half, lock) = (std::f64::consts::FRAC_PI_2 as f32, 0.9999996_f32);
         match order {
             "XYZ" => {
                 let m = r[0][2];
                 if m < lock {
                     if m > -lock {
-                        ((-r[1][2]).atan2(r[2][2]), m.asin(), (-r[0][1]).atan2(r[0][0]))
+                        (atan2(-r[1][2], r[2][2]), asin(m), atan2(-r[0][1], r[0][0]))
                     } else {
-                        (-r[1][0].atan2(r[1][1]), -half, 0.0)
+                        (-atan2(r[1][0], r[1][1]), -half, 0.0)
                     }
                 } else {
-                    (r[1][0].atan2(r[1][1]), half, 0.0)
+                    (atan2(r[1][0], r[1][1]), half, 0.0)
                 }
             }
             "YXZ" => {
                 let m = r[1][2];
                 if m < lock {
                     if m > -lock {
-                        ((-m).asin(), r[0][2].atan2(r[2][2]), r[1][0].atan2(r[1][1]))
+                        (asin(-m), atan2(r[0][2], r[2][2]), atan2(r[1][0], r[1][1]))
                     } else {
-                        (half, r[0][1].atan2(r[0][0]), 0.0)
+                        (half, atan2(r[0][1], r[0][0]), 0.0)
                     }
                 } else {
-                    (-half, (-r[0][1]).atan2(r[0][0]), 0.0)
+                    (-half, atan2(-r[0][1], r[0][0]), 0.0)
                 }
             }
             "ZXY" => {
                 let m = r[2][1];
                 if m < lock {
                     if m > -lock {
-                        (m.asin(), (-r[2][0]).atan2(r[2][2]), (-r[0][1]).atan2(r[1][1]))
+                        (asin(m), atan2(-r[2][0], r[2][2]), atan2(-r[0][1], r[1][1]))
                     } else {
-                        (-half, 0.0, -r[0][2].atan2(r[0][0]))
+                        (-half, 0.0, -atan2(r[0][2], r[0][0]))
                     }
                 } else {
-                    (half, 0.0, r[0][2].atan2(r[0][0]))
+                    (half, 0.0, atan2(r[0][2], r[0][0]))
                 }
             }
             "XZY" => {
                 let m = r[0][1];
                 if m < lock {
                     if m > -lock {
-                        (r[2][1].atan2(r[1][1]), r[0][2].atan2(r[0][0]), (-m).asin())
+                        (atan2(r[2][1], r[1][1]), atan2(r[0][2], r[0][0]), asin(-m))
                     } else {
-                        (r[2][0].atan2(r[2][2]), 0.0, half)
+                        (atan2(r[2][0], r[2][2]), 0.0, half)
                     }
                 } else {
-                    ((-r[2][0]).atan2(r[2][2]), 0.0, -half)
+                    (atan2(-r[2][0], r[2][2]), 0.0, -half)
                 }
             }
             "YZX" => {
                 let m = r[1][0];
                 if m < lock {
                     if m > -lock {
-                        ((-r[1][2]).atan2(r[1][1]), (-r[2][0]).atan2(r[0][0]), m.asin())
+                        (atan2(-r[1][2], r[1][1]), atan2(-r[2][0], r[0][0]), asin(m))
                     } else {
-                        (0.0, -r[2][1].atan2(r[2][2]), -half)
+                        (0.0, -atan2(r[2][1], r[2][2]), -half)
                     }
                 } else {
-                    (0.0, r[2][1].atan2(r[2][2]), half)
+                    (0.0, atan2(r[2][1], r[2][2]), half)
                 }
             }
             _ => {
                 let m = r[2][0];
                 if m < lock {
                     if m > -lock {
-                        (r[2][1].atan2(r[2][2]), (-m).asin(), r[1][0].atan2(r[0][0]))
+                        (atan2(r[2][1], r[2][2]), asin(-m), atan2(r[1][0], r[0][0]))
                     } else {
-                        (0.0, half, -r[0][1].atan2(r[0][2]))
+                        (0.0, half, -atan2(r[0][1], r[0][2]))
                     }
                 } else {
-                    (0.0, -half, (-r[0][1]).atan2(-r[0][2]))
+                    (0.0, -half, atan2(-r[0][1], -r[0][2]))
                 }
             }
         }
@@ -406,7 +406,7 @@ pub mod cf32 {
 
     pub fn from_axis_angle(axis: V3, angle: f32) -> Rot {
         let [x, y, z] = unit3(axis);
-        let (s, c) = (angle.sin(), angle.cos());
+        let (s, c) = (crate::crt32::sin(angle), crate::crt32::cos(angle));
         let t = 1.0 - c;
         let (xx, yy, zz) = (x * x, y * y, z * z);
         let (xy, xz, yz) = (x * y, x * z, y * z);
@@ -420,7 +420,7 @@ pub mod cf32 {
 
     pub fn to_axis_angle(r: &Rot) -> (V3, f32) {
         let cos = (0.5 * (((r[0][0] + r[1][1]) + r[2][2]) - 1.0)).clamp(-1.0, 1.0);
-        let angle = cos.acos();
+        let angle = crate::crt32::acos(cos);
         if angle == 0.0 {
             return ([1.0, 0.0, 0.0], 0.0);
         }
@@ -518,12 +518,11 @@ pub mod cf32 {
 
     #[inline]
     fn quat_dot(a: Quat, b: Quat) -> f32 {
-        ftz(ftz(ftz(a[0] * b[0]) + ftz(a[1] * b[1])) + ftz(ftz(a[2] * b[2]) + ftz(a[3] * b[3])))
+        (a[0] * b[0] + a[1] * b[1]) + (a[2] * b[2] + a[3] * b[3])
     }
 
     pub fn rot_from_quat(q: Quat) -> Rot {
-        let d = quat_dot(q, q);
-        let k = if d < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / d.sqrt() };
+        let k = 1.0 / quat_dot(q, q).sqrt();
         let [x, y, z, w] = q.map(|c| c * k);
         let (x2, y2, z2) = (x + x, y + y, z + z);
         let (xx, xy, xz) = (x * x2, x * y2, x * z2);
@@ -537,8 +536,8 @@ pub mod cf32 {
     }
 
     pub fn rotation_between(a: V3, b: V3) -> Rot {
-        let length = ftz(dot3(a, a) * dot3(b, b)).sqrt();
-        let w = ftz(length + dot3(a, b));
+        let length = (dot3(a, a) * dot3(b, b)).sqrt();
+        let w = length + dot3(a, b);
         let q = if w < 1e-5 * length {
             let axis = if a[0].abs() <= a[1].abs() { [0.0, -a[2], a[1]] } else { [-a[2], 0.0, a[0]] };
             [axis[0], axis[1], axis[2], 0.0]
@@ -546,8 +545,7 @@ pub mod cf32 {
             let c = cross3(a, b);
             [c[0], c[1], c[2], w]
         };
-        let qd = quat_dot(q, q);
-        let k = if qd < f32::MIN_POSITIVE { f32::INFINITY } else { 1.0 / qd.sqrt() };
+        let k = 1.0 / quat_dot(q, q).sqrt();
         rot_from_quat(q.map(|c| c * k))
     }
 
@@ -580,10 +578,10 @@ pub mod cf32 {
             return rot_from_quat(blend.map(|v| v * k));
         }
         let sin_omega = (1.0 - c * c).sqrt();
-        let omega = c.acos();
+        let omega = crate::crt32::acos(c);
         let k = 1.0 / sin_omega;
-        let w0 = ((1.0 - t) * omega).sin() * k;
-        let w1 = (t * omega).sin() * k;
+        let w0 = crate::crt32::sin((1.0 - t) * omega) * k;
+        let w1 = crate::crt32::sin(t * omega) * k;
         rot_from_quat([0, 1, 2, 3].map(|i| q0[i] * w0 + q1[i] * w1))
     }
 
@@ -618,6 +616,7 @@ pub mod cf32 {
         sum.sqrt() / std::f32::consts::SQRT_2 <= eps
     }
 
+    #[inline]
     pub fn orthonormalized_within(rows: Rot, tolerance: f32) -> Rot {
         let (c0, c1, c2) = (column(&rows, 0), column(&rows, 1), column(&rows, 2));
         let off = |a: V3, b: V3, want: f32| (dot3(a, b) - want).abs() > tolerance;
@@ -634,6 +633,7 @@ pub mod cf32 {
     }
 
     /// Part CFrame storage: orthonormalized only past 1e-5; non-finite becomes identity.
+    #[inline]
     pub fn stored_part(xf: Xform) -> Xform {
         let normal = orthonormalized_within(rot_of(&xf.rot), 1e-5);
         let rot = if normal.iter().flatten().all(|v| v.is_finite()) {
@@ -710,7 +710,8 @@ pub mod cf32 {
     pub(crate) fn sines_deg(deg: Vec3) -> (f32, f32, f32, f32, f32, f32) {
         let rad = |a: f32| a * std::f32::consts::PI / 180.0;
         let (x, y, z) = (rad(deg.x), rad(deg.y), rad(deg.z));
-        (x.sin(), x.cos(), y.sin(), y.cos(), z.sin(), z.cos())
+        let (s, c) = (crate::crt32::sin, crate::crt32::cos);
+        (s(x), c(x), s(y), c(y), s(z), c(z))
     }
 
     /// `parent:Inverse() * world` in Roblox f32 evaluation order (adapted from

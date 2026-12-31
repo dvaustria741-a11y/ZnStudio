@@ -686,11 +686,17 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
                 entries.push((idx, v));
             }
             entries.sort_by_key(|(idx, _)| *idx);
+            // A bare name takes the next slot of the names given so far, not
+            // its list index; a later entry replaces an earlier one in the same
+            // slot (REE tools/parity/expected/humanoid_description_emotes.txt:
+            // equip-mixed, equip-holes, equip-collide).
             let mut by_slot: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
-            for (idx, v) in entries {
+            let mut names = 0;
+            for (_, v) in entries {
                 match v {
                     Value::String(s) => {
-                        by_slot.insert(idx, s.to_string_lossy());
+                        names += 1;
+                        by_slot.insert(names, s.to_string_lossy());
                     }
                     Value::Table(e) => {
                         let slot = match e.get::<Value>("Slot")? {

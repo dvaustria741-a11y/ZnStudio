@@ -27,10 +27,18 @@ use rustudio_core::math::Xform;
 use crate::ltypes::*;
 use crate::runtime::domains::geometry::nav::LPathWaypoint;
 use crate::runtime::domains::services::reflect::LCaps;
+use crate::runtime::domains::web_social::user::DomainUser;
 use crate::runtime::editable::LContent;
 use crate::runtime::{LInst, World, inst_value, rt_err};
 
-/// Maximum table recursion depth before raising `"Max lua stack size reached"`.
+/// The Lua stack slot no copied table may sit above (`"Max lua stack size
+/// reached"`): the outermost table sits at the height of the call's frame
+/// (`self` and the arguments, the player among them; a callback's results
+/// alone), a table in an array one slot above its parent, one in a
+/// dictionary two, and the outermost is never refused. So FireServer takes
+/// an array nested 299 deep and a dictionary 150, FireClient 298 and 149
+/// (REE tools/parity/expected/loopback/remote_depth.txt, remote_nesting.txt;
+/// as `table_copy`'s BindableEvent copy counts it).
 const MAX_TABLE_DEPTH: usize = 300;
 /// Maximum total visited Lua values in one exported payload before raising `"table too large"`.
 const MAX_COPY_VALUES: u64 = 1 << 22;
@@ -56,7 +64,7 @@ pub enum XferContent {
 
 /// A compact Lua value that can cross between server and client VMs.
 ///
-/// Larger/rarer datatypes are boxed so `size_of::<Xfer>() <= 24` bytes (down from
+/// Larger/rarer datatypes are boxed so `size_of::<Xfer> <= 24` bytes (down from
 /// 64 bytes previously), improving cache density for every remote argument list
 /// and transferred table.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -103,10 +111,14 @@ pub enum Xfer {
     Content(Box<XferContent>),
     Random(LRandom),
     TweenInfo(Box<LTweenInfo>),
+    /// A `User`: its domain type, domain id, id and the Roblox user id it
+    /// stands for (0 when none), all of which cross (REE
+    /// tools/parity/expected/loopback/user_remotes.txt).
+    User(Box<(u8, i64, i64, i64)>),
 }
 
 // Keep `Xfer` compact (≤ 32 bytes on 64-bit, half the previous 64-byte size)
-// without heap-allocating `Ref` (`align_of::<Ref>() == 16`).
+// without heap-allocating `Ref` (`align_of::<Ref> == 16`).
 const _: () = assert!(std::mem::size_of::<Xfer>() <= 32);
 
 impl Xfer {
@@ -436,7 +448,9 @@ fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
         }
         _ => {
             let text = crate::runtime::table_copy::raw_tostring_key(lua, k)?;
-            let tag = crate::runtime::ext::table_key_type_tag(k);
+            // (typeof names a script-made datatype: REE tools/parity/expected/
+            // table_keys.txt "key RaycastParams: fire ... <RaycastParams>")
+            let tag = crate::runtime::ext::table_key_type_tag_lua(lua, k);
             Ok(format!("<{tag}> ({text})").into_bytes().into_boxed_slice())
         }
     }
@@ -464,7 +478,7 @@ fn format_i64_bytes(n: i64) -> Box<[u8]> {
 }
 
 /// Single-dispatch userdata export using `AnyUserData::type_id()` (one `TypeId`
-/// lookup instead of up to 30 sequential `mlua::borrow::<T>()` FFI checks).
+/// lookup instead of up to 30 sequential `mlua::borrow::<T>` FFI checks).
 #[inline]
 fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     let Some(tid) = u.type_id() else {
@@ -642,6 +656,12 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     if tid == TypeId::of::<LRandom>() {
         return Ok(u.borrow::<LRandom>().map(|x| Xfer::Random(*x)).unwrap_or(Xfer::Nil));
     }
+    if tid == TypeId::of::<DomainUser>() {
+        return Ok(u
+            .borrow::<DomainUser>()
+            .map(|x| Xfer::User(Box::new((x.kind, x.domain, x.id, x.user_id))))
+            .unwrap_or(Xfer::Nil));
+    }
     if tid == TypeId::of::<LCaps>() {
         return Ok(u
             .borrow::<LCaps>()
@@ -654,7 +674,7 @@ fn export_userdata(v: &Value, u: &AnyUserData) -> mlua::Result<Xfer> {
     Ok(Xfer::Nil)
 }
 
-fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
+fn export_inner(v: &Value, height: usize, root: bool, active: &mut ActiveTables, tally: &mut u64) -> mlua::Result<Xfer> {
     *tally += 1;
     if *tally > MAX_COPY_VALUES {
         return Err(rt_err("table too large"));
@@ -668,7 +688,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
         Value::Buffer(b) => Ok(Xfer::Buffer(b.to_vec().into_boxed_slice())),
         Value::Vector(_) => Ok(Xfer::V3(v3_opt(v).map(|x| x.0).unwrap_or_default())),
         Value::Table(t) => {
-            if depth >= MAX_TABLE_DEPTH {
+            if !root && height > MAX_TABLE_DEPTH {
                 return Err(rt_err("Max lua stack size reached"));
             }
             let id = t.to_pointer() as usize;
@@ -682,7 +702,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
                     let mut out = Vec::with_capacity(array_len);
                     for i in 1..=array_len {
                         let elem: Value = t.raw_get(i)?;
-                        out.push(export_inner(&elem, depth + 1, active, tally)?);
+                        out.push(export_inner(&elem, height + 1, false, active, tally)?);
                     }
                     Ok(Xfer::Array(out.into_boxed_slice()))
                 } else {
@@ -696,7 +716,7 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
                             break;
                         }
                         let kb = key_to_bytes(&lua, &k)?;
-                        let xv = export_inner(&val, depth + 1, active, tally)?;
+                        let xv = export_inner(&val, height + 2, false, active, tally)?;
                         out.push((kb, xv));
                         cur_key = k;
                     }
@@ -721,7 +741,42 @@ fn export_inner(v: &Value, depth: usize, active: &mut ActiveTables, tally: &mut 
 pub fn export(v: &Value) -> mlua::Result<Xfer> {
     let mut active = ActiveTables::new();
     let mut tally = 0u64;
-    export_inner(v, 0, &mut active, &mut tally)
+    export_inner(v, 1, true, &mut active, &mut tally)
+}
+
+/// The stack-height and cycle checks alone, as a data store, a memory store
+/// or MessagingService makes them before looking at what the tables hold:
+/// the outermost table sits at slot `height` (1 for SetAsync, so an array 300
+/// deep and a dictionary 150; 6 for an UpdateAsync callback's result; 4 for
+/// PublishAsync: REE table_depth "datastore-set deepest 300", "datastore-
+/// update deepest 295", "messaging deepest 297", "datastore-set-function-
+/// then-deep error Max lua stack size reached", "sortedmap-ring error tables
+/// cannot be cyclic").
+pub fn check_nesting(v: &Value, height: usize) -> mlua::Result<()> {
+    fn walk(v: &Value, height: usize, root: bool, active: &mut Vec<usize>) -> mlua::Result<()> {
+        let Value::Table(t) = v else { return Ok(()) };
+        if !root && height > MAX_TABLE_DEPTH {
+            return Err(rt_err("Max lua stack size reached"));
+        }
+        let id = t.to_pointer() as usize;
+        if active.contains(&id) {
+            return Err(rt_err("tables cannot be cyclic"));
+        }
+        active.push(id);
+        let len = t.raw_len();
+        if len >= 1 {
+            for i in 1..=len {
+                walk(&t.raw_get::<Value>(i)?, height + 1, false, active)?;
+            }
+        } else {
+            for pair in t.clone().pairs::<Value, Value>() {
+                walk(&pair?.1, height + 2, false, active)?;
+            }
+        }
+        active.pop();
+        Ok(())
+    }
+    walk(v, height, true, &mut Vec::new())
 }
 
 /// Converts a sequence of Lua remote arguments, reusing one stack-allocated
@@ -740,7 +795,7 @@ pub fn export_args_with_depth<'a>(
     let mut active = ActiveTables::new();
     let mut tally = 0u64;
     for v in it {
-        out.push(export_inner(v, initial_depth, &mut active, &mut tally)?);
+        out.push(export_inner(v, initial_depth, true, &mut active, &mut tally)?);
     }
     Ok(out)
 }
@@ -828,6 +883,10 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
         }
         Xfer::Random(r) => ud(lua.create_userdata(*r)?),
         Xfer::TweenInfo(t) => ud(lua.create_userdata(t.as_ref().clone())?),
+        Xfer::User(x) => {
+            let (kind, domain, id, user_id) = **x;
+            ud(lua.create_userdata(DomainUser { id, kind, domain, user_id })?)
+        }
     })
 }
 
@@ -846,6 +905,12 @@ const fn varint_bytes(n: usize) -> usize {
     } else {
         5
     }
+}
+
+/// Bytes of a 64-bit varint (7 bits a byte).
+#[inline]
+const fn varint_bytes_u64(n: u64) -> usize {
+    if n == 0 { 1 } else { (64 - n.leading_zeros() as usize).div_ceil(7) }
 }
 
 /// True when `cf.rot` is one of the 24 axis-aligned basis rotations (compressed
@@ -942,6 +1007,12 @@ fn wire_xfer_bytes_inner(x: &Xfer, compress_buffers: bool) -> usize {
             }
         }
         Xfer::TweenInfo(_) => 16,
+        // tag, domain type, then the domain id, id and user id as zigzag
+        // varints (REE user_remotes "over by": 5 for small ids, 19 for 2^53)
+        Xfer::User(x) => {
+            let zigzag = |n: i64| varint_bytes_u64(((n << 1) ^ (n >> 63)) as u64);
+            2 + zigzag(x.1) + zigzag(x.2) + zigzag(x.3)
+        }
     }
 }
 
@@ -1068,6 +1139,28 @@ mod tests {
         rt.bind_globals().unwrap();
         rt.install_side().unwrap();
         rt
+    }
+
+    #[test]
+    fn remote_signals_reject_wrong_side_listeners_before_connecting() {
+        for (side, valid, wrong) in [
+            (Side::Server, "OnServerEvent", "OnClientEvent"),
+            (Side::Client, "OnClientEvent", "OnServerEvent"),
+        ] {
+            let rt = make_rt(side);
+            rt.lua.load(r#"
+                local valid, wrong = ...
+                local storage = game:GetService('ReplicatedStorage')
+                for _,event in {storage.Rel, storage.Unrel} do
+                    local connection = event[valid]:Connect(function() end)
+                    assert(connection.Connected)
+                    connection:Disconnect()
+                    local ok, err = pcall(function() event[wrong]:Once(function() end) end)
+                    assert(not ok and string.find(tostring(err), wrong .. ' can only be used', 1, true))
+                end
+            "#).call::<()>((valid, wrong)).unwrap();
+            rt.leave();
+        }
     }
 
     #[test]

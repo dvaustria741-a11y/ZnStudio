@@ -7,7 +7,7 @@ use std::time::Duration;
 use tracing::warn;
 
 use sctk::reexports::client::delegate_dispatch;
-use sctk::reexports::client::protocol::wl_pointer::WlPointer;
+use sctk::reexports::client::protocol::wl_pointer::{self, WlPointer};
 use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle, Dispatch};
@@ -169,10 +169,14 @@ impl PointerHandler for WinitState {
                         window_id,
                     );
                 },
-                PointerEventKind::Axis { horizontal, vertical, .. } => {
+                PointerEventKind::Axis { horizontal, vertical, source, .. } => {
                     // Get the current phase.
                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
 
+                    let is_wheel_source = matches!(
+                        source,
+                        Some(wl_pointer::AxisSource::Wheel | wl_pointer::AxisSource::WheelTilt)
+                    );
                     let has_discrete_scroll = horizontal.discrete != 0 || vertical.discrete != 0;
 
                     // Figure out what to do about start/ended phases here.
@@ -183,8 +187,8 @@ impl PointerHandler for WinitState {
                         TouchPhase::Ended
                     } else {
                         match pointer_data.phase {
-                            // Discrete scroll only results in moved events.
-                            _ if has_discrete_scroll => TouchPhase::Moved,
+                            // Discrete / wheel scroll only results in moved events.
+                            _ if has_discrete_scroll || is_wheel_source => TouchPhase::Moved,
                             TouchPhase::Started | TouchPhase::Moved => TouchPhase::Moved,
                             _ => TouchPhase::Started,
                         }
@@ -193,21 +197,14 @@ impl PointerHandler for WinitState {
                     // Update the phase.
                     pointer_data.phase = phase;
 
-                    // Mice events have both pixel and discrete delta's at the same time. So prefer
-                    // the discrete values if they are present.
-                    let delta = if has_discrete_scroll {
-                        // NOTE: Wayland sign convention is the inverse of winit.
-                        MouseScrollDelta::LineDelta(
-                            (-horizontal.discrete) as f32,
-                            (-vertical.discrete) as f32,
-                        )
-                    } else {
-                        // NOTE: Wayland sign convention is the inverse of winit.
-                        MouseScrollDelta::PixelDelta(
-                            LogicalPosition::new(-horizontal.absolute, -vertical.absolute)
-                                .to_physical(scale_factor),
-                        )
-                    };
+                    let delta = wayland_axis_scroll_delta(
+                        horizontal.discrete,
+                        vertical.discrete,
+                        horizontal.absolute,
+                        vertical.absolute,
+                        source,
+                        scale_factor,
+                    );
 
                     self.events_sink.push_window_event(
                         WindowEvent::MouseWheel { device_id, delta, phase },
@@ -229,6 +226,48 @@ pub struct WinitPointerData {
 
     /// Viewport for fractional cursor.
     viewport: Option<WpViewport>,
+}
+
+// rustudio: Convert Wayland axis scroll values to winit MouseScrollDelta.
+// Wayland wheel axis events report 15.0 surface-local units per detent (libinput standard).
+// When a wheel event arrives with `discrete == 0` (e.g. compositors omitting deprecated
+// `axis_discrete` or high-resolution sub-detent wheel events), emit fractional `LineDelta`
+// notches (`-absolute / 15.0`) instead of `PixelDelta(15.0)`, which loses ~2.67x when
+// scaled as points. Also detect hi-res sub-detent events paired with a discrete rollover
+// (`|absolute| < 7.5 * |discrete|`) so they are never double-counted.
+fn wayland_axis_scroll_delta(
+    h_discrete: i32,
+    v_discrete: i32,
+    h_absolute: f64,
+    v_absolute: f64,
+    source: Option<wl_pointer::AxisSource>,
+    scale_factor: f64,
+) -> MouseScrollDelta {
+    const WAYLAND_WHEEL_UNITS_PER_NOTCH: f64 = 15.0;
+    let is_wheel = matches!(
+        source,
+        Some(wl_pointer::AxisSource::Wheel | wl_pointer::AxisSource::WheelTilt)
+    );
+    let has_discrete = h_discrete != 0 || v_discrete != 0;
+    let is_hires_rollover = is_wheel
+        && has_discrete
+        && ((v_discrete != 0 && v_absolute != 0.0 && v_absolute.abs() < 7.5 * (v_discrete.abs() as f64))
+            || (h_discrete != 0 && h_absolute != 0.0 && h_absolute.abs() < 7.5 * (h_discrete.abs() as f64)));
+
+    if is_wheel && (!has_discrete || is_hires_rollover) && (h_absolute != 0.0 || v_absolute != 0.0) {
+        MouseScrollDelta::LineDelta(
+            (-h_absolute / WAYLAND_WHEEL_UNITS_PER_NOTCH) as f32,
+            (-v_absolute / WAYLAND_WHEEL_UNITS_PER_NOTCH) as f32,
+        )
+    } else if has_discrete {
+        // NOTE: Wayland sign convention is the inverse of winit.
+        MouseScrollDelta::LineDelta((-h_discrete) as f32, (-v_discrete) as f32)
+    } else {
+        // NOTE: Wayland sign convention is the inverse of winit.
+        MouseScrollDelta::PixelDelta(
+            LogicalPosition::new(-h_absolute, -v_absolute).to_physical(scale_factor),
+        )
+    }
 }
 
 impl WinitPointerData {
@@ -285,8 +324,8 @@ impl WinitPointerData {
     }
 
     pub fn unconfine_pointer(&self) {
-        let inner = self.inner.lock().unwrap();
-        if let Some(confined_pointer) = inner.confined_pointer.as_ref() {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(confined_pointer) = inner.confined_pointer.take() {
             confined_pointer.destroy();
         }
     }
@@ -500,3 +539,52 @@ delegate_dispatch!(WinitState: [ WpCursorShapeDeviceV1: GlobalData] => SeatState
 delegate_dispatch!(WinitState: [ZwpPointerConstraintsV1: GlobalData] => PointerConstraintsState);
 delegate_dispatch!(WinitState: [ZwpLockedPointerV1: GlobalData] => PointerConstraintsState);
 delegate_dispatch!(WinitState: [ZwpConfinedPointerV1: GlobalData] => PointerConstraintsState);
+
+#[cfg(test)]
+mod wayland_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn wheel_without_discrete_converts_15_units_to_one_line_notch() {
+        let d = wayland_axis_scroll_delta(0, 0, 0.0, 15.0, Some(wl_pointer::AxisSource::Wheel), 2.0);
+        match d {
+            MouseScrollDelta::LineDelta(x, y) => {
+                assert_eq!(x, 0.0);
+                assert!((y - (-1.0)).abs() < 1e-5, "expected -1.0 notch, got {y}");
+            },
+            other => panic!("expected LineDelta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hires_wheel_rollover_does_not_double_count() {
+        let mut total_y = 0.0f32;
+        for step in 0..8 {
+            let discrete = if step == 7 { 1 } else { 0 };
+            let d = wayland_axis_scroll_delta(
+                0,
+                discrete,
+                0.0,
+                15.0 / 8.0,
+                Some(wl_pointer::AxisSource::Wheel),
+                1.0,
+            );
+            match d {
+                MouseScrollDelta::LineDelta(_, y) => total_y += y,
+                other => panic!("expected LineDelta, got {other:?}"),
+            }
+        }
+        assert!((total_y - (-1.0)).abs() < 1e-4, "8 hi-res sub-detents must sum to -1.0 notch, got {total_y}");
+    }
+
+    #[test]
+    fn finger_touchpad_stays_pixel_delta() {
+        let d = wayland_axis_scroll_delta(0, 0, 0.0, 12.0, Some(wl_pointer::AxisSource::Finger), 2.0);
+        match d {
+            MouseScrollDelta::PixelDelta(p) => {
+                assert!((p.y - (-24.0)).abs() < 1e-5, "expected -24.0 physical px, got {}", p.y);
+            },
+            other => panic!("expected PixelDelta, got {other:?}"),
+        }
+    }
+}

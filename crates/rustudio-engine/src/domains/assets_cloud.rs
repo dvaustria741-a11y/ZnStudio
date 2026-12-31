@@ -361,13 +361,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     })
 }
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
-    // Studio 0.747 stores SurfaceAppearance.Color clamped to 0..1 per channel
-    // (Color3.new(2, 1.5, -1) reads back 1, 1, 0); the renderer takes it as is.
-    if class=="SurfaceAppearance" && key=="Color" {
-        let c=opt_ud::<LColor3>(value).ok_or_else(||rt_err(format!("Unable to assign property Color. Color3 expected, got {}",crate::cmeta::type_name(value))))?;
-        let [r_,g,b]=c.0.map(|v| if v.is_nan() {0.0} else {v.clamp(0.0,1.0)});
-        store_prop(lua,r,key,Variant::Color3(rbx_dom_weak::types::Color3::new(r_,g,b)))?;return Ok(true)
-    }
     if class=="SurfaceAppearance" && key=="SurfaceSlot" {
         let n=match value {Value::Integer(n)=>*n as i32,Value::Number(n)=>*n as i32,_=>return Err(rt_err("Unable to cast value to int"))};
         store_prop(lua,r,key,Variant::Int32(n))?;return Ok(true)
@@ -434,14 +427,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 pending.extend_from_slice(i.children());
                 let db = rustudio_core::doc::db();
                 let Some(class) = db.classes.get(i.class.as_str()) else { continue };
+                // (a ContentId and the Content that mirrors it, AnimationId and
+                // AnimationContent, are one asset: the id as written, once;
+                // REE content_ids "PreloadAsync returned true 22",
+                // "preloaded  rbxassetid://4848")
+                let mut ids = Vec::new();
+                let mut uris = Vec::new();
                 for c in db.superclasses_iter(class) {
                     for key in c.properties.keys() {
                         match d.prop(r, key) {
-                            Some(Variant::ContentId(id)) => add(id.as_str().to_string()),
-                            Some(Variant::Content(content)) => { if let Some(uri) = content.as_uri() { add(uri.to_string()); } },
-                            _ => {},
+                            Some(Variant::ContentId(id)) => ids.push(id.as_str().to_string()),
+                            Some(Variant::Content(content)) => {
+                                if let Some(uri) = content.as_uri() {
+                                    uris.push(uri.to_string());
+                                }
+                            }
+                            _ => {}
                         }
                     }
+                }
+                let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+                uris.retain(|u| !ids.iter().any(|id| same(id, u)));
+                for id in ids.into_iter().chain(uris) {
+                    add(id);
                 }
             }
         }
@@ -676,6 +684,8 @@ mod tests {
 local ok,e=pcall(function()return workspace:FindFirstChild('AC_Realtime')end)
 assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
 local ok,e=pcall(function()return workspace:GetChildren()end)
+assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
+local ok,e=pcall(function()return workspace:GetDescendants()end)
 assert(not ok and string.find(tostring(e),"The current thread cannot access 'RealtimeMedia' (lacking capability InternalTest)",1,true))
 local ok,e=pcall(function()return Instance.new('RealtimeMedia')end)
 assert(not ok and string.find(tostring(e),"The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",1,true))

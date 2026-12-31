@@ -106,17 +106,24 @@ pub(crate) struct GpuCanvasTarget {
     _texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(crate) size: [u32; 2],
+    pub(crate) world: bool,
+    pub(crate) content_hash: u64,
+    pub(crate) atlas_height: usize,
     pub(crate) job: Arc<GpuCanvasJob>,
     renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
 }
 
 impl Drop for GpuCanvasTarget {
     fn drop(&mut self) {
+        if self.world {
+            rustudio_render::world_gui::unregister_native(self.tex_id);
+        }
         self.renderer.write().free_texture(&self.tex_id);
     }
 }
 
 impl GpuCanvasTarget {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         rs: &egui_wgpu::RenderState,
         size: [u32; 2],
@@ -124,6 +131,9 @@ impl GpuCanvasTarget {
         radii: [f32; 4],
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
+        world: bool,
+        content_hash: u64,
+        atlas_height: usize,
     ) -> Self {
         let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("canvas_group_offscreen"),
@@ -145,6 +155,9 @@ impl GpuCanvasTarget {
             &view,
             wgpu::FilterMode::Linear,
         );
+        if world {
+            rustudio_render::world_gui::register_native(tex_id, texture.clone());
+        }
         let job = Arc::new(GpuCanvasJob {
             tex_id,
             view: view.clone(),
@@ -160,18 +173,41 @@ impl GpuCanvasTarget {
             _texture: texture,
             view,
             size,
+            world,
+            content_hash,
+            atlas_height,
             job,
             renderer: rs.renderer.clone(),
         }
     }
 
+    /// Updates the offscreen job only if the local-space geometry, size, radii,
+    /// dynamic state, or child dirty state actually changed; scrolling a
+    /// `CanvasGroup` leaves its local-space render target intact with 0 GPU
+    /// render passes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_job(
         &mut self,
         rect: egui::Rect,
         radii: [f32; 4],
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
+        force_dirty: bool,
+        content_hash: u64,
+        atlas_height: usize,
     ) {
+        if !dynamic
+            && !self.job.dynamic
+            && !force_dirty
+            && self.content_hash == content_hash
+            && self.atlas_height == atlas_height
+            && self.job.rect == rect
+            && self.job.radii == radii
+        {
+            return;
+        }
+        self.content_hash = content_hash;
+        self.atlas_height = atlas_height;
         self.job = Arc::new(GpuCanvasJob {
             tex_id: self.tex_id,
             view: self.view.clone(),
@@ -184,8 +220,28 @@ impl GpuCanvasTarget {
         });
     }
 
-    /// Scales font-atlas V coordinates when egui's font atlas grows vertically.
-    pub(crate) fn rescale_font_uvs(&mut self, s: f32) {
+    /// Scales font-atlas V coordinates idempotently when egui's font atlas grows
+    /// vertically from `self.atlas_height` to `cur_atlas_height`. Targets already
+    /// tessellated at `cur_atlas_height` (e.g. composited after mid-frame growth)
+    /// are left untouched, and `self.atlas_height == 0` (post-reset invalidation
+    /// sentinel) is preserved until the next full walk rebuilds UVs.
+    pub(crate) fn rescale_font_uvs_to(&mut self, cur_atlas_height: usize) {
+        if self.atlas_height == 0 {
+            return;
+        }
+        if cur_atlas_height <= self.atlas_height {
+            if cur_atlas_height > 0 {
+                self.atlas_height = cur_atlas_height;
+            }
+            return;
+        }
+        let ratio = cur_atlas_height / self.atlas_height;
+        if !ratio.is_power_of_two() || cur_atlas_height % self.atlas_height != 0 {
+            self.atlas_height = cur_atlas_height;
+            return;
+        }
+        let s = self.atlas_height as f32 / cur_atlas_height as f32;
+        self.atlas_height = cur_atlas_height;
         let has_font = self
             .job
             .meshes
@@ -213,10 +269,25 @@ impl GpuCanvasTarget {
             dirty: AtomicBool::new(true),
         });
     }
+
+    /// Marks this target stale after a font-atlas reset/overflow so the next walk
+    /// rebuilds its font-atlas UVs even if local geometry hashes match.
+    pub(crate) fn invalidate_font_atlas(&mut self) {
+        if self
+            .job
+            .meshes
+            .iter()
+            .any(|m| m.texture_id == egui::TextureId::default())
+        {
+            self.atlas_height = 0;
+            self.job.dirty.store(true, Ordering::Release);
+        }
+    }
 }
 
 pub(crate) struct GpuCanvasBatch {
     pub(crate) passes: Vec<Arc<GpuCanvasJob>>,
+    pub(crate) missing_flag: Option<Arc<AtomicBool>>,
 }
 
 struct GpuCanvasPipeline {
@@ -405,19 +476,21 @@ fn push_f32(dst: &mut Vec<u8>, v: f32) {
     dst.extend_from_slice(&v.to_le_bytes());
 }
 
-impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
-    fn prepare_with_textures(
-        &self,
+impl GpuCanvasBatch {
+    /// Encodes all dirty/dynamic `passes` into `encoder`, returning the
+    /// rendered `TextureId`s and whether any draw referenced a texture not yet
+    /// uploaded to `egui_wgpu::Renderer` (in which case that pass stays dirty).
+    fn encode_passes(
+        passes: &[Arc<GpuCanvasJob>],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
-        egui_encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
         textures: &egui_wgpu::TextureLookup<'_>,
-    ) -> Vec<wgpu::CommandBuffer> {
+    ) -> (Vec<egui::TextureId>, bool) {
         let mut rendered_ids: HashSet<egui::TextureId> = HashSet::new();
         let mut to_run: Vec<&Arc<GpuCanvasJob>> = Vec::new();
-        for pass in &self.passes {
+        for pass in passes {
             let child_updated = pass
                 .meshes
                 .iter()
@@ -428,7 +501,7 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
             }
         }
         if to_run.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         if !callback_resources.contains::<GpuCanvasPipeline>() {
@@ -559,44 +632,107 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
             queue.write_buffer(&pipeline.index_buf, 0, &index_bytes);
         }
 
+        let mut rendered = Vec::with_capacity(plans.len());
+        let mut any_missing = false;
         for plan in &plans {
-            let mut rpass = egui_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("canvas_group_offscreen"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &plan.job.view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if !plan.draws.is_empty() {
-                rpass.set_pipeline(&pipeline.mesh_pipeline);
-                rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
-                rpass.set_vertex_buffer(0, pipeline.vertex_buf.slice(..));
-                rpass.set_index_buffer(pipeline.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                for &(tex_id, start, end) in &plan.draws {
-                    let Some(bg) = textures.bind_group(&tex_id) else {
-                        continue;
-                    };
-                    rpass.set_bind_group(1, bg, &[]);
-                    rpass.draw_indexed(start..end, 0, 0..1);
+            let mut missing = false;
+            {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("canvas_group_offscreen"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &plan.job.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                if !plan.draws.is_empty() {
+                    rpass.set_pipeline(&pipeline.mesh_pipeline);
+                    rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
+                    rpass.set_vertex_buffer(0, pipeline.vertex_buf.slice(..));
+                    rpass.set_index_buffer(pipeline.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    for &(tex_id, start, end) in &plan.draws {
+                        let Some(bg) = textures.bind_group(&tex_id) else {
+                            missing = true;
+                            continue;
+                        };
+                        rpass.set_bind_group(1, bg, &[]);
+                        rpass.draw_indexed(start..end, 0, 0..1);
+                    }
+                }
+                if plan.job.radii.iter().any(|&r| r >= 0.5) {
+                    rpass.set_pipeline(&pipeline.mask_pipeline);
+                    rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
+                    rpass.draw(0..3, 0..1);
                 }
             }
-            if plan.job.radii.iter().any(|&r| r >= 0.5) {
-                rpass.set_pipeline(&pipeline.mask_pipeline);
-                rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
-                rpass.draw(0..3, 0..1);
+            if missing {
+                any_missing = true;
+            } else {
+                plan.job.dirty.store(false, Ordering::Release);
             }
-            plan.job.dirty.store(false, Ordering::Release);
+            rendered.push(plan.job.tex_id);
         }
+        (rendered, any_missing)
+    }
+}
 
+/// Immediately composites dirty/dynamic World GUI (`SurfaceGui`/`BillboardGui`)
+/// `CanvasGroup` offscreen targets on the GPU before `draw_world_gui` samples
+/// them. Returns `true` if any child texture wasn't uploaded to egui yet and
+/// needs a follow-up repaint.
+pub(crate) fn render_world_passes(
+    rs: &egui_wgpu::RenderState,
+    passes: &[Arc<GpuCanvasJob>],
+) -> bool {
+    if passes.is_empty() {
+        return false;
+    }
+    let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("world_canvas_group_offscreen"),
+    });
+    let (rendered, missing) = rs.renderer.write().with_callback_textures(|resources, textures| {
+        GpuCanvasBatch::encode_passes(passes, &rs.device, &rs.queue, &mut enc, resources, textures)
+    });
+    if !rendered.is_empty() {
+        rustudio_render::render_thread::perform(&rs.queue, vec![enc], None);
+        for id in rendered {
+            rustudio_render::world_gui::native_changed(id);
+        }
+    }
+    missing
+}
+
+impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
+    fn prepare_with_textures(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &egui_wgpu::ScreenDescriptor,
+        egui_encoder: &mut wgpu::CommandEncoder,
+        callback_resources: &mut egui_wgpu::CallbackResources,
+        textures: &egui_wgpu::TextureLookup<'_>,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let (_, any_missing) = Self::encode_passes(
+            &self.passes,
+            device,
+            queue,
+            egui_encoder,
+            callback_resources,
+            textures,
+        );
+        if any_missing {
+            if let Some(flag) = &self.missing_flag {
+                flag.store(true, Ordering::Release);
+            }
+        }
         Vec::new()
     }
 
@@ -761,7 +897,10 @@ mod tests {
             dynamic: true,
             dirty: AtomicBool::new(true),
         });
-        let cb = egui_wgpu::Callback::new_paint_callback(rect, GpuCanvasBatch { passes: vec![job] });
+        let cb = egui_wgpu::Callback::new_paint_callback(
+            rect,
+            GpuCanvasBatch { passes: vec![job], missing_flag: None },
+        );
         let prims = vec![egui::ClippedPrimitive {
             clip_rect: rect,
             primitive: egui::epaint::Primitive::Callback(cb),
@@ -866,7 +1005,7 @@ mod tests {
         });
         let cb = egui_wgpu::Callback::new_paint_callback(
             rect,
-            GpuCanvasBatch { passes: vec![inner_job.clone(), outer_job.clone()] },
+            GpuCanvasBatch { passes: vec![inner_job.clone(), outer_job.clone()], missing_flag: None },
         );
         let prims = vec![egui::ClippedPrimitive {
             clip_rect: rect,
@@ -892,5 +1031,83 @@ mod tests {
         // Border (2, 2): inner was opaque green (0, 200, 0, 255) -> at 50% group alpha: ~(0, 100, 0, 128).
         let border = at(2, 2);
         assert!(border[0] == 0 && (border[1] as i32 - 100).abs() <= 2 && (border[3] as i32 - 128).abs() <= 2, "border={border:?}");
+    }
+
+    #[test]
+    fn gpu_canvas_target_rescale_font_uvs_to_is_idempotent_and_exact() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, _queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let renderer = Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        )));
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cg_uv_test"),
+            size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let tex_id = renderer.write().register_native_texture(&device, &view, wgpu::FilterMode::Linear);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(16.0, 16.0));
+        let mut font_mesh = Mesh::with_texture(egui::TextureId::default());
+        font_mesh.vertices.push(Vertex { pos: Pos2::ZERO, uv: Pos2::new(0.25, 0.8), color: Color32::WHITE });
+        let job = Arc::new(GpuCanvasJob {
+            tex_id,
+            view: view.clone(),
+            size: [16, 16],
+            rect,
+            radii: [0.0; 4],
+            meshes: vec![Arc::new(font_mesh)],
+            dynamic: false,
+            dirty: AtomicBool::new(false),
+        });
+        let mut target = GpuCanvasTarget {
+            tex_id,
+            _texture: tex,
+            view,
+            size: [16, 16],
+            world: false,
+            content_hash: 1,
+            atlas_height: 512,
+            job,
+            renderer,
+        };
+        // Growing 512 -> 1024 scales V by 0.5 once; calling again with 1024 must be a no-op (never 0.25!).
+        target.rescale_font_uvs_to(1024);
+        assert!((target.job.meshes[0].vertices[0].uv.y - 0.4).abs() < 1e-6);
+        assert_eq!(target.atlas_height, 1024);
+        target.rescale_font_uvs_to(1024);
+        assert!((target.job.meshes[0].vertices[0].uv.y - 0.4).abs() < 1e-6);
+
+        // Post-reset invalidation sentinel (`atlas_height == 0`) must survive `rescale_font_uvs_to`.
+        target.invalidate_font_atlas();
+        assert_eq!(target.atlas_height, 0);
+        target.rescale_font_uvs_to(2048);
+        assert_eq!(target.atlas_height, 0, "sentinel 0 must not be overwritten");
+
+        // Next `update_job` at atlas_height=2048 must rebuild rather than early-return.
+        target.job.dirty.store(false, Ordering::Release);
+        target.update_job(rect, [0.0; 4], vec![], false, false, 1, 2048);
+        assert_eq!(target.atlas_height, 2048);
+        assert!(target.job.dirty.load(Ordering::Acquire));
+
+        // When a nested child CanvasGroup is dirty (`force_dirty == true`), `update_job`
+        // must re-dirty the parent even if local geometry hashes match.
+        target.job.dirty.store(false, Ordering::Release);
+        target.update_job(rect, [0.0; 4], vec![], false, false, 1, 2048);
+        assert!(!target.job.dirty.load(Ordering::Acquire), "unchanged static target stays clean");
+        target.update_job(rect, [0.0; 4], vec![], false, true, 1, 2048);
+        assert!(target.job.dirty.load(Ordering::Acquire), "dirty child forces parent re-composite");
     }
 }

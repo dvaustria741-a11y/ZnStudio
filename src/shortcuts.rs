@@ -558,6 +558,37 @@ pub fn normalize_shortcut(s: &str) -> Option<String> {
     Some(format_shortcut(ks.modifiers, ks.logical_key))
 }
 
+/// Closes the window, as its close button does. egui handles it itself, and
+/// macOS has it in the app menu (macos.rs).
+const QUIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
+
+/// Which actions the keyboard may trigger. In a playtest the keys are the
+/// game's: Ctrl is often crouch, and Z, Q, S and D walk on an AZERTY keyboard.
+/// Menus and buttons don't ask.
+#[derive(Clone, Default)]
+pub struct ShortcutGate {
+    /// Play runs or is starting.
+    pub is_playtest: bool,
+    is_undo_off: bool,
+    /// The keys down since the playtest: they still repeat after it ended.
+    held: Vec<Key>,
+}
+
+impl ShortcutGate {
+    pub fn allows(&self, ks: &KeyboardShortcut, action: &str) -> bool {
+        let is_history = matches!(action, "undo" | "redo");
+        // (a restart quits as well)
+        let saves_or_quits = matches!(action, "save" | "exit" | "restart");
+        if !self.is_playtest {
+            return !((is_history || saves_or_quits) && self.held.contains(&ks.logical_key));
+        }
+        if is_history {
+            return !self.is_undo_off;
+        }
+        !saves_or_quits && !ks.modifiers.command && !ks.modifiers.ctrl
+    }
+}
+
 fn modifier_count(ks: KeyboardShortcut) -> u8 {
     ks.modifiers.command as u8 + ks.modifiers.shift as u8 + ks.modifiers.alt as u8
 }
@@ -609,6 +640,8 @@ pub struct ShortcutBindings {
     cached_script_editor: Option<Vec<(KeyboardShortcut, &'static str)>>,
     /// Last `crate::addons::keymap_rev()` observed when building the caches.
     cached_keymap_rev: u64,
+    cached_hide_ai: bool,
+    pub gate: ShortcutGate,
     // --- Dialog state ---
     search: String,
     filter: FilterMode,
@@ -638,7 +671,9 @@ impl ShortcutBindings {
 
     fn check_keymap_rev(&mut self) {
         let rev = crate::addons::keymap_rev();
-        if rev != self.cached_keymap_rev {
+        if rev != self.cached_keymap_rev
+            || self.cached_hide_ai != rustudio_core::rustudio_settings::hide_ai_features()
+        {
             self.invalidate_cache();
         }
     }
@@ -658,7 +693,11 @@ impl ShortcutBindings {
         let mut non_global = Vec::new();
         let mut script_editor = Vec::new();
 
+        self.cached_hide_ai = rustudio_core::rustudio_settings::hide_ai_features();
         for a in builtin_actions() {
+            if self.cached_hide_ai && crate::studio_ui::is_ai_action(a.id) {
+                continue;
+            }
             let target = match a.scope {
                 ShortcutScope::Global => &mut global,
                 ShortcutScope::Workspace => &mut non_global,
@@ -1037,6 +1076,30 @@ struct DialogRow {
 }
 
 impl Editor {
+    /// Brings the gate up to date, and with it the shortcuts that quit outside
+    /// the table. Every frame, before anything returns early.
+    pub(crate) fn sync_shortcut_gate(&mut self, ctx: &egui::Context) {
+        let is_playtest = self.game.is_playing() || self.game.is_play_starting();
+        let gate = &mut self.ui.shortcuts.gate;
+        gate.is_playtest = is_playtest;
+        gate.is_undo_off = rustudio_core::rustudio_settings::playtest_disable_undo();
+        if is_playtest {
+            gate.held.clear();
+            ctx.input(|i| gate.held.extend(&i.keys_down));
+        } else if !gate.held.is_empty() {
+            ctx.input(|i| gate.held.retain(|k| i.keys_down.contains(k)));
+        }
+        let quits = !self.harness.run.playtest_only && gate.allows(&QUIT, "exit");
+        if ctx.options(|o| o.quit_shortcuts.is_empty()) == quits {
+            ctx.options_mut(|o| {
+                o.quit_shortcuts.clear();
+                o.quit_shortcuts.extend(quits.then_some(QUIT));
+            });
+            #[cfg(target_os = "macos")]
+            crate::macos::set_quit_key(quits);
+        }
+    }
+
     fn build_shortcut_rows(
         &self,
         draft_builtin: &BTreeMap<String, String>,
@@ -1045,6 +1108,9 @@ impl Editor {
         let addon_km = crate::addons::active_keymap_bindings();
         let mut rows = Vec::new();
         for a in builtin_actions() {
+            if crate::studio_ui::is_ai_action(a.id) && rustudio_core::rustudio_settings::hide_ai_features() {
+                continue;
+            }
             let preset_default = addon_km
                 .get(a.id)
                 .map(|list| list.first().cloned().unwrap_or_default());
@@ -1543,6 +1609,189 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The editor on a saved scratch place, driven by whole frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct Keyboard {
+        app: Box<crate::app::RustudioApp>,
+        ctx: egui::Context,
+        place: PathBuf,
+        time: f64,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Keyboard {
+        fn new(name: &str) -> Self {
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let harness = crate::app::Harness::test_empty();
+            let mut app = Box::new(crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false));
+            let ed = &mut app.ed;
+            ed.start.visible = false;
+            ed.harness.run.no_ui = false;
+            ed.game.default_player_scripts = false;
+            // (a second key for each, without Ctrl)
+            let own = [("save", "F9"), ("exit", "F10")];
+            ed.ui.shortcuts.overrides = Some(BTreeMap::new());
+            let place = std::env::temp_dir().join(format!("rustudio-keys-{name}-{}.rbxl", std::process::id()));
+            ed.save_to(place.clone());
+            let mut keyboard = Self { app, ctx, place, time: 0.0 };
+            keyboard.frame(Vec::new());
+            assert!(keyboard.saves(Key::S, Modifiers::COMMAND), "saves in Edit");
+            assert!(keyboard.quits(), "quits in Edit");
+            let shortcuts = &mut keyboard.app.ed.ui.shortcuts;
+            shortcuts.overrides = Some(own.map(|(a, k)| (a.to_string(), k.to_string())).into());
+            shortcuts.invalidate_cache();
+            assert!(keyboard.saves(Key::F9, Modifiers::NONE), "its new key saves in Edit");
+            keyboard
+        }
+
+        /// Whether the window was told to close.
+        fn frame(&mut self, events: Vec<egui::Event>) -> bool {
+            self.time += 1.0 / 60.0;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let Self { app, ctx, .. } = self;
+            eframe::App::raw_input_hook(&mut **app, ctx, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::Close))
+        }
+
+        fn key(&mut self, key: Key, at: Key, modifiers: Modifiers, pressed: bool) -> bool {
+            let event = egui::Event::Key { key, physical_key: Some(at), pressed, repeat: false, modifiers };
+            self.frame(vec![egui::Event::ModifiersChanged(modifiers), event])
+        }
+
+        /// Whether the key, pressed and let go, writes the place's file.
+        fn saves(&mut self, key: Key, modifiers: Modifiers) -> bool {
+            std::fs::write(&self.place, "old").unwrap();
+            self.key(key, key, modifiers, true);
+            self.key(key, key, modifiers, false);
+            std::fs::read(&self.place).unwrap() != b"old"
+        }
+
+        /// Ctrl+Q on an AZERTY keyboard, where Q is at A's place.
+        fn quits(&mut self) -> bool {
+            let down = self.key(Key::Q, Key::A, Modifiers::COMMAND, true);
+            self.key(Key::Q, Key::A, Modifiers::COMMAND, false) || down
+        }
+
+        /// Plays, once `is_ready`.
+        fn play(&mut self, mode: rustudio_engine::runtime::RunMode, mut is_ready: impl FnMut(&mut Editor) -> bool) {
+            self.app.ed.start_play(mode);
+            let started = std::time::Instant::now();
+            while !(self.app.ed.game.is_playing() && is_ready(&mut self.app.ed)) {
+                assert!(started.elapsed().as_secs() < 60, "Play starts");
+                self.frame(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Drop for Keyboard {
+        fn drop(&mut self) {
+            _ = std::fs::remove_file(&self.place);
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_playtest_neither_saves_nor_quits_by_keyboard_and_its_game_gets_the_keys() {
+        use rustudio_engine::runtime::{RunMode, Side};
+        let mut k = Keyboard::new("play");
+        k.app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        for mode in [RunMode::Run, RunMode::Play] {
+            let listen = "assert(game.Players.LocalPlayer.PlayerGui) \
+                local keys = game:GetService('UserInputService') \
+                keys.InputBegan:Connect(function(i) workspace:SetAttribute(i.KeyCode.Name, 'down') end) \
+                keys.InputEnded:Connect(function(i) workspace:SetAttribute(i.KeyCode.Name, 'up') end)";
+            let is_play = mode == RunMode::Play;
+            k.play(mode, |ed| !is_play || ed.game.run_luau(Side::Client, listen).is_none());
+            assert!(!k.saves(Key::S, Modifiers::COMMAND) && !k.saves(Key::F9, Modifiers::NONE), "{mode:?}");
+            assert!(!k.quits(), "{mode:?}");
+            k.key(Key::F10, Key::F10, Modifiers::NONE, true);
+            k.key(Key::F10, Key::F10, Modifiers::NONE, false);
+            assert!(k.app.ed.confirm_discard.is_none() && k.app.ed.game.is_playing(), "{mode:?}");
+            if is_play {
+                k.key(Key::Q, Key::A, Modifiers::COMMAND, true);
+                k.frame(Vec::new());
+                let is = |at: &str, state: &str| format!("assert(workspace:GetAttribute('{at}') == '{state}')");
+                assert_eq!(k.app.ed.game.run_luau(Side::Client, &is("A", "down")), None);
+                k.key(Key::Q, Key::A, Modifiers::COMMAND, false);
+                k.frame(Vec::new());
+                assert_eq!(k.app.ed.game.run_luau(Side::Client, &is("A", "up")), None);
+                assert_eq!(k.app.ed.game.run_luau(Side::Client, &is("S", "up")), None);
+            }
+            k.app.ed.stop_play();
+            k.frame(Vec::new());
+            assert!(k.saves(Key::F9, Modifiers::NONE) && k.quits(), "after {mode:?}");
+        }
+    }
+
+    /// Whoever walks when the playtest ends still holds the keys.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keys_held_since_the_playtest_do_nothing_to_the_place() {
+        let mut k = Keyboard::new("held");
+        k.app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        k.app.ed.ui.shortcuts.overrides = Some(BTreeMap::new());
+        k.app.ed.ui.shortcuts.invalidate_cache();
+        let doc = &mut k.app.ed.game.doc;
+        let workspace = doc.workspace().unwrap();
+        doc.insert(workspace, rbx_dom_weak::InstanceBuilder::new("Part"));
+        let is_kept = |k: &Keyboard| k.app.ed.game.doc.can_undo().is_some();
+        std::fs::write(&k.place, "old").unwrap();
+        k.play(rustudio_engine::runtime::RunMode::Run, |_| true);
+        let walk = [(Key::Z, Key::W), (Key::Q, Key::A), (Key::S, Key::S)];
+        for (key, at) in walk {
+            assert!(!k.key(key, at, Modifiers::COMMAND, true));
+        }
+        k.app.ed.stop_play();
+        for (key, at) in walk.into_iter().chain(walk) {
+            assert!(!k.key(key, at, Modifiers::COMMAND, true), "{key:?} repeats");
+        }
+        assert!(is_kept(&k), "nothing undone");
+        assert_eq!(std::fs::read(&k.place).unwrap(), b"old", "nothing saved");
+        for (key, at) in walk {
+            k.key(key, at, Modifiers::COMMAND, false);
+        }
+        assert!(k.saves(Key::S, Modifiers::COMMAND) && k.quits());
+        k.key(Key::Z, Key::W, Modifiers::COMMAND, true);
+        assert!(!is_kept(&k), "pressed again it undoes");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_playtest_that_is_starting_has_the_keyboard_already() {
+        let mut k = Keyboard::new("starting");
+        k.app.ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        assert!(k.app.ed.game.is_play_starting() && !k.app.ed.game.is_playing());
+        k.app.ed.ui.shortcuts.overrides = Some(BTreeMap::new());
+        k.app.ed.ui.shortcuts.invalidate_cache();
+        std::fs::write(&k.place, "old").unwrap();
+        // (no whole frame: Play would go on starting)
+        let event = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        k.ctx.begin_pass(egui::RawInput { events: vec![event(Key::S), event(Key::Q)], focused: true, ..Default::default() });
+        k.app.ed.shortcuts(&k.ctx);
+        let mut out = k.ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(std::fs::read(&k.place).unwrap(), b"old");
+        assert!(out.viewport_output.values().all(|v| v.commands.is_empty()));
+        k.app.ed.game.cancel_play_start();
+    }
 
     #[test]
     fn format_and_parse_roundtrip_common_keys() {

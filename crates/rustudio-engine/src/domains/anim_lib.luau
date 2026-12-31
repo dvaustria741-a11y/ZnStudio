@@ -2,7 +2,7 @@
 -- Every behaviour here was measured in Roblox Studio in an offline Studio
 -- (2026-11-07); checks/parity/anim.md has the notes. Loaded once per Lua
 -- state with (create, fire, setbin); returns (methods, props, writes).
-local create, fire, setbin = ...
+local create, fire, setbin, empty_value_key = ...
 local A = {}
 
 local function is_array_tbl(t)
@@ -380,7 +380,7 @@ local VC = {}
 function VC.GetKeys() return {} end
 function VC.GetKeyAtIndex(self, index)
     toint(index, "int", 1)
-    return ValueCurveKey.new(0, nil, Enum.KeyInterpolationMode.Constant)
+    return empty_value_key()
 end
 function VC.GetKeyIndicesAtTime(self, t) tofloat(t, 1); return {} end
 function VC.GetValueAtTime(self, t) tofloat(t, 1); return nil end
@@ -503,11 +503,24 @@ local CURVES = { FloatCurve = FC, RotationCurve = RC, ValueCurve = VC, MarkerCur
     EulerRotationCurve = AX, Vector3Curve = AX, CompositeValueCurve = CV }
 
 ----------------------------------------------- Keyframe / Pose / sequences
--- Add* parents whatever it is given (Studio checks nothing, not even the
--- class); Remove* unparents it only when it is a child; Get* lists the
--- children of the one class.
-local function adder(self, child) if typeof(child) == "Instance" then child.Parent = self end end
-local function remover(self, child) if typeof(child) == "Instance" and child.Parent == self then child.Parent = nil end end
+-- Add* parents whatever Instance it is given (Studio checks nothing, not even
+-- the class); Remove* unparents it only when it is a child; Get* lists the
+-- children of the one class. nil does nothing; a missing argument or any other
+-- value is refused (REE tools/parity/expected/animation_lists.txt).
+local function object_arg(n, child)
+    if n == 0 then error("Argument 1 missing or nil", 0) end
+    if child ~= nil and typeof(child) ~= "Instance" then error("Unable to cast value to Object", 0) end
+end
+local function adder(self, ...)
+    local child = ...
+    object_arg(select("#", ...), child)
+    if child ~= nil then child.Parent = self end
+end
+local function remover(self, ...)
+    local child = ...
+    object_arg(select("#", ...), child)
+    if child ~= nil and child.Parent == self then child.Parent = nil end
+end
 local function lister(class) return function(self)
     local out = {}
     for _, c in self:GetChildren() do if c:IsA(class) then table.insert(out, c) end end

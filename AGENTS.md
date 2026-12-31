@@ -5,10 +5,28 @@ what the project is; this is how to find your way around and check your work.
 
 ## Build and test
 
+For local agent iteration, prefer the fast incremental `agent` profile, scoped crate tests, and the concurrency-capped wrapper (`./tools/agent-cargo.sh`):
+
 ```sh
-cargo build --release
-cargo test --workspace
+# focused tests while you work
+./tools/agent-cargo.sh test --profile quick -p <crate> --lib <filter>
+# a binary to try out: target/agent/rustudio
+./tools/agent-cargo.sh build --profile agent --locked --bin rustudio
+# every test; slow, and CI runs it on every pull request
+./tools/agent-cargo.sh test --workspace
 ```
+
+Run focused tests while you work, and the full suite when a change reaches
+across crates. Reserve `--release` (`./tools/agent-cargo.sh build --release --locked --bin rustudio`)
+for performance benchmarking (`--bench`), release verification, and installs.
+To keep rebuilds short:
+
+- Don't set `CARGO_INCREMENTAL=0` on your own machine.
+- Keep one target directory and one build folder for each line of work, and
+  never set `CARGO_TARGET_DIR` under `/tmp` (RAM-backed `tmpfs`).
+- Copy sources to a build machine by content, not by file time: new file
+  times rebuild every crate in the workspace and `vendor/`
+  ([docs/DEVELOPING.md](docs/DEVELOPING.md#build-profiles) has the command).
 
 The workspace is the app (`src/`) plus `crates/rustudio-account` (Roblox
 session, downloads, publishing) and `crates/rustudio-net` (Team Create /
@@ -44,8 +62,6 @@ wrong isn't a fix.
 [docs/DEVELOPING.md](docs/DEVELOPING.md) maps each workspace crate to its responsibilities and lists the main source files.
 The rest of `docs/`:
 
-- []: every tuning number and where it
-  comes from. The values live in `crates/rustudio-core/src/mech.rs` and `mechanics.json`.
 - [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing,
   measured by playing real places.
 - [docs/UI-PARITY.md](docs/UI-PARITY.md), [docs/MATERIALS.md](docs/MATERIALS.md):
@@ -57,10 +73,10 @@ The rest of `docs/`:
 ## How changes should look
 
 - The goal is to behave like Roblox Studio. When you change a behaviour or a
-  number, say what it's based on (Studio's behaviour, the API dump, a
-  measurement) or mark it as an estimate, the way does.
-- New tuning values go in `crates/rustudio-core/src/mech.rs` / `mechanics.json` with a line in
-  , not as constants scattered in the code.
+  number, document what it's based on (Studio's observed behaviour, the API
+  dump, or a measurement) or mark it as an estimate.
+- New tuning values go in `crates/rustudio-core/src/mech.rs`, not as constants
+  scattered in the code.
 - Engine API is checked against Roblox's real API (`api-dump.json`). Only add
   members Roblox actually has, and update docs/ENGINE-GAPS.md when you close
   a gap.

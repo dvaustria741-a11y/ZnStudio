@@ -89,6 +89,9 @@ pub(crate) enum InnerError {
     #[error("Malformed file: Referent {referent} has already appeared in the file")]
     DuplicateReferent { referent: i32 },
 
+    #[error("Malformed file: Referent {referent} is not in the file")]
+    UnknownReferent { referent: i32 },
+
     #[error("Malformed file: INST Chunk with type_id {type_id} has already appeared in the file")]
     DuplicateInstChunk { type_id: u32 },
 }

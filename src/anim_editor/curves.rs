@@ -618,34 +618,9 @@ pub fn evaluate_track_value(track: &Track, tick: Tick) -> Option<KeyframeValue> 
     }
 }
 
-fn quat_to_rotvec(q: Quat) -> Vec3 {
-    let mut q = q.normalize();
-    if q.w < 0.0 {
-        q = -q;
-    }
-    let v = Vec3::new(q.x, q.y, q.z);
-    let len = v.length();
-    if len <= 1e-7 {
-        Vec3::ZERO
-    } else {
-        let angle = 2.0 * len.atan2(q.w);
-        v * (angle / len)
-    }
-}
-
-fn rotvec_to_quat(rv: Vec3) -> Quat {
-    let angle = rv.length();
-    if angle <= 1e-7 {
-        Quat::IDENTITY
-    } else {
-        let half = 0.5 * angle;
-        let s = half.sin() / angle;
-        Quat::from_xyzw(rv.x * s, rv.y * s, rv.z * s, half.cos()).normalize()
-    }
-}
-
-/// Interpolates a `KeyframeSequence` `Pose` `CFrame` using Roblox Studio's
-/// `Animator` rotation-vector (exponential map) lerp `exp((1-a)*log(q0) + a*log(q1))`.
+/// Interpolates a `KeyframeSequence` `Pose` `CFrame` using unclamped SLERP
+/// (matching Roblox Studio's `Animator` for unpacked `KeyframeSequence`s,
+/// including `Elastic` overshoot outside `[0, 1]`).
 fn lerp_pose_cframe(a: Xform, b: Xform, alpha: f32) -> Xform {
     if alpha == 0.0 {
         return a;
@@ -654,9 +629,22 @@ fn lerp_pose_cframe(a: Xform, b: Xform, alpha: f32) -> Xform {
         return b;
     }
     let pos = a.pos.lerp(b.pos, alpha);
-    let rv0 = quat_to_rotvec(Quat::from_mat3(&a.rot));
-    let rv1 = quat_to_rotvec(Quat::from_mat3(&b.rot));
-    let q = rotvec_to_quat(rv0.lerp(rv1, alpha));
+    let qa = Quat::from_mat3(&a.rot).normalize();
+    let mut qb = Quat::from_mat3(&b.rot).normalize();
+    if qa.dot(qb) < 0.0 {
+        qb = -qb;
+    }
+    let q = if (0.0..=1.0).contains(&alpha) {
+        qa.slerp(qb, alpha).normalize()
+    } else {
+        let delta = (qa.conjugate() * qb).normalize();
+        let (axis, angle) = delta.to_axis_angle();
+        if angle.abs() < 1e-7 {
+            qa
+        } else {
+            (qa * Quat::from_axis_angle(axis, angle * alpha)).normalize()
+        }
+    };
     Xform {
         pos,
         rot: Mat3::from_quat(q),
@@ -666,8 +654,18 @@ fn lerp_pose_cframe(a: Xform, b: Xform, alpha: f32) -> Xform {
 fn evaluate_leaf_generic(track: &Track, tick: Tick) -> Option<KeyframeValue> {
     let (exact, prev, next) = find_nearest_keyframes(&track.keyframes, tick);
     match (exact, prev, next) {
-        (Some(idx), _, _) | (None, None, Some(idx)) | (None, Some(idx), None) => {
+        (Some(idx), _, _) | (None, Some(idx), None) => {
             Some(track.data.get(&track.keyframes[idx])?.value)
+        }
+        (None, None, Some(idx)) => {
+            if track.is_curve_track {
+                Some(track.data.get(&track.keyframes[idx])?.value)
+            } else {
+                // Match Roblox's Animator for unpacked KeyframeSequences: a joint
+                // with no Pose at or before `tick` stays unposed (rest / identity)
+                // until its first keyframe.
+                None
+            }
         }
         (None, Some(p_idx), Some(n_idx)) => {
             let t0 = track.keyframes[p_idx];

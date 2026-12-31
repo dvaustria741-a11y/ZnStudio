@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Side-by-side pictures of Studio's chrome and rustudio's (checks/ui).
 
-Studio's side is checks/ui/studio/ (captured from an offline Studio,
+Studio's side is a local reference capture directory (captured from an offline Studio,
 hidden, 1280x891, over its a Studio MCP bridge MCP: the window, each ribbon tab, each
 menu popup, the test drop-down, the account menu, the Explorer). rustudio's
 side comes from `rustudio PLACE --window 1280x891 --ui-shots DIR`.

@@ -5,7 +5,6 @@
 //! for custom `MobileLayoutConfig`s, and automatic mobile-browser detection.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -19,7 +18,42 @@ pub enum HapticKind {
 static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 static ORIENTATION_MODE: AtomicU8 = AtomicU8::new(0);
 static NATIVE_KEYBOARD_ACCESSORY_HIDDEN: AtomicBool = AtomicBool::new(false);
-static LAST_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
+static KEYBOARD_AUTOCORRECT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// The text last copied. Tests run side by side in one process, so each has
+/// a clipboard of its own.
+fn last_clipboard<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        f(&mut LAST.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+    #[cfg(test)]
+    {
+        thread_local!(static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+        LAST.with_borrow_mut(f)
+    }
+}
+
+/// Frame-scoped egui temp key indicating that the currently focused text input
+/// wants OS soft-keyboard autocorrect and predictive suggestions (used by
+/// natural-language inputs such as the AI Assistant chat composer; code and
+/// identifier inputs stay raw by default).
+pub const AUTOCORRECT_ENABLED_FRAME_KEY: &str = "rustudio_autocorrect_enabled_frame";
+
+/// Marks the currently focused text input as wanting OS autocorrect /
+/// predictive suggestions for the current frame.
+pub fn mark_autocorrect_enabled_for_frame(ctx: &egui::Context) {
+    let frame_nr = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(AUTOCORRECT_ENABLED_FRAME_KEY), frame_nr));
+}
+
+/// Returns `true` if a focused natural-language text input opted in to OS
+/// autocorrect for the current frame.
+pub fn is_autocorrect_enabled_for_frame(ctx: &egui::Context) -> bool {
+    let frame_nr = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(egui::Id::new(AUTOCORRECT_ENABLED_FRAME_KEY))) == Some(frame_nr)
+}
 
 /// Returns raw `[left, top, right, bottom]` safe-area insets in unzoomed
 /// platform logical units (Android `dp`, iOS `pt`, Web CSS `px`).
@@ -178,7 +212,11 @@ pub fn is_ime_visible() -> bool {
 pub fn take_input_blurred() -> bool {
     #[cfg(target_os = "ios")]
     {
-        return rustudio_core::ios_ffi::take_input_blurred();
+        let blurred = rustudio_core::ios_ffi::take_input_blurred();
+        if blurred {
+            ios_ime_state::note_blurred();
+        }
+        return blurred;
     }
     #[cfg(target_os = "android")]
     {
@@ -283,10 +321,458 @@ pub fn keyboard_recently_shown(within: std::time::Duration) -> bool {
     {
         return android_ime_state::recently_shown(within);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    {
+        return ios_ime_state::recently_shown(within);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = within;
         false
+    }
+}
+
+/// Shared state for edge-triggered, debounced iOS keyboard and native UIKit
+/// text-selection synchronization (`IosBridge.swift` / `RustudioIosTextInputView`).
+#[cfg(target_os = "ios")]
+mod ios_ime_state {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub struct State {
+        pub shown: bool,
+        pub shown_at: Option<Instant>,
+        pub hide_since: Option<Instant>,
+        pub last_focused: Option<eframe::egui::Id>,
+        pub just_shown_now: bool,
+        pub pending_blur: bool,
+        pub had_synced_snapshot: bool,
+        pub last_sync_fingerprint: u64,
+    }
+
+    pub static STATE: Mutex<State> = Mutex::new(State {
+        shown: false,
+        shown_at: None,
+        hide_since: None,
+        last_focused: None,
+        just_shown_now: false,
+        pending_blur: false,
+        had_synced_snapshot: false,
+        last_sync_fingerprint: 0,
+    });
+
+    pub fn note_shown() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = true;
+            st.shown_at = Some(Instant::now());
+            st.hide_since = None;
+            st.just_shown_now = true;
+            st.pending_blur = false;
+        }
+    }
+
+    pub fn note_hidden() {
+        if let Ok(mut st) = STATE.lock() {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            st.just_shown_now = false;
+            st.pending_blur = false;
+        }
+    }
+
+    pub fn note_blurred() {
+        if let Ok(mut st) = STATE.lock() {
+            let in_grace = st
+                .shown_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(450));
+            if !in_grace {
+                st.pending_blur = true;
+            }
+        }
+    }
+
+    pub fn recently_shown(within: Duration) -> bool {
+        STATE
+            .lock()
+            .ok()
+            .and_then(|st| st.shown_at)
+            .is_some_and(|t| t.elapsed() <= within)
+    }
+}
+
+/// Builds the compact JSON payload consumed by `IosBridge.swift`'s
+/// `rustudio_ios_sync_text_selection` and returns `(fingerprint, json)`.
+///
+/// All coordinates are converted from egui logical points into UIKit window
+/// points by applying `extra_y` (any keyboard-lift delta applied at the end
+/// of this frame) and multiplying by `zoom_factor`.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn build_ios_text_selection_payload(
+    snap: &eframe::egui::widgets::text_edit::RustudioFocusedTextSnapshot,
+    want_keyboard: bool,
+    autocorrect: bool,
+    extra_y: f32,
+    zoom_factor: f32,
+    overlays: &[eframe::egui::Rect],
+) -> (u64, String) {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let scale = if zoom_factor.is_finite() && zoom_factor > 0.05 {
+        zoom_factor
+    } else {
+        1.0
+    };
+    let map_rect = |r: eframe::egui::Rect| -> [f32; 4] {
+        let x = (r.min.x * scale * 10.0).round() * 0.1;
+        let y = ((r.min.y + extra_y) * scale * 10.0).round() * 0.1;
+        let w = (r.width().max(0.0) * scale * 10.0).round() * 0.1;
+        let h = (r.height().max(0.0) * scale * 10.0).round() * 0.1;
+        [x, y, w, h]
+    };
+
+    let field_rect = map_rect(snap.field_rect);
+    let mapped_overlays: Vec<[f32; 4]> = overlays.iter().copied().map(map_rect).collect();
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snap.widget_id.value().hash(&mut hasher);
+    snap.editable.hash(&mut hasher);
+    snap.multiline.hash(&mut hasher);
+    want_keyboard.hash(&mut hasher);
+    autocorrect.hash(&mut hasher);
+    snap.keep_selection_responder.hash(&mut hasher);
+    for v in field_rect {
+        v.to_bits().hash(&mut hasher);
+    }
+    for ov in &mapped_overlays {
+        for v in ov {
+            v.to_bits().hash(&mut hasher);
+        }
+    }
+    snap.window_base_char.hash(&mut hasher);
+    snap.total_chars.hash(&mut hasher);
+    snap.sel_start_utf16.hash(&mut hasher);
+    snap.sel_end_utf16.hash(&mut hasher);
+    snap.text.hash(&mut hasher);
+    snap.rows.len().hash(&mut hasher);
+    for row in &snap.rows {
+        for v in map_rect(row.rect) {
+            v.to_bits().hash(&mut hasher);
+        }
+        row.start_utf16.hash(&mut hasher);
+        row.end_utf16.hash(&mut hasher);
+        row.ends_with_newline.hash(&mut hasher);
+        row.x_offsets.len().hash(&mut hasher);
+        if let Some(&first_x) = row.x_offsets.first() {
+            ((first_x * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
+        }
+        if let Some(&last_x) = row.x_offsets.last() {
+            ((last_x * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
+        }
+        // Hash exact glyph X coordinates on rows containing the caret/selection
+        // so horizontal edits or reflows on any line always resync UIKit's caret.
+        if snap.sel_end_utf16 >= row.start_utf16 && snap.sel_start_utf16 <= row.end_utf16 {
+            for &gx in &row.x_offsets {
+                ((gx * scale * 10.0).round() * 0.1).to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    let fingerprint = hasher.finish();
+
+    #[derive(serde::Serialize)]
+    struct RowOut {
+        r: [f32; 4],
+        s: u32,
+        e: u32,
+        nl: bool,
+        x: Vec<f32>,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PayloadOut<'a> {
+        widget_id: u64,
+        editable: bool,
+        multiline: bool,
+        want_keyboard: bool,
+        keep_selection_responder: bool,
+        autocorrect: bool,
+        field_rect: [f32; 4],
+        overlays: Vec<[f32; 4]>,
+        base_char: usize,
+        total_chars: usize,
+        text: &'a str,
+        sel_start: u32,
+        sel_end: u32,
+        rows: Vec<RowOut>,
+    }
+
+    let rows: Vec<RowOut> = snap
+        .rows
+        .iter()
+        .map(|row| RowOut {
+            r: map_rect(row.rect),
+            s: row.start_utf16,
+            e: row.end_utf16,
+            nl: row.ends_with_newline,
+            x: row
+                .x_offsets
+                .iter()
+                .map(|&gx| (gx * scale * 10.0).round() * 0.1)
+                .collect(),
+        })
+        .collect();
+
+    let payload = PayloadOut {
+        widget_id: snap.widget_id.value(),
+        editable: snap.editable,
+        multiline: snap.multiline,
+        want_keyboard,
+        keep_selection_responder: snap.keep_selection_responder,
+        autocorrect,
+        field_rect,
+        overlays: mapped_overlays,
+        base_char: snap.window_base_char,
+        total_chars: snap.total_chars,
+        text: &snap.text,
+        sel_start: snap.sel_start_utf16,
+        sel_end: snap.sel_end_utf16,
+        rows,
+    };
+
+    let json = serde_json::to_string(&payload).unwrap_or_default();
+    (fingerprint, json)
+}
+
+/// Mirror the editable responder branches in IosBridge.applySyncedSnapshot.
+/// Only that widget should defer caret painting to UITextInteraction.
+#[cfg(any(target_os = "ios", test))]
+pub(crate) fn sync_ios_caret_owner(
+    ctx: &eframe::egui::Context,
+    snap: Option<&eframe::egui::widgets::text_edit::RustudioFocusedTextSnapshot>,
+    want_keyboard: bool,
+) {
+    use eframe::egui::Id;
+    let key = Id::new(eframe::egui::widgets::text_edit::RUSTUDIO_NATIVE_CARET_OWNER_KEY);
+    let changed = ctx.data_mut(|d| {
+        let owner = snap.filter(|s| {
+            s.editable
+                && s.requires_egui_focus
+                && s.field_rect.is_positive()
+                && (want_keyboard || s.keep_selection_responder || s.sel_start_utf16 < s.sel_end_utf16)
+                && d.get_temp::<bool>(Id::new("rustudio_ios_native_sel_enabled")).unwrap_or(true)
+        }).map(|s| s.widget_id);
+        if d.get_temp::<Id>(key) == owner {
+            return false;
+        }
+        if let Some(id) = owner {
+            d.insert_temp(key, id);
+        } else {
+            d.remove::<Id>(key);
+        }
+        true
+    });
+    // The current frame has already been painted. Redraw once on handoff.
+    if changed {
+        ctx.request_repaint();
+    }
+}
+
+/// Edge-triggered, debounced iOS keyboard controller + native UIKit
+/// `UITextInput` / `UITextInteraction` text-selection synchronizer.
+///
+/// Mirrors `sync_android_keyboard` so 1-frame focus/IME hiccups never dismiss
+/// and re-open the iOS software keyboard while dragging selection handles or
+/// tapping overlays, and syncs the focused `TextEdit`'s visible text window
+/// and row glyph geometry to `IosBridge.swift`.
+#[cfg(target_os = "ios")]
+pub fn sync_ios_keyboard_and_selection(ctx: &eframe::egui::Context, lift_delta: f32) {
+    use eframe::egui::widgets::text_edit::{
+        RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RustudioFocusedTextSnapshot,
+    };
+
+    track_ios_ime_telemetry(ctx);
+
+    let frame_nr = ctx.cumulative_frame_nr();
+    let focused = ctx.memory(|m| m.focused());
+    let focused_is_readonly_select =
+        focused == Some(eframe::egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_EDIT_ID));
+    let script_ime_suppressed = ctx.data(|d| {
+        d.get_temp::<u64>(eframe::egui::Id::new(
+            crate::script_editor::SCRIPT_IME_SUPPRESSED_FRAME_KEY,
+        ))
+    }) == Some(frame_nr);
+    let o_ime = ctx.output(|o| o.ime.is_some());
+    let te_foc = ctx.text_edit_focused();
+    let snap = ctx
+        .data(|d| {
+            d.get_temp::<RustudioFocusedTextSnapshot>(eframe::egui::Id::new(
+                RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+            ))
+        })
+        .filter(|s| s.frame == frame_nr && (!s.requires_egui_focus || focused == Some(s.widget_id)));
+    let snap_is_readonly = snap.as_ref().is_some_and(|s| !s.editable);
+    let wants_ime = !focused_is_readonly_select
+        && !script_ime_suppressed
+        && !snap_is_readonly
+        && (o_ime || te_foc);
+
+    let ffi_blurred = rustudio_core::ios_ffi::take_input_blurred();
+
+    let Ok(mut st) = ios_ime_state::STATE.lock() else {
+        return;
+    };
+
+    let blurred = ffi_blurred || std::mem::take(&mut st.pending_blur);
+    if blurred {
+        let applied = st.shown
+            && (!wants_ime
+                || st
+                    .shown_at
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)));
+        if applied {
+            sync_ios_caret_owner(ctx, None, false);
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            st.just_shown_now = false;
+            if st.had_synced_snapshot {
+                st.had_synced_snapshot = false;
+                st.last_sync_fingerprint = 0;
+                rustudio_core::ios_ffi::clear_text_selection();
+            }
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            return;
+        }
+    }
+
+    // Debounced keyboard state machine: never let a 1-frame `o.ime = None` blip
+    // dismiss and reopen the keyboard mid-drag.
+    let effective_want_keyboard;
+    if wants_ime {
+        st.hide_since = None;
+        let just_shown = std::mem::take(&mut st.just_shown_now);
+        if !st.shown {
+            st.shown = true;
+            st.shown_at = Some(std::time::Instant::now());
+            st.last_focused = focused;
+            effective_want_keyboard = true;
+            if snap.is_none() {
+                // Non-TextEdit IME consumer (e.g. Play-mode Roblox TextBox).
+                rustudio_core::ios_ffi::show_keyboard();
+            }
+        } else if just_shown {
+            st.last_focused = focused;
+            effective_want_keyboard = true;
+        } else {
+            st.last_focused = focused;
+            effective_want_keyboard = true;
+        }
+    } else if st.shown {
+        st.just_shown_now = false;
+        // Immediate hide when Script Editor explicitly suppressed IME (e.g. Text Select
+        // toggle), otherwise debounce 180 ms to absorb 1-frame UI transitions.
+        let now = std::time::Instant::now();
+        let since = *st.hide_since.get_or_insert(now);
+        let debounce_done = script_ime_suppressed
+            || now.duration_since(since) >= std::time::Duration::from_millis(180);
+        if debounce_done {
+            st.shown = false;
+            st.shown_at = None;
+            st.hide_since = None;
+            st.last_focused = None;
+            effective_want_keyboard = false;
+            if snap.is_none() {
+                rustudio_core::ios_ffi::hide_keyboard();
+            }
+        } else {
+            effective_want_keyboard = true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+    } else {
+        effective_want_keyboard = false;
+    }
+
+    sync_ios_caret_owner(ctx, snap.as_ref(), effective_want_keyboard);
+    // Sync focused `TextEdit` snapshot (or clear when no TextEdit is focused).
+    if let Some(ref s) = snap {
+        // Collect any visible egui Areas painted strictly above `s.layer_id` that
+        // overlap `s.field_rect` (autocomplete popups, floating pills, modals, menus)
+        // so UIKit's `hitTest` passes touches on those overlays straight to egui.
+        let mut overlays: Vec<eframe::egui::Rect> = ctx.memory(|m| {
+            let mut above = false;
+            let mut out = Vec::new();
+            for layer in m.layer_ids() {
+                if s.requires_egui_focus {
+                    if layer == s.layer_id {
+                        above = true;
+                        continue;
+                    }
+                    if !above {
+                        continue;
+                    }
+                } else {
+                    // Non-egui focus owners (Play-mode Roblox TextBox drawn inside the
+                    // viewport) sit beneath Middle/Foreground/Tooltip HUD overlays.
+                    if matches!(layer.order, eframe::egui::Order::Background) {
+                        continue;
+                    }
+                }
+                if !m.areas().is_visible(&layer) {
+                    continue;
+                }
+                if let Some(rect) = m.area_rect(layer.id) {
+                    let t = ctx.layer_transform_to_global(layer).unwrap_or_default();
+                    let g = t * rect;
+                    if g.is_positive() && g.intersects(s.field_rect) {
+                        out.push(g);
+                    }
+                }
+            }
+            out
+        });
+        // Also append any explicit overlay rects registered for this frame (e.g. Script
+        // Editor inline pills/popups rendered on the same layer).
+        ctx.data(|d| {
+            let f = d
+                .get_temp::<u64>(eframe::egui::Id::new("rustudio_ios_text_overlay_rects_frame"))
+                .unwrap_or(0);
+            if f == frame_nr {
+                if let Some(extra) = d.get_temp::<Vec<eframe::egui::Rect>>(eframe::egui::Id::new(
+                    "rustudio_ios_text_overlay_rects",
+                )) {
+                    for r in extra {
+                        if r.is_positive() && r.intersects(s.field_rect) {
+                            overlays.push(r);
+                        }
+                    }
+                }
+            }
+        });
+
+        let autocorrect = is_autocorrect_enabled_for_frame(ctx);
+        let (fp, json) = build_ios_text_selection_payload(
+            s,
+            effective_want_keyboard,
+            autocorrect,
+            -lift_delta,
+            ctx.zoom_factor(),
+            &overlays,
+        );
+        if !st.had_synced_snapshot || st.last_sync_fingerprint != fp {
+            st.had_synced_snapshot = true;
+            st.last_sync_fingerprint = fp;
+            rustudio_core::ios_ffi::sync_text_selection(&json);
+        }
+    } else if st.had_synced_snapshot {
+        st.had_synced_snapshot = false;
+        st.last_sync_fingerprint = 0;
+        rustudio_core::ios_ffi::clear_text_selection();
     }
 }
 
@@ -393,7 +879,8 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
     let blurred = ffi_blurred || std::mem::take(&mut st.pending_blur);
     if blurred {
         let applied = st.shown
-            && st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450));
+            && (!wants_ime
+                || st.shown_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(450)));
         rustudio_core::android_telemetry::push(
             "ime",
             &format!(
@@ -446,8 +933,10 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
             );
             rustudio_core::android_ffi::show_keyboard();
         }
-        // Keep draining `ImeBridgeView` commits promptly even on static screens (e.g. Start Page).
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        // `RustudioActivity` wakes the event loop directly via
+        // `nativeImeEventsDirty` -> `android_ffi::set_input_wake_callback`,
+        // so we do not spin at 30 Hz polling `imeQueue` while idle with the
+        // soft keyboard open.
     } else if st.shown {
         st.just_shown_now = false;
         if !st.logged_focus_drop {
@@ -505,6 +994,7 @@ pub fn keep_keyboard_alive() {
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     {
+        ios_ime_state::note_shown();
         rustudio_core::android_telemetry::push("ime", "show_now ios");
         rustudio_core::ios_ffi::show_keyboard();
     }
@@ -518,6 +1008,7 @@ pub fn show_keyboard_now() {
 pub fn hide_keyboard_now() {
     #[cfg(target_os = "ios")]
     {
+        ios_ime_state::note_hidden();
         rustudio_core::android_telemetry::push("ime", "hide_now ios");
         rustudio_core::ios_ffi::hide_keyboard();
     }
@@ -557,6 +1048,19 @@ pub fn set_native_keyboard_accessory_hidden(hidden: bool) {
     if prev != hidden {
         #[cfg(target_os = "ios")]
         rustudio_core::ios_ffi::set_keyboard_accessory_hidden(hidden);
+    }
+}
+
+/// Toggles OS soft-keyboard autocorrect / predictive suggestions (enabled for
+/// natural-language inputs like the AI Assistant chat composer; disabled for
+/// code, identifiers, and search inputs).
+pub fn set_keyboard_autocorrect(enabled: bool) {
+    let prev = KEYBOARD_AUTOCORRECT_ENABLED.swap(enabled, Ordering::Relaxed);
+    if prev != enabled {
+        #[cfg(target_os = "ios")]
+        rustudio_core::ios_ffi::set_keyboard_autocorrect(enabled);
+        #[cfg(target_os = "android")]
+        rustudio_core::android_ffi::set_keyboard_autocorrect(enabled);
     }
 }
 
@@ -671,9 +1175,7 @@ pub fn haptic(kind: HapticKind) {
 }
 
 pub fn clipboard_set(text: &str) {
-    if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-        *g = text.to_string();
-    }
+    last_clipboard(|last| *last = text.to_string());
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::clipboard_set(text);
     #[cfg(target_os = "android")]
@@ -705,7 +1207,7 @@ pub fn has_clipboard_text() -> bool {
     #[cfg(target_os = "android")]
     {
         return rustudio_core::android_ffi::has_clipboard_text()
-            || LAST_CLIPBOARD.lock().ok().is_some_and(|s| !s.is_empty());
+            || last_clipboard(|last| !last.is_empty());
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
@@ -716,16 +1218,12 @@ pub fn has_clipboard_text() -> bool {
 pub fn clipboard_get() -> Option<String> {
     #[cfg(target_os = "ios")]
     if let Some(s) = rustudio_core::ios_ffi::clipboard_get() {
-        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-            *g = s.clone();
-        }
+        last_clipboard(|last| last.clone_from(&s));
         return Some(s);
     }
     #[cfg(target_os = "android")]
     if let Some(s) = rustudio_core::android_ffi::clipboard_get() {
-        if let Ok(mut g) = LAST_CLIPBOARD.lock() {
-            *g = s.clone();
-        }
+        last_clipboard(|last| last.clone_from(&s));
         return Some(s);
     }
     #[cfg(target_arch = "wasm32")]
@@ -744,7 +1242,7 @@ pub fn clipboard_get() -> Option<String> {
             }
         }
     }
-    LAST_CLIPBOARD.lock().ok().filter(|s| !s.is_empty()).map(|s| s.clone())
+    last_clipboard(|last| (!last.is_empty()).then(|| last.clone()))
 }
 
 pub fn share_text(title: &str, text: &str) -> bool {
@@ -962,5 +1460,85 @@ mod tests {
         let tiny = inset_rect(full, [999.0, 999.0, 999.0, 999.0]);
         assert!(tiny.is_positive());
         assert!(full.contains_rect(tiny));
+    }
+
+    #[test]
+    fn autocorrect_flag_is_scoped_to_current_frame() {
+        let ctx = egui::Context::default();
+        let mut saw_frame1 = false;
+        let mut saw_frame2 = false;
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!is_autocorrect_enabled_for_frame(ui.ctx()));
+            mark_autocorrect_enabled_for_frame(ui.ctx());
+            saw_frame1 = is_autocorrect_enabled_for_frame(ui.ctx());
+        });
+        out1.textures_delta.clear();
+        assert!(saw_frame1);
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Next frame without opt-in must default back to false (scripts stay raw).
+            saw_frame2 = is_autocorrect_enabled_for_frame(ui.ctx());
+        });
+        out2.textures_delta.clear();
+        assert!(!saw_frame2);
+    }
+
+    #[test]
+    fn ios_text_selection_payload_fingerprint_tracks_middle_row_caret_geometry() {
+        use eframe::egui::widgets::text_edit::{RustudioFocusedTextRow, RustudioFocusedTextSnapshot};
+        let mut snap = RustudioFocusedTextSnapshot {
+            frame: 1,
+            widget_id: egui::Id::new("script_edit"),
+            layer_id: egui::LayerId::new(egui::Order::Middle, egui::Id::new("editor")),
+            editable: true,
+            multiline: true,
+            password: false,
+            field_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 240.0)),
+            window_base_char: 0,
+            total_chars: 11,
+            text: "aaa\nbbb\nccc".into(),
+            sel_start_utf16: 6,
+            sel_end_utf16: 6,
+            sel_start_char: 6,
+            sel_end_char: 6,
+            rows: vec![
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 0,
+                    end_utf16: 3,
+                    ends_with_newline: true,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 26.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 4,
+                    end_utf16: 7,
+                    ends_with_newline: true,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+                RustudioFocusedTextRow {
+                    rect: egui::Rect::from_min_size(egui::pos2(10.0, 42.0), egui::vec2(24.0, 16.0)),
+                    start_utf16: 8,
+                    end_utf16: 11,
+                    ends_with_newline: false,
+                    x_offsets: vec![10.0, 18.0, 26.0, 34.0],
+                },
+            ],
+            keep_selection_responder: false,
+            requires_egui_focus: true,
+        };
+        let (fp1, _) = build_ios_text_selection_payload(&snap, true, false, 0.0, 1.0, &[]);
+        // Mutate only the middle row's caret glyph X offset (first & last rows unchanged).
+        snap.rows[1].x_offsets[2] = 28.0;
+        let (fp2, _) = build_ios_text_selection_payload(&snap, true, false, 0.0, 1.0, &[]);
+        assert_ne!(fp1, fp2, "middle-row caret X change must invalidate sync fingerprint");
+
+        // Non-positive field_rect must not claim native caret ownership (egui keeps drawing its caret).
+        let ctx = egui::Context::default();
+        let owner_key = egui::Id::new(eframe::egui::widgets::text_edit::RUSTUDIO_NATIVE_CARET_OWNER_KEY);
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(owner_key)), Some(snap.widget_id));
+        snap.field_rect = egui::Rect::ZERO;
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        assert_eq!(ctx.data(|d| d.get_temp::<egui::Id>(owner_key)), None);
     }
 }

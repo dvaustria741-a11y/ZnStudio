@@ -18,6 +18,86 @@ pub(crate) enum StorageBackend {
     LocalFile,
 }
 
+/// Outcome of loading a secret from the primary store and any local fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoadOutcome {
+    Found(Vec<u8>, StorageBackend),
+    /// The keyring explicitly reported no entry (and no local fallback copy exists).
+    NotFound,
+    /// The keyring was unavailable, locked, or timed out (and no local fallback copy exists).
+    Unavailable,
+}
+
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+const KEYRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs a Linux Secret Service (D-Bus) keyring operation with a bounded timeout.
+/// When `gnome-keyring-daemon` / Secret Service is locked or wedged, `zbus` calls
+/// can block for tens of seconds or indefinitely; timing out cleanly lets callers
+/// fall back to the local file or cookie file instead of hanging Play/CoreScripts.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn run_keyring_bounded_with<T: Send + 'static>(
+    timeout: std::time::Duration,
+    hung_count: &'static std::sync::atomic::AtomicUsize,
+    op: impl FnOnce() -> std::result::Result<T, keyring::Error> + Send + 'static,
+) -> std::result::Result<T, keyring::Error> {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    let timeout_err = || {
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "login keyring timed out",
+        )))
+    };
+
+    if hung_count.load(Ordering::Acquire) > 0 {
+        return Err(timeout_err());
+    }
+
+    // 0 = running, 1 = finished, 2 = timed out
+    let state = Arc::new(AtomicU8::new(0));
+    let worker_state = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("rustudio-keyring".into())
+        .spawn(move || {
+            let res = op();
+            if worker_state.swap(1, Ordering::AcqRel) == 2 {
+                hung_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            let _ = tx.send(res);
+        });
+    if let Err(e) = spawned {
+        return Err(keyring::Error::PlatformFailure(Box::new(e)));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if state
+                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                hung_count.fetch_add(1, Ordering::AcqRel);
+            }
+            Err(timeout_err())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(keyring::Error::PlatformFailure(Box::new(std::io::Error::other(
+                "login keyring worker exited",
+            ))))
+        }
+    }
+}
+
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn run_keyring_bounded<T: Send + 'static>(
+    op: impl FnOnce() -> std::result::Result<T, keyring::Error> + Send + 'static,
+) -> std::result::Result<T, keyring::Error> {
+    static HUNG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    run_keyring_bounded_with(KEYRING_TIMEOUT, &HUNG_COUNT, op)
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn keyring_error_detail(e: &keyring::Error) -> String {
     match e {
@@ -40,7 +120,7 @@ fn raw_entry(user: &str) -> std::result::Result<keyring::Entry, keyring::Error> 
     keyring::Entry::new(SERVICE, user)
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android"))), target_os = "macos", target_os = "windows"))]
 fn entry(user: &str) -> Result<keyring::Entry> {
     raw_entry(user).map_err(|e| Error(keyring_error_detail(&e)))
 }
@@ -137,28 +217,44 @@ fn local_delete_at(path: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+fn load_outcome_with_fallback(
+    keyring_get: impl FnOnce() -> std::result::Result<Vec<u8>, keyring::Error>,
+    keyring_set: impl FnOnce(&[u8]) -> std::result::Result<(), keyring::Error>,
+    local_load: impl FnOnce() -> Result<Option<Vec<u8>>>,
+    local_delete: impl FnOnce() -> Result<()>,
+) -> Result<LoadOutcome> {
+    match keyring_get() {
+        Ok(v) => Ok(LoadOutcome::Found(v, StorageBackend::Keyring)),
+        Err(keyring::Error::NoEntry) => {
+            let Some(v) = local_load()? else {
+                return Ok(LoadOutcome::NotFound);
+            };
+            // Keyring is now available: migrate the fallback copy back into it.
+            if keyring_set(&v).is_ok() {
+                let _ = local_delete();
+                return Ok(LoadOutcome::Found(v, StorageBackend::Keyring));
+            }
+            Ok(LoadOutcome::Found(v, StorageBackend::LocalFile))
+        }
+        Err(e) if should_fallback(&e) => Ok(match local_load()? {
+            Some(v) => LoadOutcome::Found(v, StorageBackend::LocalFile),
+            None => LoadOutcome::Unavailable,
+        }),
+        Err(e) => Err(Error(keyring_error_detail(&e))),
+    }
+}
+
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 fn load_with_fallback(
     keyring_get: impl FnOnce() -> std::result::Result<Vec<u8>, keyring::Error>,
     keyring_set: impl FnOnce(&[u8]) -> std::result::Result<(), keyring::Error>,
     local_load: impl FnOnce() -> Result<Option<Vec<u8>>>,
     local_delete: impl FnOnce() -> Result<()>,
 ) -> Result<Option<(Vec<u8>, StorageBackend)>> {
-    match keyring_get() {
-        Ok(v) => Ok(Some((v, StorageBackend::Keyring))),
-        Err(keyring::Error::NoEntry) => {
-            let Some(v) = local_load()? else {
-                return Ok(None);
-            };
-            // Keyring is now available: migrate the fallback copy back into it.
-            if keyring_set(&v).is_ok() {
-                let _ = local_delete();
-                return Ok(Some((v, StorageBackend::Keyring)));
-            }
-            Ok(Some((v, StorageBackend::LocalFile)))
-        }
-        Err(e) if should_fallback(&e) => Ok(local_load()?.map(|v| (v, StorageBackend::LocalFile))),
-        Err(e) => Err(Error(keyring_error_detail(&e))),
-    }
+    Ok(match load_outcome_with_fallback(keyring_get, keyring_set, local_load, local_delete)? {
+        LoadOutcome::Found(v, backend) => Some((v, backend)),
+        LoadOutcome::NotFound | LoadOutcome::Unavailable => None,
+    })
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -221,11 +317,16 @@ fn mobile_secret_path(user: &str) -> std::path::PathBuf {
 /// The secret stored for `user` under service `rustudio`, if any. Raw
 /// bytes, so Windows (which stores a password as UTF-16) fits twice as much.
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     let path = local_secret_path(user);
-    load_with_fallback(
-        || raw_entry(user).and_then(|e| e.get_secret()),
-        |secret| raw_entry(user).and_then(|e| e.set_secret(secret)),
+    let user_get = user.to_owned();
+    let user_set = user.to_owned();
+    load_outcome_with_fallback(
+        move || run_keyring_bounded(move || raw_entry(&user_get).and_then(|e| e.get_secret())),
+        move |secret| {
+            let secret = secret.to_vec();
+            run_keyring_bounded(move || raw_entry(&user_set).and_then(|e| e.set_secret(&secret)))
+        },
         || local_load_from(&path),
         || local_delete_at(&path),
     )
@@ -234,9 +335,13 @@ pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     let path = local_secret_path(user);
+    let user_set = user.to_owned();
     save_with_fallback(
         secret,
-        |s| raw_entry(user).and_then(|e| e.set_secret(s)),
+        move |s| {
+            let s = s.to_vec();
+            run_keyring_bounded(move || raw_entry(&user_set).and_then(|e| e.set_secret(&s)))
+        },
         |s| local_save_to(&path, s),
         || local_delete_at(&path),
     )
@@ -245,17 +350,18 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
 #[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
 pub(crate) fn delete(user: &str) -> Result<()> {
     let path = local_secret_path(user);
+    let user_del = user.to_owned();
     delete_with_fallback(
-        || raw_entry(user).and_then(|e| e.delete_credential()),
+        move || run_keyring_bounded(move || raw_entry(&user_del).and_then(|e| e.delete_credential())),
         || local_delete_at(&path),
     )
 }
 
 #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     match raw_entry(user).and_then(|e| e.get_secret()) {
-        Ok(v) => Ok(Some((v, StorageBackend::Keyring))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Ok(v) => Ok(LoadOutcome::Found(v, StorageBackend::Keyring)),
+        Err(keyring::Error::NoEntry) => Ok(LoadOutcome::NotFound),
         Err(e) => Err(Error(keyring_error_detail(&e))),
     }
 }
@@ -277,11 +383,11 @@ pub(crate) fn delete(user: &str) -> Result<()> {
 }
 
 #[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
-pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
+pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     let p = mobile_secret_path(user);
     match std::fs::read(&p) {
-        Ok(v) => Ok(Some((v, StorageBackend::Keyring))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Ok(v) => Ok(LoadOutcome::Found(v, StorageBackend::Keyring)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoadOutcome::NotFound),
         Err(e) => Err(e.into()),
     }
 }
@@ -317,8 +423,19 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
+    Ok(match MEMORY.with(|m| m.borrow().get(user).cloned()) {
+        Some(v) => LoadOutcome::Found(v, StorageBackend::Keyring),
+        None => LoadOutcome::NotFound,
+    })
+}
+
+#[allow(dead_code)]
 pub(crate) fn load(user: &str) -> Result<Option<(Vec<u8>, StorageBackend)>> {
-    Ok(MEMORY.with(|m| m.borrow().get(user).cloned()).map(|v| (v, StorageBackend::Keyring)))
+    Ok(match load_outcome(user)? {
+        LoadOutcome::Found(v, backend) => Some((v, backend)),
+        LoadOutcome::NotFound | LoadOutcome::Unavailable => None,
+    })
 }
 
 #[cfg(test)]
@@ -335,7 +452,37 @@ pub(crate) fn delete(user: &str) -> Result<()> {
 
 pub struct PublishKeyStore;
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+impl PublishKeyStore {
+    pub fn save(key: &str) -> Result<()> {
+        let val = key.trim().to_owned();
+        run_keyring_bounded(move || raw_entry(API_KEY_USER).and_then(|e| e.set_password(&val)))
+            .map_err(|e| Error(keyring_error_detail(&e)))
+    }
+
+    /// The saved publishing key, if any.
+    pub fn load() -> Result<Option<String>> {
+        match run_keyring_bounded(|| raw_entry(API_KEY_USER).and_then(|e| e.get_password())) {
+            Ok(s) => Ok(Some(s).filter(|k| !k.trim().is_empty())),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(Error(keyring_error_detail(&e))),
+        }
+    }
+
+    pub fn clear() -> Result<()> {
+        match run_keyring_bounded(|| raw_entry(API_KEY_USER).and_then(|e| e.delete_credential())) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(Error(keyring_error_detail(&e))),
+        }
+    }
+
+    /// Deletes the OAuth tokens an older rustudio saved.
+    pub fn forget_oauth_tokens() {
+        let _ = run_keyring_bounded(|| raw_entry(OLD_OAUTH_USER).and_then(|e| e.delete_credential()));
+    }
+}
+
+#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android"))), target_os = "macos", target_os = "windows"))]
 impl PublishKeyStore {
     fn entry(user: &str) -> Result<keyring::Entry> {
         entry(user)
@@ -514,5 +661,87 @@ mod tests {
         assert_eq!(sanitized.file_name().and_then(|s| s.to_str()), Some("___roblox_cookie"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_outcome_distinguishes_no_entry_from_unavailable_keyring() {
+        let missing_local = || Ok(None);
+        assert_eq!(
+            load_outcome_with_fallback(
+                || Err(keyring::Error::NoEntry),
+                |_| Ok(()),
+                missing_local,
+                || Ok(()),
+            )
+            .unwrap(),
+            LoadOutcome::NotFound
+        );
+        for err in [
+            keyring::Error::NoDefaultStore,
+            keyring::Error::PlatformFailure(Box::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "login keyring timed out",
+            ))),
+        ] {
+            assert_eq!(
+                load_outcome_with_fallback(
+                    || Err(err),
+                    |_| Ok(()),
+                    missing_local,
+                    || Ok(()),
+                )
+                .unwrap(),
+                LoadOutcome::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_keyring_times_out_fails_fast_while_hung_and_recovers() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        static HUNG: AtomicUsize = AtomicUsize::new(0);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = gate.clone();
+
+        // First call blocks on the condvar and must time out cleanly.
+        let t0 = Instant::now();
+        let err = run_keyring_bounded_with(Duration::from_millis(60), &HUNG, move || {
+            let (lock, cv) = &*gate_worker;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(vec![1u8])
+        })
+        .unwrap_err();
+        assert!(matches!(err, keyring::Error::PlatformFailure(_)));
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+
+        // While the first worker is still hung, subsequent calls fail fast without waiting.
+        let t1 = Instant::now();
+        let err2 = run_keyring_bounded_with(Duration::from_secs(5), &HUNG, || Ok(vec![2u8]))
+            .unwrap_err();
+        assert!(matches!(err2, keyring::Error::PlatformFailure(_)));
+        assert!(t1.elapsed() < Duration::from_millis(50));
+
+        // Once the wedged worker unblocks, normal keyring calls succeed again.
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if HUNG.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "hung count never cleared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let ok = run_keyring_bounded_with(Duration::from_secs(1), &HUNG, || Ok(vec![3u8])).unwrap();
+        assert_eq!(ok, vec![3u8]);
     }
 }

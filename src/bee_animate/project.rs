@@ -42,6 +42,7 @@ pub struct Project {
     pub clock: f64,
     pub key_drag: Option<(usize, Tick)>,
     pub camera_before: Option<CameraKey>,
+    pub(super) path_editor: super::camera_path::PathEditor,
     pub confirm_load: Option<Vec<u8>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -433,13 +434,24 @@ impl BeeAnimatePlugin {
         .map_err(|e| e.to_string())
     }
     pub fn decode(&mut self, d: &mut Document, bytes: &[u8]) -> Result<(), String> {
-        let file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut file: File = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if file.version != 1 || !(0..=MAX_ANIMATION_LENGTH).contains(&file.duration) {
             return Err("Unsupported project version or duration".into());
         }
         let valid = |t: &Tick| (0..=MAX_ANIMATION_LENGTH).contains(t);
+        let last_camera_key = file.camera.keys.keys().next_back().copied();
         if !file.camera.keys.keys().all(valid)
-            || !file.camera.easing.keys().all(valid)
+            || file.camera.easing.iter().any(|(t, e)| {
+                !valid(t)
+                    || !file.camera.keys.contains_key(t)
+                    || !e.iter().all(|v| v.is_finite())
+            })
+            || file.camera.path_offsets.iter().any(|(t, offsets)| {
+                !file.camera.keys.contains_key(t)
+                    || file.camera.keys.len() < 2
+                    || last_camera_key == Some(*t)
+                    || !offsets.iter().flatten().all(|v| v.is_finite())
+            })
             || file
                 .camera
                 .impacts
@@ -455,6 +467,9 @@ impl BeeAnimatePlugin {
             || file.ghosts.after_count > 5
         {
             return Err("Invalid camera or preview settings".into());
+        }
+        if let Some(last) = last_camera_key {
+            file.camera.easing.remove(&last);
         }
         let mut seen = HashSet::new();
         let mut actors = vec![];

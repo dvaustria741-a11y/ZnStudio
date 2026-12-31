@@ -220,14 +220,14 @@ pub fn env_disables_addons(val: Option<&str>) -> bool {
     }
 }
 
-/// Default Desktop user addons folder (`RUSTUDIO_ADDONS_DIR` if set and non-empty,
-/// else `<data>/rustudio/addons`).
+/// Default user addons folder (`RUSTUDIO_ADDONS_DIR` if set and non-empty,
+/// else `rustudio_core::paths::addons()`).
 pub fn default_addons_dir() -> PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(dir) = std::env::var_os("RUSTUDIO_ADDONS_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    rustudio_core::paths::data().join("rustudio").join("addons")
+    rustudio_core::paths::addons()
 }
 
 #[derive(Default)]

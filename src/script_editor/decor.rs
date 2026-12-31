@@ -13,6 +13,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2}
 use rbx_dom_weak::types::Ref;
 use rustudio_engine::runtime::{DiagSeverity, ScriptDiag};
 use rustudio_engine::theme;
+use crate::studio_settings as settings;
 use rustudio_engine::ti;
 
 use super::analysis::{AnalysisResult, HoverInfo, SignatureHelp};
@@ -358,22 +359,262 @@ pub struct DecorColors {
     pub diff_added: Color32,
     pub diff_modified: Color32,
     pub diff_removed: Color32,
+    pub overview_bg: Color32,
     pub overview_thumb: Color32,
     pub overview_caret: Color32,
+    pub overview_search: Color32,
+    pub overview_warn: Color32,
+    pub overview_error: Color32,
+    pub whitespace: Color32,
+    pub ruler: Color32,
 }
 
 impl Default for DecorColors {
     fn default() -> Self {
+        let gutter_bg = theme::panel_dark();
         Self {
-            gutter_bg: theme::panel_dark(),
+            gutter_bg,
             active_line_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
             indent_guide: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             indent_guide_active: Color32::from_rgba_unmultiplied(120, 170, 255, 42),
             diff_added: Color32::from_rgb(78, 201, 120),
             diff_modified: Color32::from_rgb(78, 161, 255),
             diff_removed: Color32::from_rgb(224, 90, 90),
+            overview_bg: gutter_bg,
             overview_thumb: Color32::from_rgba_unmultiplied(185, 200, 230, 100),
             overview_caret: Color32::from_rgba_unmultiplied(235, 240, 255, 210),
+            overview_search: Color32::from_rgb(90, 165, 255),
+            overview_warn: theme::warn(),
+            overview_error: theme::error(),
+            whitespace: settings::color("Studio", "Whitespace Color", Color32::GRAY),
+            ruler: settings::color("Studio", "Ruler Color", Color32::GRAY),
+        }
+    }
+}
+
+fn ruler_columns(value: &str) -> Vec<usize> {
+    let mut columns: Vec<_> = value.split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    columns
+}
+
+fn with_ruler_columns(value: &str, mut f: impl FnMut(usize)) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<(String, Vec<usize>)> =
+            const { std::cell::RefCell::new((String::new(), Vec::new())) };
+    }
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != value {
+            cache.0.clear();
+            cache.0.push_str(value);
+            cache.1 = ruler_columns(value);
+        }
+        for &column in &cache.1 {
+            f(column);
+        }
+    });
+}
+
+/// Collects background overlay shapes (active-line highlight, indent guides,
+/// whitespace markers, word occurrences) so they can be inserted into a
+/// pre-allocated painter slot behind `TextEdit`'s text galley.
+pub struct BackdropSink {
+    clip_rect: Rect,
+    shapes: Vec<egui::Shape>,
+}
+
+impl BackdropSink {
+    pub fn new(clip_rect: Rect) -> Self {
+        Self { clip_rect, shapes: Vec::new() }
+    }
+
+    pub fn clip_rect(&self) -> Rect {
+        self.clip_rect
+    }
+
+    pub fn rect_filled(&mut self, rect: Rect, rounding: impl Into<egui::CornerRadius>, fill: Color32) {
+        self.shapes.push(egui::Shape::rect_filled(rect, rounding, fill));
+    }
+
+    pub fn circle_filled(&mut self, center: Pos2, radius: f32, fill: Color32) {
+        self.shapes.push(egui::Shape::circle_filled(center, radius, fill));
+    }
+
+    pub fn line_segment(&mut self, points: [Pos2; 2], stroke: impl Into<Stroke>) {
+        self.shapes.push(egui::Shape::line_segment(points, stroke));
+    }
+
+    pub fn vline(&mut self, x: f32, y: egui::Rangef, stroke: impl Into<Stroke>) {
+        self.shapes.push(egui::Shape::line_segment([Pos2::new(x, y.min), Pos2::new(x, y.max)], stroke));
+    }
+
+    pub fn into_shape(self) -> egui::Shape {
+        if self.shapes.is_empty() {
+            egui::Shape::Noop
+        } else {
+            egui::Shape::Vec(self.shapes)
+        }
+    }
+}
+
+// Use the laid-out glyphs so tabs, wrapping and horizontal scrolling stay aligned.
+fn paint_whitespace(painter: &mut BackdropSink, origin: Pos2, galley: &egui::Galley, color: Color32) {
+    let clip = painter.clip_rect().translate(-origin.to_vec2());
+    let start = galley.rows.partition_point(|row| row.rect().bottom() < clip.top());
+    for row in &galley.rows[start..] {
+        if row.rect().top() > clip.bottom() { break; }
+        let left = origin.x + row.pos.x;
+        let y = origin.y + row.rect().center().y;
+        // Glyphs in a bidi/RTL row are stored in logical order, so their x
+        // positions are not guaranteed to be monotonic.
+        for g in &row.glyphs {
+            if g.chr != ' ' && g.chr != '\t' { continue; }
+            let gx = row.pos.x + g.pos.x;
+            if gx + g.advance_width < clip.left() || gx > clip.right() { continue; }
+            let x = left + g.pos.x;
+            match g.chr {
+                ' ' => { painter.circle_filled(Pos2::new(x + g.advance_width * 0.5, y), 1.1, color); }
+                '\t' => {
+                    let start_x = x + 2.0;
+                    let end = x + g.advance_width - 2.0;
+                    if end > start_x {
+                        let stroke = Stroke::new(1.0, color);
+                        painter.line_segment([Pos2::new(start_x, y), Pos2::new(end, y)], stroke);
+                        if end > x + 4.0 {
+                            let barb = (end - start_x).min(3.0);
+                            for dy in [-3.0, 3.0] {
+                                painter.line_segment([Pos2::new(end - barb, y + dy), Pos2::new(end, y)], stroke);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Paints matching-word occurrence highlight rectangles behind the
+/// already-laid-out `galley` rows inside `painter.clip_rect()`, avoiding
+/// `LayoutJob` / `Galley` rebuilds when moving the caret.
+pub(super) fn paint_word_occurrences(
+    painter: &mut BackdropSink,
+    origin: Pos2,
+    galley: &egui::Galley,
+    src: &str,
+    word: &str,
+    color: Color32,
+    multiline_index: Option<&super::MultilineIndex>,
+) {
+    if word.is_empty() || color == Color32::TRANSPARENT || galley.text() != src {
+        return;
+    }
+    let clip = painter.clip_rect().translate(-origin.to_vec2());
+    let start_row = galley.rows.partition_point(|row| row.rect().bottom() < clip.top());
+    if start_row >= galley.rows.len() {
+        return;
+    }
+    let end_row = start_row
+        + galley.rows[start_row..].partition_point(|row| row.rect().top() <= clip.bottom());
+    if start_row >= end_row {
+        return;
+    }
+
+    let start_chars: usize = galley.rows[..start_row]
+        .iter()
+        .map(|r| r.char_count_including_newline().0)
+        .sum();
+    let mut byte_idx = if src.is_ascii() {
+        start_chars.min(src.len())
+    } else {
+        src.char_indices()
+            .nth(start_chars)
+            .map_or(src.len(), |(b, _)| b)
+    };
+
+    let mut row_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(end_row - start_row);
+    let vis_start_byte = byte_idx;
+    for (offset, row) in galley.rows[start_row..end_row].iter().enumerate() {
+        let r_start = byte_idx;
+        if src.is_ascii() {
+            byte_idx = (byte_idx + row.glyphs.len()).min(src.len());
+        } else {
+            for ch in src[byte_idx..].chars().take(row.glyphs.len()) {
+                byte_idx += ch.len_utf8();
+            }
+        }
+        let r_end = byte_idx;
+        row_spans.push((start_row + offset, r_start, r_end));
+        if row.ends_with_newline && byte_idx < src.len() && src.as_bytes()[byte_idx] == b'\n' {
+            byte_idx += 1;
+        }
+    }
+    let vis_end_byte = byte_idx;
+    if vis_start_byte >= vis_end_byte {
+        return;
+    }
+
+    let tok_start = src[..vis_start_byte].rfind('\n').map_or(0, |p| p + 1);
+    let tok_end = src[vis_end_byte..]
+        .find('\n')
+        .map_or(src.len(), |p| vis_end_byte + p);
+    let init_state = super::multiline_state_at_byte(src, tok_start, multiline_index);
+    let matches: Vec<Range<usize>> =
+        super::tokenize_highlight_window(src, tok_start, tok_end, init_state)
+            .into_iter()
+            .filter(|(r, tok)| {
+                r.end > vis_start_byte
+                    && r.start < vis_end_byte
+                    && super::is_occurrence_ident_tok(*tok)
+                    && &src[r.clone()] == word
+            })
+            .map(|(r, _)| r)
+            .collect();
+    if matches.is_empty() {
+        return;
+    }
+
+    let mut mi = 0usize;
+    for (row_idx, r_start, r_end) in row_spans {
+        while mi < matches.len() && matches[mi].end <= r_start {
+            mi += 1;
+        }
+        let row = &galley.rows[row_idx];
+        let row_rect = row.rect();
+        let mut k = mi;
+        while k < matches.len() && matches[k].start < r_end {
+            let m = &matches[k];
+            let sub_start = m.start.max(r_start);
+            let sub_end = m.end.min(r_end);
+            if sub_start < sub_end {
+                let col_start = src[r_start..sub_start].chars().count();
+                let col_end = col_start + src[sub_start..sub_end].chars().count();
+                if let Some(glyphs) = row.glyphs.get(col_start..col_end) {
+                    if !glyphs.is_empty() {
+                        let mut min_x = f32::INFINITY;
+                        let mut max_x = f32::NEG_INFINITY;
+                        for g in glyphs {
+                            min_x = min_x.min(g.pos.x);
+                            max_x = max_x.max(g.pos.x + g.advance_width);
+                        }
+                        if max_x > min_x {
+                            let rect = Rect::from_min_max(
+                                Pos2::new(origin.x + row.pos.x + min_x, origin.y + row_rect.top()),
+                                Pos2::new(origin.x + row.pos.x + max_x, origin.y + row_rect.bottom()),
+                            );
+                            if rect.intersects(painter.clip_rect()) {
+                                painter.rect_filled(rect, 2.0, color);
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1;
         }
     }
 }
@@ -381,9 +622,10 @@ impl Default for DecorColors {
 /// Paints active-line highlight and crisp vertical indent guides behind the code.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_editor_guides(
-    painter: &egui::Painter,
+    painter: &mut BackdropSink,
     galley_pos: Pos2,
     editor_rect: Rect,
+    galley: &egui::Galley,
     src: &str,
     row_h: f32,
     char_w: f32,
@@ -405,12 +647,30 @@ pub fn paint_editor_guides(
             Pos2::new(editor_rect.min.x, y0),
             Pos2::new(editor_rect.max.x, y1),
         );
-        painter.rect_filled(band, 0.0, colors.active_line_bg);
+        if settings::flag("Studio", "Highlight Current Line", true) {
+            let tint = settings::overlay_color("Current Line Highlight Color", colors.active_line_bg, 0.32);
+            painter.rect_filled(band, 0.0, tint);
+        }
     }
 
-    // 2. Vertical indent guides
-    let guide_col = colors.indent_guide;
-    let active_guide_col = colors.indent_guide_active;
+    if settings::flag("Studio", "Show Whitespace", false) {
+        paint_whitespace(painter, galley_pos, galley, colors.whitespace);
+    }
+    if let Some(settings::Val::Str(value)) = settings::get("Studio", "Rulers") {
+        if !value.is_empty() {
+            let color = colors.ruler;
+            let clip = painter.clip_rect();
+            with_ruler_columns(&value, |column| {
+                let x = galley_pos.x + column as f32 * char_w;
+                if clip.x_range().contains(x) {
+                    painter.vline(x, clip.y_range(), Stroke::new(1.0, color));
+                }
+            });
+        }
+    }
+    if !settings::flag("Studio", "EnableIndentationRulers", true) { return; }
+    let guide_col = settings::overlay_color("IndentationRulerColor", colors.indent_guide, 0.45);
+    let active_guide_col = settings::overlay_color("IndentationRulerColor", colors.indent_guide_active, 0.85);
     let clip = painter.clip_rect();
     let first_vis = (((clip.min.y - galley_pos.y) / row_h).floor().max(0.0) as usize).saturating_sub(1);
     let last_vis = (((clip.max.y - galley_pos.y) / row_h).ceil().max(0.0) as usize) + 1;
@@ -520,7 +780,7 @@ pub fn paint_overview_ruler(
     let id = ui.id().with("script_overview_ruler");
     let resp = ui.interact(rect, id, Sense::click_and_drag());
     let p = ui.painter();
-    p.rect_filled(rect, 0.0, colors.gutter_bg);
+    p.rect_filled(rect, 0.0, colors.overview_bg);
     p.line_segment(
         [Pos2::new(rect.min.x + 0.5, rect.min.y), Pos2::new(rect.min.x + 0.5, rect.max.y)],
         Stroke::new(1.0, theme::divider()),
@@ -563,57 +823,59 @@ pub fn paint_overview_ruler(
         );
     }
 
-    let denom = total_lines.max(1) as f32;
-    let y_of = |line: usize| -> f32 {
-        let frac = line.saturating_sub(1) as f32 / denom;
-        rect.min.y + frac * track_h
-    };
-
-    // Draft diff markers (left 3px)
-    for (&ln, &kind) in diff {
-        let y = y_of(ln);
-        let col = match kind {
-            LineDiff::Added => colors.diff_added,
-            LineDiff::Modified => colors.diff_modified,
-            LineDiff::DeletedAfter => colors.diff_removed,
+    if settings::flag("Studio", "Enable Scrollbar Markers", true) {
+        let denom = total_lines.max(1) as f32;
+        let y_of = |line: usize| -> f32 {
+            let frac = line.saturating_sub(1) as f32 / denom;
+            rect.min.y + frac * track_h
         };
-        p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(2.5, 2.5)), 0.5, col);
-    }
-    // Search hit markers (center)
-    for &ln in search_lines {
-        let y = y_of(ln);
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.min.x + 3.0, y), Vec2::new(rect.width() - 5.0, 2.5)),
-            0.5,
-            Color32::from_rgb(90, 165, 255),
-        );
-    }
-    // Warning markers
-    for d in diags.iter().filter(|d| d.severity == DiagSeverity::Warning) {
-        let y = y_of(d.line);
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(rect.width() - 3.0, 3.0)),
-            0.5,
-            theme::warn(),
-        );
-    }
-    // Error markers (on top)
-    for d in diags.iter().filter(|d| d.severity == DiagSeverity::Error) {
-        let y = y_of(d.line);
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(rect.width() - 3.0, 3.0)),
-            0.5,
-            theme::error(),
-        );
-    }
-    // Current caret line marker
-    if let Some(cl) = caret_line {
-        let y = y_of(cl);
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.min.x + 1.5, y), Vec2::new(rect.width() - 3.0, 2.0)),
-            0.5,
-            colors.overview_caret,
-        );
+
+        // Draft diff markers (left 3px)
+        for (&ln, &kind) in diff {
+            let y = y_of(ln);
+            let col = match kind {
+                LineDiff::Added => colors.diff_added,
+                LineDiff::Modified => colors.diff_modified,
+                LineDiff::DeletedAfter => colors.diff_removed,
+            };
+            p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(2.5, 2.5)), 0.5, col);
+        }
+        // Search hit markers (center)
+        for &ln in search_lines {
+            let y = y_of(ln);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.min.x + 3.0, y), Vec2::new(rect.width() - 5.0, 2.5)),
+                0.5,
+                colors.overview_search,
+            );
+        }
+        // Warning markers
+        for d in diags.iter().filter(|d| d.severity == DiagSeverity::Warning) {
+            let y = y_of(d.line);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(rect.width() - 3.0, 3.0)),
+                0.5,
+                colors.overview_warn,
+            );
+        }
+        // Error markers (on top)
+        for d in diags.iter().filter(|d| d.severity == DiagSeverity::Error) {
+            let y = y_of(d.line);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.min.x + 2.0, y), Vec2::new(rect.width() - 3.0, 3.0)),
+                0.5,
+                colors.overview_error,
+            );
+        }
+        // Current caret line marker
+        if let Some(cl) = caret_line {
+            let y = y_of(cl);
+            p.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.min.x + 1.5, y), Vec2::new(rect.width() - 3.0, 2.0)),
+                0.5,
+                colors.overview_caret,
+            );
+        }
     }
 
     if resp.hovered() || resp.dragged() {
@@ -985,7 +1247,7 @@ pub fn paint_hover_card(
 pub fn draw_global_find_window(
     ctx: &egui::Context,
     state: &mut GlobalFindState,
-    refresh_hits: impl FnOnce(&str, bool, bool) -> Vec<GlobalFindHit>,
+    refresh_hits: impl FnOnce(&str, bool, bool, usize) -> Vec<GlobalFindHit>,
 ) -> Option<(Ref, usize)> {
     if !state.open {
         return None;
@@ -1007,8 +1269,11 @@ pub fn draw_global_find_window(
     );
     let mobile = rustudio_core::rustudio_settings::mobile_ui();
     let contents = |ui: &mut egui::Ui| {
+        let live = settings::flag("Studio", "EnableFindOnType", true);
+        let limit = settings::studio("MaxFindReplaceAllResults", 20000.0).max(0.0) as usize;
+        let mut submit = false;
         ui.horizontal(|ui| {
-            let input_w = (ui.available_width() - 68.0).max(140.0);
+            let input_w = (ui.available_width() - if live { 68.0 } else { 126.0 }).max(70.0);
             let resp = egui::Frame::NONE
                 .fill(theme::panel_dark())
                 .stroke(Stroke::new(1.0, theme::divider()))
@@ -1030,17 +1295,38 @@ pub fn draw_global_find_window(
             }
             toggle_chip(ui, "Aa", &mut state.match_case, "Match Case");
             toggle_chip(ui, "ab", &mut state.whole_word, "Whole Word");
+            if !live {
+                submit = ui.button("Find").clicked()
+                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if submit { resp.request_focus(); }
+            }
         });
 
-        let key = format!("{}|{}|{}", state.query, state.match_case, state.whole_word);
-        if key != state.last_query_key {
-            state.hits = refresh_hits(&state.query, state.match_case, state.whole_word);
-            state.last_query_key = key;
+        let key = format!("{}|{}|{}|{limit}", state.query, state.match_case, state.whole_word);
+        if submit || key != state.last_query_key {
+            state.rows.clear();
+            state.hits.clear();
+            if !state.query.is_empty() && (live || submit) {
+                state.hits = refresh_hits(&state.query, state.match_case, state.whole_word, limit);
+                for (i, hit) in state.hits.iter().enumerate() {
+                    if i == 0 || state.hits[i - 1].script_ref != hit.script_ref {
+                        state.rows.push((i, true));
+                    }
+                    state.rows.push((i, false));
+                }
+                state.last_query_key = key;
+            } else {
+                state.last_query_key.clear();
+            }
         }
 
         ui.add_space(6.0);
         let status = if state.query.is_empty() {
-            "Type to search every Script, LocalScript, and ModuleScript in this place.".to_string()
+            "Search every Script, LocalScript, and ModuleScript in this place.".to_string()
+        } else if state.last_query_key.is_empty() {
+            "Press Enter or click Find to search.".to_string()
+        } else if state.hits.len() == limit {
+            format!("Showing up to {limit} matches (Max Results)")
         } else {
             format!("{} match{} across scripts", state.hits.len(), if state.hits.len() == 1 { "" } else { "es" })
         };
@@ -1048,20 +1334,19 @@ pub fn draw_global_find_window(
         ui.add_space(4.0);
         ui.separator();
 
+        let row_h = if mobile { 36.0 } else { 22.0 };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut last_path = String::new();
-                for hit in &state.hits {
-                    if hit.script_path != last_path {
-                        if !last_path.is_empty() {
-                            ui.add_space(4.0);
-                        }
-                        ui.label(egui::RichText::new(&hit.script_path).size(12.0).strong().color(theme::text()));
-                        last_path = hit.script_path.clone();
+            .show_rows(ui, row_h, state.rows.len(), |ui, visible| {
+                for &(i, header) in &state.rows[visible] {
+                    let hit = &state.hits[i];
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h),
+                        if header { Sense::hover() } else { Sense::click() });
+                    if header {
+                        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, &hit.script_path,
+                            FontId::proportional(12.0), theme::text());
+                        continue;
                     }
-                    let row_w = ui.available_width();
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, if mobile { 36.0 } else { 22.0 }), Sense::click());
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 4.0, theme::hover_bg());
                     }
@@ -1139,6 +1424,32 @@ fn _keep_analysis_type(_: &AnalysisResult) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rulers_ignore_invalid_and_duplicate_columns() {
+        assert_eq!(ruler_columns("120, 80, 0, invalid, -1, 80, "), [80, 120]);
+        assert!(ruler_columns("").is_empty());
+    }
+
+    #[test]
+    fn whitespace_marks_only_spaces_and_tabs_in_visible_rows() {
+        let ctx = egui::Context::default();
+        let mut count = 0usize;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter().with_clip_rect(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)));
+            let galley = painter.layout_no_wrap("a b\tc".into(), FontId::monospace(14.0), Color32::WHITE);
+            let mut backdrop = BackdropSink::new(painter.clip_rect());
+            paint_whitespace(&mut backdrop, Pos2::ZERO, &galley, Color32::RED);
+            paint_whitespace(&mut backdrop, Pos2::new(0.0, 300.0), &galley, Color32::RED);
+            count = backdrop.shapes.iter().filter(|s| match s {
+                egui::Shape::Circle(c) => c.fill == Color32::RED,
+                egui::Shape::LineSegment { stroke, .. } => stroke.color == Color32::RED,
+                _ => false,
+            }).count();
+        });
+        out.textures_delta.clear();
+        assert_eq!(count, 4, "one dot and three arrow segments");
+    }
 
     #[test]
     fn matching_pair_finds_brackets_and_luau_blocks() {

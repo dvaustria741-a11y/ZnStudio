@@ -37,6 +37,8 @@ pub struct PublishRequest {
     pub description: String,
     pub group_id: Option<u64>,
     pub overwrite_asset_id: Option<u64>,
+    /// Active experience universe ID to grant `"Use"` permission on after upload.
+    pub universe_id: Option<u64>,
     pub rbxm_bytes: Vec<u8>,
 }
 
@@ -272,6 +274,11 @@ pub async fn upload_animation_async(
         })
         .await
         .map_err(|e| e.0)?;
+    if let Some(uid) = req.universe_id.filter(|&u| u > 0) {
+        let _ = api
+            .grant_universe_asset_permissions_async_report(uid, &[out.asset_id], None)
+            .await;
+    }
     rustudio_core::studio_vfs::insert_rbx_asset(
         out.asset_id,
         std::sync::Arc::new(req.rbxm_bytes.clone()),
@@ -408,6 +415,10 @@ pub fn upload_animation_with(
             resolve_image_id: false,
         })
         .map_err(|e| e.0)?;
+
+    if let Some(uid) = req.universe_id.filter(|&u| u > 0) {
+        let _ = api.grant_universe_asset_permissions_report(uid, &[out.asset_id], None);
+    }
 
     let cache_path = rustudio_core::assets::cache_path(AssetRef {
         id: out.asset_id,
@@ -655,6 +666,9 @@ mod tests {
                     200,
                     r#"{"done":true,"response":{"assetId":"99110011","revisionId":"2"}}"#,
                 ),
+                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => {
+                    MockReply::json(200, r#"{"results":[]}"#)
+                }
                 _ => MockReply::json(404, "{}"),
             }
         }))
@@ -669,6 +683,7 @@ mod tests {
                 description: "Walk loop".into(),
                 group_id: Some(888),
                 overwrite_asset_id: None,
+                universe_id: Some(7809475319),
                 rbxm_bytes: bytes.clone(),
             },
         )
@@ -691,6 +706,7 @@ mod tests {
                 description: "Faster".into(),
                 group_id: None,
                 overwrite_asset_id: Some(99110011),
+                universe_id: None,
                 rbxm_bytes: bytes,
             },
         )
@@ -699,13 +715,17 @@ mod tests {
         assert_eq!(updated.revision_id, Some(2));
 
         let reqs = seen.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 3);
         assert_eq!(reqs[0].0, "POST");
         assert!(reqs[0].2.contains(r#""assetType":"Animation""#));
         assert!(reqs[0].2.contains(r#""groupId":"888""#));
         assert!(reqs[0].2.contains("model/x-rbxm"));
         assert_eq!(reqs[1].0, "PATCH");
-        assert_eq!(reqs[1].1, "/apis/assets/user-auth/v1/assets/99110011");
+        assert_eq!(reqs[1].1, "/apis/asset-permissions-api/v1/assets/permissions");
+        assert!(reqs[1].2.contains("7809475319"));
+        assert!(reqs[1].2.contains("99110011"));
+        assert_eq!(reqs[2].0, "PATCH");
+        assert_eq!(reqs[2].1, "/apis/assets/user-auth/v1/assets/99110011");
     }
 
     #[test]

@@ -10,9 +10,14 @@
 //! `cargo build -p rustudio-render --example dof_regression` build without
 //! the editor.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod quality;
 pub mod ui_blur;
 pub mod postfx;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod reshade;
 pub mod occlusion;
 pub mod render;
 pub mod render_thread;

@@ -334,6 +334,56 @@ impl MultiTouchTracker {
         id
     }
 
+    /// Resolves a frame's raw OS touch events into `(tid, phase, win_pos, engine_id)`
+    /// without mutating `self.map` prematurely.
+    ///
+    /// Guarantees that `Gui::input_touches` and `MultiTouchTracker::feed_with_id`
+    /// always agree on the exact engine `id` for every touch lifecycle:
+    /// - Same-frame `End` + `Start` on a reused OS `TouchId` (e.g. Android `pointer_id = 0`)
+    ///   assigns a fresh `id` to the new press instead of colliding with the ended finger.
+    /// - A `Start` for an already-live OS `TouchId` (e.g. after a dropped OS `End`) first
+    ///   synthesizes a `Cancel` for the stale finger before allocating a new `id`, so
+    ///   `DynamicThumbstick` / `CameraInput` never stay latched to an old anchor position.
+    pub fn resolve_batch(
+        &mut self,
+        raw: &[(egui::TouchId, egui::TouchPhase, Pos2)],
+        allow_start: impl Fn(Pos2) -> bool,
+        gpos_to_win: impl Fn(Pos2) -> Pos2,
+    ) -> Vec<(egui::TouchId, egui::TouchPhase, Pos2, u32)> {
+        let mut live: std::collections::HashMap<u64, (u32, Pos2)> = self
+            .map
+            .iter()
+            .map(|(&k, f)| (k, (f.id, gpos_to_win(f.at))))
+            .collect();
+        let mut out = Vec::with_capacity(raw.len());
+        for &(tid, phase, pos) in raw {
+            match phase {
+                egui::TouchPhase::Start => {
+                    if let Some((stale_id, stale_win_pos)) = live.remove(&tid.0) {
+                        out.push((tid, egui::TouchPhase::Cancel, stale_win_pos, stale_id));
+                    }
+                    if allow_start(pos) {
+                        let id = self.alloc_id();
+                        live.insert(tid.0, (id, pos));
+                        out.push((tid, egui::TouchPhase::Start, pos, id));
+                    }
+                }
+                egui::TouchPhase::Move => {
+                    if let Some(entry) = live.get_mut(&tid.0) {
+                        entry.1 = pos;
+                        out.push((tid, egui::TouchPhase::Move, pos, entry.0));
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if let Some((id, _)) = live.remove(&tid.0) {
+                        out.push((tid, phase, pos, id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Maps an `egui::TouchId` to its stable engine touch id (allocating on `Start`).
     pub fn resolve_id(&mut self, tid: egui::TouchId, phase: egui::TouchPhase) -> Option<u32> {
         if let Some(f) = self.map.get(&tid.0) {
@@ -369,14 +419,26 @@ impl MultiTouchTracker {
         pos: Pos2,
         t: f64,
     ) -> Vec<TouchEvent> {
+        let id = self
+            .map
+            .get(&tid.0)
+            .map(|f| f.id)
+            .unwrap_or_else(|| self.alloc_id());
+        self.feed_with_id(tid, phase, pos, t, id)
+    }
+
+    /// Advances multi-touch state using an engine `id` pre-assigned by `resolve_batch`.
+    pub fn feed_with_id(
+        &mut self,
+        tid: egui::TouchId,
+        phase: egui::TouchPhase,
+        pos: Pos2,
+        t: f64,
+        id: u32,
+    ) -> Vec<TouchEvent> {
         let mut out = Vec::new();
         match phase {
             egui::TouchPhase::Start => {
-                let id = self
-                    .map
-                    .get(&tid.0)
-                    .map(|f| f.id)
-                    .unwrap_or_else(|| self.alloc_id());
                 self.map.insert(
                     tid.0,
                     LiveFinger {
@@ -693,5 +755,77 @@ mod tests {
         let e = t.step(s);
         let TouchEvent::Began { pos, .. } = e[0] else { panic!() };
         assert!((pos - pos2(328.0, 171.0)).length() < 0.5, "{pos:?}");
+    }
+
+    #[test]
+    fn resolve_batch_same_frame_end_and_start_on_reused_os_id_allocates_distinct_id() {
+        let mut mt = MultiTouchTracker::default();
+        let tid = egui::TouchId(0);
+        let r1 = mt.resolve_batch(
+            &[(tid, egui::TouchPhase::Start, pos2(100.0, 200.0))],
+            |_| true,
+            |p| p,
+        );
+        assert_eq!(r1.len(), 1);
+        let id1 = r1[0].3;
+        let e1 = mt.feed_with_id(r1[0].0, r1[0].1, r1[0].2, 0.0, id1);
+        assert_eq!(e1, vec![TouchEvent::Began { id: id1, pos: pos2(100.0, 200.0) }]);
+
+        // Android reuses pointer_id=0 for a fast lift + re-touch in the same frame.
+        let r2 = mt.resolve_batch(
+            &[
+                (tid, egui::TouchPhase::End, pos2(120.0, 200.0)),
+                (tid, egui::TouchPhase::Start, pos2(200.0, 240.0)),
+            ],
+            |_| true,
+            |p| p,
+        );
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].1, egui::TouchPhase::End);
+        assert_eq!(r2[0].3, id1);
+        assert_eq!(r2[1].1, egui::TouchPhase::Start);
+        let id2 = r2[1].3;
+        assert_ne!(id1, id2, "re-touch on same OS TouchId must receive a distinct engine id");
+
+        let mut events = Vec::new();
+        for (t, ph, p, id) in r2 {
+            events.extend(mt.feed_with_id(t, ph, p, 0.016, id));
+        }
+        assert!(events.iter().any(|e| matches!(e, TouchEvent::Ended { id, .. } if *id == id1)));
+        assert!(events.iter().any(|e| matches!(e, TouchEvent::Began { id, pos } if *id == id2 && *pos == pos2(200.0, 240.0))));
+    }
+
+    #[test]
+    fn resolve_batch_duplicate_start_cancels_stale_finger_before_new_id() {
+        let mut mt = MultiTouchTracker::default();
+        let tid = egui::TouchId(0);
+        let r1 = mt.resolve_batch(
+            &[(tid, egui::TouchPhase::Start, pos2(80.0, 300.0))],
+            |_| true,
+            |p| p,
+        );
+        let id1 = r1[0].3;
+        let _ = mt.feed_with_id(r1[0].0, r1[0].1, r1[0].2, 0.0, id1);
+
+        // Simulate a dropped OS End while another finger stayed down: a fresh Start
+        // arrives for pointer_id=0. Must synthesize Cancel for id1 before Start id2.
+        let r2 = mt.resolve_batch(
+            &[(tid, egui::TouchPhase::Start, pos2(180.0, 320.0))],
+            |_| true,
+            |p| p,
+        );
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].1, egui::TouchPhase::Cancel);
+        assert_eq!(r2[0].3, id1);
+        assert_eq!(r2[1].1, egui::TouchPhase::Start);
+        let id2 = r2[1].3;
+        assert_ne!(id1, id2);
+
+        let mut events = Vec::new();
+        for (t, ph, p, id) in r2 {
+            events.extend(mt.feed_with_id(t, ph, p, 0.05, id));
+        }
+        assert!(matches!(events.first(), Some(TouchEvent::Ended { id, .. }) if *id == id1));
+        assert!(events.iter().any(|e| matches!(e, TouchEvent::Began { id, pos } if *id == id2 && *pos == pos2(180.0, 320.0))));
     }
 }

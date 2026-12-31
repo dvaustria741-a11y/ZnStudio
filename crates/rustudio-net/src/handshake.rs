@@ -1,5 +1,5 @@
 //! The client's opening messages on the replication lane (channel 4, lane 1),
-//! as Studio 0.746 sends them:
+//! as Studio 0.751 sends them:
 //!
 //! | id | what |
 //! |---|---|
@@ -33,11 +33,10 @@ pub fn shared_string_cache_message(hashes: &[[u8; 16]]) -> Result<Vec<u8>> {
 }
 
 /// The per-session 0x92 nonce. Studio combines a fresh random u32 with a
-/// build-specific mask, then writes the combined i64 as a ZigZag varint
-///. The mask is recovered from the reference
-/// capture as `random ^ low_word`.
+/// build-specific mask, then writes the combined i64 as a ZigZag varint.
+/// Studio 0.751.0.7511598 uses `0x6a23_2cb4`.
 pub fn place_verification(random: u32) -> Vec<u8> {
-    const BUILD_MASK: u32 = 0x9d58_f351;
+    const BUILD_MASK: u32 = 0x6a23_2cb4;
     let combined = ((random as u64) << 32) | ((random ^ BUILD_MASK) as u64);
     let mut out = vec![0x92];
     put_varint(&mut out, zigzag(combined as i64));
@@ -95,7 +94,7 @@ pub fn get_varint(b: &[u8], o: &mut usize) -> Option<u64> {
 pub struct ProtocolSyncTemplate {
     /// Everything before the JSON varint (header + flag-name list).
     pub head: Vec<u8>,
-    /// The 20 bytes after the JSON.
+    /// The build-specific u32 words after the JSON (24 bytes in Studio 0.751).
     pub tail: Vec<u8>,
 }
 
@@ -287,11 +286,17 @@ mod tests {
     }
 
     #[test]
-    fn place_verification_matches_the_captured_known_answer() {
-        assert_eq!(
-            place_verification(0x0403_531d),
-            [0x92, 0x98, 0x81, 0xdd, 0x95, 0xb3, 0xc7, 0xa9, 0x83, 0x08]
-        );
+    fn place_verification_encodes_studio_0751_build_mask() {
+        let random: u32 = 0x0403_531d;
+        let pkt = place_verification(random);
+        assert_eq!(pkt[0], 0x92);
+        let mut o = 1;
+        let zz = get_varint(&pkt, &mut o).unwrap();
+        assert_eq!(o, pkt.len());
+        // Undo zigzag: positive i64 => zz >> 1
+        let combined = zz >> 1;
+        assert_eq!((combined >> 32) as u32, random);
+        assert_eq!((combined as u32) ^ random, 0x6a23_2cb4);
         assert_ne!(
             fresh_place_verification().unwrap(),
             fresh_place_verification().unwrap()

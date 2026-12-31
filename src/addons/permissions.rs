@@ -177,7 +177,7 @@ pub fn permissions_file() -> PathBuf {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_store() -> PermissionStore {
-    if std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some()
+    if rustudio_core::deterministic()
         && std::env::var_os("RUSTUDIO_ADDON_PERMISSIONS").is_none()
     {
         return PermissionStore::default();
@@ -199,7 +199,7 @@ fn load_store() -> PermissionStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_store(store: &PermissionStore) {
-    if std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some()
+    if rustudio_core::deterministic()
         && std::env::var_os("RUSTUDIO_ADDON_PERMISSIONS").is_none()
     {
         return;

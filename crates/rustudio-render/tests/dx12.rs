@@ -15,12 +15,20 @@ fn renderer_builds_on_dx12_and_warp() {
         flags: wgpu::InstanceFlags::empty(),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
+    let mut drawn = None;
     for force_fallback_adapter in [false, true] {
         let options = wgpu::RequestAdapterOptions { force_fallback_adapter, ..Default::default() };
         let Ok(adapter) = rustudio_render::gpu_caps::block_on(instance.request_adapter(&options)) else {
             eprintln!("no DX12 adapter here (fallback {force_fallback_adapter}): skipped");
             continue;
         };
+        // Without a GPU both are WARP, and once is enough.
+        let info = adapter.get_info();
+        if drawn.as_ref() == Some(&info) {
+            eprintln!("{} is the only DX12 adapter here: not drawn a second time", info.name);
+            continue;
+        }
         rustudio_render::render::gpu_check::build_and_draw(&instance, &adapter, None);
+        drawn = Some(info);
     }
 }

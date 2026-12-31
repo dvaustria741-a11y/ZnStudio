@@ -14,9 +14,9 @@
 //! and a colormap pixel takes the material whose Studio colour is
 //! nearest (the colours Roblox documents for colormaps).
 
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rustudio_core::terrain::{Voxels, WATER};
+use rustudio_core::terrain::{occupancy_to_byte, Voxels, WATER};
 
 // SmoothGrid material indices used here.
 const ROCK: u8 = 8;
@@ -276,21 +276,132 @@ fn ridge_flipped(v: f64) -> f64 {
 const WL: f64 = 0.48;
 const ST: f64 = 0.018;
 
+/// Y-independent biome values hoisted once per `(x, z)` column.
+#[derive(Clone, Copy)]
+enum BiomeCol {
+    Water,
+    Plains {
+        rocks: f64,
+    },
+    Hills,
+    Mountains,
+    Marsh {
+        base: f64,
+        mt: f64,
+    },
+    Dunes {
+        value: f64,
+    },
+    Arctic {
+        wx: f64,
+        wz: f64,
+        k: f64,
+        extra: f64,
+    },
+    Canyons {
+        t_big: f64,
+        t_a1: f64,
+        t1: f64,
+        t2: f64,
+        t_a2: f64,
+        t3: f64,
+        t_a3: f64,
+        t4: f64,
+        t5: f64,
+        t_a4: f64,
+        a1_band: bool,
+    },
+    Lavascape,
+}
+
+impl BiomeCol {
+    /// Precomputes all Y-independent (`p0 = v3(x, 0, z)`) terms for biome `b`
+    /// at column `(x, z)`. Every expression matches the original `biome_value`
+    /// bit-for-bit.
+    fn compute(g: &Gen, b: Biome, x: f64, z: f64) -> Self {
+        let p0 = v3(x, 0.0, z);
+        match b {
+            Biome::Water => BiomeCol::Water,
+            Biome::Plains => {
+                let rocks = threshold(ridge_flipped(g.pp(p0, 101.0, 7.0)), 0.3, 0.7)
+                    * threshold(g.pp(p0, 102.0, 50.0), 0.6, 0.05);
+                BiomeCol::Plains { rocks }
+            }
+            Biome::Hills => BiomeCol::Hills,
+            Biome::Mountains => BiomeCol::Mountains,
+            Biome::Marsh => {
+                let warp = v3(
+                    x + g.perlin(p0, 5.0, 7.0) * 10.0 + g.perlin(p0, 6.0, 30.0) * 50.0,
+                    0.0,
+                    z + g.perlin(p0, 9.0, 7.0) * 10.0 + g.perlin(p0, 10.0, 30.0) * 50.0,
+                );
+                let m = g.pp(warp, 2.0, 70.0);
+                let mt = threshold(m, 0.65, 0.0);
+                let base = WL - 0.04 + m * mt * 0.025;
+                BiomeCol::Marsh { base, mt }
+            }
+            Biome::Dunes => {
+                let off = g.pp(p0, 227.0, 20.0) * 24.0;
+                let value = 0.4
+                    + 0.1
+                        * (ridge(g.pp(p0, 201.0, 40.0))
+                            + ridge(g.pp(v3(x / 10.0 + off, 0.0, z + off), 200.0, 48.0)));
+                BiomeCol::Dunes { value }
+            }
+            Biome::Arctic => {
+                let wx = x + g.perlin(p0, 5.0, 8.0) * 5.0;
+                let wz = z + g.perlin(p0, 9.0, 8.0) * 5.0;
+                let k = g.pp(p0, 6.0, 74.0) - 0.5;
+                let extra = g.pp(p0, 123.0, 25.0) * 0.025;
+                BiomeCol::Arctic { wx, wz, k, extra }
+            }
+            Biome::Canyons => {
+                let big = ridge_flipped(g.pp(p0, 2.0, 200.0));
+                let w = v3(
+                    x + g.perlin(p0, 5.0, 20.0) * 20.0,
+                    0.0,
+                    z + g.perlin(p0, 9.0, 20.0) * 20.0,
+                );
+                let c = ridge_flipped(g.pp(w, 2.0, 200.0));
+                let a1 = threshold(c, 0.0, 0.05);
+                let a2 = threshold(c, 0.125, 0.0);
+                let a3 = threshold(big, 0.33, 0.12);
+                let a4 = threshold(c, 0.49, 0.0);
+                BiomeCol::Canyons {
+                    t_big: big * 0.05,
+                    t_a1: a1 * 0.04,
+                    t1: threshold(c, 0.05, 0.0) * 0.08,
+                    t2: threshold(c, 0.05, 0.075) * 0.04,
+                    t_a2: a2 * 0.01,
+                    t3: threshold(c, 0.0575, 0.2725) * 0.01,
+                    t_a3: a3 * 0.06,
+                    t4: threshold(c, 0.45, 0.0) * 0.14,
+                    t5: threshold(c, 0.45, 0.04) * 0.025,
+                    t_a4: a4 * 0.02,
+                    a1_band: 0.0 < a1 && a1 < 1.0,
+                }
+            }
+            Biome::Lavascape => BiomeCol::Lavascape,
+        }
+    }
+}
+
 /// One biome's (value, surface, fill) at `pos` (voxel units; Y the row)
-/// with the noisy depth `hn` (Util.BiomeGenerators.*).
-fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8, u8) {
+/// with the noisy depth `hn` (Util.BiomeGenerators.*), using column-hoisted
+/// 2D values from `col` and precomputed constants from `ctx`.
+fn biome_value_col(ctx: &Ctx<'_>, col: BiomeCol, pos: V3, yi: i32, hn: f64) -> (f64, u8, u8) {
+    let g = &ctx.g;
+    let map_height = ctx.map_height;
     let (x, y, z) = (pos.x, pos.y, pos.z);
-    let p0 = v3(x, 0.0, z);
-    match b {
-        Biome::Water => {
+    match col {
+        BiomeCol::Water => {
             let value = 0.36 + g.pp(pos, 2.0, 50.0) * 0.08;
             (value, if 1.0 - hn < 0.44 { SLATE } else { SAND }, ROCK)
         }
-        Biome::Plains => {
+        BiomeCol::Plains { rocks } => {
             let warp = v3(x + g.pp(pos, 17.0, 40.0) * 25.0, 0.0, z + g.pp(pos, 19.0, 40.0) * 25.0);
             let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
             let river_mask = threshold(river, 0.01, 0.0);
-            let rocks = threshold(ridge_flipped(g.pp(p0, 101.0, 7.0)), 0.3, 0.7) * threshold(g.pp(p0, 102.0, 50.0), 0.6, 0.05);
             let value = 0.5 + g.pp(pos, 2.0, 100.0) * 0.02 + river * 0.05 + rocks * 0.05 + river_mask * 0.005;
             // MapHeight here is 0.5 / rows, as the plugin passes it.
             let hl = 1.0 - (y - 1.0) / (map_height - 1.0);
@@ -309,7 +420,7 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             };
             (value, surf, if rocks > 0.0 { ROCK } else { SANDSTONE })
         }
-        Biome::Hills => {
+        BiomeCol::Hills => {
             // The plugin leaves X out of the warp (kept).
             let warp = v3(g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
             let r = ridge_flipped(g.pp(warp, 2.0, 200.0)).powf(0.5);
@@ -325,18 +436,16 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             };
             (value, surf, SLATE)
         }
-        Biome::Mountains => {
+        BiomeCol::Mountains => {
             let warp = v3(x + g.pp(pos, 17.0, 20.0) * 20.0, 0.0, z + g.pp(pos, 19.0, 20.0) * 20.0);
             let river = ridge_flipped(g.pp(warp, 2.0, 200.0));
             let fp = v3(x, y / 20.0, z);
-            let (mut sum, mut norm) = (0.0, 0.0);
-            for i in 1..=8 {
-                let amp = 0.65f64.powi(i - 1);
-                norm += amp;
-                let fi = i as f64;
-                sum += ridge(g.pp(fp, fi + 100.0, (1.0 / fi) * 160.0)) * amp;
+            let mut sum = 0.0;
+            for i in 0..8 {
+                let amp = ctx.mtn_amp[i];
+                sum += ridge(g.pp(fp, ctx.mtn_a[i], ctx.mtn_scale[i])) * amp;
             }
-            let f = sum / norm * 1.2;
+            let f = sum / ctx.mtn_norm * 1.2;
             let value = -0.4 + f + river * 0.2;
             let h = 1.0 - hn;
             let surf = if hn < 0.275 {
@@ -356,15 +465,8 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             };
             (value, surf, ROCK)
         }
-        Biome::Marsh => {
-            let warp = v3(
-                x + g.perlin(p0, 5.0, 7.0) * 10.0 + g.perlin(p0, 6.0, 30.0) * 50.0,
-                0.0,
-                z + g.perlin(p0, 9.0, 7.0) * 10.0 + g.perlin(p0, 10.0, 30.0) * 50.0,
-            );
-            let m = g.pp(warp, 2.0, 70.0);
-            let mt = threshold(m, 0.65, 0.0);
-            let value = WL - 0.04 + m * mt * 0.025 + g.pp(pos, 4.0, 100.0) * 0.035 + g.pp(pos, 3.0, 20.0) * 0.025;
+        BiomeCol::Marsh { base, mt } => {
+            let value = base + g.pp(pos, 4.0, 100.0) * 0.035 + g.pp(pos, 3.0, 20.0) * 0.025;
             let h = 1.0 - hn;
             let surf = if mt >= 1.0 {
                 GRASS
@@ -377,17 +479,12 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             };
             (value, surf, SLATE)
         }
-        Biome::Dunes => {
-            let off = g.pp(p0, 227.0, 20.0) * 24.0;
-            let value = 0.4 + 0.1 * (ridge(g.pp(p0, 201.0, 40.0)) + ridge(g.pp(v3(x / 10.0 + off, 0.0, z + off), 200.0, 48.0)));
-            (value, SAND, SANDSTONE)
-        }
-        Biome::Arctic => {
-            let w = v3(x + g.perlin(p0, 5.0, 8.0) * 5.0, y / 8.0, z + g.perlin(p0, 9.0, 8.0) * 5.0);
+        BiomeCol::Dunes { value } => (value, SAND, SANDSTONE),
+        BiomeCol::Arctic { wx, wz, k, extra } => {
+            let w = v3(wx, y / 8.0, wz);
             let r = ridge(g.pp(w, 2.0, 20.0));
             let s = g.pp(v3(x, y / 4.0, z), 436.0, 2.0);
             let cr = threshold(r, 0.8, 0.1);
-            let k = g.pp(p0, 6.0, 74.0) - 0.5;
             let e = if k < 0.0 {
                 if 1.0 + k * 0.5 < r {
                     -0.17
@@ -397,36 +494,27 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             } else {
                 cr * 0.1 * s * k
             };
-            let value = 0.55 + r * 0.05 * k + e + g.pp(p0, 123.0, 25.0) * 0.025;
+            let value = 0.55 + r * 0.05 * k + e + extra;
             let surf = if 1.0 - hn < WL - 0.1 || (cr > 0.6 && k > 0.1 && s > 0.5) { GLACIER } else { SNOW };
             (value, surf, GLACIER)
         }
-        Biome::Canyons => {
-            const LUT: [u8; 10] = [ROCK, MUD, SAND, SAND, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE];
-            let big = ridge_flipped(g.pp(p0, 2.0, 200.0));
-            let w = v3(x + g.perlin(p0, 5.0, 20.0) * 20.0, 0.0, z + g.perlin(p0, 9.0, 20.0) * 20.0);
-            let c = ridge_flipped(g.pp(w, 2.0, 200.0));
-            let a1 = threshold(c, 0.0, 0.05);
-            let a2 = threshold(c, 0.125, 0.0);
-            let a3 = threshold(big, 0.33, 0.12);
-            let a4 = threshold(c, 0.49, 0.0);
+        BiomeCol::Canyons { t_big, t_a1, t1, t2, t_a2, t3, t_a3, t4, t5, t_a4, a1_band } => {
             let value = 0.42
                 + g.pp(pos, 2.0, 70.0) * 0.05
-                + big * 0.05
-                + a1 * 0.04
-                + threshold(c, 0.05, 0.0) * 0.08
-                + threshold(c, 0.05, 0.075) * 0.04
-                + a2 * 0.01
-                + threshold(c, 0.0575, 0.2725) * 0.01
-                + a3 * 0.06
-                + threshold(c, 0.45, 0.0) * 0.14
-                + threshold(c, 0.45, 0.04) * 0.025
-                + a4 * 0.02;
-            let surf = if 1.0 - hn < WL + 0.015 || (0.0 < a1 && a1 < 1.0) { SAND } else { SANDSTONE };
-            let li = ((1.0 - g.hash(v3(1.0, y, 2.0))) * 10.0).ceil() as i64;
-            (value, surf, LUT[(li - 1).clamp(0, 9) as usize])
+                + t_big
+                + t_a1
+                + t1
+                + t2
+                + t_a2
+                + t3
+                + t_a3
+                + t4
+                + t5
+                + t_a4;
+            let surf = if 1.0 - hn < WL + 0.015 || a1_band { SAND } else { SANDSTONE };
+            (value, surf, ctx.canyon_fill[(yi - 1) as usize])
         }
-        Biome::Lavascape => {
+        BiomeCol::Lavascape => {
             let q = v3(x, y * 0.25, z);
             let wx = x + g.perlin(q, 21.0, 8.0) * 5.0;
             let wy = y + g.perlin(q, 22.0, 8.0) * 5.0;
@@ -438,9 +526,8 @@ fn biome_value(g: &Gen, b: Biome, pos: V3, hn: f64, map_height: f64) -> (f64, u8
             let r3 = ridge(g.pp(w1, 4.0, 20.0)) * (0.75 + r2 * 0.25);
             let hills = threshold(g.pp(pos, 9.0, 40.0), 0.25, 0.5) * g.pp(pos, 10.0, 60.0);
             let lava = (1.0 - threshold(r1, 0.975, 0.0) - threshold(r2, 0.925, 0.0) - threshold(r3, 0.9, 0.0)).max(0.0);
-            // CFrame.Angles(0.7, 0.7, 0) * w1 (Rx · Ry · Rz).
-            let rot = glam::DMat3::from_rotation_x(0.7) * glam::DMat3::from_rotation_y(0.7);
-            let rp = rot * glam::DVec3::new(w1.x, w1.y, w1.z);
+            // CFrame.Angles(0.7, 0.7, 0) * w1 (Rx · Ry · Rz), precomputed once in Ctx.
+            let rp = ctx.lavascape_rot * glam::DVec3::new(w1.x, w1.y, w1.z);
             let rock = threshold(g.pp(v3(rp.x / 40.0, rp.y / 300.0, rp.z / 30.0), 123.0, 1.0), 0.6, 0.4);
             let value = WL + 0.02
                 + lava * (0.5 + hills * 0.5) * 0.02
@@ -486,14 +573,44 @@ struct Ctx<'a> {
     caves: bool,
     lo: [i32; 3],
     size: [i32; 3],
+    lavascape_rot: glam::DMat3,
+    mtn_amp: [f64; 8],
+    mtn_a: [f64; 8],
+    mtn_scale: [f64; 8],
+    mtn_norm: f64,
+    canyon_fill: Vec<u8>,
 }
 
 impl<'a> Ctx<'a> {
     fn new(lo: [i32; 3], size: [i32; 3], o: &'a Options) -> Ctx<'a> {
+        let g = Gen { seed: master_seed(&o.seed.to_string()) };
         let slice_y = size[1] as f64;
         let blend = o.blending.clamp(0.0, 1.0) as f64;
+        let mut mtn_amp = [0.0f64; 8];
+        let mut mtn_a = [0.0f64; 8];
+        let mut mtn_scale = [0.0f64; 8];
+        let mut mtn_norm = 0.0;
+        for i in 1..=8i32 {
+            let amp = 0.65f64.powi(i - 1);
+            let fi = i as f64;
+            mtn_amp[(i - 1) as usize] = amp;
+            mtn_a[(i - 1) as usize] = fi + 100.0;
+            mtn_scale[(i - 1) as usize] = (1.0 / fi) * 160.0;
+            mtn_norm += amp;
+        }
+        let canyon_fill = if o.biomes.contains(&Biome::Canyons) {
+            const LUT: [u8; 10] = [ROCK, MUD, SAND, SAND, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE, SANDSTONE];
+            (1..=size[1])
+                .map(|yi| {
+                    let li = ((1.0 - g.hash(v3(1.0, yi as f64, 2.0))) * 10.0).ceil() as i64;
+                    LUT[(li - 1).clamp(0, 9) as usize]
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ctx {
-            g: Gen { seed: master_seed(&o.seed.to_string()) },
+            g,
             biomes: &o.biomes,
             blend,
             blend_inv: 1.0 - blend,
@@ -503,6 +620,12 @@ impl<'a> Ctx<'a> {
             caves: o.caves,
             lo,
             size,
+            lavascape_rot: glam::DMat3::from_rotation_x(0.7) * glam::DMat3::from_rotation_y(0.7),
+            mtn_amp,
+            mtn_a,
+            mtn_scale,
+            mtn_norm,
+            canyon_fill,
         }
     }
 
@@ -513,46 +636,60 @@ impl<'a> Ctx<'a> {
         let (g, biomes, blend, blend_inv, bs) = (&self.g, self.biomes, self.blend, self.blend_inv, self.bs);
         let (slice_y, map_height) = (self.slice_y, self.map_height);
         let (wx, wz) = ((self.lo[0] + xi) as f64, (self.lo[2] + zi) as f64);
-        let wp = v3(wx, 0.0, wz);
-        // Jittered-grid biome cells around the column.
-        let bx = wx / bs + g.pp(wp, 233.0, bs * 0.3) * 0.25 + g.pp(wp, 235.0, bs * 0.05) * 0.075;
-        let bz = wz / bs + g.pp(wp, 234.0, bs * 0.3) * 0.25 + g.pp(wp, 236.0, bs * 0.05) * 0.075;
-        let mut min_d = 1e7f64;
-        let mut points = [(0.0f64, 0.0f64); 9];
-        for i in -1..=1i32 {
-            for j in -1..=1i32 {
-                let cx = (bx + i as f64 + 0.5).floor();
-                let cz = (bz + j as f64 + 0.5).floor();
-                let px = cx + (g.hash(v3(cx, cz, 53.0)) - 0.5) * 0.75;
-                let pz = cz + (g.hash(v3(cx, cz, 73.0)) - 0.5) * 0.75;
-                let d2 = (px - bx).powi(2) + (pz - bz).powi(2);
-                if d2 < min_d {
-                    min_d = d2;
-                }
-                points[((i + 1) + (j + 1) * 3) as usize] = (d2, g.hash(v3(cx, cz, 0.0)));
-            }
-        }
-        let mut weights: Vec<(Biome, f64)> = Vec::with_capacity(4);
-        let mut total = 0.0;
-        for (d2, bn) in points {
-            let mut w = if d2 == min_d { 1.0 } else { (min_d.sqrt() / d2.sqrt() - blend_inv) / blend };
-            if w > 0.0 {
-                w = w.powf(2.1);
-                total += w;
-                let k = ((biomes.len() as f64 * (1.0 - bn)).ceil() as usize).clamp(1, biomes.len());
-                let b = biomes[k - 1];
-                match weights.iter_mut().find(|e| e.0 == b) {
-                    Some(e) => e.1 += w,
-                    None => weights.push((b, w)),
-                }
-            }
-        }
+        let mut weights = [(Biome::Arctic, 0.0f64); 9];
+        let mut n_weights = 0usize;
         let mut has_arctic = false;
-        for e in weights.iter_mut() {
-            e.1 /= total;
-            has_arctic |= e.0 == Biome::Arctic;
+        if biomes.len() == 1 {
+            weights[0] = (biomes[0], 1.0);
+            n_weights = 1;
+            has_arctic = biomes[0] == Biome::Arctic;
+        } else {
+            let wp = v3(wx, 0.0, wz);
+            // Jittered-grid biome cells around the column.
+            let bx = wx / bs + g.pp(wp, 233.0, bs * 0.3) * 0.25 + g.pp(wp, 235.0, bs * 0.05) * 0.075;
+            let bz = wz / bs + g.pp(wp, 234.0, bs * 0.3) * 0.25 + g.pp(wp, 236.0, bs * 0.05) * 0.075;
+            let mut min_d = 1e7f64;
+            let mut points = [(0.0f64, 0.0f64); 9];
+            for i in -1..=1i32 {
+                for j in -1..=1i32 {
+                    let cx = (bx + i as f64 + 0.5).floor();
+                    let cz = (bz + j as f64 + 0.5).floor();
+                    let px = cx + (g.hash(v3(cx, cz, 53.0)) - 0.5) * 0.75;
+                    let pz = cz + (g.hash(v3(cx, cz, 73.0)) - 0.5) * 0.75;
+                    let d2 = (px - bx).powi(2) + (pz - bz).powi(2);
+                    if d2 < min_d {
+                        min_d = d2;
+                    }
+                    points[((i + 1) + (j + 1) * 3) as usize] = (d2, g.hash(v3(cx, cz, 0.0)));
+                }
+            }
+            let mut total = 0.0;
+            for (d2, bn) in points {
+                let mut w = if d2 == min_d { 1.0 } else { (min_d.sqrt() / d2.sqrt() - blend_inv) / blend };
+                if w > 0.0 {
+                    w = w.powf(2.1);
+                    total += w;
+                    let k = ((biomes.len() as f64 * (1.0 - bn)).ceil() as usize).clamp(1, biomes.len());
+                    let b = biomes[k - 1];
+                    match weights[..n_weights].iter_mut().find(|e| e.0 == b) {
+                        Some(e) => e.1 += w,
+                        None => {
+                            weights[n_weights] = (b, w);
+                            n_weights += 1;
+                        }
+                    }
+                }
+            }
+            for e in &mut weights[..n_weights] {
+                e.1 /= total;
+                has_arctic |= e.0 == Biome::Arctic;
+            }
         }
-        let mut vals: Vec<(f64, u8, u8)> = Vec::with_capacity(weights.len());
+        // Lazily compute Y-independent 2D biome noise on first active row.
+        let mut col_biomes = [BiomeCol::Water; 9];
+        let mut col_biomes_ready = false;
+        let mut vals = [(0.0f64, 0u8, 0u8); 9];
+        let mut cave_mask: Option<f64> = None;
         for yi in 1..=self.size[1] {
             let y = yi as f64;
             let pos = v3(wx, y, wz);
@@ -561,20 +698,29 @@ impl<'a> Ctx<'a> {
             let (mut value, mut surf, mut fill) = (0.0, CRACKED_LAVA, ROCK);
             if h > 0.65 || h < 0.1 {
                 value = 0.5;
-            } else if biomes.len() == 1 {
-                (value, surf, fill) = biome_value(g, biomes[0], pos, hn, map_height);
             } else {
-                vals.clear();
-                let mut sum = 0.0;
-                for (b, wt) in &weights {
-                    let r = biome_value(g, *b, pos, hn, map_height);
-                    sum += r.0 * wt;
-                    vals.push(r);
+                if !col_biomes_ready {
+                    for k in 0..n_weights {
+                        col_biomes[k] = BiomeCol::compute(g, weights[k].0, wx, wz);
+                    }
+                    col_biomes_ready = true;
                 }
-                for ((b, wt), r) in weights.iter().zip(vals.iter()) {
-                    let t = transition(*b, *wt, r.0, sum);
-                    if value < t {
-                        (value, surf, fill) = (t, r.1, r.2);
+                if biomes.len() == 1 {
+                    (value, surf, fill) = biome_value_col(self, col_biomes[0], pos, yi, hn);
+                } else {
+                    let mut sum = 0.0;
+                    for k in 0..n_weights {
+                        let r = biome_value_col(self, col_biomes[k], pos, yi, hn);
+                        sum += r.0 * weights[k].1;
+                        vals[k] = r;
+                    }
+                    for k in 0..n_weights {
+                        let (b, wt) = weights[k];
+                        let r = vals[k];
+                        let t = transition(b, wt, r.0, sum);
+                        if value < t {
+                            (value, surf, fill) = (t, r.1, r.2);
+                        }
                     }
                 }
             }
@@ -588,7 +734,11 @@ impl<'a> Ctx<'a> {
                 let a = threshold(ridge(g.pp(pos, 4.0, 30.0)), 0.84, 0.01);
                 let b = threshold(ridge(g.pp(pos, 5.0, 30.0)), 0.84, 0.01);
                 let c = threshold(ridge(g.pp(pos, 6.0, 30.0)), 0.84, 0.01);
-                let m = if is_surface { threshold(g.pp(v3(pos.x, 0.0, pos.z), 143.0, 62.0), 0.35, 0.0) } else { 0.0 };
+                let m = if is_surface {
+                    *cave_mask.get_or_insert_with(|| threshold(g.pp(v3(wx, 0.0, wz), 143.0, 62.0), 0.35, 0.0))
+                } else {
+                    0.0
+                };
                 cave = (a * b * c - m).clamp(0.0, 1.0);
             }
             let mut occ = threshold(d - cave, 0.5, map_height);
@@ -616,17 +766,147 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Columns `x0 .. x0 + nx` of the box: per column (z fastest) how many
-/// rows it filled, and those rows' (material, occupancy) one after another.
-struct Slab {
-    x0: i32,
-    nx: i32,
-    rows: Vec<u32>,
-    cells: Vec<(u8, f32)>,
+/// One 32×32 chunk-column tile of a Generate box.
+struct TileJob {
+    cx: i32,
+    cz: i32,
+    x_start: i32,
+    x_end: i32,
+    z_start: i32,
+    z_end: i32,
+    /// True when every chunk `[cx, cy, cz]` in the Y range either does not
+    /// exist in the destination grid or is completely covered by the box, so
+    /// the worker can build and finalize those chunks directly in parallel.
+    pure: bool,
 }
 
-/// Columns per unit of work handed to a thread.
-const SLAB_COLUMNS: i32 = 4;
+enum TileOut {
+    Chunks {
+        cx: i32,
+        cz: i32,
+        cols: usize,
+        tile: Voxels,
+    },
+    Cells {
+        x_start: i32,
+        x_end: i32,
+        z_start: i32,
+        z_end: i32,
+        cols: usize,
+        rows: Vec<u32>,
+        cells: Vec<(u8, f32)>,
+    },
+}
+
+fn run_tile(ctx: &Ctx<'_>, job: &TileJob) -> TileOut {
+    let lo = ctx.lo;
+    let cols = ((job.x_end - job.x_start) * (job.z_end - job.z_start)) as usize;
+    if job.pure {
+        let mut col_buf: Vec<(u8, f32)> = Vec::with_capacity(ctx.size[1] as usize);
+        let mut raw: Vec<([i32; 3], (u8, u8, u16))> = Vec::with_capacity(cols * (ctx.size[1] as usize / 2 + 1));
+        for x in job.x_start..job.x_end {
+            let xi = x - lo[0];
+            for z in job.z_start..job.z_end {
+                let zi = z - lo[2];
+                col_buf.clear();
+                ctx.column(xi, zi, &mut col_buf);
+                for (yi, &(m, occ)) in col_buf.iter().enumerate() {
+                    if m != AIR {
+                        if let Some(b) = occupancy_to_byte(occ) {
+                            raw.push(([x, lo[1] + yi as i32, z], (m, b, 0)));
+                        }
+                    }
+                }
+            }
+        }
+        let mut tile = Voxels::empty();
+        if !raw.is_empty() {
+            tile.set_raw_many(raw);
+        }
+        TileOut::Chunks { cx: job.cx, cz: job.cz, cols, tile }
+    } else {
+        let mut rows = Vec::with_capacity(cols);
+        let mut cells = Vec::with_capacity(cols * (ctx.size[1] as usize / 2 + 1));
+        for x in job.x_start..job.x_end {
+            let xi = x - lo[0];
+            for z in job.z_start..job.z_end {
+                let zi = z - lo[2];
+                let before = cells.len();
+                ctx.column(xi, zi, &mut cells);
+                rows.push((cells.len() - before) as u32);
+            }
+        }
+        TileOut::Cells {
+            x_start: job.x_start,
+            x_end: job.x_end,
+            z_start: job.z_start,
+            z_end: job.z_end,
+            cols,
+            rows,
+            cells,
+        }
+    }
+}
+
+fn apply_tile(
+    v: &mut Voxels,
+    lo: [i32; 3],
+    size: [i32; 3],
+    cy_lo: i32,
+    cy_hi: i32,
+    held: &rustc_hash::FxHashSet<[i32; 3]>,
+    out: TileOut,
+    done: Option<&AtomicUsize>,
+) {
+    match out {
+        TileOut::Chunks { cx, cz, cols, tile } => {
+            if let Some(d) = done {
+                d.fetch_add(cols, Ordering::Relaxed);
+            }
+            for cy in cy_lo..=cy_hi {
+                v.copy_chunk_from(&tile, [cx, cy, cz]);
+            }
+        }
+        TileOut::Cells { x_start, x_end, z_start, z_end, cols, rows, cells } => {
+            if let Some(d) = done {
+                d.fetch_add(cols, Ordering::Relaxed);
+            }
+            let mut cells = cells.into_iter();
+            let mut raw = Vec::with_capacity(rows.len() * (size[1] as usize / 2 + 1));
+            let mut col = 0usize;
+            for x in x_start..x_end {
+                let cx = x >> 5;
+                for z in z_start..z_end {
+                    let cz = z >> 5;
+                    let n = rows[col] as i32;
+                    col += 1;
+                    for yi in 0..n {
+                        let (m, occ) = cells.next().expect("tile cells");
+                        let y = lo[1] + yi;
+                        let cell = match occupancy_to_byte(occ) {
+                            Some(b) if m != AIR => (m, b, 0),
+                            _ => (AIR, 0, 0),
+                        };
+                        if cell.0 != AIR || held.contains(&[cx, y >> 5, cz]) {
+                            raw.push(([x, y, z], cell));
+                        }
+                    }
+                    if !held.is_empty() {
+                        for yi in n..size[1] {
+                            let y = lo[1] + yi;
+                            if held.contains(&[cx, y >> 5, cz]) {
+                                raw.push(([x, y, z], (AIR, 0, 0)));
+                            }
+                        }
+                    }
+                }
+            }
+            if !raw.is_empty() {
+                v.write_raw_cells(raw);
+            }
+        }
+    }
+}
 
 /// Generate over the voxel box `lo` .. `lo + size` (GenerateOperation):
 /// every voxel of the box is written (Air above the ground), the bottom
@@ -642,138 +922,89 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
         return;
     }
     let ctx = Ctx::new(lo, size, o);
-    let jobs = (size[0] + SLAB_COLUMNS - 1) / SLAB_COLUMNS;
-    #[cfg(target_arch = "wasm32")]
-    {
-        let mut held = std::collections::HashSet::new();
-        if v.count() > 0 {
-            for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
-                for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
-                    for cz in lo[2] >> 5..=(lo[2] + size[2] - 1) >> 5 {
-                        if v.chunk_has_voxels([cx << 5, cy << 5, cz << 5]) {
-                            held.insert([cx, cy, cz]);
-                        }
+    let cx_lo = lo[0] >> 5;
+    let cx_hi = (lo[0] + size[0] - 1) >> 5;
+    let cy_lo = lo[1] >> 5;
+    let cy_hi = (lo[1] + size[1] - 1) >> 5;
+    let cz_lo = lo[2] >> 5;
+    let cz_hi = (lo[2] + size[2] - 1) >> 5;
+
+    let mut held: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    if v.count() > 0 {
+        for cx in cx_lo..=cx_hi {
+            for cy in cy_lo..=cy_hi {
+                for cz in cz_lo..=cz_hi {
+                    if v.contains_chunk([cx, cy, cz]) {
+                        held.insert([cx, cy, cz]);
                     }
                 }
             }
         }
-        let held = &held;
-        for j in 0..jobs {
-            let x0 = j * SLAB_COLUMNS;
-            let nx = SLAB_COLUMNS.min(size[0] - x0);
-            let mut rows = Vec::with_capacity((nx * size[2]) as usize);
-            let mut cells = Vec::new();
-            for xi in x0..x0 + nx {
-                for zi in 0..size[2] {
-                    let before = cells.len();
-                    ctx.column(xi, zi, &mut cells);
-                    rows.push((cells.len() - before) as u32);
-                }
-            }
-            if let Some(d) = done {
-                d.fetch_add((nx * size[2]) as usize, Ordering::Relaxed);
-            }
-            let mut cells = cells.into_iter();
-            let mut out = Vec::with_capacity(cells.len());
-            let mut col = 0;
-            for xi in x0..x0 + nx {
-                for zi in 0..size[2] {
-                    let n = rows[col] as i32;
-                    col += 1;
-                    let (x, z) = (lo[0] + xi, lo[2] + zi);
-                    for yi in 0..n {
-                        let (m, occ) = cells.next().expect("slab cells");
-                        out.push(([x, lo[1] + yi, z], m, occ));
-                    }
-                    if !held.is_empty() {
-                        for yi in n..size[1] {
-                            let at = [x, lo[1] + yi, z];
-                            if held.contains(&[x >> 5, at[1] >> 5, z >> 5]) {
-                                out.push((at, AIR, 0.0));
-                            }
-                        }
-                    }
-                }
-            }
-            v.set_many(out);
+    }
+
+    let mut tiles = Vec::with_capacity(((cx_hi - cx_lo + 1) * (cz_hi - cz_lo + 1)) as usize);
+    for cx in cx_lo..=cx_hi {
+        let bx = cx << 5;
+        let x_start = bx.max(lo[0]);
+        let x_end = (bx + 32).min(lo[0] + size[0]);
+        let full_x = x_start == bx && x_end == bx + 32;
+        for cz in cz_lo..=cz_hi {
+            let bz = cz << 5;
+            let z_start = bz.max(lo[2]);
+            let z_end = (bz + 32).min(lo[2] + size[2]);
+            let full_xz = full_x && z_start == bz && z_end == bz + 32;
+            let pure = held.is_empty()
+                || (cy_lo..=cy_hi).all(|cy| {
+                    !held.contains(&[cx, cy, cz])
+                        || (full_xz && lo[1] <= (cy << 5) && lo[1] + size[1] >= (cy << 5) + 32)
+                });
+            tiles.push(TileJob { cx, cz, x_start, x_end, z_start, z_end, pure });
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        for job in &tiles {
+            let out = run_tile(&ctx, job);
+            apply_tile(v, lo, size, cy_lo, cy_hi, &held, out, done);
         }
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32).min(jobs as usize);
-    let next = AtomicI32::new(0);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Slab>(threads * 2);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            let (tx, ctx, next) = (tx.clone(), &ctx, &next);
-            s.spawn(move || loop {
-                let j = next.fetch_add(1, Ordering::Relaxed);
-                if j >= jobs {
-                    break;
-                }
-                let x0 = j * SLAB_COLUMNS;
-                let nx = SLAB_COLUMNS.min(size[0] - x0);
-                let mut slab = Slab { x0, nx, rows: Vec::with_capacity((nx * size[2]) as usize), cells: Vec::new() };
-                for xi in x0..x0 + nx {
-                    for zi in 0..size[2] {
-                        let before = slab.cells.len();
-                        ctx.column(xi, zi, &mut slab.cells);
-                        slab.rows.push((slab.cells.len() - before) as u32);
-                    }
-                }
-                if tx.send(slab).is_err() {
-                    break;
-                }
-            });
+        let threads = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 32)
+            .min(tiles.len());
+        if threads <= 1 {
+            for job in &tiles {
+                let out = run_tile(&ctx, job);
+                apply_tile(v, lo, size, cy_lo, cy_hi, &held, out, done);
+            }
+            return;
         }
-        drop(tx);
-        // Air is only written over chunks that held terrain before (the
-        // rest of the box is Air already); keys are voxel >> 5.
-        let mut held = std::collections::HashSet::new();
-        if v.count() > 0 {
-            for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
-                for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
-                    for cz in lo[2] >> 5..=(lo[2] + size[2] - 1) >> 5 {
-                        if v.chunk_has_voxels([cx << 5, cy << 5, cz << 5]) {
-                            held.insert([cx, cy, cz]);
-                        }
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TileOut>(threads * 2);
+        std::thread::scope(|s| {
+            let tiles_ref = &tiles;
+            for _ in 0..threads {
+                let (tx, ctx, next) = (tx.clone(), &ctx, &next);
+                s.spawn(move || loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= tiles_ref.len() {
+                        break;
                     }
-                }
-            }
-        }
-        // Written here as the slabs come in, while the threads go on.
-        let held = &held;
-        v.set_many(rx.into_iter().flat_map(|slab| {
-            if let Some(d) = done {
-                d.fetch_add((slab.nx * size[2]) as usize, Ordering::Relaxed);
-            }
-            let Slab { x0, nx, rows, cells } = slab;
-            let mut cells = cells.into_iter();
-            let mut out = Vec::with_capacity(cells.len());
-            let mut col = 0;
-            for xi in x0..x0 + nx {
-                for zi in 0..size[2] {
-                    let n = rows[col] as i32;
-                    col += 1;
-                    let (x, z) = (lo[0] + xi, lo[2] + zi);
-                    for yi in 0..n {
-                        let (m, occ) = cells.next().expect("slab cells");
-                        out.push(([x, lo[1] + yi, z], m, occ));
+                    let out = run_tile(ctx, &tiles_ref[idx]);
+                    if tx.send(out).is_err() {
+                        break;
                     }
-                    if !held.is_empty() {
-                        for yi in n..size[1] {
-                            let at = [x, lo[1] + yi, z];
-                            if held.contains(&[x >> 5, at[1] >> 5, z >> 5]) {
-                                out.push((at, AIR, 0.0));
-                            }
-                        }
-                    }
-                }
+                });
             }
-            out
-        }));
-    });
+            drop(tx);
+            for out in rx {
+                apply_tile(v, lo, size, cy_lo, cy_hi, &held, out, done);
+            }
+        });
     }
 }
 
@@ -848,37 +1079,51 @@ pub fn colormap_material(c: [u8; 3]) -> u8 {
 /// red channel gives (0 = bottom, 1 = top), the top voxel partly. The box
 /// is cleared first.
 pub fn import(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], hm: &Image, cm: Option<&Image>, default_material: u8) {
-    if hm.w == 0 || hm.h == 0 {
+    if hm.w == 0 || hm.h == 0 || size.iter().any(|&s| s < 1) {
         return;
     }
-    let mut writes = Vec::with_capacity((size[0] * size[1] * size[2]).max(0) as usize);
-    for xi in 0..size[0] {
-        for zi in 0..size[2] {
-            let (u, w) = ((xi as f32 + 0.5) / size[0] as f32, (zi as f32 + 0.5) / size[2] as f32);
-            let height = hm.red(u, w) * size[1] as f32;
-            let mat = match cm {
-                Some(c) if c.w > 0 && c.h > 0 => {
-                    let p = c.nearest(u, w);
-                    if p[3] < 128 {
-                        default_material
-                    } else {
-                        colormap_material([p[0], p[1], p[2]])
+    let has_existing = v.count() > 0;
+    let mut writes: Vec<([i32; 3], (u8, u8, u16))> = Vec::new();
+    {
+        let sampler = v.sampler();
+        for xi in 0..size[0] {
+            for zi in 0..size[2] {
+                let (u, w) = ((xi as f32 + 0.5) / size[0] as f32, (zi as f32 + 0.5) / size[2] as f32);
+                let height = hm.red(u, w) * size[1] as f32;
+                let mat = match cm {
+                    Some(c) if c.w > 0 && c.h > 0 => {
+                        let p = c.nearest(u, w);
+                        if p[3] < 128 {
+                            default_material
+                        } else {
+                            colormap_material([p[0], p[1], p[2]])
+                        }
                     }
-                }
-                _ => default_material,
-            };
-            for yi in 0..size[1] {
-                let occ = (height - yi as f32).clamp(0.0, 1.0);
-                let at = [lo[0] + xi, lo[1] + yi, lo[2] + zi];
-                if occ > 0.0 {
-                    writes.push((at, mat, occ));
-                } else {
-                    writes.push((at, AIR, 0.0));
+                    _ => default_material,
+                };
+                for yi in 0..size[1] {
+                    let occ = (height - yi as f32).clamp(0.0, 1.0);
+                    if occ <= 0.0 && !has_existing {
+                        break;
+                    }
+                    let at = [lo[0] + xi, lo[1] + yi, lo[2] + zi];
+                    let raw = if occ > 0.0 && mat != AIR {
+                        occupancy_to_byte(occ).map_or((AIR, 0, 0), |b| (mat, b, 0))
+                    } else {
+                        (AIR, 0, 0)
+                    };
+                    if raw.0 != AIR {
+                        writes.push((at, raw));
+                    } else if has_existing && sampler.get(at[0], at[1], at[2]).0 != AIR {
+                        writes.push((at, (AIR, 0, 0)));
+                    }
                 }
             }
         }
     }
-    v.edit(writes);
+    if !writes.is_empty() {
+        v.write_raw_cells(writes);
+    }
 }
 
 /// Sea Level: Create replaces Air with Water in the box, Evaporate Water
@@ -1048,5 +1293,63 @@ mod tests {
         sea_level(&mut v, [-2, -2, -2], [4, 4, 4], true);
         assert_eq!(v.get(1, 1, 1).0, 0);
         assert_eq!(v.count(), 1);
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    #[test]
+    fn all_biomes_bit_exact_determinism() {
+        // 1. Every single biome individually (with caves on so cave mask is exercised too).
+        let mut single_hashes = Vec::new();
+        for b in Biome::ALL {
+            let o = Options { biomes: vec![b], caves: true, ..opts() };
+            let mut v = Voxels::empty();
+            generate(&mut v, [-10, -6, -12], [24, 32, 20], &o);
+            single_hashes.push((b.name(), v.count(), fnv1a(&v.encode())));
+        }
+        // 2. All 9 biomes blended with caves on, spanning multiple 32^3 chunks.
+        let all_o = Options { biomes: Biome::ALL.to_vec(), caves: true, biome_size: 20.0, blending: 0.4, seed: 42 };
+        let mut v_all = Voxels::empty();
+        generate(&mut v_all, [-20, -10, -18], [48, 40, 44], &all_o);
+        let h_all = (v_all.count(), fnv1a(&v_all.encode()));
+        // 3. Generate over pre-existing terrain with partial chunk overlap.
+        let mut v_over = Voxels::empty();
+        v_over.fill_box([-40, -16, -40], [40, 24, 40], ROCK);
+        generate(&mut v_over, [-10, -5, -10], [28, 24, 28], &all_o);
+        let h_over = (v_over.count(), fnv1a(&v_over.encode()));
+        // 4. Import over empty and over pre-existing terrain.
+        let hm: Vec<u8> = (0..16 * 16).flat_map(|i| [((i * 13) & 255) as u8, 0, 0, 255]).collect();
+        let img = Image { w: 16, h: 16, rgba: &hm };
+        let mut v_imp1 = Voxels::empty();
+        import(&mut v_imp1, [-5, -3, -7], [20, 16, 18], &img, None, ROCK);
+        let h_imp1 = (v_imp1.count(), fnv1a(&v_imp1.encode()));
+        let mut v_imp2 = Voxels::empty();
+        v_imp2.fill_box([-10, -6, -10], [20, 20, 20], SAND);
+        import(&mut v_imp2, [-5, -3, -7], [20, 16, 18], &img, None, ROCK);
+        let h_imp2 = (v_imp2.count(), fnv1a(&v_imp2.encode()));
+
+        let expected_single = [
+            ("Arctic", 0x20fausize, 0x5862d185046cde28u64),
+            ("Dunes", 0x1fab, 0x478f37bf2c23f3b6),
+            ("Canyons", 0x1cc5, 0xc2f0f3bbba2aa7b1),
+            ("Lavascape", 0x20f0, 0x4a6fd1958234c5e2),
+            ("Water", 0x1b59, 0x13da8cc868601e74),
+            ("Mountains", 0x28ee, 0x19677983167831da),
+            ("Hills", 0x1e78, 0x2b6d59865a252ead),
+            ("Plains", 0x1dc9, 0x7d0e50410fc819fd),
+            ("Marsh", 0x1b5a, 0x4a4410c27175d667),
+        ];
+        assert_eq!(single_hashes, expected_single, "single-biome bit-exact parity");
+        assert_eq!(h_all, (0xb0b4, 0xbacb42f2ab474cd1), "all-biomes blended parity");
+        assert_eq!(h_over, (0x3c3ec, 0xd251053963fe1faf), "partial-overlap pre-existing terrain parity");
+        assert_eq!(h_imp1, (0xbf6, 0xada6bfdbd333d414), "import onto empty parity");
+        assert_eq!(h_imp2, (0x50de, 0x28ba004a5dbc4df), "import onto existing parity");
     }
 }

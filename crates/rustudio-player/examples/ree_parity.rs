@@ -65,6 +65,11 @@ struct ProbeOpts {
     topbar: Option<String>,
     capture: Option<String>,
     flag: Option<String>,
+    /// `place=studio`: the place as Studio makes it, with the default player
+    /// scripts a server puts into StarterPlayerScripts (REE's captures say
+    /// "the place with StarterPlayer's script folders ... as Studio makes
+    /// them"); without it, none (REE loopback/clients_private "PlayerScripts={}").
+    studio_place: bool,
 }
 
 impl ProbeOpts {
@@ -109,6 +114,7 @@ impl ProbeOpts {
                                 "topbar" => opts.topbar = Some(v.to_string()),
                                 "capture" => opts.capture = Some(v.to_string()),
                                 "flag" => opts.flag = Some(v.to_string()),
+                                "place" => opts.studio_place = v == "studio",
                                 _ => {}
                             }
                         } else {
@@ -474,8 +480,49 @@ fn make_parity_doc(
     doc
 }
 
-fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<String>, bool, Option<String>) {
-    let started = Instant::now();
+/// When a probe run gives up. Its simulated-time budget is each run loop's
+/// frame count (300 s of game time, 120 s for a loopback pair, as REE's own
+/// runner gives a job: tools/parity/run.mjs `--seconds 300` / `120`); on the
+/// wall clock it stops only on a stall (no frame finished within `stall`)
+/// or past the absolute `cap`, a safety net, so a probe that waits long in
+/// game time (GetTranslatorForLocaleAsync's 10 s) is not cut short on a
+/// loaded machine.
+struct Limits {
+    stall: Duration,
+    cap: Duration,
+    started: Instant,
+    last: std::cell::Cell<Instant>,
+    stalled: std::cell::Cell<bool>,
+}
+
+impl Limits {
+    fn new(stall_s: f64, cap_s: f64) -> Self {
+        let now = Instant::now();
+        Self {
+            stall: Duration::from_secs_f64(stall_s),
+            cap: Duration::from_secs_f64(cap_s),
+            started: now,
+            last: std::cell::Cell::new(now),
+            stalled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Before each frame: whether the run must stop (the last frame took
+    /// longer than the stall limit, or the whole run passed the cap).
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        if now.duration_since(self.last.replace(now)) >= self.stall {
+            self.stalled.set(true);
+        }
+        self.stalled.get() || now.duration_since(self.started) >= self.cap
+    }
+
+    fn timed_out(&self) -> bool {
+        self.stalled.get() || self.started.elapsed() >= self.cap
+    }
+}
+
+fn run_edit_probe(code: &str, opts: &ProbeOpts, limits: &Limits) -> (Vec<String>, bool, Option<String>) {
     let mut doc = make_parity_doc(false, false, false, false);
     let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap_or_else(|| doc.dom.root_ref());
     let script_ref = doc.dom.insert(
@@ -530,41 +577,77 @@ fn run_edit_probe(code: &str, opts: &ProbeOpts, wall_limit: Duration) -> (Vec<St
 
     let dt = 1.0 / 60.0;
     let max_steps = 300 * 60;
-    let rs_ref = rt
-        .world_mut()
-        .and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService"));
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
-        rt.advance_time(dt);
-        if let Some(rs) = rs_ref {
-            rt.fire(rs, "RenderStepped", vec![mlua::Value::Number(dt)]);
-            rt.fire(rs, "PreRender", vec![mlua::Value::Number(dt)]);
-            rt.dispatch();
-            rt.fire(rs, "Heartbeat", vec![mlua::Value::Number(dt)]);
-            rt.dispatch();
-        }
-        let _ = rustudio_engine::runtime::domains::services::step(&rt.lua, dt);
-        rt.dispatch();
-        rt.step_timers_body(dt);
-        rt.dispatch();
+        rt.edit_frame(dt, true);
         collect_out(&rt, &mut out_cursor, &mut lines, &mut done);
     }
     let _ = rt.leave();
     (lines, done, err)
 }
 
+fn make_parity_device(id: &str, name: &str, form: rustudio_core::devices::Form, platform: rustudio_core::devices::Platform, size: [u32; 2], display_size: rustudio_core::devices::DisplaySize) -> rustudio_player::device_view::DeviceView {
+    let dev = rustudio_core::devices::Device {
+        id: id.to_string(),
+        name: name.to_string(),
+        form,
+        platform,
+        // (a phone has a tier: one without is a TV, which has a gamepad;
+        // REE style_devices "gamepad false")
+        tier: matches!(form, rustudio_core::devices::Form::Phone | rustudio_core::devices::Form::Tablet)
+            .then_some(rustudio_core::devices::Tier::MidRange),
+        memory_mb: 8192,
+        size,
+        ppi: 96.0,
+        resolution_scale: 1.0,
+        safe_portrait: Default::default(),
+        safe_landscape: Default::default(),
+        keyboard_height: [0, 0],
+        frame: None,
+        quality: 17,
+        display_size,
+        custom: false,
+    };
+    let panel = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(size[0] as f32, size[1] as f32));
+    rustudio_player::device_view::DeviceView::layout(
+        panel,
+        &dev,
+        rustudio_core::devices::Orientation::Landscape,
+        rustudio_player::device_view::Scaling::ActualResolution,
+        Default::default(),
+        96.0,
+        1.0,
+    )
+}
+
 fn configure_game_for_opts(game: &mut Game, opts: &ProbeOpts) {
+    use rustudio_core::devices::{DisplaySize, Form, Platform};
     game.fixed_dt = Some(1.0 / 60.0);
+    // (a fresh client's settings: never the person's saved menu settings)
+    game.keep_game_settings = false;
     game.show_core_gui = false;
     if opts.device.as_deref() == Some("phone") {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(844.0, 390.0));
+        game.device = Some(make_parity_device("parity_phone", "Phone", Form::Phone, Platform::Ios, [844, 390], DisplaySize::Small));
+    } else if opts.topbar.as_deref() == Some("gamepad") {
+        game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        game.device = Some(make_parity_device("parity_gamepad", "Gamepad", Form::Console, Platform::XboxOne, [1280, 720], DisplaySize::Medium));
     } else if opts.device.as_deref() == Some("desktop") || opts.rendered {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
     } else if opts.topbar.is_some() {
         game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    }
+}
+
+fn apply_world_opts(game: &mut Game, opts: &ProbeOpts) {
+    let is_studio = opts.studio.unwrap_or(true);
+    let load_mod = opts.flag.as_deref() == Some("FFlagEnableLoadModule");
+    let cmd4 = opts.identity == Some(security::COMMAND);
+    if let Some(p) = game.play.as_mut() {
+        p.set_world_flags(is_studio, load_mod, cmd4);
     }
 }
 
@@ -573,7 +656,7 @@ fn run_single_probe(
     prelude: &str,
     mode: Mode,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
 ) -> (Vec<String>, bool, Option<String>) {
     let path = ree.join("tools/parity/probes").join(format!("{name}.luau"));
     let Ok(src) = std::fs::read_to_string(&path) else {
@@ -583,13 +666,13 @@ fn run_single_probe(
     let code = build_single_body(prelude, &src);
 
     if mode == Mode::Client && opts.context.as_deref() == Some("edit") {
-        return run_edit_probe(&code, &opts, wall_limit);
+        return run_edit_probe(&code, &opts, limits);
     }
 
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
-    let started = Instant::now();
+    limits.last.set(Instant::now());
     let mut game = Game::new(None);
-    game.doc = make_parity_doc(false, false, mode == Mode::Server, false);
+    game.doc = make_parity_doc(opts.physics_on, opts.joints_off, mode == Mode::Server, false);
     configure_game_for_opts(&mut game, &opts);
 
     let ident = opts.identity.unwrap_or(security::GAME);
@@ -600,11 +683,13 @@ fn run_single_probe(
             // Roblox Studio server captures run as a Script in a play session
             // with a connected player (matching `Players:GetPlayers()[1]`).
             game.start_play_multi_joined_with_user_ids(&[1]);
+            apply_world_opts(&mut game, &opts);
             game.log.clear();
             game.run_luau_as(Side::Server, &code, ident)
         }
         Mode::Client => {
             game.start_play_joined();
+            apply_world_opts(&mut game, &opts);
             // Let the initial character spawn settle before launching the probe
             // (matches Roblox Studio's playing client, where the character and
             // default camera have already spawned before the probe runs).
@@ -624,7 +709,7 @@ fn run_single_probe(
 
     let max_steps = 300 * 60;
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
@@ -640,7 +725,7 @@ fn run_loopback_probe(
     prelude: &str,
     loopback_helpers: &str,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
 ) -> (Vec<String>, bool, Option<String>) {
     let path = ree
         .join("tools/parity/probes/loopback")
@@ -663,15 +748,18 @@ fn run_loopback_probe(
         extra_dummy,
     );
 
-    let include_baseplate = name == "character_tools" || name == "character_spawn";
+    let include_baseplate = opts.physics_on || name == "character_tools" || name == "character_spawn";
     rustudio_core::sim_clock::set_active(opts.timeout.is_none());
-    let started = Instant::now();
+    limits.last.set(Instant::now());
     let mut game = Game::new(None);
     game.doc = make_parity_doc(include_baseplate, opts.joints_off, true, true);
     configure_game_for_opts(&mut game, &opts);
 
-    // Put server script in ServerScriptService (starts before players join)
-    // and client script in StarterPlayerScripts (runs on every client on join).
+    // The server's half a Script in ServerScriptService (it starts before
+    // the players join); each client's half a job in the client once it has
+    // joined, as REE's captures run it ("the client's half a job in the
+    // client"): nothing in its PlayerScripts, and none of the default player
+    // scripts there either (REE loopback/clients_private "PlayerScripts={}").
     let root = game.doc.dom.root_ref();
     let sss = game.doc.find_child(root, "ServerScriptService").unwrap();
     game.doc.dom.insert(
@@ -680,21 +768,20 @@ fn run_loopback_probe(
             .with_name("__ParityServer")
             .with_property("Source", Variant::String(server_code)),
     );
-    let sp = game.doc.find_child(root, "StarterPlayer").unwrap();
-    let _ = rustudio_core::default_scripts::insert_player_scripts(&mut game.doc);
-    let sps = game.doc.find_child(sp, "StarterPlayerScripts").unwrap();
-    game.doc.dom.insert(
-        sps,
-        InstanceBuilder::new("LocalScript")
-            .with_name("__ParityClient")
-            .with_property("Source", Variant::String(client_code)),
-    );
 
+    game.default_player_scripts = opts.studio_place;
     let user_ids: Vec<i64> = (1..=total_players as i64).collect();
-    if total_players == 1 {
-        game.start_play_multi_joined_with_user_ids(&user_ids);
-    } else {
-        game.start_play_multi_joined_with_user_ids(&user_ids);
+    game.start_play_multi_joined_with_user_ids(&user_ids);
+    apply_world_opts(&mut game, &opts);
+    for idx in 0..clients {
+        let err = if clients == 1 {
+            game.run_luau_as(Side::Client, &client_code, security::GAME)
+        } else {
+            game.run_luau_client_as(idx, &client_code, security::GAME)
+        };
+        if let Some(err) = err {
+            return (vec![format!("client {} driver error: {err}", idx + 1)], false, None);
+        }
     }
 
     let mut lines = Vec::new();
@@ -704,7 +791,7 @@ fn run_loopback_probe(
     let ctx = egui::Context::default();
     let max_steps = 120 * 60;
     for _ in 0..max_steps {
-        if done || started.elapsed() >= wall_limit {
+        if done || limits.expired() {
             break;
         }
         rustudio_core::sim_clock::advance();
@@ -810,21 +897,21 @@ fn evaluate_probe(
     loopback_helpers: &str,
     mode: Mode,
     name: &str,
-    wall_limit: Duration,
+    limits: &Limits,
     want_diff: bool,
 ) -> ProbeOutcome {
     let started = Instant::now();
     let expected = read_expected(ree, mode, name).unwrap_or_default();
     let (actual, done, err) = match mode {
-        Mode::Client | Mode::Server => run_single_probe(ree, prelude, mode, name, wall_limit),
-        Mode::Loopback => run_loopback_probe(ree, prelude, loopback_helpers, name, wall_limit),
+        Mode::Client | Mode::Server => run_single_probe(ree, prelude, mode, name, limits),
+        Mode::Loopback => run_loopback_probe(ree, prelude, loopback_helpers, name, limits),
     };
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (same, extra, diff_lines) = diff_lines(&expected, &actual, want_diff);
     let total = expected.len();
     let missing = total.saturating_sub(same);
     let status = if !done {
-        if started.elapsed() >= wall_limit {
+        if limits.timed_out() {
             "timeout".to_string()
         } else {
             "incomplete".to_string()
@@ -849,13 +936,12 @@ fn evaluate_probe(
     }
 }
 
-fn worker_loop(ree: &Path, wall_timeout_s: f64, want_diff: bool) {
+fn worker_loop(ree: &Path, stall_s: f64, cap_s: f64, want_diff: bool) {
     rustudio_core::sim_clock::enable(1.0 / 60.0);
     let prelude = std::fs::read_to_string(ree.join("tools/parity/prelude.luau"))
         .expect("read prelude.luau");
     let loopback_helpers = std::fs::read_to_string(ree.join("tools/parity/loopback.luau"))
         .expect("read loopback.luau");
-    let wall_limit = Duration::from_secs_f64(wall_timeout_s);
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -875,7 +961,7 @@ fn worker_loop(ree: &Path, wall_timeout_s: f64, want_diff: bool) {
             &loopback_helpers,
             mode,
             name,
-            wall_limit,
+            &Limits::new(stall_s, cap_s),
             want_diff,
         );
         let payload = to_json_outcome(&outcome).to_string();
@@ -891,13 +977,15 @@ struct WorkerProc {
 }
 
 impl WorkerProc {
-    fn spawn(exe: &Path, ree: &Path, assets_dir: &Path, wall_timeout_s: f64, want_diff: bool) -> Self {
+    fn spawn(exe: &Path, ree: &Path, assets_dir: &Path, stall_s: f64, cap_s: f64, want_diff: bool) -> Self {
         let mut cmd = Command::new(exe);
         cmd.arg("--worker-loop")
             .arg("--ree")
             .arg(ree)
             .arg("--wall-timeout")
-            .arg(format!("{wall_timeout_s}"));
+            .arg(format!("{stall_s}"))
+            .arg("--wall-cap")
+            .arg(format!("{cap_s}"));
         if want_diff {
             cmd.arg("--diff");
         }
@@ -905,6 +993,8 @@ impl WorkerProc {
             .env("RUSTUDIO_OFFLINE", "1")
             .env("RUSTUDIO_CORE_SCRIPTS", "0")
             .env("RUSTUDIO_LOCAL_DATASTORE", "1")
+            .env("RUSTUDIO_NO_HOST_GAMEPADS", "1")
+            .env("RUSTUDIO_DETERMINISTIC", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1035,7 +1125,9 @@ fn main() {
     let mut filters: Vec<String> = Vec::new();
     let mut want_diff = false;
     let mut jobs: usize = 8;
+    // (a stall: no frame finished within this long; the cap: a whole run)
     let mut wall_timeout_s: f64 = 15.0;
+    let mut wall_cap_s: f64 = 180.0;
     let mut json_out: Option<PathBuf> = None;
     let mut ree: Option<PathBuf> = std::env::var_os("REE_PARITY_DIR")
         .filter(|v| !v.is_empty())
@@ -1067,6 +1159,10 @@ fn main() {
                 i += 1;
                 wall_timeout_s = args[i].parse().unwrap_or(15.0);
             }
+            "--wall-cap" => {
+                i += 1;
+                wall_cap_s = args[i].parse().unwrap_or(180.0);
+            }
             "--json" => {
                 i += 1;
                 json_out = Some(PathBuf::from(&args[i]));
@@ -1095,12 +1191,12 @@ fn main() {
     let Some(ree) = ree else {
         eprintln!("usage: ree_parity --ree <path-to-roblox-engine-emulator> [options]");
         eprintln!("  or set REE_PARITY_DIR=<path-to-roblox-engine-emulator>");
-        eprintln!("options: --mode client|server|loopback|all --filter <name> --diff --jobs <n> --wall-timeout <s> --json <file> --top <n>");
+        eprintln!("options: --mode client|server|loopback|all --filter <name> --diff --jobs <n> --wall-timeout <stall s> --wall-cap <s> --json <file> --top <n>");
         std::process::exit(2);
     };
 
     if is_worker_loop {
-        worker_loop(&ree, wall_timeout_s, want_diff);
+        worker_loop(&ree, wall_timeout_s, wall_cap_s, want_diff);
         return;
     }
 
@@ -1136,7 +1232,7 @@ fn main() {
     let worker_count = jobs.min(tasks.len()).max(1);
     let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(tasks)));
     let results = Arc::new(Mutex::new(Vec::<ProbeOutcome>::new()));
-    let hard_timeout = Duration::from_secs_f64(wall_timeout_s + 5.0);
+    let hard_timeout = Duration::from_secs_f64(wall_cap_s + 5.0);
 
     let mut handles = Vec::new();
     for _ in 0..worker_count {
@@ -1146,7 +1242,7 @@ fn main() {
         let ree = ree.clone();
         let assets_dir = assets_dir.clone();
         handles.push(std::thread::spawn(move || {
-            let mut worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, want_diff);
+            let mut worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, wall_cap_s, want_diff);
             loop {
                 let next = queue.lock().unwrap().pop_front();
                 let Some((mode, name, expected_total)) = next else {
@@ -1159,7 +1255,7 @@ fn main() {
                     Err(failed) => {
                         results.lock().unwrap().push(failed);
                         worker.kill();
-                        worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, want_diff);
+                        worker = WorkerProc::spawn(&exe, &ree, &assets_dir, wall_timeout_s, wall_cap_s, want_diff);
                     }
                 }
             }

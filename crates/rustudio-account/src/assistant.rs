@@ -13,7 +13,13 @@
 
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{self, RecvTimeoutError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
@@ -625,52 +631,576 @@ pub struct RealtimeConnection {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const REALTIME_NEGOTIATE_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_RETRY_DELAY: Duration = Duration::from_millis(350);
+#[cfg(not(target_arch = "wasm32"))]
+const REALTIME_MAX_REDIRECTS: u8 = 3;
+
+/// Percent-encodes a query parameter value (RFC 3986 unreserved characters kept raw).
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parses an ASP.NET Core SignalR `/negotiate` response into `(ws_url, optional_bearer_token)`.
+/// Handles both direct token/id responses and SignalR `{ "url", "accessToken" }` redirects.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn resolve_negotiate_target(base_ws_url: &str, body: &str) -> (String, Option<String>) {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return (base_ws_url.to_string(), None);
+    };
+    if let Some(redirect_url) = v.get("url").and_then(|u| u.as_str()).filter(|s| !s.is_empty()) {
+        let ws_url = if let Some(rest) = redirect_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = redirect_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            redirect_url.to_string()
+        };
+        let access_token = v
+            .get("accessToken")
+            .and_then(|t| t.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (ws_url, access_token);
+    }
+    if let Some(tok) = v
+        .get("connectionToken")
+        .or_else(|| v.get("connectionId"))
+        .and_then(|t| t.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let sep = if base_ws_url.contains('?') { '&' } else { '?' };
+        return (
+            format!("{base_ws_url}{sep}id={}", encode_query_component(tok)),
+            None,
+        );
+    }
+    (base_ws_url.to_string(), None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HttpProxyTarget {
+    host: String,
+    port: u16,
+    basic_auth: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn host_matches_no_proxy(host: &str, port: u16, no_proxy: &str) -> bool {
+    let host_l = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    for raw_entry in no_proxy.split(',') {
+        let entry = raw_entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            Some((h, p)) if !h.contains(']') && p.chars().all(|c| c.is_ascii_digit()) => {
+                (h.trim_matches(|c| c == '[' || c == ']'), p.parse::<u16>().ok())
+            }
+            _ => (entry.trim_matches(|c| c == '[' || c == ']'), None),
+        };
+        if let Some(p) = entry_port {
+            if p != port {
+                continue;
+            }
+        }
+        let clean = entry_host.trim_start_matches('.');
+        if clean.is_empty() {
+            continue;
+        }
+        if host_l == clean || host_l.ends_with(&format!(".{clean}")) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_http_proxy_url(raw: &str) -> Option<HttpProxyTarget> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if trimmed.contains("://") {
+        // Non-HTTP proxies (e.g. socks5:// or https://) are not handled by HTTP CONNECT.
+        return None;
+    } else {
+        trimmed
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let (auth_part, hostport) = match authority.rsplit_once('@') {
+        Some((a, hp)) => (Some(a), hp),
+        None => (None, authority),
+    };
+    let (host, port) = if let Some(rest) = hostport.strip_prefix('[') {
+        let (h, tail) = rest.split_once(']')?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().ok()?,
+            None => 8080,
+        };
+        (h.to_string(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_string(), p.parse::<u16>().ok()?)
+    } else {
+        (hostport.to_string(), 8080)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let basic_auth = auth_part.filter(|a| !a.is_empty()).map(|a| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(a.as_bytes())
+    });
+    Some(HttpProxyTarget {
+        host,
+        port,
+        basic_auth,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_proxy_from_lookup(
+    is_tls: bool,
+    target_host: &str,
+    target_port: u16,
+    mut get_env: impl FnMut(&str) -> Option<String>,
+) -> Option<HttpProxyTarget> {
+    let no_proxy = get_env("NO_PROXY").or_else(|| get_env("no_proxy"));
+    if let Some(np) = no_proxy {
+        if host_matches_no_proxy(target_host, target_port, &np) {
+            return None;
+        }
+    }
+    let keys: &[&str] = if is_tls {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in keys {
+        if let Some(val) = get_env(key) {
+            if let Some(proxy) = parse_http_proxy_url(&val) {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+/// Interleaves IPv6 and IPv4 addresses preserving relative order within each family (RFC 8305 §4).
+#[cfg(not(target_arch = "wasm32"))]
+fn interleave_socket_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else {
+        return Vec::new();
+    };
+    let first_is_v6 = first.is_ipv6();
+    let mut primary = Vec::with_capacity(addrs.len());
+    let mut secondary = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        if addr.is_ipv6() == first_is_v6 {
+            primary.push(addr);
+        } else {
+            secondary.push(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(addrs.len());
+    let mut p = primary.into_iter();
+    let mut s = secondary.into_iter();
+    loop {
+        match (p.next(), s.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => {
+                out.push(a);
+                out.extend(p);
+                break;
+            }
+            (None, Some(b)) => {
+                out.push(b);
+                out.extend(s);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn connect_tcp_happy_eyeballs_with<T, F>(
+    addrs: &[SocketAddr],
+    total_timeout: Duration,
+    stagger_delay: Duration,
+    connect: F,
+) -> std::result::Result<T, (Option<SocketAddr>, io::Error)>
+where
+    T: Send + 'static,
+    F: Fn(SocketAddr, Duration) -> io::Result<T> + Send + Sync + 'static,
+{
+    let ordered = interleave_socket_addrs(addrs);
+    if ordered.is_empty() {
+        return Err((
+            None,
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "DNS returned no addresses"),
+        ));
+    }
+    if ordered.len() == 1 {
+        let addr = ordered[0];
+        return connect(addr, total_timeout).map_err(|e| (Some(addr), e));
+    }
+
+    let deadline = Instant::now() + total_timeout;
+    let connect = Arc::new(connect);
+    let (tx, rx) = mpsc::channel::<(SocketAddr, io::Result<T>)>();
+    let mut last_err: Option<(SocketAddr, io::Error)> = None;
+
+    let launch = |addr: SocketAddr,
+                  connect: &Arc<F>,
+                  tx: &mpsc::Sender<(SocketAddr, io::Result<T>)>|
+     -> std::result::Result<(), (Option<SocketAddr>, io::Error)> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err((
+                Some(addr),
+                io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"),
+            ));
+        }
+        let connect = Arc::clone(connect);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let res = connect(addr, rem);
+            let _ = tx.send((addr, res));
+        });
+        Ok(())
+    };
+
+    launch(ordered[0], &connect, &tx)?;
+    let mut next_idx = 1usize;
+    let mut in_flight = 1usize;
+    let mut next_launch_at = Instant::now() + stagger_delay;
+
+    while in_flight > 0 || next_idx < ordered.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(match last_err {
+                Some((addr, e)) => (Some(addr), e),
+                None => (
+                    ordered.first().copied(),
+                    io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"),
+                ),
+            });
+        }
+        if next_idx < ordered.len() && (in_flight == 0 || now >= next_launch_at) {
+            launch(ordered[next_idx], &connect, &tx)?;
+            next_idx += 1;
+            in_flight += 1;
+            next_launch_at = Instant::now() + stagger_delay;
+            continue;
+        }
+        let wait_launch = if next_idx < ordered.len() {
+            Some(next_launch_at.saturating_duration_since(now))
+        } else {
+            None
+        };
+        let wait_deadline = deadline.saturating_duration_since(now);
+        let wait = wait_launch.map_or(wait_deadline, |w| w.min(wait_deadline));
+        match rx.recv_timeout(wait) {
+            Ok((_addr, Ok(stream))) => return Ok(stream),
+            Ok((addr, Err(e))) => {
+                in_flight = in_flight.saturating_sub(1);
+                last_err = Some((addr, e));
+                if next_idx < ordered.len() {
+                    next_launch_at = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    Err(match last_err {
+        Some((addr, e)) => (Some(addr), e),
+        None => (
+            ordered.first().copied(),
+            io::Error::new(io::ErrorKind::ConnectionRefused, "TCP connect failed"),
+        ),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn connect_tcp_happy_eyeballs(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| Error::new(format!("Realtime: DNS lookup failed for {host}: {e}")))?
+        .collect();
+    connect_tcp_happy_eyeballs_with(
+        &addrs,
+        timeout,
+        REALTIME_HAPPY_EYEBALLS_DELAY,
+        |addr, t| TcpStream::connect_timeout(&addr, t),
+    )
+    .map_err(|(addr, e)| match addr {
+        Some(a) => Error::new(format!(
+            "Realtime: SignalR TCP connect to {host}:{port} ({a}) failed ({e})"
+        )),
+        None => Error::new(format!(
+            "Realtime: SignalR TCP connect to {host}:{port} failed ({e})"
+        )),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn establish_http_connect_tunnel(
+    proxy: &HttpProxyTarget,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let mut stream = connect_tcp_happy_eyeballs(&proxy.host, proxy.port, timeout)?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let authority = if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    };
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if let Some(auth) = &proxy.basic_auth {
+        req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| Error::new(format!("Realtime: proxy CONNECT write failed ({e})")))?;
+
+    let mut resp = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp.len() < 8192 {
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(Error::new(
+                    "Realtime: proxy closed connection during CONNECT tunnel",
+                ));
+            }
+            Ok(_) => {
+                resp.push(byte[0]);
+                if resp.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(e) => {
+                return Err(Error::new(format!(
+                    "Realtime: proxy CONNECT response failed ({e})"
+                )));
+            }
+        }
+    }
+    let header_str = String::from_utf8_lossy(&resp);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(Error::new(format!(
+            "Realtime: proxy CONNECT to {authority} rejected ({status_line})"
+        )));
+    }
+    Ok(stream)
+}
+
+/// Connects a WebSocket using HTTP CONNECT proxy support (when configured),
+/// RFC 8305 Happy Eyeballs TCP connect with bounded timeouts, explicit TLS
+/// handshake timeouts, and redirect following — avoiding `tungstenite::connect`'s
+/// blocking sequential `TcpStream::connect` that discards OS errors into
+/// `URL error: Unable to connect`.
+#[cfg(not(target_arch = "wasm32"))]
+fn connect_realtime_websocket(
+    ws_url: &str,
+    headers: &[(String, String)],
+    proxy_override: Option<HttpProxyTarget>,
+) -> Result<WebSocket<MaybeTlsStream<TcpStream>>> {
+    let mut current_uri: tungstenite::http::Uri = ws_url
+        .parse()
+        .map_err(|_| Error::new("Realtime: invalid WebSocket URL"))?;
+
+    for attempt in 0..=REALTIME_MAX_REDIRECTS {
+        let is_tls = match current_uri.scheme_str() {
+            Some("wss") => true,
+            Some("ws") => false,
+            _ => return Err(Error::new("Realtime: unsupported WebSocket URL scheme")),
+        };
+        let raw_host = current_uri
+            .host()
+            .ok_or_else(|| Error::new("Realtime: WebSocket URL missing host"))?;
+        let host = raw_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(raw_host)
+            .to_string();
+        let port = current_uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+
+        let proxy = proxy_override.clone().or_else(|| {
+            resolve_proxy_from_lookup(is_tls, &host, port, |k| std::env::var(k).ok())
+        });
+
+        let stream = if let Some(p) = proxy {
+            establish_http_connect_tunnel(&p, &host, port, REALTIME_CONNECT_TIMEOUT)?
+        } else {
+            connect_tcp_happy_eyeballs(&host, port, REALTIME_CONNECT_TIMEOUT)?
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(REALTIME_HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(REALTIME_HANDSHAKE_TIMEOUT));
+
+        let mut req = current_uri
+            .clone()
+            .into_client_request()
+            .map_err(|_| Error::new("Realtime: invalid WebSocket request"))?;
+        for (k, v) in headers {
+            let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes())
+                .map_err(|_| Error::new("Realtime: invalid header name"))?;
+            let val = v
+                .parse()
+                .map_err(|_| Error::new("Realtime: invalid header value"))?;
+            req.headers_mut().insert(name, val);
+        }
+
+        match tungstenite::client_tls_with_config(req, stream, None, None) {
+            Ok((mut socket, _)) => {
+                match socket.get_mut() {
+                    MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(None);
+                        let _ = s.set_write_timeout(Some(REALTIME_WRITE_TIMEOUT));
+                    }
+                    MaybeTlsStream::Rustls(s) => {
+                        let _ = s.sock.set_read_timeout(None);
+                        let _ = s.sock.set_write_timeout(Some(REALTIME_WRITE_TIMEOUT));
+                    }
+                    _ => {}
+                }
+                return Ok(socket);
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp)))
+                if resp.status().is_redirection() && attempt < REALTIME_MAX_REDIRECTS =>
+            {
+                if let Some(loc) = resp.headers().get("Location").and_then(|v| v.to_str().ok()) {
+                    if let Ok(next_uri) = loc.parse::<tungstenite::http::Uri>() {
+                        if next_uri.scheme().is_some() {
+                            current_uri = next_uri;
+                            continue;
+                        }
+                    }
+                }
+                return Err(Error::new(format!(
+                    "Realtime: SignalR handshake refused (HTTP {})",
+                    resp.status().as_u16()
+                )));
+            }
+            Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))) => {
+                let code = resp.status().as_u16();
+                return Err(Error::new(if matches!(code, 401 | 403) {
+                    format!("Realtime: SignalR handshake refused (HTTP {code}) — please sign in again")
+                } else {
+                    format!("Realtime: SignalR handshake refused (HTTP {code})")
+                }));
+            }
+            Err(tungstenite::HandshakeError::Failure(other)) => {
+                return Err(Error::new(format!(
+                    "Realtime: SignalR connection failed ({other})"
+                )));
+            }
+            Err(tungstenite::HandshakeError::Interrupted(_)) => {
+                return Err(Error::new("Realtime: SignalR handshake timed out"));
+            }
+        }
+    }
+
+    Err(Error::new("Realtime: SignalR exceeded redirect limit"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_transient_realtime_connect_error(err: &Error) -> bool {
+    let msg = err.0.to_ascii_lowercase();
+    if msg.contains("http 401") || msg.contains("http 403") || msg.contains("invalid") {
+        return false;
+    }
+    msg.contains("tcp connect")
+        || msg.contains("timed out")
+        || msg.contains("reset")
+        || msg.contains("unreachable")
+        || msg.contains("refused")
+        || msg.contains("dns lookup")
+        || msg.contains("proxy")
+        || msg.contains("unexpected eof")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl RealtimeConnection {
     /// Connects to `wss://realtime-signalr.roblox.com/userhub` using the signed-in session.
     pub fn connect(session: &Session) -> Result<Self> {
         let cookie_hdr = session.cookie().header();
-        let ws_url = match session.post_csrf_with(
+        let (ws_url, access_token) = match session.post_csrf_with_timeout(
             &format!("{REALTIME_USERHUB_HTTP}/negotiate?negotiateVersion=1"),
             "application/json",
             b"{}",
             &[("User-Agent", STUDIO_USER_AGENT)],
+            Some(REALTIME_NEGOTIATE_TIMEOUT),
         ) {
-            Ok((200, body)) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&body) {
-                    if let Some(tok) = v.get("connectionToken").and_then(|t| t.as_str()) {
-                        format!("{REALTIME_USERHUB_WS}?id={tok}")
-                    } else if let Some(id) = v.get("connectionId").and_then(|t| t.as_str()) {
-                        format!("{REALTIME_USERHUB_WS}?id={id}")
-                    } else {
-                        REALTIME_USERHUB_WS.to_string()
-                    }
-                } else {
-                    REALTIME_USERHUB_WS.to_string()
-                }
-            }
-            _ => REALTIME_USERHUB_WS.to_string(),
+            Ok((200, body)) => resolve_negotiate_target(REALTIME_USERHUB_WS, &body),
+            _ => (REALTIME_USERHUB_WS.to_string(), None),
         };
 
-        let mut req = ws_url
-            .into_client_request()
-            .map_err(|_| Error::new("Realtime: invalid WebSocket URL"))?;
-        for (k, v) in [
-            ("Cookie", cookie_hdr),
-            ("User-Agent", STUDIO_USER_AGENT.to_string()),
-        ] {
-            req.headers_mut().insert(
-                tungstenite::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse()
-                    .map_err(|_| Error::new("Realtime: invalid header"))?,
-            );
+        let mut headers = vec![
+            ("Cookie".to_string(), cookie_hdr),
+            ("User-Agent".to_string(), STUDIO_USER_AGENT.to_string()),
+        ];
+        if let Some(token) = access_token {
+            headers.push(("Authorization".to_string(), format!("Bearer {token}")));
         }
-        let (socket, _) = tungstenite::connect(req).map_err(|e| match e {
-            tungstenite::Error::Http(r) => Error::new(format!(
-                "Realtime: SignalR handshake refused (HTTP {})",
-                r.status().as_u16()
-            )),
-            other => Error::new(format!("Realtime: SignalR connection failed ({other})")),
-        })?;
+
+        let socket = match connect_realtime_websocket(&ws_url, &headers, None) {
+            Ok(s) => s,
+            Err(first_err) if is_transient_realtime_connect_error(&first_err) => {
+                // Retry once after a brief backoff to recover from mobile Wi-Fi/cellular
+                // interface handoffs or Android/iOS background socket wake-up blips.
+                std::thread::sleep(REALTIME_RETRY_DELAY);
+                connect_realtime_websocket(&ws_url, &headers, None).map_err(|_| first_err)?
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut conn = Self {
             socket,
@@ -919,11 +1449,13 @@ pub async fn negotiate_realtime_path_async(session: &Session) -> Result<String> 
         .await;
     if let Ok((200, body)) = res {
         if let Ok(v) = serde_json::from_str::<Value>(&body) {
-            if let Some(tok) = v.get("connectionToken").and_then(|t| t.as_str()) {
-                return Ok(format!("/userhub?id={tok}"));
-            }
-            if let Some(id) = v.get("connectionId").and_then(|t| t.as_str()) {
-                return Ok(format!("/userhub?id={id}"));
+            if let Some(tok) = v
+                .get("connectionToken")
+                .or_else(|| v.get("connectionId"))
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(format!("/userhub?id={}", encode_query_component(tok)));
             }
         }
     }
@@ -1304,6 +1836,190 @@ mod tests {
         let truncated = truncate_err(&utf8_long);
         assert!(truncated.ends_with('…'));
         assert!(truncated.len() <= 243);
+    }
+
+    #[test]
+    fn negotiate_url_encodes_token_and_handles_redirect() {
+        let (url, tok) = resolve_negotiate_target(
+            REALTIME_USERHUB_WS,
+            r#"{"connectionToken":"a+b/c=d&e"}"#,
+        );
+        assert_eq!(url, "wss://realtime-signalr.roblox.com/userhub?id=a%2Bb%2Fc%3Dd%26e");
+        assert!(tok.is_none());
+
+        let (url_id, tok_id) =
+            resolve_negotiate_target(REALTIME_USERHUB_WS, r#"{"connectionId":"abc_123"}"#);
+        assert_eq!(url_id, "wss://realtime-signalr.roblox.com/userhub?id=abc_123");
+        assert!(tok_id.is_none());
+
+        let (redir_url, redir_tok) = resolve_negotiate_target(
+            REALTIME_USERHUB_WS,
+            r#"{"url":"https://edge-hub.roblox.com/userhub?hub=1","accessToken":"jwt-xyz"}"#,
+        );
+        assert_eq!(redir_url, "wss://edge-hub.roblox.com/userhub?hub=1");
+        assert_eq!(redir_tok.as_deref(), Some("jwt-xyz"));
+
+        let (fallback, fallback_tok) = resolve_negotiate_target(REALTIME_USERHUB_WS, "not-json");
+        assert_eq!(fallback, REALTIME_USERHUB_WS);
+        assert!(fallback_tok.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn proxy_env_resolution_and_no_proxy_matching() {
+        let proxy = resolve_proxy_from_lookup(
+            true,
+            "realtime-signalr.roblox.com",
+            443,
+            |k| match k {
+                "HTTPS_PROXY" => Some("http://user:pass@proxy.local:8443".into()),
+                _ => None,
+            },
+        )
+        .expect("should resolve HTTPS_PROXY");
+        assert_eq!(proxy.host, "proxy.local");
+        assert_eq!(proxy.port, 8443);
+        assert_eq!(proxy.basic_auth.as_deref(), Some("dXNlcjpwYXNz"));
+
+        // NO_PROXY suffix match bypasses proxy.
+        let bypassed = resolve_proxy_from_lookup(
+            true,
+            "realtime-signalr.roblox.com",
+            443,
+            |k| match k {
+                "HTTPS_PROXY" => Some("http://proxy.local:8443".into()),
+                "NO_PROXY" => Some("localhost,.roblox.com".into()),
+                _ => None,
+            },
+        );
+        assert!(bypassed.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn happy_eyeballs_realtime_connect_beats_unreachable_first_addr() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)), 443);
+        let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443);
+        let started = Instant::now();
+        let winner = connect_tcp_happy_eyeballs_with(
+            &[v6, v4],
+            Duration::from_secs(3),
+            Duration::from_millis(50),
+            |addr, t| {
+                if addr.is_ipv6() {
+                    std::thread::sleep(t.min(Duration::from_secs(1)));
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "v6 blackhole"))
+                } else {
+                    Ok(addr)
+                }
+            },
+        )
+        .expect("IPv4 fallback should succeed quickly");
+        assert_eq!(winner, v4);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn connect_realtime_websocket_over_http_connect_proxy() {
+        use std::net::TcpListener;
+
+        // 1. Start a local mock SignalR WebSocket server.
+        let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+        let ws_thread = std::thread::spawn(move || {
+            let (sock, _) = ws_listener.accept().unwrap();
+            let mut ws = tungstenite::accept(sock).unwrap();
+            let first = ws.read().unwrap();
+            assert!(matches!(first, WsMessage::Text(ref t) if t.contains("\"protocol\":\"json\"")));
+            ws.send(WsMessage::Text(
+                "{\"target\":\"lifecycle\",\"arguments\":[\"Subscribed\"]}\u{1e}".into(),
+            ))
+            .unwrap();
+        });
+
+        // 2. Start a local mock HTTP CONNECT proxy tunneling to the WS server.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut client, _) = proxy_listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                client.read_exact(&mut b).unwrap();
+                buf.push(b[0]);
+            }
+            let req_text = String::from_utf8_lossy(&buf);
+            assert!(
+                req_text.starts_with(&format!("CONNECT 127.0.0.1:{ws_port} HTTP/1.1")),
+                "unexpected CONNECT request: {req_text}"
+            );
+            let mut upstream = TcpStream::connect(("127.0.0.1", ws_port)).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            let mut c_read = client.try_clone().unwrap();
+            let mut u_write = upstream.try_clone().unwrap();
+            let t1 = std::thread::spawn(move || {
+                let _ = io::copy(&mut c_read, &mut u_write);
+                let _ = u_write.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = io::copy(&mut upstream, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
+        });
+
+        let proxy = HttpProxyTarget {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            basic_auth: None,
+        };
+        let socket = connect_realtime_websocket(
+            &format!("ws://127.0.0.1:{ws_port}/userhub"),
+            &[("User-Agent".into(), STUDIO_USER_AGENT.into())],
+            Some(proxy),
+        )
+        .expect("WebSocket through HTTP CONNECT proxy should succeed");
+        let mut conn = RealtimeConnection {
+            socket,
+            subscribed: false,
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(2)));
+        conn.send_raw(&json!({ "protocol": "json", "version": 1 }))
+            .unwrap();
+        let _ = conn.poll_assistant_events().unwrap();
+        assert!(conn.is_subscribed());
+        conn.close();
+        drop(conn);
+        let _ = ws_thread.join();
+        let _ = proxy_thread.join();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn connect_realtime_websocket_reports_real_io_error_instead_of_opaque_url_error() {
+        use std::net::TcpListener;
+        // Reserve and immediately drop a port so TCP connect gets ECONNREFUSED.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let err = connect_realtime_websocket(
+            &format!("ws://127.0.0.1:{closed_port}/userhub"),
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("SignalR TCP connect"),
+            "expected concrete TCP connect error, got: {err}"
+        );
+        assert!(
+            !err.contains("URL error: Unable to connect"),
+            "should not emit opaque tungstenite UrlError: {err}"
+        );
     }
 
     #[test]

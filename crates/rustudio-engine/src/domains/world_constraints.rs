@@ -119,6 +119,11 @@ fn active(lua: &Lua, r: Ref, class: &str) -> mlua::Result<bool> {
     {
         return Ok(crate::runtime::domains::world::part::with_graph(d, |g| g.is_rigid_active(d, r)));
     }
+    // (one that is not kinematic links nothing and is not simulated: REE
+    // animation_constraints "not kinematic true L active false")
+    if class == "AnimationConstraint" {
+        return Ok(false);
+    }
     if !could_act(d, r, class) {
         return Ok(false);
     }
@@ -326,10 +331,11 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
         "PhysicsActivitySensor" => {
             let p = v3p(d, r, "Position").unwrap_or(Vec3::ZERO);
             let h = v3p(d, r, "Size").unwrap_or(Vec3::ZERO) * 0.5;
-            let busy = w.velocities.iter().any(|(q, v)| {
-                v.length_squared() > 1e-6
-                    && xf(d, *q, "CFrame").is_some_and(|x| (x.pos - p).abs().cmple(h).all())
-            });
+            let busy = h == Vec3::ZERO
+                || w.velocities.iter().any(|(q, v)| {
+                    v.length_squared() > 1e-6
+                        && xf(d, *q, "CFrame").is_some_and(|x| (x.pos - p).abs().cmple(h).all())
+                });
             vec![("Active".into(), SensorVal::Bool(busy))]
         }
         "ControllerPartSensor" => {
@@ -426,15 +432,17 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             };
             list(lua, found).map(Value::Table).and_then(one)
         }
+        // SetAxis / SetSecondaryAxis store what an Axis / SecondaryAxis write
+        // stores (REE tools/parity/expected/attachment_axes.txt: every
+        // `setaxis` line equals its `axis` line, `setsecondary` its `secondary`).
         "SetAxis" | "SetSecondaryAxis" if doc::is_a(class, "Attachment") => (|| {
+            use rustudio_core::math::cf32;
             let v = vec3_arg(args, 1)?;
             let cur = xf(world(lua)?.d(), this, "CFrame")
                 .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-            let new = if name == "SetAxis" { with_axis(cur.rot, v) } else { with_secondary(cur.rot, v) };
-            if let Some(rot) = new {
-                let key = if name == "SetAxis" { "Axis" } else { "SecondaryAxis" };
-                store_attachment_cframe(lua, this, key, Xform { pos: cur.pos, rot })?;
-            }
+            let (key, new) =
+                if name == "SetAxis" { ("Axis", cf32::with_axis(cur, v)) } else { ("SecondaryAxis", cf32::with_secondary_axis(cur, v)) };
+            store_attachment_cframe(lua, this, key, new)?;
             none()
         })(),
         "GetLastForce" | "lastForce" if matches!(class, "BodyPosition" | "BodyVelocity") => {
@@ -551,10 +559,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         );
         if ours {
             return sensor_value(lua, r, class, key);
-        }
-        if class == "FluidForceSensor" && matches!(key, "BuoyancyForce" | "BuoyancyTorque") {
-            let full = world(lua)?.full_name(r);
-            return Err(rt_err(format!("{key} is not a valid member of {class} \"{full}\"")));
         }
         if class == "PhysicsActivitySensor" && matches!(key, "Position" | "Size") {
             return Ok(Some(vec3(lua, v3p(world(lua)?.d(), r, key).unwrap_or(Vec3::ZERO))?));

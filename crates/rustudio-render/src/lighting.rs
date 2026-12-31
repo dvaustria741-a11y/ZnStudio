@@ -71,26 +71,42 @@ pub fn saved_technology(d: &Document) -> Option<u32> {
     enum_u32(i.properties.get(&rbx_dom_weak::ustr("Technology")).cloned())
 }
 
-/// Whether Studio's Default tone curve applies (before Retro grading): a
-/// saved Technology other than Compatibility. See `globals`.
+/// Whether Studio's Default tone curve applies (before Retro grading):
+/// Studio uses Default for all places except
+/// Compatibility (which uses Retro) or an active Retro ColorGradingEffect.
 pub fn tone_curve_on(d: &Document) -> bool {
-    saved_technology(d).is_some_and(|t| !mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
+    !saved_technology(d).is_some_and(|t| mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
-/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
-/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+/// A Realistic light's linearised colour before Brightness: signed `|Color|^2.2`
+/// on the float channels directly so negative light colours subtract radiance.
 fn light_unit_color(v: Option<Variant>) -> Vec3 {
     let c = match v {
         Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
         v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
     };
-    c.max(Vec3::ZERO).powf(2.2)
+    let signed_gamma = |x: f32| if x == 0.0 { 0.0 } else { x.signum() * x.abs().powf(2.2) };
+    Vec3::new(signed_gamma(c.x), signed_gamma(c.y), signed_gamma(c.z))
 }
 
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
 pub fn sq(c: [u8; 3]) -> Vec3 {
     let f = |v: u8| (v as f32 / 255.0).powi(2);
     Vec3::new(f(c[0]), f(c[1]), f(c[2]))
+}
+
+/// Unclamped raw f32 Color3 (Studio stores and renders HDR/negative Color3
+/// directly for Lighting, Atmosphere, and ColorCorrectionEffect.TintColor).
+fn color_f32_of(v: Option<Variant>) -> Option<Vec3> {
+    match v? {
+        Variant::Color3(c) => Some(Vec3::new(c.r, c.g, c.b)),
+        Variant::Color3uint8(c) => Some(Vec3::new(c.r as f32, c.g as f32, c.b as f32) / 255.0),
+        _ => None,
+    }
+}
+
+fn sq_f32(c: Vec3) -> Vec3 {
+    c * c
 }
 
 fn color_of(v: Option<Variant>) -> Option<[u8; 3]> {
@@ -106,7 +122,7 @@ fn color_of(v: Option<Variant>) -> Option<[u8; 3]> {
 }
 
 fn boolp(d: &Document, r: Ref, name: &str, default: bool) -> bool {
-    match d.prop(r, name) {
+    match d.visual_prop(r, name) {
         Some(Variant::Bool(b)) => b,
         _ => default,
     }
@@ -140,6 +156,21 @@ pub fn soft_style(d: &Document) -> bool {
     match enum_u32(i.properties.get(&rbx_dom_weak::ustr("LightingStyle")).cloned()) {
         Some(style) => style == 1,
         None => rustudio_core::doc::lighting_style_default(i).0 == 1,
+    }
+}
+
+/// Lighting.PrioritizeLightingQuality (true = shadow maps in Soft lighting;
+/// false = voxel shadows). Without a stored property it falls
+/// back to `doc::lighting_style_default` (migrated → true; legacy ShadowMap /
+/// Future → true; Legacy / Voxel / Compatibility → false).
+pub fn prioritize_lighting_quality(d: &Document) -> bool {
+    let Some(l) = d.find_child(d.dom.root_ref(), "Lighting") else {
+        return true;
+    };
+    let Some(i) = d.dom.get_by_ref(l) else { return true };
+    match i.properties.get(&rbx_dom_weak::ustr("PrioritizeLightingQuality")) {
+        Some(Variant::Bool(b)) => *b,
+        _ => rustudio_core::doc::lighting_style_default(i).1,
     }
 }
 
@@ -187,16 +218,26 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
             .unwrap_or_default()
         {
             let Some(class) = d.class_of(c) else { continue };
+            // Studio tracks the newest
+            // ColorGradingEffect child regardless of Enabled; if that newest
+            // one is disabled, it overrides any older enabled Retro effect.
+            if class == "ColorGradingEffect" {
+                if is_lighting {
+                    e.retro = boolp(d, c, "Enabled", true)
+                        && enum_u32(d.visual_prop(c, "TonemapperPreset")) == Some(1);
+                }
+                continue;
+            }
             if !boolp(d, c, "Enabled", true) {
                 continue;
             }
             let num = |n: &str, dflt: f32| f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
             match class.as_str() {
-                // Studio: FocusDistance = max, InFocusRadius = last wins,
-                // NearIntensity = max, FarIntensity = max.
+                // Studio: FocusDistance [0, 500] = max, InFocusRadius [-500, 500] = last wins,
+                // NearIntensity [0, 1] = max, FarIntensity [0, 1] = max.
                 "DepthOfFieldEffect" => {
-                    let fd = num("FocusDistance", 0.05).max(0.0);
-                    let r = num("InFocusRadius", 10.0).max(0.0);
+                    let fd = num("FocusDistance", 0.05).clamp(0.0, 500.0);
+                    let r = num("InFocusRadius", 10.0).clamp(-500.0, 500.0);
                     let ni = num("NearIntensity", 0.75).clamp(0.0, 1.0);
                     let fi = num("FarIntensity", 0.75).clamp(0.0, 1.0);
                     e.dof = Some(match e.dof {
@@ -206,19 +247,18 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                 }
                 // Studio: first sets (max(0,I), max(0,S), clamp(T,0,4));
                 // subsequent add Intensity, max Size, min Threshold (clamped >= 0).
+                // Constructor defaults: Intensity 0.4, Size 24, Threshold 0.95.
                 "BloomEffect" => {
-                    let i = num("Intensity", 1.0);
+                    let i = num("Intensity", 0.4);
                     let s = num("Size", 24.0);
-                    let t = num("Threshold", 2.0);
+                    let t = num("Threshold", 0.95);
                     e.bloom = Some(match e.bloom {
                         None => (i.max(0.0), s.max(0.0), t.clamp(0.0, 4.0)),
                         Some((oi, os, ot)) => ((oi + i).max(0.0), os.max(s), ot.min(t).clamp(0.0, 4.0)),
                     });
                 }
                 "ColorCorrectionEffect" => {
-                    let tint = color_of(d.prop(c, "TintColor"))
-                        .map(|t| Vec3::new(t[0] as f32, t[1] as f32, t[2] as f32) / 255.0)
-                        .unwrap_or(Vec3::ONE);
+                    let tint = color_f32_of(d.visual_prop(c, "TintColor")).unwrap_or(Vec3::ONE);
                     let (b, ct, s, t) = cc_acc.unwrap_or((0.0, 0.0, 0.0, Vec3::ONE));
                     cc_acc = Some((
                         b + num("Brightness", 0.0),
@@ -228,19 +268,16 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                     ));
                 }
                 "BlurEffect" => e.blur = e.blur.max(num("Size", 24.0).max(0.0)),
-                // Studio: SunRays Intensity sums, Spread takes max.
+                // Studio: Intensity sums raw signed floats,
+                // Spread takes max(0, spread) with no upper clamp at 1.0.
+                // Constructor defaults: Intensity 0.25, Spread 1.0.
                 "SunRaysEffect" => {
-                    let i = num("Intensity", 0.01);
-                    let sp = num("Spread", 0.1).clamp(0.0, 1.0);
+                    let i = num("Intensity", 0.25);
+                    let sp = num("Spread", 1.0).max(0.0);
                     e.sun_rays = Some(match e.sun_rays {
-                        None => (i.max(0.0), sp),
-                        Some((oi, osp)) => ((oi + i).max(0.0), osp.max(sp)),
+                        None => (i, sp),
+                        Some((oi, osp)) => (oi + i, osp.max(sp)),
                     });
-                }
-                // Studio: ColorGradingEffect is read ONLY under Lighting,
-                // never under CurrentCamera. TonemapperPreset: Default 0, Retro 1.
-                "ColorGradingEffect" if is_lighting => {
-                    e.retro = enum_u32(d.prop(c, "TonemapperPreset")) == Some(1);
                 }
                 _ => {}
             }
@@ -284,31 +321,30 @@ fn atmosphere_child(d: &Document, parent: Ref) -> Option<Ref> {
 pub fn atmosphere(d: &Document) -> Option<Atmos> {
     let l = d.find_child(d.dom.root_ref(), "Lighting")?;
     let a = atmosphere_child(d, l)?;
-    let num = |n: &str, dflt: f32| f32_of(d.prop(a, n)).unwrap_or(dflt);
-    // Defaults: the Atmosphere constructor's: Density 0.395,
-    // Color (199, 170, 107), Decay (92, 60, 13), the rest 0.
-    let density = num("Density", 0.395);
+    let num = |n: &str, dflt: f32| f32_of(d.visual_prop(a, n)).unwrap_or(dflt);
+    // Atmosphere defaults and setter clamps: Density/Offset [0, 1], Haze/Glare [0, 10].
+    let density = num("Density", 0.395).clamp(0.0, 1.0);
     let haze = num("Haze", 0.0).clamp(0.0, 10.0);
-    let glare = num("Glare", 0.0);
-    let offset = num("Offset", 0.0);
-    let color = color_of(d.prop(a, "Color")).unwrap_or([199, 170, 107]);
-    let decay = color_of(d.prop(a, "Decay")).unwrap_or([92, 60, 13]);
+    let glare = num("Glare", 0.0).clamp(0.0, 10.0);
+    let offset = num("Offset", 0.0).clamp(0.0, 1.0);
+    let color = color_f32_of(d.visual_prop(a, "Color"))
+        .unwrap_or(Vec3::new(0.7843, 0.6667, 0.4235));
+    let decay = color_f32_of(d.visual_prop(a, "Decay"))
+        .unwrap_or(Vec3::new(0.3608, 0.2353, 0.0549));
     let ca = (haze - mech::ATMOS_HAZE_THRESHOLD).clamp(mech::ATMOS_A_MIN, 1.0);
     let cb = haze * mech::ATMOS_B_HAZE + if haze != 0.0 { mech::ATMOS_B_ON } else { 0.0 };
-    let dexp = |c: u8| {
-        let u = 1.0 - c as f32 / 255.0;
+    let dexp = |c: f32| {
+        let u = 1.0 - c;
         (u * u + mech::ATMOS_DECAY_LIN * u).exp2() - 1.0
     };
-    let lin = |c: [u8; 3]| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.0;
-    let c = lin(color);
     Some(Atmos {
-        color_sq: c * c,
+        color_sq: color * color,
         fog_offset: [-ca / std::f32::consts::LN_2, cb],
         glare,
-        glare_exp: Vec3::new(dexp(decay[0]), dexp(decay[1]), dexp(decay[2])),
+        glare_exp: Vec3::new(dexp(decay.x), dexp(decay.y), dexp(decay.z)),
         offset,
         fog_k: mech::ATMOS_FOG_DENSITY_K
-            * density.clamp(0.0, 1.0).powf(mech::ATMOS_FOG_DENSITY_POW),
+            * density.powf(mech::ATMOS_FOG_DENSITY_POW),
     })
 }
 
@@ -412,16 +448,12 @@ pub fn globals(
     let env_specular = f32_of(get("EnvironmentSpecularScale"))
         .unwrap_or(0.0)
         .clamp(0.0, mech::ENV_SCALE_MAX);
-    let ambient = sq(color_of(get("Ambient")).unwrap_or(mech::AMBIENT));
-    let outdoor = sq(color_of(get("OutdoorAmbient")).unwrap_or(mech::OUTDOOR_AMBIENT));
-    let shift = color_of(get("ColorShift_Top")).unwrap_or([0, 0, 0]);
-    let shadows = matches!(get("GlobalShadows"), Some(Variant::Bool(true)) | None);
-    // Tone curve (offline Studio 2026-11-08, lightov/tone/REPORT.md): a saved
-    // Legacy / Voxel / ShadowMap / Future draws Studio's Default curve;
-    // Compatibility is migrated to Voxel + a Retro ColorGradingEffect
-    // (≈ sqrt). A place saving no Technology at all (Place A) draws without the
-    // curve too: its Studio lobby capture fits sqrt (fidelity-place_a MAE 14.5
-    // vs 21.2 with the curve).
+    let ambient = color_f32_of(get("Ambient")).map(sq_f32).unwrap_or_else(|| sq(mech::AMBIENT));
+    let outdoor = color_f32_of(get("OutdoorAmbient")).map(sq_f32).unwrap_or_else(|| sq(mech::OUTDOOR_AMBIENT));
+    let shift = color_f32_of(get("ColorShift_Top")).unwrap_or(Vec3::ZERO);
+    let shadows = matches!(get("GlobalShadows"), Some(Variant::Bool(true)));
+    // Tone curve: Default rational curve
+    // for all places except Compatibility (Retro) or an active Retro ColorGradingEffect.
     let tech = saved_technology(d).unwrap_or(mech::TECHNOLOGY_SOFT[1]);
     let no_tone = !tone_curve_on(d);
 
@@ -440,11 +472,17 @@ pub fn globals(
         let sat = dc.length();
         ((c * la - b) * sat + b - shifted) * env_diffuse + shifted
     };
+    let soft = soft_style(d);
+    let quality = prioritize_lighting_quality(d);
     let k2 = Vec3::splat(sky_k * sky_k);
-    let shift_bottom = color_of(get("ColorShift_Bottom")).unwrap_or([0, 0, 0]);
+    let shift_bottom = color_f32_of(get("ColorShift_Bottom")).unwrap_or(Vec3::ZERO);
     let b = brightness.max(0.0);
-    let lamp0 = lamp_mix(k2, k2, sq(shift)) * (mech::LAMP0_GAIN * b);
-    let lamp1 = lamp_mix(k2, Vec3::ZERO, sq(shift_bottom)) * (mech::LAMP1_GAIN * b);
+    let lamp0 = lamp_mix(k2, k2, sq_f32(shift)) * (mech::LAMP0_GAIN * b);
+    // Studio always populates Lamp1 on the
+    // CPU (0.36 * Brightness * applyColorShift(k2, 0, ColorShift_Bottom^2)) so
+    // WorldGui / Particles and Voxel part shaders read it; the ShadowMap and
+    // Realistic EVSM part/terrain shaders omit Lamp1 in shader.wgsl.
+    let lamp1 = lamp_mix(k2, Vec3::ZERO, sq_f32(shift_bottom)) * (mech::LAMP1_GAIN * b);
     let light_dir = if sun.y >= mech::LAMP_MOON_BELOW_SUN_Y {
         sun
     } else {
@@ -480,7 +518,7 @@ pub fn globals(
     }
     let saved_tech = saved_technology(d);
     let no_tone = no_tone || fx.retro;
-    let fog_color = sq(color_of(get("FogColor")).unwrap_or([192, 192, 192]));
+    let fog_color = color_f32_of(get("FogColor")).map(sq_f32).unwrap_or_else(|| sq([192, 192, 192]));
     // With an Atmosphere, Lighting's FogStart / FogEnd don't apply (Roblox
     // docs): objects fade into the sky behind them, e^(−k·d) (fog.z 3,
     // exp2 form as Studio's FogParams). Only with a Sky too: Studio's
@@ -517,7 +555,7 @@ pub fn globals(
     let star_count = if celestial_shown {
         d.find_child(d.dom.root_ref(), "Lighting")
             .and_then(|l| sky_child(d, l))
-            .and_then(|s| f32_of(d.prop(s, "StarCount")))
+            .and_then(|s| f32_of(d.visual_prop(s, "StarCount")))
             .unwrap_or(3000.0)
             .clamp(0.0, 5000.0)
     } else {
@@ -553,7 +591,7 @@ pub fn globals(
         let diam = 2.0 * sun_half_rad.sin().max(1e-5);
         let horizon_fade = ((sun_u.y / diam + 0.5 + 0.021) * 2.0).clamp(0.0, 1.0);
         let k_vec = Vec3::splat(sky_k);
-        let sun_col = lamp_mix(k_vec, k_vec, sq(shift)) * (mech::LAMP0_GAIN * b * horizon_fade);
+        let sun_col = lamp_mix(k_vec, k_vec, sq_f32(shift)) * (mech::LAMP0_GAIN * b * horizon_fade);
         sun_col * sun_col
     } else {
         // Legacy Sky (no Atmosphere): sunColor = clamp((sun.y + 0.1) * 10, 0, 1) * 0.8,
@@ -595,7 +633,7 @@ pub fn globals(
         sun_dir: light_dir.extend(light_irr).to_array(),
         // w: Lighting.LightingStyle (Realistic 0, Soft 1).
         sun_color: sun_color
-            .extend(if soft_style(d) { 1.0 } else { 0.0 })
+            .extend(if soft { 1.0 } else { 0.0 })
             .to_array(),
         ambient: ambient.extend(1.0).to_array(),
         outdoor: outdoor_extra.extend(1.0).to_array(),
@@ -667,11 +705,15 @@ pub fn globals(
         lamp1: lamp1.extend(1.0).to_array(),
         ssao: {
             // Studio's SSAOParams.xy: half the projection's diagonal.
-            let f = 1.0 / (cam.fov_deg.to_radians() * 0.5).tan();
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+            let f = 1.0 / (cam.vertical_fov_rad(aspect) * 0.5).tan();
+            let ao_intensity = f32_of(get("AmbientOcclusionIntensity"))
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
             // (Off for an orthographic camera: the AO reconstructs a
             // perspective view.)
-            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { 1.0 }]
+            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { ao_intensity }]
         },
         // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
         // sky_level for both default and custom skies, matching Studio.
@@ -690,14 +732,18 @@ pub fn globals(
         atmos_glare: atmos
             .map(|a| a.glare_exp.extend(0.0).to_array())
             .unwrap_or([0.0; 4]),
-        // Only ShadowMap / Future part shaders reflect the sky and draw the
-        // sun's highlight (Voxel / Compatibility's FS uses the scale for
-        // the sun highlight only).
-        env_spec: if !soft_style(d) || mech::TECHNOLOGY_QUALITY.contains(&tech) {
-            [env_specular, mech::ENV_SPEC_ROUGHNESS, 1.0, 0.0]
-        } else {
-            [0.0, mech::ENV_SPEC_ROUGHNESS, 0.0, 0.0]
-        },
+        // x is how much sky reflections fade per stud. This is the longest
+        // reach, and game_view.rs puts in the quality level's. Studio
+        // reflects the sky in both LightingStyles, with or without
+        // PrioritizeLightingQuality (measured in 0.751).
+        // z is 1 for sun shadow maps and 0 for the voxel sun grid (Soft
+        // without PrioritizeLightingQuality).
+        env_spec: [
+            mech::ENV_SPEC_FADE,
+            mech::ENV_SPEC_ROUGHNESS,
+            if !soft || quality { 1.0 } else { 0.0 },
+            0.0,
+        ],
         lightocc: [0.0; 4],
         dof: fx.dof.unwrap_or([0.0; 4]),
         perf: [
@@ -732,7 +778,7 @@ pub fn globals(
             );
         }
     }
-    let tonemap_mode = if raw_debug || saved_tech.is_none() {
+    let tonemap_mode = if raw_debug {
         crate::postfx::TonemapMode::RawSqrt
     } else if fx.retro || saved_tech.is_some_and(|t| mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t)) {
         crate::postfx::TonemapMode::Retro
@@ -740,7 +786,7 @@ pub fn globals(
         crate::postfx::TonemapMode::Default
     };
     let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
-    let tan_y = (cam.fov_deg.to_radians() * 0.5).tan().max(1e-4);
+    let tan_y = (cam.vertical_fov_rad(aspect) * 0.5).tan().max(1e-4);
     let tan_x = tan_y * aspect;
     let sun_u = sun.normalize_or_zero();
     let cam_fwd = cam.forward();
@@ -753,7 +799,7 @@ pub fn globals(
     } else {
         [0.0, 0.0]
     };
-    let (sr_intensity, sr_spread) = fx.sun_rays.unwrap_or((0.0, 0.1));
+    let (sr_intensity, sr_spread) = fx.sun_rays.unwrap_or((0.0, 1.0));
     let postfx = crate::postfx::PostFxParams {
         exposure: 2f32.powf(exposure),
         tonemap_mode,
@@ -785,6 +831,7 @@ pub fn globals(
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
         moon_texture_token,
+        fxaa_allowed: true,
     };
     FrameLighting {
         globals,
@@ -792,7 +839,10 @@ pub fn globals(
         sun: light_dir,
         sun_true: sun,
         shadows: shadows && light_irr > 0.0,
-        shadow_softness: f32_of(get("ShadowSoftness")).unwrap_or(mech::SHADOW_SOFTNESS).clamp(0.0, mech::SHADOW_SOFTNESS_MAX),
+        shadow_softness: f32_of(get("ShadowSoftness"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(mech::SHADOW_SOFTNESS)
+            .clamp(0.0, mech::SHADOW_SOFTNESS_MAX),
     }
 }
 
@@ -1109,8 +1159,10 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     }
     let brightness = f32_of(d.visual_prop(l, "Brightness")).unwrap_or(1.0);
-    let range = f32_of(d.prop(l, "Range"))
-        .unwrap_or(8.0)
+    // Default light ranges: PointLight 8.0, SpotLight/SurfaceLight 16.0.
+    let default_range = if class == "PointLight" { 8.0 } else { 16.0 };
+    let range = f32_of(d.visual_prop(l, "Range"))
+        .unwrap_or(default_range)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);
     if range <= 0.0 {
         return None;
@@ -1137,7 +1189,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     } else {
         return None;
     };
-    let source_color = d.prop(l, "Color");
+    let source_color = d.visual_prop(l, "Color");
     // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
     let unit_color = if soft {
         // Studio: round(Color * 256), saturate to a byte,
@@ -1170,8 +1222,8 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     };
     let (kind, dir, cos_cut, centre, half) = match class.as_str() {
         "SpotLight" => {
-            let n = face(enum_u32(d.prop(l, "Face")).unwrap_or(5));
-            let angle = f32_of(d.prop(l, "Angle"))
+            let n = face(enum_u32(d.visual_prop(l, "Face")).unwrap_or(5));
+            let angle = f32_of(d.visual_prop(l, "Angle"))
                 .unwrap_or(90.0)
                 .clamp(0.0, mech::LIGHT_MAX_ANGLE);
             (
@@ -1183,9 +1235,9 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
             )
         }
         "SurfaceLight" => {
-            let fid = enum_u32(d.prop(l, "Face")).unwrap_or(5);
+            let fid = enum_u32(d.visual_prop(l, "Face")).unwrap_or(5);
             let n = face(fid);
-            let angle = f32_of(d.prop(l, "Angle"))
+            let angle = f32_of(d.visual_prop(l, "Angle"))
                 .unwrap_or(90.0)
                 .clamp(0.0, mech::LIGHT_MAX_ANGLE);
             let h = size * 0.5;
@@ -1204,7 +1256,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         }
         _ => (0.0, Vec3::Y, -1.0, pos, [0.0, 0.0]),
     };
-    let fid = enum_u32(d.prop(l, "Face")).unwrap_or(5) % 3;
+    let fid = enum_u32(d.visual_prop(l, "Face")).unwrap_or(5) % 3;
     let (u, v) = match fid {
         0 => (Vec3::Y, Vec3::Z), 1 => (Vec3::X, Vec3::Z), _ => (Vec3::X, Vec3::Y),
     };
@@ -1248,18 +1300,18 @@ pub fn sky_sun_props(d: &Document) -> (bool, f32, String) {
         .find_child(d.dom.root_ref(), "Lighting")
         .and_then(|l| sky_child(d, l));
     let celestial = sky
-        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
+        .and_then(|s| match d.visual_prop(s, "CelestialBodiesShown") {
             Some(Variant::Bool(b)) => Some(b),
             _ => None,
         })
         .unwrap_or(true);
     let angular_size = sky
-        .and_then(|s| f32_of(d.prop(s, "SunAngularSize")))
+        .and_then(|s| f32_of(d.visual_prop(s, "SunAngularSize")))
         .filter(|v| v.is_finite())
         .unwrap_or(21.0)
         .clamp(0.0, 60.0);
     let texture_id = sky
-        .and_then(|s| match d.prop(s, "SunTextureId") {
+        .and_then(|s| match d.visual_prop(s, "SunTextureId") {
             Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
             Some(Variant::String(s)) => Some(s.trim().to_string()),
             Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
@@ -1277,18 +1329,18 @@ pub fn sky_moon_props(d: &Document) -> (bool, f32, String) {
         .find_child(d.dom.root_ref(), "Lighting")
         .and_then(|l| sky_child(d, l));
     let celestial = sky
-        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
+        .and_then(|s| match d.visual_prop(s, "CelestialBodiesShown") {
             Some(Variant::Bool(b)) => Some(b),
             _ => None,
         })
         .unwrap_or(true);
     let angular_size = sky
-        .and_then(|s| f32_of(d.prop(s, "MoonAngularSize")))
+        .and_then(|s| f32_of(d.visual_prop(s, "MoonAngularSize")))
         .filter(|v| v.is_finite())
         .unwrap_or(11.0)
         .clamp(0.0, 60.0);
     let texture_id = sky
-        .and_then(|s| match d.prop(s, "MoonTextureId") {
+        .and_then(|s| match d.visual_prop(s, "MoonTextureId") {
             Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
             Some(Variant::String(s)) => Some(s.trim().to_string()),
             Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
@@ -1329,7 +1381,7 @@ pub(crate) fn sun_texture_uri(token: u32) -> Option<String> {
 pub fn sky_orientation(d: &Document) -> Vec3 {
     d.find_child(d.dom.root_ref(), "Lighting")
         .and_then(|l| sky_child(d, l))
-        .and_then(|s| match d.prop(s, "SkyboxOrientation") {
+        .and_then(|s| match d.visual_prop(s, "SkyboxOrientation") {
             Some(Variant::Vector3(v)) => Some(Vec3::new(v.x, v.y, v.z)),
             _ => None,
         })
@@ -1663,6 +1715,85 @@ mod tests {
         assert!(!fx.retro);
     }
 
+    #[test]
+    fn studio_re_parity_postfx_tonemap_and_atmosphere() {
+        use rbx_dom_weak::{types::{Color3, Enum}, InstanceBuilder, WeakDom};
+
+        // 1. Place omitting Technology uses Studio Default tonemapper (NOT RawSqrt),
+        //    and a disabled newer ColorGradingEffect overrides an older enabled Retro one.
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_child(
+                            InstanceBuilder::new("ColorGradingEffect")
+                                .with_property("Enabled", true)
+                                .with_property("TonemapperPreset", Enum::from_u32(1)),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("ColorGradingEffect")
+                                .with_property("Enabled", false)
+                                .with_property("TonemapperPreset", Enum::from_u32(0)),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("ColorCorrectionEffect")
+                                .with_property("Contrast", -2.0f32)
+                                .with_property("Saturation", -1.0f32)
+                                .with_property("TintColor", Color3::new(2.5, 1.5, 0.5)),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("DepthOfFieldEffect")
+                                .with_property("FocusDistance", 999.0f32)
+                                .with_property("InFocusRadius", -120.0f32),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("SunRaysEffect")
+                                .with_property("Intensity", 0.6f32)
+                                .with_property("Spread", 2.0f32),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("SunRaysEffect")
+                                .with_property("Intensity", -0.2f32)
+                                .with_property("Spread", 0.5f32),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("Atmosphere")
+                                .with_property("Glare", 50.0f32)
+                                .with_property("Offset", 5.0f32)
+                                .with_property("Color", Color3::new(2.0, 1.0, 0.5)),
+                        ),
+                ),
+        );
+        let d = Document::from_play_dom(dom, "re_parity".into());
+        assert!(tone_curve_on(&d));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let irr = [Vec3::ZERO; 6];
+        let fl = globals(&d, &Camera::default(), rect, 0, false, &irr, &irr);
+        assert_eq!(fl.postfx.tonemap_mode, crate::postfx::TonemapMode::Default);
+
+        let fx = effects(&d, None);
+        assert!(!fx.retro, "disabled newer ColorGradingEffect overrides older Retro");
+        // ColorCorrection: HDR TintColor preserved in f32
+        let (_, ct, sat, tint) = fx.cc.unwrap();
+        assert!((ct - -2.0).abs() < 1e-5);
+        assert!((sat - -1.0).abs() < 1e-5);
+        assert!((tint.x - 2.5).abs() < 1e-5 && (tint.y - 1.5).abs() < 1e-5);
+        // DoF: FocusDistance clamped to 500, negative InFocusRadius preserved
+        let dof = fx.dof.unwrap();
+        assert!((dof[0] - 500.0).abs() < 1e-5);
+        assert!((dof[1] - -120.0).abs() < 1e-5);
+        // SunRays: signed sum (0.6 - 0.2 = 0.4), Spread > 1 preserved
+        let (sri, srs) = fx.sun_rays.unwrap();
+        assert!((sri - 0.4).abs() < 1e-5);
+        assert!((srs - 2.0).abs() < 1e-5);
+        // Atmosphere: Glare clamped [0, 10], Offset clamped [0, 1], HDR Color^2 preserved
+        let at = atmosphere(&d).unwrap();
+        assert_eq!(at.glare, 10.0);
+        assert_eq!(at.offset, 1.0);
+        assert!((at.color_sq.x - 4.0).abs() < 1e-5);
+    }
+
     /// A Bone's Transform moves what hangs under it (selftest/attachment.rs
     /// covers the frames themselves; this is the light that reads them).
     #[test]
@@ -1990,6 +2121,32 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn soft_prioritize_lighting_quality_enables_shadow_maps_without_technology() {
+        use rbx_dom_weak::types::Enum;
+        let make = |quality: bool| {
+            let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Lighting")
+                    .with_name("Lighting")
+                    .with_property("LightingStyle", Enum::from_u32(1))
+                    .with_property("PrioritizeLightingQuality", quality),
+            ));
+            let d = Document::from_template_dom(dom, String::new());
+            let cam = Camera::default();
+            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+            globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6])
+        };
+        let high = make(true);
+        let low = make(false);
+        assert_eq!(high.globals.sun_color[3], 1.0, "LightingStyle.Soft");
+        assert_eq!(high.globals.env_spec[2], 1.0, "Soft + PrioritizeLightingQuality=true enables shadow maps");
+        assert!(high.globals.lamp1[0] > 0.1, "CPU Lamp1 stays populated; EVSM shaders gate it");
+        assert_eq!(low.globals.env_spec[2], 0.0, "Soft + PrioritizeLightingQuality=false uses voxel shadows");
+        assert_eq!(low.globals.env_spec[0], high.globals.env_spec[0], "sky reflections fade the same");
+        assert_eq!(low.globals.sky_grad[1][3], high.globals.sky_grad[1][3], "sky reflections are as strong");
+        assert!(low.globals.lamp1[0] > 0.1, "Soft + PrioritizeLightingQuality=false keeps Lamp1");
+    }
 }
 
 #[cfg(test)]
@@ -2019,11 +2176,138 @@ mod light_color_tests {
         let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
         assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
         assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
-        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert!((c.z + 0.5f32.powf(2.2)).abs() < 1e-6, "negative channels preserve sign: {c}");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3(Color3::new(-1.0, 0.0, -1.0)))),
+            Vec3::new(-1.0, 0.0, -1.0)
+        );
         assert_eq!(
             light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
             Vec3::new(1.0, 0.0, 1.0)
         );
         assert_eq!(light_unit_color(None), Vec3::ONE);
+    }
+
+    #[test]
+    fn negative_spotlight_gets_shadow_slot_and_negative_radiance_in_realistic() {
+        use rbx_dom_weak::types::{CFrame, Color3, Enum, Matrix3, Vector3};
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0)),
+        );
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 14.0, 0.0), Matrix3::identity())),
+        );
+        let spot = d.insert(
+            part,
+            InstanceBuilder::new("SpotLight")
+                .with_property("Angle", 45.0f32)
+                .with_property("Brightness", 40.0f32)
+                .with_property("Color", Color3::new(-1.0, -1.0, -1.0))
+                .with_property("Enabled", true)
+                .with_property("Face", Enum::from_u32(4))
+                .with_property("Range", 18.0f32)
+                .with_property("Shadows", true),
+        );
+
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 12.0, -11.5);
+        let all = |_: Vec3, _: f32| true;
+        let mut cache = LightCache::default();
+
+        // Low-detail / voxel mode quantizes light color to unsigned bytes and
+        // omits cube shadow slots.
+        let soft = cache.gather(&mut d, &cam, &all, true);
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].color, [0.0, 0.0, 0.0, 1.0]);
+        assert!(soft[0].extra[3] < 0.0, "soft mode has no cube shadow slot");
+
+        // Switching to Realistic invalidates cached soft records, restores
+        // negative float radiance, and assigns a cube shadow slot so casters
+        // block the negative cone.
+        let realistic = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(realistic.len(), 1);
+        assert_eq!(realistic[0].color, [-40.0, -40.0, -40.0, 1.0]);
+        assert_eq!(realistic[0].extra[2], 1.0, "Shadows flag must stay set");
+        assert!(
+            realistic[0].extra[3] >= 0.0,
+            "negative SpotLight must receive a cube shadow slot, got {}",
+            realistic[0].extra[3]
+        );
+
+        // Live Brightness updates keep the negative unit color sign.
+        d.set_prop_live(spot, ustr("Brightness"), Variant::Float32(10.0));
+        let dimmed = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(dimmed.len(), 1);
+        assert_eq!(dimmed[0].color, [-10.0, -10.0, -10.0, 1.0]);
+        assert!(dimmed[0].extra[3] >= 0.0);
+    }
+
+    #[test]
+    fn realistic_hdr_fog_quantizes_sunlit_vs_shadowed_plastic_distinctly() {
+        use rbx_dom_weak::types::{Color3, Enum};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0))
+                .with_property("GlobalShadows", true)
+                .with_property("ClockTime", 12.0f32)
+                .with_property("GeographicLatitude", 0.0f32)
+                .with_property("Brightness", 0.49f32)
+                .with_property("Ambient", Color3::new(165.0 / 255.0, 136.0 / 255.0, 189.0 / 255.0))
+                .with_property("OutdoorAmbient", Color3::new(113.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0))
+                .with_property("EnvironmentDiffuseScale", 0.0f32)
+                .with_property("EnvironmentSpecularScale", 0.0f32)
+                .with_property("FogStart", 1e9f32)
+                .with_property("FogEnd", 1e9f32)
+                .with_property("FogColor", Color3::new(500_000.0 / 255.0, 400_000.0 / 255.0, 100_000.0 / 255.0)),
+        );
+
+        let cam = Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1860.0, 953.0));
+        let fl = globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]);
+
+        let sun_dir = Vec3::from_slice(&fl.globals.sun_dir[..3]);
+        let lamp0 = Vec3::from_slice(&fl.globals.sun_color[..3]) * fl.globals.sun_dir[3];
+        let amb = Vec3::from_slice(&fl.globals.ambient[..3]);
+        let fog_c = Vec3::from_slice(&fl.globals.fog_color[..3]);
+        // Smooth Plastic surface diffuse atlas neutral texel (129/255 * 2)^2.
+        let plastic_neutral = (2.0 * (129.0f32 / 255.0)).powi(2);
+        let wall_albedo = sq([215, 197, 154]) * plastic_neutral;
+
+        let apply_fog = |c: Vec3| -> Vec3 {
+            // Identical to shader.wgsl apply_fog at visibility = 1.0.
+            let diff = c - fog_c;
+            fog_c + diff
+        };
+
+        let ndl_front = Vec3::NEG_Z.dot(sun_dir).max(0.0);
+        let lit_front = apply_fog(wall_albedo * (amb + lamp0 * ndl_front));
+        let shadowed_front = apply_fog(wall_albedo * amb);
+        let side_wall = apply_fog(wall_albedo * (amb + lamp0 * Vec3::X.dot(sun_dir).max(0.0)));
+
+        // Unshadowed front wall crosses the 0.375 red midpoint into the 0.50 bucket (diffuse-only blue is 0.234375 before specular).
+        assert_eq!(lit_front, Vec3::new(0.50, 0.25, 0.234375));
+        // Without the smooth Plastic neutral diffuse modulation, red stays below 0.375 and loses the sun-vs-shadow step.
+        let unmodulated_front = apply_fog(sq([215, 197, 154]) * (amb + lamp0 * ndl_front));
+        assert_eq!(unmodulated_front.x, 0.25);
+        // Shadowed front wall and unlit side wall drop one red bucket to 0.25 and blue to 0.203125.
+        assert_eq!(shadowed_front, Vec3::new(0.25, 0.25, 0.203125));
+        assert_eq!(side_wall, Vec3::new(0.25, 0.25, 0.203125));
     }
 }

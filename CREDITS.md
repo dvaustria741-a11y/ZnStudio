@@ -42,8 +42,11 @@ else `~/.local/share/rustudio/studio`):
 
 Studio's rules and default values (camera speed settings, the fly speed-up
 rule, wheel zoom, snap increments) are written into rustudio's own code; no
-Studio code is copied. Values measured from Studio (listed in
-`` and `mechanics.json`): camera speed, wheel step, field of view, snap increments, part defaults, theme colours, Studio's settings in an offline Studio's `appdata/Roblox/GlobalSettings_13.xml`, and Output messages seen while playing og.rbxl and Place A in an offline Studio. The fidelity captures in `../checks/compare/*/studio/` (screenshots, Output, structural dumps, physics facts) are Studio's own, taken offline in an offline Studio by `tools/fidelity/fidelity.py`; the R15 hip height, part sizes, resting height, jump apex, fall time and walk speed used in code come from them.
+Studio code is copied. Tuning values in `crates/rustudio-core/src/mech.rs`
+(camera speed, wheel step, field of view, snap increments, part defaults,
+theme colours, R15 hip height, resting height, jump apex, fall time, and walk
+speed) are based on observed Studio behaviour and measurements taken by
+`tools/fidelity/fidelity.py`.
 
 Downloaded at run time from Roblox's public asset delivery (no login; `docs/MATERIALS.md`) and cached in `~/.cache/rustudio/assets`: the material texture packs Studio uses and their images, the default animations Roblox's Animate scripts ask for, the body part meshes and cages the body files above point at, and any other public asset a place uses. The material tables (pack ids, colours), the HACD collision settings and the
 material texture repeat are matched to Studio; the values are written into
@@ -60,6 +63,40 @@ rustudio writes nothing into either.
 GUI measurements (top bar inset, text widths) were taken from Studio in
 an offline Studio; Place A' own notes on its uploads (Shared/GunMeshes, GrenadeArt)
 confirmed how Roblox places imported FBX meshes.
+
+## r-engine, r-object and r-interface
+
+rustudio's parity work uses the Anime-Vanguards projects
+[r-engine](https://github.com/Anime-Vanguards/r-engine),
+[r-object](https://github.com/Anime-Vanguards/r-object) and
+[r-interface](https://github.com/Anime-Vanguards/r-interface) (each
+© 2026 its authors, GPL-2.0-or-later) as references for Roblox behaviour:
+r-engine's parity probes and their recorded Roblox outputs
+(`tools/parity/`) are what many of rustudio's engine behaviours are checked
+against. Some code is derived from r-engine and used here under GPL-3.0,
+with a notice at the top of each file:
+
+| rustudio file | Derived from (r-engine) |
+|---|---|
+| `crates/rustudio-engine/src/runtime_json.rs` (JSONEncode number writer, JSONDecode parser and typed objects) | `src/services/json.rs` |
+| `crates/rustudio-physics/src/query_shapes.rs` (wedge/corner-wedge hull and truss ray tests) | `src/world/convex.rs`, `src/world/query.rs` |
+
+## rbx_mesh
+
+[rbx_mesh](https://github.com/krakow10/rbx_mesh) by krakow10, MIT or
+Apache-2.0, was the reference for the layouts of the collision data in unions
+and MeshParts (`CSGPHS` versions 3 to 8 and `CSGK` keys) that
+`crates/rustudio-physics/src/csgphs.rs` reads. The reader is rustudio's own;
+no code of rbx_mesh is copied or built in.
+
+## ReShade FX language
+
+`crates/rustudio-reshade-fx` compiles ReShade FX effects (`.fx`) to WGSL. Its
+language front end is derived from [ReShade](https://github.com/crosire/reshade),
+© 2014 Patrick Mours, BSD-3-Clause, rewritten in Rust: the licence is
+`crates/rustudio-reshade-fx/LICENSE-RESHADE` and each derived file has a
+notice at its top. rustudio does not contain, build or load ReShade, comes
+with no effect files, and is not affiliated with or endorsed by ReShade.
 
 ## Bundled third-party art
 

@@ -49,6 +49,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use glam::{Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
@@ -60,11 +62,48 @@ use crate::ltypes::*;
 use rustudio_core::math::Xform;
 use crate::runtime::*;
 
+#[derive(Default)]
+struct WireframeStore {
+    wires: HashMap<(u64, Ref), Wire>,
+    doc_alias: HashMap<u64, u64>,
+}
+
+static HAS_WIREFRAMES: AtomicBool = AtomicBool::new(false);
+static WIREFRAMES: LazyLock<Mutex<WireframeStore>> =
+    LazyLock::new(|| Mutex::new(WireframeStore::default()));
+
+/// Associates a presentation mirror document id with its live simulation
+/// source document id so `wire_geometry` on the render thread sees
+/// `WireframeHandleAdornment` geometry written on Play worker threads.
+pub fn set_wireframe_doc_alias(mirror_doc_id: u64, source_doc_id: u64) {
+    if mirror_doc_id == source_doc_id || !HAS_WIREFRAMES.load(Ordering::Acquire) {
+        return;
+    }
+    let mut store = WIREFRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if store.wires.keys().any(|(d, _)| *d == source_doc_id) {
+        store.doc_alias.insert(mirror_doc_id, source_doc_id);
+    } else {
+        store.doc_alias.remove(&mirror_doc_id);
+    }
+}
+
+/// Releases retained `WireframeHandleAdornment` geometry and doc aliases for a
+/// finished or replaced document.
+pub fn clear_wireframe_doc(doc_id: u64) {
+    if !HAS_WIREFRAMES.load(Ordering::Acquire) {
+        return;
+    }
+    let mut store = WIREFRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    store.wires.retain(|(d, _), _| *d != doc_id);
+    store.doc_alias.retain(|&mirror, src| mirror != doc_id && *src != doc_id);
+    if store.wires.is_empty() && store.doc_alias.is_empty() {
+        HAS_WIREFRAMES.store(false, Ordering::Release);
+    }
+}
+
 thread_local! {
     /// JointsService's join-after-move (instance, target) per document.
     static JOIN: RefCell<HashMap<u64, (Option<Ref>, Option<Ref>)>> = RefCell::new(HashMap::new());
-    /// WireframeHandleAdornment geometry (per document and adornment).
-    static WIREFRAMES: RefCell<HashMap<(u64, Ref), Wire>> = RefCell::new(HashMap::new());
     /// DragDetector → its style / permission functions and constraints.
     static DRAG_FNS: RefCell<HashMap<(u64, Ref), Vec<(String, mlua::Function)>>> = RefCell::new(HashMap::new());
     /// DragDetector → its constraint functions (priority, function, connection).
@@ -205,7 +244,17 @@ pub struct Wire {
 
 /// Every wireframe with geometry on a document (the renderer's view).
 pub fn wireframes(doc: u64) -> Vec<(Ref, Wire)> {
-    WIREFRAMES.with(|m| m.borrow().iter().filter(|((d, _), w)| *d == doc && (!w.lines.is_empty() || !w.texts.is_empty())).map(|((_, r), w)| (*r, w.clone())).collect())
+    if !HAS_WIREFRAMES.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let store = WIREFRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let lookup = store.doc_alias.get(&doc).copied().unwrap_or(doc);
+    store
+        .wires
+        .iter()
+        .filter(|((d, _), w)| *d == lookup && (!w.lines.is_empty() || !w.texts.is_empty()))
+        .map(|((_, r), w)| (*r, w.clone()))
+        .collect()
 }
 
 /// What the viewport draws for the wireframes of a document: line
@@ -301,18 +350,27 @@ fn wireframe(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
             text = Some((at, s, num_arg(args, 3).unwrap_or(12.0) as f32));
         }
         _ => {
-            WIREFRAMES.with(|m| m.borrow_mut().remove(&(id, this)));
+            if HAS_WIREFRAMES.load(Ordering::Acquire) {
+                let mut store = WIREFRAMES.lock().unwrap_or_else(|e| e.into_inner());
+                store.wires.remove(&(id, this));
+                if store.wires.is_empty() && store.doc_alias.is_empty() {
+                    HAS_WIREFRAMES.store(false, Ordering::Release);
+                }
+            }
             return none();
         }
     }
-    WIREFRAMES.with(|m| {
-        let mut m = m.borrow_mut();
-        let w = m.entry((id, this)).or_default();
+    {
+        let mut store = WIREFRAMES.lock().unwrap_or_else(|e| e.into_inner());
+
+        let w = store.wires.entry((id, this)).or_default();
         w.lines.extend(add_lines);
         if let Some(t) = text {
             w.texts.push(t);
         }
-    });
+        HAS_WIREFRAMES.store(true, Ordering::Release);
+    }
+
     none()
 }
 
@@ -380,15 +438,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let id = world(lua).ok()?.d().id;
             rustudio_render::effects::clear(id, this);
             none()
-        }
-        ("ProceduralModel", "ForceGeneration") => one(Value::Boolean(true)),
-        ("ProceduralModel", "WaitForGenerationAsync") => {
-            let inside = world(lua).ok()?.d().is_ancestor(world(lua).ok()?.d().dom.root_ref(), this);
-            if inside {
-                one(Value::Boolean(true))
-            } else {
-                Err(rt_err("ProceduralModel outside the DataModel will not generate, can't wait for generation."))
-            }
         }
         ("JointsService", "SetJoinAfterMoveInstance" | "SetJoinAfterMoveTarget") => {
             let r = opt_inst(&arg(args, 1));
@@ -511,7 +560,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             crate::lua_int(n as i64)
         }
         ("StarterGear", "Loaded") => Value::Boolean(false),
-        ("ProceduralModel", "GenerationError") => Value::String(lua.create_string("")?),
         _ => return Ok(None),
     }))
 }

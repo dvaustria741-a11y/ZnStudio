@@ -345,6 +345,7 @@ impl Player {
         }
     }
     pub fn stop(&mut self) {
+        self.loading = None;
         if let (Some(a), Some(p)) = (self.audio.as_mut(), self.playing.take()) {
             a.stop(p);
         }
@@ -917,15 +918,20 @@ impl Toolbox {
                 Msg::Insert(r) => ready.push(r),
                 Msg::PreviewModel { id, result } => self.preview.loaded(id, result),
                 Msg::AudioBytes { id, result } => {
-                    if self.player.loading == Some(id) {
-                        self.player.loading = None;
+                    if self.player.loading != Some(id) {
+                        // A late reply must never restart a stopped or replaced preview.
+                        if let Ok(b) = result {
+                            self.player.bytes.insert(id, b);
+                        }
+                        continue;
                     }
+                    self.player.loading = None;
                     match result {
                         Ok(b) => {
                             self.player.bytes.insert(id, b);
                             self.play(id);
                         }
-                        Err(e) => self.player.error = Some((id, e.describe())),
+                        Err(e) => self.preview_error(id, e.describe()),
                     }
                 }
                 Msg::Sent { what, result } => {
@@ -938,6 +944,11 @@ impl Toolbox {
         ready
     }
 
+    fn preview_error(&mut self, id: u64, error: String) {
+        self.log.push((true, format!("Toolbox audio {id}: {error}")));
+        self.player.error = Some((id, error));
+    }
+
     /// Plays (or resumes) an audio asset in the card / detail player.
     pub fn play(&mut self, id: u64) {
         if self.player.playing == Some(id) && self.player.paused {
@@ -947,43 +958,49 @@ impl Toolbox {
             self.player.paused = false;
             return;
         }
+        if self.player.loading == Some(id) {
+            return;
+        }
         self.player.stop();
+        self.player.error = None;
         let Some(b) = self.player.bytes.get(&id).cloned() else {
-            if self.player.loading != Some(id) {
-                self.player.loading = Some(id);
-                self.player.error = None;
-                #[cfg(not(target_arch = "wasm32"))]
-                self.pool.run(move |h| {
-                    let r = (|| {
-                        let a = api::fetch_details(h, &[id], &|| false).ok().and_then(|d| d.into_iter().next());
-                        if a.as_ref().is_some_and(|a| a.type_id != 0 && a.type_id != 3) {
-                            return Err(Failure::Other("Not an audio asset.".into()));
-                        }
-                        insert::download(h, id, &|| false).map(Arc::new)
-                    })();
-                    Some(Msg::AudioBytes { id, result: r })
-                });
-                #[cfg(target_arch = "wasm32")]
-                self.pool.spawn_web(move |h| async move {
-                    let never = AtomicBool::new(false);
-                    let a = api::fetch_details_async(&h, &[id], &never).await.ok().and_then(|d| d.into_iter().next());
-                    let r = if a.as_ref().is_some_and(|a| a.type_id != 0 && a.type_id != 3) {
-                        Err(Failure::Other("Not an audio asset.".into()))
-                    } else {
-                        insert::download_async(&h, id, &never).await.map(Arc::new)
-                    };
-                    Some(Msg::AudioBytes { id, result: r })
-                });
+            if self.assets.get(&id).is_some_and(|asset| asset.type_id != 0 && asset.type_id != 3) {
+                self.preview_error(id, "Not an audio asset.".into());
+                return;
             }
+            // Search results already identify the asset. Avoid a second metadata
+            // request before audio delivery (which checks access itself).
+            self.player.loading = Some(id);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.pool.run(move |h| {
+                let result = insert::download(h, id, &|| false).map(Arc::new);
+                Some(Msg::AudioBytes { id, result })
+            });
+            #[cfg(target_arch = "wasm32")]
+            self.pool.spawn_web(move |h| async move {
+                let never = AtomicBool::new(false);
+                let result = insert::download_async(&h, id, &never).await.map(Arc::new);
+                Some(Msg::AudioBytes { id, result })
+            });
             return;
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.player.audio.as_ref().is_some_and(|a| a.output_error().is_some()) {
+            self.player.audio = None;
+        }
         let a = self.player.audio.get_or_insert_with(rustudio_engine::audio::Audio::new);
         match a.play(id, b, 0.5, 1.0, false, 0.0, Default::default()) {
             Ok(()) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(error) = a.output_error().map(str::to_owned) {
+                    a.stop(id);
+                    self.preview_error(id, error);
+                    return;
+                }
                 self.player.playing = Some(id);
                 self.player.paused = false;
             }
-            Err(e) => self.player.error = Some((id, e)),
+            Err(e) => self.preview_error(id, e),
         }
     }
 
@@ -1254,6 +1271,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("no reply");
+    }
+
+    #[test]
+    fn late_audio_preview_cannot_replace_a_newer_request() {
+        let mut tb = Toolbox::default();
+        tb.player.loading = Some(2);
+        tb.pool.tx.send(Msg::AudioBytes { id: 1, result: Ok(Arc::new(vec![0])) }).unwrap();
+        tb.poll();
+        assert_eq!(tb.player.loading, Some(2));
+        assert!(tb.player.bytes.contains_key(&1));
+        assert!(tb.player.error.is_none());
+        tb.player.stop();
+        tb.pool.tx.send(Msg::AudioBytes { id: 2, result: Err(Failure::Other("stale".into())) }).unwrap();
+        tb.poll();
+        assert!(tb.player.error.is_none());
+        assert!(tb.player.playing.is_none());
     }
 
     #[test]

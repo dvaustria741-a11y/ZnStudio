@@ -35,6 +35,39 @@ scripts/build-web-release.sh
 node scripts/serve-web.mjs
 ```
 
+## Offline editing
+
+On HTTPS or localhost, open the editor with `?offline=1` while connected. Wait for
+“Offline editor ready” and reopen the ordinary site address to edit local files.
+Repeat setup online to refresh the saved version. Use `?offline=0` online to
+remove the saved editor. Normal visits do not install the worker.
+
+The worker uses the network first for HTML and the Studio boot pack (falling
+back to the saved copy if the connection fails or returns an error) and serves
+saved content-hashed JavaScript and WebAssembly files cache-first so offline or
+mid-deploy reloads stay consistent. It requires a host
+that serves `studio-boot.pack.gz` and sufficient browser storage. The browser
+can evict that storage. Save work to a local file. The worker does not back up
+projects, cache account responses or download additional Roblox assets for
+offline use. Cloud saves, sign-in and Team Create require a connection.
+
+## Sound
+
+Sounds and the Audio API (AudioPlayer, effects, AudioDeviceOutput and so on)
+play once the page has had a click, tap or key press, as browsers require.
+Until then they run silently and are heard from where they are. In a hidden tab
+the game and its sound both pause. Ogg, MP3, WAV and FLAC play in every
+browser, Safari included.
+
+A plain Sound is played by the browser itself. A Sound with effects and the
+Audio API are rendered on the page's thread, so a very long frame can leave a
+gap in them. On a site served over plain `http` from another machine they play
+without an AudioWorklet, which browsers keep for secure pages. The microphone,
+voice chat and speech services are not available in the browser.
+
+`node scripts/web-audio-e2e.mjs DIR` checks this in a headless browser against
+the build in `dist/`; the script's header says what it needs.
+
 ## Sign-in Modes
 
 The Account popover adapts automatically based on where Rustudio Web is hosted:
@@ -47,8 +80,10 @@ The Account popover adapts automatically based on where Rustudio Web is hosted:
 ## Production Architecture (`web.rustudio.org`)
 
 - **Cloudflare Worker (`proxy/`):** Mounts `web.rustudio.org/__rbx/*`, `/__rbx_health`, and `/__diag` across Cloudflare's global edge with 24h edge caching for unauthenticated `*.rbxcdn.com` assets. Never logs or stores `.ROBLOSECURITY` cookies.
-- **Origin VPS + Cloudflare Tunnel (`cloudflared`):** Serves `dist/`, `studio-packs/`, and the hardened Team Create WebSocket-to-UDP relay (`wss://web.rustudio.org/__tc_udp` -> Roblox `128.116.0.0/16` UDMUX only, with `Origin` allowlist + per-IP/global socket caps). Zero open inbound HTTP/HTTPS/UDP ports.
-- **Web updates** use `tools/web/deploy-vps.sh --local rustudio-web` or `--release vX.Y.Z`. Static files go live from disk. With the split router active, changes to the web server, Team Create or Roblox WebSocket modules restart only `rustudio-web.service`. This can interrupt Team Create. On a combined server the script stages changes without an automatic restart. Use `--restart` to apply staged code explicitly or `--no-restart` to defer it.
+- **Cloudflare R2 static Worker (`tools/web/r2-static-worker/`):** Mounts `web.rustudio.org/rustudio-web-*`, `/studio-*`, `/DataModelPatch.rbxm`, and `/rbx-assets/*` backed by R2 (`rustudio-web-static`) with edge caching and automatic origin fallback. Pre-compressed `.br`/`.gz` WASM/JS bundles and Studio packs fill Cloudflare PoPs directly from R2 instead of hitting `cloudflared` or the VPS, and previous hashed bundles stay available for open tabs.
+- **Browser Cache API persistence (`web/index.html`):** Persists the content-hashed WASM bundle in `caches.open("rustudio-app-v1")` (pruning old hashes automatically on release updates) and caches Studio packs with 12-hour freshness + `If-None-Match` (`304`) revalidation so repeat visits skip re-downloading large bundles even when the browser HTTP disk cache evicts them (`?nocache=1` bypasses).
+- **Origin VPS + Cloudflare Tunnel (`cloudflared`):** Serves `index.html`, fallback static files, and the hardened Team Create WebSocket-to-UDP relay (`wss://web.rustudio.org/__tc_udp` -> Roblox `128.116.0.0/16` UDMUX only, with `Origin` allowlist + per-IP/global socket caps). Zero open inbound HTTP/HTTPS/UDP ports.
+- **Web updates** use `tools/web/deploy-vps.sh --release-remote rustudio-web vX.Y.Z` (uploads `dist/` to R2 first, then updates the VPS), `--local rustudio-web`, or `--release vX.Y.Z` directly on the VPS. When `CLOUDFLARE_R2_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set in GitHub Actions secrets, `v*` release tags also upload `dist/` to R2 automatically. Static files go live from disk. With the split router active, changes to the web server, Team Create or Roblox WebSocket modules restart only `rustudio-web.service`. This can interrupt Team Create. On a combined server the script stages changes without an automatic restart. Use `--restart` to apply staged code explicitly or `--no-restart` to defer it.
 
 ## Separate MCP service on the Ubuntu VPS
 

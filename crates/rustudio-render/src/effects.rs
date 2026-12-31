@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::{Arc, Mutex};
 
 use egui::{Rect, TextureId};
-use glam::{Mat3, Mat4, Vec2, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::camera::Camera;
@@ -99,24 +99,46 @@ impl SnapshotRequests {
     }
 }
 
+fn request(doc_id: u64, r: Ref, req: Req) {
+    if let Ok(mut q) = REQUESTS.lock() {
+        queue_request(&mut q, (doc_id, r, req));
+    }
+}
+
+/// Queues a call. A script can call Emit every frame on a document nobody shows
+/// (a server's, when its client is a guest), so the queue has a limit. The
+/// oldest calls are dropped first: if they stayed, they would shut out the
+/// calls for the document that is shown.
+fn queue_request(q: &mut Vec<(u64, Ref, Req)>, call: (u64, Ref, Req)) {
+    if q.len() >= mech::FX_REQUESTS_MAX {
+        q.drain(..mech::FX_REQUESTS_MAX / 2);
+    }
+    q.push(call);
+}
+
+/// The Emit (its count) and Clear (`None`) calls waiting for a document's next
+/// frame. Tests use it to see what reached a client.
+#[doc(hidden)]
+pub fn waiting_calls(doc_id: u64) -> Vec<(Ref, Option<u32>)> {
+    let Ok(q) = REQUESTS.lock() else { return Vec::new() };
+    q.iter()
+        .filter(|(id, ..)| *id == doc_id)
+        .filter_map(|&(_, r, req)| match req {
+            Req::Emit(n) => Some((r, Some(n))),
+            Req::Clear => Some((r, None)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `emitter:Emit(n)`: n particles at once, whether or not it's Enabled.
 pub fn emit(doc_id: u64, emitter: Ref, n: u32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        // (a script calling Emit every frame on a document nobody shows
-        // doesn't grow the queue for ever)
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Emit(n)));
-        }
-    }
+    request(doc_id, emitter, Req::Emit(n));
 }
 
 /// `emitter:Clear()`: drops its live particles.
 pub fn clear(doc_id: u64, emitter: Ref) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::Clear));
-        }
-    }
+    request(doc_id, emitter, Req::Clear);
 }
 
 /// `emitter:FastForward(numFrames)`: advances the emitter by `numFrames`
@@ -125,22 +147,14 @@ pub fn fast_forward(doc_id: u64, emitter: Ref, frames: u32) {
     if frames == 0 {
         return;
     }
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, emitter, Req::FastForward(frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES))));
-        }
-    }
+    request(doc_id, emitter, Req::FastForward(frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES)));
 }
 
 /// `beam:SetTextureOffset(offset)`: the texture cycle's phase is `offset`
 /// now (Studio: 0.25 moves the texture a quarter of its length toward
 /// Attachment0) and TextureSpeed carries on from there.
 pub fn set_texture_offset(doc_id: u64, beam: Ref, offset: f32) {
-    if let Ok(mut q) = REQUESTS.lock() {
-        if q.len() < 4096 {
-            q.push((doc_id, beam, Req::Offset(offset)));
-        }
-    }
+    request(doc_id, beam, Req::Offset(offset));
 }
 
 // ------------------------------------------------------------- the light
@@ -621,15 +635,37 @@ fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
     rustudio_core::attachment::world(d, a, true)
 }
 
-/// What an attachment's world frame reads (attachment::world): it, and
-/// its ancestors up to and including the first BasePart.
+/// What an attachment's world frame reads (`attachment::world`): it, its
+/// ancestors up to and including the first `BasePart`, `Model` (excluding
+/// `WorldRoot`), or `Camera`, plus a hosting `Model`'s pivot dependencies
+/// (`PrimaryPart`, or descendant `BasePart`s when neither `PrimaryPart` nor
+/// `WorldPivotData` is set).
 fn chain_of(d: &Document, a: Ref, out: &mut Vec<Ref>) {
     let mut cur = a;
     for _ in 0..64 {
         let Some(i) = d.dom.get_by_ref(cur) else { return };
         out.push(cur);
-        if cur != a && (doc::is_a(&i.class, "BasePart") || i.class == "Camera") {
-            return;
+        if cur != a {
+            if doc::is_a(&i.class, "BasePart") || i.class == "Camera" {
+                return;
+            }
+            if rustudio_core::attachment::is_model_host(&i.class) {
+                if let Some(pp) = reference(d, cur, "PrimaryPart")
+                    .filter(|&p| d.class_of(p).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                {
+                    out.push(pp);
+                } else if !matches!(
+                    i.properties.get(&rbx_dom_weak::ustr("WorldPivotData")),
+                    Some(Variant::OptionalCFrame(Some(_)) | Variant::CFrame(_))
+                ) {
+                    for desc in d.dom.descendants_of(cur) {
+                        if doc::is_a(&desc.class, "BasePart") && desc.class != "Terrain" {
+                            out.push(desc.referent());
+                        }
+                    }
+                }
+                return;
+            }
         }
         cur = i.parent();
     }
@@ -1638,6 +1674,8 @@ struct Particle {
     /// World position, or the host's local one when LockedToPart.
     pos: Vec3,
     vel: Vec3,
+    /// VelocityPerpendicular reference axes, in the same space as pos and vel.
+    axes: Quat,
     age: f32,
     life: f32,
     rot: f32,
@@ -1652,8 +1690,9 @@ struct Particle {
 #[derive(Default)]
 struct EmitterState {
     particles: Vec<Particle>,
+    locked: bool,
     carry: f32,
-    last: Option<Vec3>,
+    last: Option<Xform>,
     rng: Option<Rng>,
 }
 
@@ -1849,30 +1888,75 @@ fn spawn_local(c: &EmitterCfg, size: Vec3, rng: &mut Rng) -> (Vec3, Vec3) {
     (pos, dir.normalize_or(base))
 }
 
+impl Particle {
+    /// Studio 0.751's vertex packer uses remaining lifetime.
+    /// TimeScale already controls age, including a pause at zero.
+    fn angle(&self) -> f32 {
+        self.rot + self.spin * (self.life - self.age)
+    }
+}
+
 impl EmitterState {
+    /// Studio applies this frame's host motion according to the new lock
+    /// setting, regardless of setter order. Convert at the previous pose so
+    /// newly locked particles follow that motion and released ones stay put.
+    fn normalize_quat(q: Quat) -> Quat {
+        if q.is_finite() && q.length_squared() > 1e-12 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        }
+    }
+
+    fn sync_lock(&mut self, locked: bool) {
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        let Some(xf) = &self.last else { return };
+        let rot = if locked { xf.rot.transpose() } else { xf.rot };
+        let q = Self::normalize_quat(Quat::from_mat3(&rot));
+        for p in &mut self.particles {
+            p.pos = if locked { xf.to_local_point(p.pos) } else { xf.apply(p.pos) };
+            p.vel = rot * p.vel;
+            p.axes = Self::normalize_quat(q * p.axes);
+        }
+    }
+
     /// `moving`: the host's velocity when it is set (an anchored part's
     /// AssemblyLinearVelocity), None to take it from the host's motion.
     /// `wind`: Workspace.GlobalWind.
     #[allow(clippy::too_many_arguments)]
     fn step(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, dt: f32, emit: u32, moving: Option<Vec3>, wind: Vec3) {
-        let host_vel = match (moving, self.last) {
+        self.sync_lock(c.locked);
+        let host_vel = match (moving, &self.last) {
             (Some(v), _) => v,
-            (None, Some(p)) if dt > 0.0 => (xf.pos - p) / dt,
+            (None, Some(prev)) if dt > 0.0 => (xf.pos - prev.pos) / dt,
             _ => Vec3::ZERO,
         };
-        self.last = Some(xf.pos);
+        self.last = Some(*xf);
         self.step_scaled(c, r, xf, size, dt * c.time_scale, emit, host_vel, wind);
     }
 
-    /// Fixed-step advance for `:FastForward(numFrames)` (Studio :
-    /// ignores `TimeScale` and steps `frames` times by `mech::FX_FAST_FORWARD_DT`).
+    /// Fixed-step advance for `:FastForward(numFrames)` even when paused:
+    /// ignores `TimeScale` and steps `frames` times by `mech::FX_FAST_FORWARD_DT`.
+    /// Each batch contains only the Emit calls preceding that advance.
     #[allow(clippy::too_many_arguments)]
-    fn fast_forward(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, frames: u32, moving: Option<Vec3>, wind: Vec3) {
+    fn fast_forward(&mut self, c: &EmitterCfg, r: Ref, xf: &Xform, size: Vec3, batches: &[(u32, u32)], moving: Option<Vec3>, wind: Vec3) {
+        self.sync_lock(c.locked);
         let host_vel = moving.unwrap_or(Vec3::ZERO);
-        for _ in 0..frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES) {
-            self.step_scaled(c, r, xf, size, mech::FX_FAST_FORWARD_DT, 0, host_vel, wind);
+        let mut remaining = mech::FX_FAST_FORWARD_MAX_FRAMES;
+        for &(emit, frames) in batches {
+            if emit > 0 {
+                let rng = rng_of(&mut self.rng, r);
+                self.spawn(c, xf, size, emit as usize, host_vel, rng);
+            }
+            let steps = frames.min(remaining);
+            remaining -= steps;
+            for _ in 0..steps {
+                self.step_scaled(c, r, xf, size, mech::FX_FAST_FORWARD_DT, 0, host_vel, wind);
+            }
         }
-        self.last = Some(xf.pos);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1909,10 +1993,6 @@ impl EmitterState {
             if c.drag != 0.0 {
                 p.vel = wind + (p.vel - wind) * keep;
             }
-            // (RotSpeed turns the other way from Rotation: calibration f,
-            // +10°/s turns a particle clockwise on screen, Rotation +30 is
-            // counter-clockwise)
-            p.rot -= p.spin * dts;
         }
         self.particles.retain(|p| {
             if p.age >= p.life {
@@ -1937,6 +2017,11 @@ impl EmitterState {
     fn spawn(&mut self, c: &EmitterCfg, xf: &Xform, size: Vec3, n: usize, host_vel: Vec3, mut rng: Rng) {
         let n = n.min(mech::FX_PARTICLES_PER_EMITTER.saturating_sub(self.particles.len()));
         let frames = (c.grid.0 * c.grid.1).max(1) as f32;
+        let axes = if c.locked {
+            Quat::IDENTITY
+        } else {
+            Self::normalize_quat(Quat::from_mat3(&xf.rot))
+        };
         for _ in 0..n {
             let (p, dir) = spawn_local(c, size, &mut rng);
             let speed = rng.in_range(c.speed);
@@ -1956,6 +2041,7 @@ impl EmitterState {
             self.particles.push(Particle {
                 pos,
                 vel,
+                axes,
                 age: 0.0,
                 life,
                 rot: rng.in_range(c.rotation),
@@ -2303,7 +2389,7 @@ fn particles_prepare(
         }
         let s = c.squash.at(t, p.env[2]);
         let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
-        let (sin, cos) = p.rot.to_radians().sin_cos();
+        let (sin, cos) = p.angle().to_radians().sin_cos();
 
         // Frustum cull + exact clamped screen-area estimation in NDC [-1, 1]^2.
         let clip = view.vp * (center - view.pos).extend(1.0);
@@ -2538,12 +2624,16 @@ fn particles_build(
             // (fallback world +Y); X = v × Y.
             3 if speed > 1e-4 => {
                 let v = vel / speed;
-                let cross = xf.rot.x_axis.cross(v);
+                // Keep the reference axes in the same space as the velocity.
+                // A turn of the host mustn't flip already detached particles.
+                let axes = Mat3::from_quat(p.axes);
+                let axes = if c.locked { xf.rot * axes } else { axes };
+                let cross = axes.x_axis.cross(v);
                 let cross2 = cross.length_squared();
                 let y = if cross2 > 0.02 {
                     cross / cross2.sqrt()
                 } else {
-                    let proj = xf.rot.y_axis - v * xf.rot.y_axis.dot(v);
+                    let proj = axes.y_axis - v * axes.y_axis.dot(v);
                     let proj2 = proj.length_squared();
                     if proj2 > 1e-12 { proj / proj2.sqrt() } else { Vec3::Y }
                 };
@@ -3102,6 +3192,11 @@ impl Effects {
         std::mem::take(&mut self.fresh).then_some(&self.out)
     }
 
+    /// Number of effect draw calls recorded in the last rendered frame.
+    pub fn drawn_count(&self) -> usize {
+        self.out.draws.len()
+    }
+
     /// The last submission included a beam that samples local radiance.
     pub fn has_lit_beams(&self) -> bool {
         self.out.lit_beams
@@ -3383,7 +3478,7 @@ impl Effects {
         // Scripts' Emit / Clear / FastForward for this document (and, on the
         // client in Play, the server's for their client copies).
         let mut emits: FxHashMap<Ref, u32> = FxHashMap::default();
-        let mut fast_forwards: FxHashMap<Ref, u32> = FxHashMap::default();
+        let mut fast_forwards: FxHashMap<Ref, Vec<(u32, u32)>> = FxHashMap::default();
         if let Ok(mut q) = REQUESTS.lock() {
             q.retain(|(id, r, req)| {
                 let r = if *id == d.id {
@@ -3397,10 +3492,17 @@ impl Effects {
                 };
                 let r = &r;
                 match req {
-                    Req::Emit(n) => *emits.entry(*r).or_default() += n,
+                    // Studio samples the final host pose for all bursts within a
+                    // frame. A FastForward separates bursts of different ages.
+                    Req::Emit(n) => {
+                        let count = emits.entry(*r).or_default();
+                        *count = count.saturating_add(*n);
+                    }
                     Req::FastForward(frames) => {
-                        let e = fast_forwards.entry(*r).or_default();
-                        *e = e.saturating_add(*frames).min(mech::FX_FAST_FORWARD_MAX_FRAMES);
+                        if *frames > 0 {
+                            let emit = emits.remove(r).unwrap_or(0);
+                            fast_forwards.entry(*r).or_default().push((emit, *frames));
+                        }
                     }
                     Req::Clear => {
                         if let Some(s) = self.emitters.get_mut(r) {
@@ -3516,11 +3618,10 @@ impl Effects {
                         }
                         continue;
                     }
-                    let ff = fast_forwards.remove(&r).unwrap_or(0);
                     let st = self.emitters.entry(r).or_insert_with(new_emitter);
                     let t0 = rustudio_core::bench::now();
-                    if ff > 0 {
-                        st.fast_forward(c, r, &xf, size, ff, moving, wind);
+                    if let Some(ff) = fast_forwards.remove(&r) {
+                        st.fast_forward(c, r, &xf, size, &ff, moving, wind);
                     }
                     st.step(c, r, &xf, size, dt, emits.remove(&r).unwrap_or(0), moving, wind);
                     t_sim += rustudio_core::bench::now() - t0;
@@ -3544,16 +3645,17 @@ impl Effects {
                         continue;
                     }
                     let emit = emits.remove(&r).unwrap_or(0);
-                    let ff = fast_forwards.remove(&r).unwrap_or(0);
                     let st1 = self.emitters.entry(r).or_insert_with(new_emitter);
                     let st2 = self.sparkles_extra.entry(r).or_insert_with(|| EmitterState {
                         rng: fixed_clock.then(|| Rng::seeded((index, 1usize))),
                         ..Default::default()
                     });
                     let t0 = rustudio_core::bench::now();
-                    if ff > 0 {
-                        st1.fast_forward(&pair[0], r, &xf, size, ff, moving, wind);
-                        st2.fast_forward(&pair[1], r, &xf, size, ff, moving, wind);
+                    if let Some(ff) = fast_forwards.remove(&r) {
+                        st1.fast_forward(&pair[0], r, &xf, size, &ff, moving, wind);
+                        // Only the primary layer receives explicit bursts.
+                        let frames = ff.iter().fold(0u32, |sum, &(_, n)| sum.saturating_add(n));
+                        st2.fast_forward(&pair[1], r, &xf, size, &[(0, frames)], moving, wind);
                     }
                     st1.step(&pair[0], r, &xf, size, dt, emit, moving, wind);
                     st2.step(&pair[1], r, &xf, size, dt, 0, moving, wind);
@@ -4000,6 +4102,19 @@ impl Effects {
 mod tests {
     use super::*;
 
+    /// Calls for a document nobody shows don't shut out those for the one that is shown.
+    #[test]
+    fn a_full_request_queue_takes_the_newest_call() {
+        let (hidden, shown, r) = (1, 2, Ref::new());
+        let mut q = Vec::new();
+        for _ in 0..mech::FX_REQUESTS_MAX * 2 {
+            queue_request(&mut q, (hidden, r, Req::Emit(1)));
+        }
+        queue_request(&mut q, (shown, r, Req::Emit(9)));
+        assert!(q.len() <= mech::FX_REQUESTS_MAX);
+        assert!(matches!(q.last(), Some((2, _, Req::Emit(9)))));
+    }
+
     #[test]
     fn snapshot_effect_requests_keep_order_and_remap_server_refs() {
         let client = Document::empty().id;
@@ -4049,6 +4164,103 @@ mod tests {
             let dir = beam_tangent(ctrl, t, tan, Vec3::X);
             assert!(dir.dot((b - a).normalize()) > 0.99999);
         }
+    }
+
+    #[test]
+    fn beam_on_model_attachments_follows_world_pivot_and_primary_part() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let pivot0 = Xform {
+            pos: Vec3::new(20.0, 5.0, -10.0),
+            rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        };
+        let model = d.insert(
+            ws,
+            InstanceBuilder::new("Model")
+                .with_property("WorldPivotData", Variant::OptionalCFrame(Some(pivot0.to_cframe()))),
+        );
+        let a0_local = Xform { pos: Vec3::new(0.0, 0.0, -4.0), rot: Mat3::IDENTITY };
+        let a1_local = Xform { pos: Vec3::new(0.0, 0.0, 4.0), rot: Mat3::IDENTITY };
+        let a0 = d.insert(
+            model,
+            InstanceBuilder::new("Attachment").with_property("CFrame", Variant::CFrame(a0_local.to_cframe())),
+        );
+        let a1 = d.insert(
+            model,
+            InstanceBuilder::new("Attachment").with_property("CFrame", Variant::CFrame(a1_local.to_cframe())),
+        );
+        let _beam = d.insert(
+            model,
+            InstanceBuilder::new("Beam")
+                .with_property("Attachment0", Variant::Ref(a0))
+                .with_property("Attachment1", Variant::Ref(a1))
+                .with_property("Width0", Variant::Float32(2.0))
+                .with_property("Width1", Variant::Float32(2.0))
+                .with_property("Segments", Variant::Int32(2)),
+        );
+
+        let mut fx = Effects::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let light = SceneLight::default();
+        let mut tex_fn = |_: &str| Some(TextureId::User(1));
+        let mut beam_center = |fx: &mut Effects, d: &mut Document, target: Vec3| -> Vec3 {
+            let cam = Camera {
+                pos: target + Vec3::new(0.0, 10.0, 20.0),
+                yaw: 0.0,
+                pitch: -0.4,
+                ..Camera::default()
+            };
+            fx.frame(FrameIn {
+                quality: None,
+                doc: d,
+                cam: &cam,
+                rect,
+                dt: 1.0 / 60.0,
+                texture: &mut tex_fn,
+                light: &light,
+                glass: &[],
+                server: None,
+            });
+            let drawn = fx.drawn().expect("expected Beam FxFrame");
+            assert!(!drawn.strips.is_empty(), "expected Beam strip vertices");
+            let sum = drawn.strips.iter().fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.pos));
+            sum / drawn.strips.len() as f32
+        };
+
+        // 1. Initial WorldPivotData placement: midpoint must sit at pivot0.pos.
+        let c0 = beam_center(&mut fx, &mut d, pivot0.pos);
+        assert!((c0 - pivot0.pos).length() < 1e-3, "initial beam center {c0:?} != {:?}", pivot0.pos);
+
+        // 2. Updating WorldPivotData invalidates cached Beam pose and moves the Beam.
+        let pivot1 = Xform { pos: Vec3::new(-30.0, 12.0, 15.0), rot: Mat3::IDENTITY };
+        d.set_prop_live(
+            model,
+            rbx_dom_weak::ustr("WorldPivotData"),
+            Variant::OptionalCFrame(Some(pivot1.to_cframe())),
+        );
+        let c1 = beam_center(&mut fx, &mut d, pivot1.pos);
+        assert!((c1 - pivot1.pos).length() < 1e-3, "moved beam center {c1:?} != {:?}", pivot1.pos);
+
+        // 3. Assigning a PrimaryPart and moving PrimaryPart.CFrame refreshes the Beam too.
+        let pp = d.insert(
+            model,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                Variant::CFrame(Xform { pos: Vec3::new(50.0, 3.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+            ),
+        );
+        d.set_prop_live(model, rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(pp));
+        let c2 = beam_center(&mut fx, &mut d, Vec3::new(50.0, 3.0, 0.0));
+        assert!((c2 - Vec3::new(50.0, 3.0, 0.0)).length() < 1e-3, "primary-part beam center {c2:?}");
+
+        d.set_prop_live(
+            pp,
+            rbx_dom_weak::ustr("CFrame"),
+            Variant::CFrame(Xform { pos: Vec3::new(75.0, 8.0, -4.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let c3 = beam_center(&mut fx, &mut d, Vec3::new(75.0, 8.0, -4.0));
+        assert!((c3 - Vec3::new(75.0, 8.0, -4.0)).length() < 1e-3, "moved primary-part beam center {c3:?}");
     }
 
     #[test]
@@ -4395,7 +4607,7 @@ mod tests {
         for _ in 0..10 {
             st.step(&c, Ref::new(), &xf, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
         }
-        assert!((st.particles[0].rot + 90.0).abs() < 1e-3);
+        assert!((st.particles[0].angle() - 360.0).abs() < 1e-3);
         // (calibration s) Drag with WindAffectsDrag pulls toward the wind;
         // an anchored host passes on its set velocity, not its motion.
         c.rot_speed = (0.0, 0.0);
@@ -4451,6 +4663,108 @@ mod tests {
     }
 
     #[test]
+    fn paused_lock_changes_preserve_position_velocity_and_orientation() {
+        let mut c = emitter_test_cfg();
+        c.time_scale = 0.0;
+        c.orientation = 3;
+        let r = Ref::new();
+        let mut st = EmitterState::default();
+        let start = Xform { pos: Vec3::new(12.0, 4.0, -3.0), rot: Mat3::from_rotation_x(0.7) };
+        let host = Xform { pos: Vec3::new(-6.0, 7.0, 8.0), rot: Mat3::from_rotation_y(1.2) };
+        st.step(&c, r, &start, Vec3::ZERO, 0.0, 1, None, Vec3::ZERO);
+        st.step(&c, r, &host, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        c.locked = true;
+        st.step(&c, r, &host, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        let p = &st.particles[0];
+        assert!(host.apply(p.pos).abs_diff_eq(start.pos, 1e-5));
+        assert!((host.rot * p.vel).abs_diff_eq(start.rot.y_axis, 1e-5));
+        assert!((host.rot * Mat3::from_quat(p.axes)).abs_diff_eq(start.rot, 1e-5));
+
+        let moved = Xform { pos: host.pos + Vec3::Y * 3.0, ..host };
+        st.step(&c, r, &moved, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        c.locked = false;
+        st.step(&c, r, &moved, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        st.step(&c, r, &host, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        let p = &st.particles[0];
+        assert!(p.pos.abs_diff_eq(start.pos + Vec3::Y * 3.0, 1e-5));
+        assert!(p.vel.abs_diff_eq(start.rot.y_axis, 1e-5));
+        assert!(Mat3::from_quat(p.axes).abs_diff_eq(start.rot, 1e-5));
+        assert_eq!(p.age, 0.0);
+    }
+
+    #[test]
+    fn simultaneous_motion_uses_the_new_lock_setting() {
+        let mut c = emitter_test_cfg();
+        c.time_scale = 0.0;
+        let r = Ref::new();
+        let mut st = EmitterState::default();
+        let start = Xform { pos: Vec3::Y * 3.0, rot: Mat3::IDENTITY };
+        let moved = Xform { pos: Vec3::Y * 8.0, rot: Mat3::from_rotation_x(1.0) };
+        st.step(&c, r, &start, Vec3::ZERO, 0.0, 1, None, Vec3::ZERO);
+        c.locked = true;
+        st.step(&c, r, &moved, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        assert_eq!(moved.apply(st.particles[0].pos), moved.pos);
+        c.locked = false;
+        st.step(&c, r, &start, Vec3::ZERO, 0.1, 0, None, Vec3::ZERO);
+        let p = &st.particles[0];
+        assert_eq!(p.pos, moved.pos);
+        assert!(p.vel.abs_diff_eq(moved.rot.y_axis, 1e-5));
+        assert!(Mat3::from_quat(p.axes).abs_diff_eq(moved.rot, 1e-5));
+    }
+
+    #[test]
+    fn spin_uses_remaining_lifetime_and_freezes_at_zero_time_scale() {
+        let mut c = emitter_test_cfg();
+        c.rot_speed = (20.0, 20.0);
+        c.life = (20.0, 20.0);
+        c.rotation = (5.0, 5.0);
+        let xf = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        for scale in [1.0, 0.5, 0.25, 0.0] {
+            let mut st = EmitterState::default();
+            let r = Ref::new();
+            c.time_scale = scale;
+            st.step(&c, r, &xf, Vec3::ZERO, 0.0, 1, None, Vec3::ZERO);
+            assert_eq!(st.particles[0].angle(), 405.0);
+            st.step(&c, r, &xf, Vec3::ZERO, 6.0, 0, None, Vec3::ZERO);
+            c.time_scale = 0.0;
+            st.step(&c, r, &xf, Vec3::ZERO, 1.0, 0, None, Vec3::ZERO);
+            assert_eq!(st.particles[0].angle(), 405.0 - 120.0 * scale);
+        }
+    }
+
+    #[test]
+    fn velocity_perpendicular_keeps_unlocked_wings_upright_after_turn() {
+        let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let light = SceneLight::default();
+        let view = View::new(&cam, rect, &light, &[], false, Vec::new());
+        let start = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let turned = Xform { pos: Vec3::X, rot: Mat3::from_rotation_y(std::f32::consts::PI) };
+        let mut c = emitter_test_cfg();
+        // Phoenix Rising's Wings emit very slowly along Front with no inheritance.
+        c.orientation = 3;
+        c.dir = 5;
+        c.speed = (0.000507477, 0.000507477);
+        let r = Ref::new();
+        for locked in [false, true] {
+            c.locked = locked;
+            let mut st = EmitterState::default();
+            st.step(&c, r, &start, Vec3::ZERO, 0.0, 1, None, Vec3::ZERO);
+            st.step(&c, r, &turned, Vec3::ZERO, 0.1, 1, None, Vec3::ZERO);
+            let mut budget = 10;
+            let dr = particles_draw(&c, &st, &turned, &view, (TextureId::User(1), true), &mut budget).unwrap();
+            let Geom::Particles(ps) = dr.geom else { panic!("expected Particles") };
+            assert_eq!(ps.len(), 2);
+            for p in &ps {
+                assert!(Vec3::from(p.e2).normalize().dot(Vec3::Y) > 0.999, "flipped wings, locked={locked}");
+                let follows_turn = locked || p.centre[0] > 0.5;
+                let expected = if follows_turn { -Vec3::X } else { Vec3::X };
+                assert!(Vec3::from(p.e1).normalize().dot(expected) > 0.999);
+            }
+        }
+    }
+
+    #[test]
     fn velocity_perpendicular_and_facing_emitter_follow_studio_shader() {
         let cam = Camera { pos: Vec3::new(0.0, 0.0, 10.0), ..Camera::default() };
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
@@ -4468,6 +4782,7 @@ mod tests {
         st.particles.push(Particle {
             pos: Vec3::ZERO,
             vel: rot.y_axis * 5.0,
+            axes: Quat::from_mat3(&rot),
             age: 0.1,
             life: 1.0,
             rot: 0.0,
@@ -4537,6 +4852,7 @@ mod tests {
             st.particles.push(Particle {
                 pos: Vec3::ZERO,
                 vel: Vec3::ZERO,
+                axes: Quat::IDENTITY,
                 age,
                 life: 1.0,
                 rot: 0.0,
@@ -5183,6 +5499,49 @@ mod texture_tests {
     }
 
     #[test]
+    fn same_frame_bursts_use_final_pose_but_respect_fast_forward_order() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", cf_var(0.0, 0.0, 0.0)));
+        let att = d.dom.insert(part, InstanceBuilder::new("Attachment"));
+        let em = d.dom.insert(att, InstanceBuilder::new("ParticleEmitter")
+            .with_property("Enabled", false)
+            .with_property("TimeScale", 0.0f32));
+        let cam = test_cam_looking_at(Vec3::Z * 12.0, Vec3::ZERO);
+        let light = SceneLight::default();
+        let mut fx = Effects::default();
+        let frame = |fx: &mut Effects, d: &mut Document| {
+            fx.frame(FrameIn {
+                quality: None, doc: d, cam: &cam, dt: 0.1, light: &light, glass: &[], server: None,
+                rect: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)),
+                texture: &mut |_| Some(TextureId::User(1)),
+            });
+        };
+        emit(d.id, em, 1);
+        d.set_prop_live(att, rbx_dom_weak::ustr("CFrame"), cf_var(0.0, 3.0, 0.0));
+        emit(d.id, em, 1);
+        frame(&mut fx, &mut d);
+        let ps = &fx.emitters[&em].particles;
+        assert_eq!(ps.len(), 2);
+        assert!(ps.iter().all(|p| p.pos == Vec3::Y * 3.0));
+
+        emit(d.id, em, 4);
+        fast_forward(d.id, em, 5);
+        clear(d.id, em);
+        emit(d.id, em, 1);
+        fast_forward(d.id, em, 20);
+        emit(d.id, em, 1);
+        fast_forward(d.id, em, 10);
+        emit(d.id, em, 1);
+        frame(&mut fx, &mut d);
+        let ps = &fx.emitters[&em].particles;
+        assert_eq!(ps.len(), 3);
+        for (p, steps) in ps.iter().zip([30.0, 10.0, 0.0]) {
+            assert!((p.age - steps * mech::FX_FAST_FORWARD_DT).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn fire_and_smoke_fast_forward_advances_even_when_time_scale_zero() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -5372,17 +5731,17 @@ mod texture_tests {
         let mut st = EmitterState::default();
         // Particle 0: right in front of camera at origin.
         st.particles.push(Particle {
-            pos: Vec3::ZERO, vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            pos: Vec3::ZERO, vel: Vec3::ZERO, axes: Quat::IDENTITY, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
             env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 1,
         });
         // Particle 1: far to the right, well outside the camera frustum.
         st.particles.push(Particle {
-            pos: Vec3::new(50.0, 0.0, 0.0), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            pos: Vec3::new(50.0, 0.0, 0.0), vel: Vec3::ZERO, axes: Quat::IDENTITY, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
             env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 2,
         });
         // Particle 2: closer than the perspective near plane (depth = 0.05 < NEAR = 0.1).
         st.particles.push(Particle {
-            pos: Vec3::new(0.0, 0.0, 9.95), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
+            pos: Vec3::new(0.0, 0.0, 9.95), vel: Vec3::ZERO, axes: Quat::IDENTITY, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
             env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 3,
         });
         let mut cands = Vec::new();
@@ -5515,6 +5874,7 @@ mod texture_tests {
             st.particles.push(Particle {
                 pos: Vec3::new((i % 8) as f32 - 3.5, (i / 8) as f32 - 4.5, 0.0),
                 vel: Vec3::new(1.0, 0.5, 0.0),
+                axes: Quat::IDENTITY,
                 age: 0.1,
                 life: 1.0,
                 rot: 0.0,

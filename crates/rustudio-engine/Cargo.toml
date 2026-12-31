@@ -9,22 +9,23 @@ license.workspace = true
 rustudio-core = { path = "../rustudio-core" }
 rustudio-physics = { path = "../rustudio-physics" }
 rustudio-render = { path = "../rustudio-render" }
+rustudio-fonts = { path = "../rustudio-fonts" }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"
 egui-wgpu = "0.36"
-egui_dock = "0.21"
+egui_dock = { version = "0.21", features = ["serde"] }
 rbx_dom_weak = "4"
 rbx_binary = "3"
 rbx_xml = "3"
 rbx_reflection = "7"
 rbx_types = "3"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rustc-hash = "2"
 # EditableImage / EditableMesh texel and mesh reads, media_misc's image decode.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
 sha2 = "0.10"
 sha1 = "0.11"
@@ -36,13 +37,22 @@ zstd = "0.13"
 # geometry_ops' convex hull (rapier's parry).
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 rustudio-account = { path = "../rustudio-account" }
+# gui.rs hinted_ellipsis: TextTruncate's ellipsis advances by its hinted
+# width (the skrifa epaint already shapes and draws with).
+skrifa = { version = "0.44", default-features = false, features = ["std", "autohint_shaping"] }
+# opus.rs: voice chat packets and .opus files (Rust only: builds for every target).
+opus-pure = "0.2"
+# audio: decoding and mixing; the output device is native only (below).
+rodio = { version = "0.23", default-features = false, features = ["vorbis", "mp3", "wav", "flac"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
-ureq = "3"
-# audio / audio_capture / audio_dsp.
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+ureq = { version = "3", features = ["json"] }
+# audio's output device.
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
 libc = "0.2"
+# microphone.rs: recording (rodio, above, plays through the same crate).
+cpal = "0.18.2"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
@@ -66,7 +76,11 @@ mlua = { version = "0.12", features = ["luau"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "Window"] }
+web-sys = { version = "0.3", features = ["Headers", "Location", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "Url", "Window"] }
 
 [dev-dependencies]
+base64 = "0.23"
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
+# egui types in vendor/egui-wgpu's renderer need its `capture` feature; the lib
+# tests build with it (the normal dependency above does not enable it).
+egui-wgpu = { version = "0.36", features = ["capture"] }

@@ -75,25 +75,39 @@ fn child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -
     d.dom.get_by_ref(parent)?.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
 }
 
-fn last_child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -> Option<rbx_dom_weak::types::Ref> {
-    d.dom.get_by_ref(parent)?.children().iter().rev().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
+fn first_descendant_of_class(
+    d: &Document,
+    parent: rbx_dom_weak::types::Ref,
+    class: &str,
+) -> Option<rbx_dom_weak::types::Ref> {
+    // Studio uses a forward depth-first pre-order search under Terrain.
+    let children = d.dom.get_by_ref(parent)?.children();
+    for &r in children {
+        if d.class_of(r).is_some_and(|c| c == class) {
+            return Some(r);
+        }
+        if let Some(found) = first_descendant_of_class(d, r, class) {
+            return Some(found);
+        }
+    }
+    None
 }
 
-/// The place's active clouds (Workspace.Terrain's newest Clouds, Enabled).
+/// The place's active clouds (first descendant Clouds under Workspace.Terrain, if Enabled).
 pub fn look(d: &Document) -> Option<CloudsLook> {
     let ws = d.workspace()?;
     let terrain = child_of_class(d, ws, "Terrain")?;
-    let c = last_child_of_class(d, terrain, "Clouds")?;
-    if matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false))) {
+    let c = first_descendant_of_class(d, terrain, "Clouds")?;
+    if matches!(d.visual_prop(c, "Enabled"), Some(Variant::Bool(false))) {
         return None;
     }
-    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.prop(c, n)).unwrap_or(dflt);
-    let color = match d.prop(c, "Color") {
+    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
+    let color = match d.visual_prop(c, "Color") {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
         Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
         _ => [1.0; 3],
     };
-    let wind = crate::scene::vec3_of(d.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
+    let wind = crate::scene::vec3_of(d.visual_prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
     let lighting = d.find_child(d.dom.root_ref(), "Lighting");
     let fog = match crate::lighting::active_atmosphere(d, lighting) {
         // (0, Offset, −0.14427 · clamp(Density)⁴, 0): fog_k is that in natural log.
@@ -128,7 +142,9 @@ pub fn sun_cover(active: bool) -> f32 {
 
 /// The sun's shadow softness with the clouds' share.
 pub fn shadow_softness(softness: f32, cover: f32) -> f32 {
-    (softness + 1.0 - cover).min(1.0)
+    let s = if softness.is_finite() { softness.clamp(0.0, 1.0) } else { 0.0 };
+    let c = if cover.is_finite() { cover.clamp(0.0, 1.0) } else { 0.0 };
+    (s + 1.0 - c).min(1.0)
 }
 
 #[repr(C)]
@@ -575,21 +591,42 @@ impl CloudsGpu {
         // (W + 1) >> 2 and >> 1, as Studio sizes them.
         let quarter = [((full[0] + 1) >> 2).max(1), ((full[1] + 1) >> 2).max(1)];
         let half = [((full[0] + 1) >> 1).max(1), ((full[1] + 1) >> 1).max(1)];
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |label: &str, s: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.work_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.work_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_tex = make("clouds quarter", quarter);
+        let half_tex = make("clouds half", half);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("clouds", &err.to_string());
+            self.sized = None;
+            return;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "clouds target allocation failed ({}x{}): {err}", full[0], full[1]);
+            self.sized = None;
+            return;
+        }
+        self.sized = Some(Sized {
+            full,
+            quarter,
+            half,
+            quarter_view: quarter_tex.create_view(&Default::default()),
+            half_view: half_tex.create_view(&Default::default()),
+        });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -702,7 +739,9 @@ impl CloudsGpu {
         self.offset.x = (self.offset.x - WIND_KM * wind.x * dt) % WIND_WRAP;
         self.offset.z = (self.offset.z - WIND_KM * wind.z * dt) % WIND_WRAP;
         self.ensure_size(device, full);
-        let s = self.sized.as_ref().unwrap();
+        let Some(s) = self.sized.as_ref() else {
+            return;
+        };
         let v = |a: [u32; 2]| [a[0] as f32, a[1] as f32, 1.0 / a[0] as f32, 1.0 / a[1] as f32];
         let cdq = [look.cover * look.cover, look.density, QUALITY_STEPS, QUALITY_W];
         let raw = CloudsRaw {
@@ -849,6 +888,31 @@ mod tests {
     }
 
     #[test]
+    fn clouds_picks_first_descendant_under_terrain() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(
+                    InstanceBuilder::new("Workspace")
+                        .with_name("Workspace")
+                        .with_child(
+                            InstanceBuilder::new("Terrain")
+                                .with_child(
+                                    InstanceBuilder::new("Folder").with_child(
+                                        InstanceBuilder::new("Clouds").with_property("Cover", 0.25f32),
+                                    ),
+                                )
+                                .with_child(
+                                    InstanceBuilder::new("Clouds").with_property("Cover", 0.9f32),
+                                ),
+                        ),
+                ),
+        );
+        let doc = Document::from_play_dom(dom, "clouds order".into());
+        assert!((look(&doc).unwrap().cover - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
     fn studio_cloud_textures_parse() {
         for (id, dims) in [
             ("rbxasset://sky/clouds.dds", (256, 256, 32)),
@@ -857,8 +921,7 @@ mod tests {
             ("rbxasset://sky/bn.dds", (128, 128, 1)),
         ] {
             let Some(b) = rustudio_core::assets::resolve(id, None).and_then(|p| std::fs::read(p).ok()) else {
-                eprintln!("{id}: no Studio content here, skipped");
-                continue;
+                return rustudio_core::test_files::skip("Roblox Studio's cloud textures");
             };
             let (d, _) = read_dds(&b).expect(id);
             let (w, h, z, _) = &d.mips[0];

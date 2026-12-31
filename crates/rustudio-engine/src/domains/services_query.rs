@@ -993,22 +993,23 @@ pub(super) fn query_descendants(lua: &Lua, this: Ref, args: &MultiValue) -> mlua
     let mut it = args.iter();
     let _self = it.next();
     let Some(sel_val) = it.next() else {
-        return Err(rt_err("missing argument #2 (string expected)"));
+        return Err(crate::cmeta::located("missing argument #2 (string expected)"));
     };
     let sel_bytes: Vec<u8> = match sel_val {
         Value::String(s) => s.as_bytes().to_vec(),
         Value::Number(n) => n.to_string().into_bytes(),
         Value::Integer(n) => n.to_string().into_bytes(),
         other => {
-            let ty = crate::runtime::ext::cast_type_name(other);
-            return Err(rt_err(format!("invalid argument #2 (string expected, got {ty})")));
+            let ty = crate::cmeta::type_name(other);
+            return Err(crate::cmeta::located(format!("invalid argument #2 (string expected, got {ty})")));
         }
     };
+    if sel_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return lua.create_table();
+    }
     let sels = match Parser::new(&sel_bytes).parse() {
         Ok(s) => s,
         Err(msg) => {
-            let shown = String::from_utf8_lossy(&sel_bytes);
-            eprintln!("rustudio: QueryDescendants({shown:?}): {msg}");
             return Err(rt_err(msg));
         }
     };
@@ -1039,4 +1040,101 @@ pub(super) fn query_descendants(lua: &Lua, this: Ref, args: &MultiValue) -> mlua
         }
     }
     list(lua, matched)
+}
+
+pub(super) fn parse_selector_str(raw: &[u8]) -> Result<(), String> {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(());
+    }
+    Parser::new(raw).parse().map(|_| ())
+}
+
+/// `tree_order`: the matches in the order a walk of `root`'s tree meets
+/// them (a tag's own list keeps no such order).
+pub(super) fn eval_selector_str(lua: &Lua, root: Ref, raw: &[u8], tree_order: bool) -> mlua::Result<Table> {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return lua.create_table();
+    }
+    let sels = Parser::new(raw).parse().map_err(rt_err)?;
+    let cands = collect_candidates(lua, root, &sels)?;
+    let k_tags = rbx_dom_weak::ustr("Tags");
+    let k_attrs = rbx_dom_weak::ustr("Attributes");
+    let mut matched = Vec::new();
+    if !needs_lua_eval(&sels) {
+        let w = world(lua)?;
+        let d = w.d();
+        for r in cands {
+            if match_any_doc(d, r, &sels, root, k_tags, k_attrs)? {
+                matched.push(r);
+            }
+        }
+    } else {
+        let mut ctx = EvalCtx {
+            lua,
+            root,
+            k_tags,
+            k_attrs,
+            radius_cache: FxHashMap::default(),
+        };
+        for r in cands {
+            if match_any(&mut ctx, r, &sels, root)? {
+                matched.push(r);
+            }
+        }
+    }
+    if tree_order && matched.len() > 1 {
+        matched = in_tree_order(lua, root, matched)?;
+    }
+    list(lua, matched)
+}
+
+/// `refs` (all under `root`) in pre-order of `root`'s tree.
+fn in_tree_order(lua: &Lua, root: Ref, refs: Vec<Ref>) -> mlua::Result<Vec<Ref>> {
+    let mut want: FxHashSet<Ref> = refs.into_iter().collect();
+    let mut out = Vec::with_capacity(want.len());
+    let w = world(lua)?;
+    let d = w.d();
+    let mut stack: Vec<Ref> = d.dom.get_by_ref(root).map(|i| i.children().iter().rev().copied().collect()).unwrap_or_default();
+    while let Some(r) = stack.pop() {
+        if want.remove(&r) {
+            out.push(r);
+            if want.is_empty() {
+                break;
+            }
+        }
+        if let Some(i) = d.dom.get_by_ref(r) {
+            stack.extend(i.children().iter().rev().copied());
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn matches_one_str(lua: &Lua, root: Ref, raw: &[u8], target: Ref) -> mlua::Result<bool> {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) || target == root {
+        return Ok(false);
+    }
+    {
+        let w = world(lua)?;
+        let d = w.d();
+        if !d.exists(target) || !d.is_ancestor(root, target) {
+            return Ok(false);
+        }
+    }
+    let sels = Parser::new(raw).parse().map_err(rt_err)?;
+    let k_tags = rbx_dom_weak::ustr("Tags");
+    let k_attrs = rbx_dom_weak::ustr("Attributes");
+    if !needs_lua_eval(&sels) {
+        let w = world(lua)?;
+        let d = w.d();
+        match_any_doc(d, target, &sels, root, k_tags, k_attrs)
+    } else {
+        let mut ctx = EvalCtx {
+            lua,
+            root,
+            k_tags,
+            k_attrs,
+            radius_cache: FxHashMap::default(),
+        };
+        match_any(&mut ctx, target, &sels, root)
+    }
 }

@@ -72,7 +72,7 @@ pub mod gamepad {
 
     #[cfg(target_arch = "wasm32")]
     impl GamepadSnapshot {
-        fn from_engine(raw: rustudio_engine::audio::wasm_gamepad::GamepadSnapshot) -> Self {
+        fn from_engine(raw: rustudio_engine::wasm_gamepad::GamepadSnapshot) -> Self {
             Self {
                 index: raw.index,
                 connected: raw.connected,
@@ -184,7 +184,7 @@ pub mod gamepad {
         pub fn poll(&mut self, active: bool) -> Frame {
             #[cfg(target_arch = "wasm32")]
             let snapshots: Vec<GamepadSnapshot> =
-                rustudio_engine::audio::wasm_gamepad::poll_gamepads()
+                rustudio_engine::wasm_gamepad::poll_gamepads()
                     .into_iter()
                     .map(GamepadSnapshot::from_engine)
                     .collect();
@@ -582,17 +582,19 @@ pub mod play_worker {
     pub struct ThreadedPlay;
     pub struct PendingPlayStart;
 
-    #[derive(Default)]
-    pub(crate) struct PlayView {
+    #[derive(Clone, Default)]
+    pub struct PlayView {
         pub(crate) has_character: bool,
         pub(crate) skip: rustc_hash::FxHashSet<Ref>,
         pub(crate) chat_on: bool,
         pub(crate) topbar_inset: Option<rustudio_engine::ltypes::LRect>,
         pub(crate) backpack_on: bool,
         pub(crate) emotes_on: bool,
-        pub(crate) hotbar: Vec<(String, String, bool)>,
+        pub(crate) hotbar: Vec<rustudio_engine::gui::HotbarSlot>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+        pub(crate) reset_off: bool,
+        pub(crate) sim_steps: Option<u64>,
     }
 
     impl Game {
@@ -600,6 +602,9 @@ pub mod play_worker {
             false
         }
         pub fn has_play_worker(&self) -> bool {
+            false
+        }
+        pub fn is_parallel_play(&self) -> bool {
             false
         }
         pub fn is_play_starting(&self) -> bool {
@@ -633,6 +638,21 @@ pub mod play_worker {
         ) -> Option<R> {
             None
         }
+        pub(crate) fn local_client_in_front(&self) -> Option<u64> {
+            None
+        }
+        pub(crate) fn on_local_client<R: Send + 'static>(
+            &mut self,
+            _client_id: u64,
+            _f: impl FnOnce(&mut Game) -> R + Send + 'static,
+        ) -> Option<R> {
+            None
+        }
+        pub(crate) fn note_client_eval(&mut self, _id: u64, _client_id: u64) {}
+        pub(crate) fn client_eval(&self, _id: u64) -> Option<u64> {
+            None
+        }
+        pub(crate) fn end_client_eval(&mut self, _id: u64) {}
         pub(crate) fn begin_close_worker(&mut self) {}
         pub(crate) fn stop_play_worker(&mut self) {}
         pub(crate) fn show_worker_target(
@@ -655,6 +675,7 @@ pub mod play_worker {
             _host: &mut dyn crate::game::GameHost,
         ) {
         }
+        pub fn drain_play_clients_for_render(&mut self, _target_idx: Option<usize>) {}
         pub(crate) fn threaded_luau(
             &mut self,
             _side: rustudio_engine::runtime::Side,
@@ -673,6 +694,9 @@ pub mod play_worker {
         }
         pub(crate) fn threaded_status(&self) -> Option<String> {
             self.play.as_ref()?.presentation.as_ref().map(|view| view.status.clone())
+        }
+        pub(crate) fn threaded_sim_steps(&self) -> Option<u64> {
+            self.play.as_ref()?.presentation.as_ref()?.sim_steps
         }
         pub(crate) fn play_worker_step(
             &mut self,
@@ -750,7 +774,9 @@ pub mod run_harness {
         pub shot_lines: Vec<String>,
         pub from_play: bool,
         pub play_started: Option<rustudio_core::time::Instant>,
-        pub play_game_time: Option<f32>,
+        pub playtest_only: bool,
+        pub playtest_seen: bool,
+        pub play_game_time: Option<f64>,
         pub frame_ms: Vec<f32>,
         pub last_frame: Option<rustudio_core::time::Instant>,
         pub no_ui: bool,
@@ -770,6 +796,14 @@ pub mod run_harness {
     }
 
     impl RunHarness {
+        pub fn advance_play_game_time(&mut self, step: f32, fixed_dt: Option<f32>) {
+            let dt = match (fixed_dt, rustudio_core::sim_clock::dt_f64()) {
+                (Some(f), Some(exact)) if (step - f).abs() <= f32::EPSILON => exact,
+                _ => f64::from(step),
+            };
+            *self.play_game_time.get_or_insert(0.0) += dt;
+        }
+
         pub fn unheld_now(&self) -> f32 {
             rustudio_core::sim_clock::since(self.started).as_secs_f32()
         }
@@ -796,6 +830,8 @@ pub mod run_harness {
                 shot_lines: Vec::new(),
                 from_play: false,
                 play_started: None,
+                playtest_only: false,
+                playtest_seen: false,
                 play_game_time: None,
                 frame_ms: Vec::new(),
                 last_frame: None,

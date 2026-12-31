@@ -37,7 +37,7 @@ DATATYPE = {
     "Color3": "Color3.new()", "UDim": "UDim.new()", "UDim2": "UDim2.new()",
     "BrickColor": 'BrickColor.new("Medium stone grey")', "Rect": "Rect.new()",
     "NumberRange": "NumberRange.new(0)", "NumberSequence": "NumberSequence.new(0)",
-    "ColorSequence": "ColorSequence.new(Color3.new())", "Content": '""', "ContentId": '""',
+    "ColorSequence": "ColorSequence.new(Color3.new())", "Content": "Content.none", "ContentId": '""',
     "Font": 'Font.new("rbxasset://fonts/families/SourceSansPro.json")',
     "Ray": "Ray.new(Vector3.new(), Vector3.new())",
     "Region3": "Region3.new(Vector3.new(), Vector3.new())",
@@ -87,6 +87,29 @@ def reachable_class(name):
 # What game scripts (None) and CoreScripts (LocalUser, RobloxScript) reach.
 SCRIPT_SECURITY = {"None", "LocalUserSecurity", "RobloxScriptSecurity"}
 
+# Stubbed properties whose default is not the typed empty value: the Client
+# Tracker's Full-API-Dump.json 0.750.0.7502041 "Default" (true, true, "1, 1,
+# 1", true, "Heavy"; "0 1 0 1 1 0" for the ParticleEmitter sequences), and
+# the Detail & Warp textures a new ParticleEmitter reads (REE
+# particle_detail_warp, Studio 0.749 with its beta; the dump has no value).
+# The audio ones were read in a running Studio 0.751.
+KNOWN_DEFAULTS = {
+    ("AudioRecorder", "Layout"): "Enum.AudioChannelLayout.Stereo",
+    ("AudioStreamReader", "WindowSize"): "Enum.AudioWindowSize.Medium",
+    ("AudioStreamWriter", "WindowSize"): "Enum.AudioWindowSize.Medium",
+    ("AvatarAccessoryRules", "EnableSpawnEffects"): "true",
+    ("ForceField", "Visible"): "true",
+    ("UIBlur", "Color"): "Color3.new(1, 1, 1)",
+    ("UIBlur", "Enabled"): "true",
+    ("UIBlur", "Strength"): "Enum.UIBlurStrength.Heavy",
+    ("ParticleEmitter", "BaseWarpStrength"): "NumberSequence.new(1)",
+    ("ParticleEmitter", "DetailSize"): "NumberSequence.new(1)",
+    ("ParticleEmitter", "DetailWarpStrength"): "NumberSequence.new(1)",
+    ("ParticleEmitter", "WarpSize"): "NumberSequence.new(1)",
+    ("ParticleEmitter", "DetailContent"): 'Content.fromUri("rbxassetid://122825750317644")',
+    ("ParticleEmitter", "WarpContent"): 'Content.fromUri("rbxassetid://109051681185542")',
+}
+
 
 def main():
     dump = json.load(open(DUMP))
@@ -105,7 +128,7 @@ def main():
                 if sec["Read"] not in SCRIPT_SECURITY:
                     continue
                 read_only = "ReadOnly" in tags or sec["Write"] not in SCRIPT_SECURITY
-                d = default(m["ValueType"], enums)
+                d = KNOWN_DEFAULTS.get((c["Name"], m["Name"])) or default(m["ValueType"], enums)
             elif kind in ("Function", "Event", "Callback"):
                 if sec not in SCRIPT_SECURITY:
                     continue

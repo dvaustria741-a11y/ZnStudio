@@ -297,6 +297,28 @@ fn mobile_card(
     resp
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn device_grid(
+    ui: &mut egui::Ui,
+    compact: bool,
+    devices: &[crate::device_play::DeviceCard],
+    state: &mut crate::device_play::DevicePlay,
+) {
+    mobile_grid(ui, compact, devices.len(), |ui, i, cs| {
+        let device = &devices[i];
+        let pointer = ui.ctx().pointer_hover_pos();
+        let response = mobile_card(ui, cs, &device.title, &device.subtitle, |p, rect| {
+            if device.paired() {
+                paint_full_bleed_thumb(p, rect, cs.radius, device.texture, &device.subtitle);
+                device.paint_paired_overlay(p, rect, pointer.is_some_and(|pt| rect.contains(pt)));
+            } else {
+                device.paint_nearby_thumb(p, rect, cs.radius);
+            }
+        });
+        device.interact(response, state);
+    });
+}
+
 fn mobile_add_card(ui: &mut egui::Ui, cs: MobileCardSize) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::new(cs.w, cs.h), Sense::click());
     let p = ui.painter().with_clip_rect(r.expand(2.0));
@@ -659,7 +681,16 @@ impl Editor {
                                         self.mobile_quick_actions(ui, compact, todo);
                                         ui.add_space(12.0);
                                     }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    if self.device_play.active_for_mobile_home() {
+                                        self.devices_section(ui, Some(compact), false, false, todo);
+                                        ui.add_space(8.0);
+                                    }
                                     self.mobile_recent_view(ui, compact, todo);
+                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                MobileTab::Devices => {
+                                    self.devices_section(ui, Some(compact), false, false, todo);
                                 }
                                 MobileTab::Templates => {
                                     if portrait {
@@ -1007,6 +1038,8 @@ impl Editor {
     fn mobile_section_tabs(&mut self, ui: &mut egui::Ui, compact: bool, has_groups: bool) {
         let mut tabs: Vec<(MobileTab, &'static str)> = vec![
             (MobileTab::Recent, "Recent"),
+            #[cfg(not(target_arch = "wasm32"))]
+            (MobileTab::Devices, "Devices"),
             (MobileTab::Templates, "Templates"),
             (MobileTab::Mine, "Mine"),
             (MobileTab::Shared, "Shared"),
@@ -1188,6 +1221,8 @@ impl Editor {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let items = [
                     (MobileTab::Recent, "clock", "Recent"),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    (MobileTab::Devices, "devices", "Devices"),
                     (MobileTab::Templates, "layout-grid", "Templates"),
                     (MobileTab::Mine, "world", "My Experiences"),
                     (MobileTab::Shared, "share", "Shared"),

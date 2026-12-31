@@ -1,12 +1,16 @@
-//! RUSTUDIO_LOAD_TRACE=1: where a (headless) load spends its time. Prints
-//! `LOADTRACE <seconds since the first rustudio process started> <what>` to
-//! stderr: process starts (the headless wrapper hands its start time to the
-//! child in RUSTUDIO_LOAD_T0), the place read / parsed / opened, the first
-//! frame, Play's DataModels, every frame over 100 ms with its biggest bench
-//! sections, and the asset queues each time they change.
+//! RUSTUDIO_LOAD_TRACE=1: where a load, a Play start and a Stop spend their
+//! time. Prints `LOADTRACE <seconds since the first rustudio process started>
+//! <what> [<thread> <its CPU ms> <the process's CPU ms>]` to stderr: process
+//! starts (the headless wrapper hands its start time to the child in
+//! RUSTUDIO_LOAD_T0), the place read / parsed / opened, the first frame,
+//! Play's DataModels, the steps of a session from Play to its first frames
+//! and of its Stop ("session: …", from each of its threads), every frame over
+//! 100 ms with its biggest bench sections, and the asset queues each time
+//! they change. RUSTUDIO_LOAD_TRACE=2 prints every frame, for the longest
+//! freeze between two steps.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use crate::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static WEB_PERF: AtomicBool = AtomicBool::new(false);
@@ -23,6 +27,12 @@ pub fn web_perf() -> bool {
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_LOAD_TRACE").is_some_and(|v| v != "0"))
+}
+
+/// RUSTUDIO_LOAD_TRACE=2: each frame, however short.
+fn every_frame() -> bool {
+    static ALL: LazyLock<bool> = LazyLock::new(|| std::env::var_os("RUSTUDIO_LOAD_TRACE").is_some_and(|v| v == "2"));
+    *ALL
 }
 
 fn epoch() -> f64 {
@@ -51,7 +61,14 @@ pub fn init() {
 
 pub fn mark(what: &str) {
     if on() {
-        eprintln!("LOADTRACE {:8.3} {what}", epoch() - t0());
+        let thread = std::thread::current();
+        eprintln!(
+            "LOADTRACE {:10.4} {what} [{} {:.1} {:.1}]",
+            epoch() - t0(),
+            thread.name().unwrap_or("?").replace(' ', "_"),
+            crate::bench::thread_cpu_ms(),
+            crate::bench::process_cpu_ms(),
+        );
     }
     if startup_trace() {
         play_step(what);
@@ -207,7 +224,7 @@ pub fn frame(frame_no: u64, ms: f64) {
     if FIRST.set(()).is_ok() {
         mark("first frame");
     }
-    if ms < 100.0 {
+    if ms < 100.0 && !every_frame() {
         return;
     }
     let mut grew: Vec<(&str, f64)> = after
@@ -217,7 +234,8 @@ pub fn frame(frame_no: u64, ms: f64) {
         .collect();
     grew.sort_by(|a, b| b.1.total_cmp(&a.1));
     let top: Vec<String> = grew.iter().take(8).map(|(k, d)| format!("{k}={d:.0}")).collect();
-    mark(&format!("slow frame {frame_no}: {ms:.0} ms | {}", top.join(" ")));
+    let kind = if ms < 100.0 { "frame" } else { "slow frame" };
+    mark(&format!("{kind} {frame_no}: {ms:.1} ms | {}", top.join(" ")));
 }
 
 /// The asset queues, printed when they change (at most every 250 ms).

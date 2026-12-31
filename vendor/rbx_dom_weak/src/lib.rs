@@ -42,7 +42,9 @@
 #![deny(missing_docs)]
 
 mod dom;
+mod find;
 mod instance;
+mod instances;
 mod props;
 mod viewer;
 
@@ -90,8 +92,27 @@ pub fn new_ref() -> types::Ref {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         types::Ref::some((1u128 << 100) | n as u128)
     } else {
-        types::Ref::new()
+        next_ref()
     }
+}
+
+/// A random referent for the thread's first instance, the following numbers
+/// for its next ones: as unlikely to meet another's as random ones, made
+/// without the random generator, and instances made together stay together
+/// (`instances.rs`).
+pub(crate) fn next_ref() -> types::Ref {
+    thread_local! {
+        static NEXT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    NEXT.with(|c| {
+        let (mut hi, mut lo) = c.get();
+        if hi == 0 {
+            hi = (ref_order(types::Ref::new()) >> 64) as u64 | 1;
+        }
+        lo += 1;
+        c.set((hi, lo));
+        types::Ref::some((hi as u128) << 64 | lo as u128)
+    })
 }
 
 pub use ahash::AHashMap;
@@ -99,6 +120,7 @@ pub use ustr::{ustr, Ustr, UstrMap, UstrSet};
 
 pub use crate::{
     dom::WeakDom,
+    find::TreeOrder,
     instance::{Instance, InstanceBuilder},
     props::{same_variant, PropMap, PropTemplate},
     viewer::{DomViewer, ViewedInstance},

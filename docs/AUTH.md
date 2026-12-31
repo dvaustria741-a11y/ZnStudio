@@ -143,7 +143,7 @@ then downloaded once more and compared.
   token is accepted, then the endpoint answers `307` to
   `www.roblox.com/request-error?code=404` (also for `assetid=0`, and with
   `&type=Place`). The legacy upload endpoint no longer takes place uploads.
-- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true`   (the route Studio builds, strings `/ide/publish/UploadExistingAsset`   and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}`   for the account's own place as for asset 0. Studio authenticates that call   with its own sign-in, not the web cookie, and rustudio doesn't pretend to   be Studio.
+- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true` (the route Studio builds, strings `/ide/publish/UploadExistingAsset` and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}` for the account's own place as for asset 0. Studio authenticates that call with its own sign-in, not the web cookie, and rustudio doesn't pretend to be Studio.
 - After both, the place's bytes were identical to before (367 380 bytes):
   nothing was written.
 
@@ -192,7 +192,7 @@ Probed 2026-11-04 with the session, read-only, first as @testuser2
 who collaborates on a live Place A session (universe 10000000003, place
 100000000000004, owner Owner1 100000002, Team Create on) and is a Member of
 the group Place B (12989002). No call here changed anything; the
-POSTs are "get" calls. round 27 has how they are used.
+POSTs are "get" calls.
 
 | Endpoint | Result |
 |---|---|

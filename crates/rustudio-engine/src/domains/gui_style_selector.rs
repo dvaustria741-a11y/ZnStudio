@@ -593,9 +593,12 @@ pub(crate) fn rule_selector_error(d: &Document, rule: Ref) -> String {
     composed.error.map(|e| e.into_owned()).unwrap_or_default()
 }
 
-/// Whether a host instance of `host_class` accepts pseudo-instances of `pseudo_class`.
+/// Whether a host instance of `host_class` accepts pseudo-instances of
+/// `pseudo_class`. A UITableLayout rule matches its host but its
+/// pseudo-instance is never made (gui_input.luau get_or_make_pseudo; REE
+/// style_unstyled "pseudo UITableLayout ... not found").
 pub(crate) fn pseudo_takes(host_class: &str, pseudo_class: &str) -> bool {
-    if !PSEUDO_CLASSES.contains(&pseudo_class) || pseudo_class == "UITableLayout" {
+    if !PSEUDO_CLASSES.contains(&pseudo_class) {
         return false;
     }
     if doc::is_a(host_class, "GuiObject") {

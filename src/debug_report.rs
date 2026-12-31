@@ -16,9 +16,9 @@ use std::sync::mpsc::Receiver;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
-use egui::{Align2, Color32, RichText, Vec2};
+use egui::{Color32, RichText, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
-use egui::{CornerRadius, Margin, Stroke};
+use egui::{Align2, CornerRadius, Margin, Stroke};
 use rustudio_core::log::{self as core_log, LogLine};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_core::log::Level;
@@ -209,16 +209,105 @@ fn read_diagnostics_tail(verbose: bool) -> String {
     let Some(path) = rustudio_core::diagnostics::path() else {
         return String::new();
     };
+    read_diag_file_tail(path, verbose)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_diag_file_tail(path: &std::path::Path, verbose: bool) -> String {
     let Ok(text) = std::fs::read_to_string(path) else {
         return String::new();
     };
     let limit = if verbose { DIAG_TAIL_LINES_VERBOSE } else { DIAG_TAIL_LINES_NORMAL };
     let filtered: Vec<&str> = text
         .lines()
-        .filter(|l| verbose || l.contains(" WARN ") || l.contains(" ERROR ") || l.contains("rustudio::crash"))
+        .filter(|l| {
+            verbose
+                || l.contains(" WARN ")
+                || l.contains(" ERROR ")
+                || l.contains("rustudio::crash")
+                || l.contains("rustudio::gpu")
+                || l.contains("rustudio::mem")
+        })
         .collect();
     let start = filtered.len().saturating_sub(limit);
     core_log::scrub_secrets(&filtered[start..].join("\n"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn crash_pid_from_name(crash_name: &str) -> Option<&str> {
+    let stem = crash_name.strip_suffix(".txt")?;
+    let (_, pid) = stem.rsplit_once('-')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(pid)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_previous_session_diag_tail_in(
+    diag_dir: &std::path::Path,
+    current_log: Option<&std::path::Path>,
+    crash_name: Option<&str>,
+    verbose: bool,
+) -> String {
+    let entries = std::fs::read_dir(diag_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path());
+
+    let chosen = if let Some(name) = crash_name {
+        let Some(pid) = crash_pid_from_name(name) else {
+            return String::new();
+        };
+        let suffix = format!("-{pid}.log");
+        entries
+            .filter(|p| {
+                current_log != Some(p.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(&suffix))
+            })
+            .max()
+    } else {
+        // OS OOM kills (e.g. iOS Jetsam / Android LMK SIGKILL) terminate the
+        // process before a crash `.txt` can be written. Fall back to the most
+        // recent prior session log when it contains warnings, errors, or memory
+        // telemetry so Jetsam kills remain diagnosable.
+        entries
+            .filter(|p| {
+                current_log != Some(p.as_path())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("rustudio-") && n.ends_with(".log"))
+            })
+            .max()
+    };
+    let Some(path) = chosen else {
+        return String::new();
+    };
+    let tail = read_diag_file_tail(&path, verbose);
+    if crash_name.is_none()
+        && !verbose
+        && !tail.lines().any(|l| {
+            l.contains(" WARN ")
+                || l.contains(" ERROR ")
+                || l.contains("rustudio::crash")
+                || l.contains("rustudio::mem")
+        })
+    {
+        return String::new();
+    }
+    tail
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_previous_session_diag_tail(crash_name: Option<&str>, verbose: bool) -> String {
+    let Some(current) = rustudio_core::diagnostics::path() else {
+        return String::new();
+    };
+    let Some(dir) = current.parent() else {
+        return String::new();
+    };
+    read_previous_session_diag_tail_in(dir, Some(current), crash_name, verbose)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -252,6 +341,7 @@ pub fn build_desktop_report(
     let verbose = rustudio_core::rustudio_settings::debug_logging();
     let output_tail = format_output_tail(output, verbose);
     let diag_tail = read_diagnostics_tail(verbose);
+    let prev_diag_tail = read_previous_session_diag_tail(crash.map(|(name, _)| name.as_str()), verbose);
     let crash_block = crash.map(|(name, body)| format!("file={name}\n{body}"));
 
     let mut sections: Vec<(&str, &str)> = Vec::new();
@@ -260,6 +350,9 @@ pub fn build_desktop_report(
     }
     if !diag_tail.is_empty() {
         sections.push(("diag", &diag_tail));
+    }
+    if !prev_diag_tail.is_empty() {
+        sections.push(("prev_diag", &prev_diag_tail));
     }
     if let Some(ref c) = crash_block {
         sections.push(("crash", c));
@@ -361,9 +454,8 @@ impl DebugReportDialog {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.latest_crash = latest_crash_report();
-            if self.latest_crash.is_some() && (include_crash_by_default || !self.unseen_crashes.is_empty()) {
-                self.include_crash = true;
-            }
+            self.include_crash = self.latest_crash.is_some()
+                && (include_crash_by_default || !self.unseen_crashes.is_empty());
         }
     }
 
@@ -421,7 +513,7 @@ impl DebugReportDialog {
     }
 
     /// Shows the non-intrusive Desktop crash notice banner (if unseen crashes exist)
-    /// and the Send Debug Report modal (if open).
+    /// and the floating Send Debug Report dialog (if open).
     pub fn show(&mut self, ctx: &egui::Context, output: &[LogLine]) {
         self.poll_background();
         if self.is_sending() {
@@ -436,8 +528,13 @@ impl DebugReportDialog {
         }
 
         let screen = ctx.content_rect();
+        let safe = screen.shrink(12.0);
         let max_w = (screen.width() - 24.0).clamp(280.0, 560.0);
         let max_h = (screen.height() - 40.0).clamp(240.0, 620.0);
+        let def_pos = egui::pos2(
+            (screen.center().x - max_w * 0.5).max(safe.min.x),
+            (screen.center().y - (max_h * 0.5).min(200.0)).max(safe.min.y),
+        );
         let mut open = true;
         egui::Window::new(if cfg!(target_arch = "wasm32") {
             "Debug Logging & Report"
@@ -445,13 +542,22 @@ impl DebugReportDialog {
             "Send Debug Report"
         })
         .id(egui::Id::new("rustudio_debug_report_modal"))
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .movable(true)
+        .constrain_to(safe)
         .default_width(max_w)
+        .default_pos(def_pos)
         .max_width(max_w)
         .max_height(max_h)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(theme::panel())
+                .stroke(egui::Stroke::new(1.0, theme::divider()))
+                .inner_margin(egui::Margin::same(12)),
+        )
         .show(ctx, |ui| {
             #[cfg(target_arch = "wasm32")]
             {
@@ -1000,5 +1106,109 @@ mod tests {
         assert!(!report.contains("SECRET123"));
         assert!(report.contains("Physics warning"));
         assert!(report.contains("[nat-1a2b] [crash] panic at foo.rs:42"));
+    }
+
+    #[test]
+    fn crash_session_diag_tail_finds_matching_pid_log() {
+        let dir = std::env::temp_dir().join(format!("rustudio-prev-diag-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = dir.join("rustudio-20261214-085300-000-26503.log");
+        let cur = dir.join("rustudio-20261214-085321-000-27000.log");
+        std::fs::write(
+            &prev,
+            "2026-12-14T08:53:01Z INFO rustudio::gpu \"GPU: PowerVR Rogue GE8320\"\n\
+             2026-12-14T08:53:17Z ERROR rustudio::gpu \"out of GPU memory: In Device::create_buffer\"\n",
+        )
+        .unwrap();
+        std::fs::write(&cur, "2026-12-14T08:53:21Z INFO rustudio \"boot\"\n").unwrap();
+
+        let tail = read_previous_session_diag_tail_in(&dir, Some(&cur), Some("20261214-155318-26503.txt"), false);
+        assert!(tail.contains("PowerVR Rogue GE8320"));
+        assert!(tail.contains("In Device::create_buffer"));
+
+        // Without a crash file (e.g. iOS Jetsam SIGKILL), fall back to the
+        // newest prior session log when it contains errors, warnings, or mem telemetry.
+        let jetsam_tail = read_previous_session_diag_tail_in(&dir, Some(&cur), None, false);
+        assert!(jetsam_tail.contains("In Device::create_buffer"));
+
+        for name in [Some("unknown.txt"), Some("crash-123.txt"), Some("crash-27000.txt")] {
+            assert!(read_previous_session_diag_tail_in(&dir, Some(&cur), name, false).is_empty());
+        }
+
+        // A clean prior session with only GPU boot INFO should not pollute `prev_diag`
+        // when there is no crash file.
+        let clean = dir.join("rustudio-20261214-085310-000-26999.log");
+        std::fs::write(
+            &clean,
+            "2026-12-14T08:53:10Z INFO rustudio::gpu \"GPU: Apple A13 GPU\"\n",
+        )
+        .unwrap();
+        assert!(read_previous_session_diag_tail_in(&dir, Some(&cur), None, false).is_empty());
+
+        // Memory telemetry (`rustudio::mem`) is retained in non-verbose tails.
+        let mem = dir.join("rustudio-20261214-085315-000-26998.log");
+        std::fs::write(
+            &mem,
+            "2026-12-14T08:53:15Z INFO rustudio::mem \"[mem] heartbeat: footprint=950 MiB, avail=210 MiB\"\n",
+        )
+        .unwrap();
+        let mem_tail = read_previous_session_diag_tail_in(&dir, Some(&cur), None, false);
+        assert!(mem_tail.contains("footprint=950 MiB"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_report_modal_is_draggable_by_title_bar() {
+        let ctx = egui::Context::default();
+        let mut state = DebugReportDialog::default();
+        state.open = true;
+        let id = egui::Id::new("rustudio_debug_report_modal");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        let mut run = |raw: egui::RawInput| {
+            let mut r = raw;
+            r.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(r, |ui| {
+                state.show(ui.ctx(), &[]);
+            });
+            out.textures_delta.clear();
+            ctx.memory(|m| m.area_rect(id)).expect("modal area rect")
+        };
+
+        // Two frames so egui settles the initial window size and rect.
+        let _ = run(egui::RawInput::default());
+        let before = run(egui::RawInput::default());
+        let start = egui::pos2(before.center().x, before.min.y + 12.0);
+        let end = start + Vec2::new(140.0, 80.0);
+
+        let mut press = egui::RawInput::default();
+        press.events.push(egui::Event::PointerMoved(start));
+        press.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run(press);
+
+        let mut drag = egui::RawInput::default();
+        drag.events.push(egui::Event::PointerMoved(end));
+        let _ = run(drag);
+
+        let mut release = egui::RawInput::default();
+        release.events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let after = run(release);
+
+        assert!(
+            (after.min.x - before.min.x) > 100.0 && (after.min.y - before.min.y) > 50.0,
+            "expected Send Debug Report modal to move when dragged: before={before:?} after={after:?}"
+        );
     }
 }

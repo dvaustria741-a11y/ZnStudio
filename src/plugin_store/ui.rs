@@ -69,6 +69,7 @@ pub struct ManageUi {
     /// The permissions page of this plugin id (Studio's edit icon).
     pub perms_page: Option<String>,
     pub confirm_remove: Option<u64>,
+    confirm_remove_opened_frame: Option<u64>,
     pub import_open: bool,
     pub import_report: Option<String>,
     /// Set by Manage Plugins on Web when the user clicks "Import Local Plugin…".
@@ -480,7 +481,9 @@ pub fn show_with_suite(
                             }
                             ui.add_space(4.0);
                             for p in group {
-                                card(ui, m, client.clone(), p);
+                                ui.push_id(&p.id, |ui| {
+                                    card(ui, m, client.clone(), p);
+                                });
                             }
                         }
                     }
@@ -489,6 +492,10 @@ pub fn show_with_suite(
             });
         });
     m.ui.open = open;
+    if !m.ui.open {
+        m.ui.confirm_remove = None;
+        m.ui.confirm_remove_opened_frame = None;
+    }
     details_window(ctx, m);
     remove_confirm(ctx, m, client);
     import_window(ctx, m);
@@ -752,8 +759,21 @@ fn header_actions(
         if syncing {
             ui.add(egui::Spinner::new().size(14.0))
                 .on_hover_text("Syncing installed plugins…");
-        } else if let Some(e) = &sync_err {
-            ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+        } else {
+            if let Some(e) = &sync_err {
+                ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+            }
+            if m.signed_in {
+                if let Some(c) = client.clone() {
+                    if ui
+                        .add(egui::Button::new(RichText::new("↻").size(14.0)).min_size(Vec2::new(26.0, 26.0)))
+                        .on_hover_text("Refresh plugins from Roblox")
+                        .clicked()
+                    {
+                        m.sync(c);
+                    }
+                }
+            }
         }
     };
     if narrow {
@@ -795,8 +815,21 @@ fn header_actions(
             if syncing {
                 ui.add(egui::Spinner::new().size(14.0))
                     .on_hover_text("Syncing installed plugins…");
-            } else if let Some(e) = &sync_err {
-                ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+            } else {
+                if m.signed_in {
+                    if let Some(c) = client.clone() {
+                        if ui
+                            .add(egui::Button::new(RichText::new("↻").size(14.0)).min_size(Vec2::new(26.0, 26.0)))
+                            .on_hover_text("Refresh plugins from Roblox")
+                            .clicked()
+                        {
+                            m.sync(c);
+                        }
+                    }
+                }
+                if let Some(e) = &sync_err {
+                    ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+                }
             }
         });
     }
@@ -885,6 +918,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
                     (PluginKind::Installed, Some(a)) => {
                         if ui.button("Uninstall").clicked() {
                             m.ui.confirm_remove = Some(a);
+                            m.ui.confirm_remove_opened_frame = Some(ui.ctx().cumulative_frame_nr());
                             ui.close();
                         }
                     }
@@ -1075,8 +1109,20 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
                         if ui.button("Install").clicked() {
                             m.install(client.clone(), h.id);
                         }
-                    } else if ui.button("Buy…").on_hover_text("Paid plugins are bought on the Creator Store website").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://create.roblox.com/store/asset/{}", h.id)));
+                    } else {
+                        // Paid plugins owned in the user's Roblox inventory can be
+                        // installed directly without buying again; keep Buy… beside
+                        // Install for unowned plugins.
+                        if ui.button("Buy…").on_hover_text("Buy on the Creator Store website if you don't own it yet").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://create.roblox.com/store/asset/{}", h.id)));
+                        }
+                        if ui
+                            .add_enabled(client.is_some(), egui::Button::new("Install"))
+                            .on_hover_text("Install if you already own this plugin")
+                            .clicked()
+                        {
+                            m.install(client.clone(), h.id);
+                        }
                     }
                     if let Some(e) = m.errors.get(&id) {
                         ui.label(RichText::new(e).small().color(theme::error()));
@@ -1105,6 +1151,7 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
     );
     egui::Window::new(format!("{} - Details", p.name))
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .default_pos(def_pos)
         .default_width(win_w)
         .collapsible(false)
@@ -1145,19 +1192,65 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
 fn remove_confirm(ctx: &egui::Context, m: &mut PluginManager, client: Option<SharedClient>) {
     let Some(a) = m.ui.confirm_remove else { return };
     let name = m.store.get(&super::cloud_id(a)).map(|p| p.name).unwrap_or_else(|| a.to_string());
-    egui::Window::new("Uninstall Plugin").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-        ui.label(format!("Uninstall {name}?"));
-        ui.label(RichText::new("Your Roblox inventory keeps ownership; install it again anytime from Find Plugins.").small().color(theme::text_dim()));
+    let modal_id = egui::Id::new("plugin_remove_confirm");
+    let opened_this_frame = m.ui.confirm_remove_opened_frame == Some(ctx.cumulative_frame_nr());
+    let max_w = (ctx.content_rect().width() - 32.0).clamp(240.0, 360.0);
+    let mut confirm = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(modal_id).show(ctx, |ui| {
+        ui.set_max_width(max_w);
+        ui.set_min_width(max_w.min(260.0));
+        ui.label(RichText::new("Uninstall Plugin").size(15.0).strong());
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(format!("Uninstall {name}?")).wrap());
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Your Roblox inventory keeps ownership; install it again anytime from Find Plugins.",
+                )
+                .small()
+                .color(theme::text_dim()),
+            )
+            .wrap(),
+        );
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.button("Uninstall").clicked() {
-                m.remove(client, a);
-                m.ui.confirm_remove = None;
+            let uninstall_btn = egui::Button::new(
+                RichText::new("Uninstall").color(theme::text_on(theme::error())).strong(),
+            )
+            .fill(theme::error())
+            .min_size(Vec2::new(96.0, 30.0));
+            let uninstall_resp = ui.add(uninstall_btn);
+            #[cfg(test)]
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("test_plugin_remove_confirm_btn_rect"),
+                    uninstall_resp.rect,
+                );
+            });
+            if uninstall_resp.clicked() {
+                confirm = true;
             }
-            if ui.button("Cancel").clicked() {
-                m.ui.confirm_remove = None;
+            if ui
+                .add(egui::Button::new("Cancel").min_size(Vec2::new(84.0, 30.0)))
+                .clicked()
+            {
+                cancel = true;
             }
         });
     });
+    if opened_this_frame {
+        ctx.move_to_top(egui::LayerId::new(egui::Order::Foreground, modal_id));
+    }
+    if confirm {
+        m.remove(client, a);
+        m.ui.confirm_remove = None;
+        m.ui.confirm_remove_opened_frame = None;
+    } else if cancel || (!opened_this_frame && modal.should_close()) {
+        m.ui.confirm_remove = None;
+        m.ui.confirm_remove_opened_frame = None;
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1179,6 +1272,7 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
     );
     egui::Window::new("Import Plugins from Studio")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .default_pos(def_pos)
         .collapsible(false)
         .default_width(win_w)
@@ -1228,7 +1322,12 @@ fn prompts(ctx: &egui::Context) {
         Ask::Http(d) => format!("\"{}\" is requesting permission to make HTTP requests to {d}.", p.plugin_name),
         Ask::ScriptInjection => format!("\"{}\" is requesting permission to inject scripts (create or change scripts).", p.plugin_name),
     };
-    egui::Window::new("Plugin Permission").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    egui::Window::new("Plugin Permission")
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
         ui.label(text);
         ui.label(RichText::new("You can change this later in Plugins > Manage Plugins.").small().color(theme::text_dim()));
         ui.horizontal(|ui| {
@@ -1250,7 +1349,12 @@ fn publish_dialog(ctx: &egui::Context, m: &mut PluginManager, client: Option<Sha
     let Some(d) = m.ui.publish.as_mut() else { return };
     let mut close = false;
     let mut send = None;
-    egui::Window::new("Publish as Plugin").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+    egui::Window::new("Publish as Plugin")
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
         egui::Grid::new("publish-plugin").num_columns(2).show(ui, |ui| {
             ui.label("Name");
             ui.text_edit_singleline(&mut d.name);
@@ -1365,5 +1469,111 @@ mod tests {
         assert!(!is_syncing(&m, None));
         m.synced = Some(Ok(()));
         assert!(!is_syncing(&m, None));
+    }
+
+    #[test]
+    fn uninstall_confirm_modal_renders_above_manage_plugins_on_mobile_and_uninstalls() {
+        use super::super::runtime::NoRuntime;
+        use super::super::tests::{tiny_rbxm, tmp};
+        use super::super::{InstalledMeta, Store};
+
+        let root = tmp("ui-uninstall-mobile");
+        let mut store = Store::open(root.clone(), root.join("Plugins"), 1);
+        store
+            .install_bytes(
+                InstalledMeta {
+                    plugin_asset_id: 4242,
+                    asset_version_id: 100,
+                    enabled: true,
+                    plugin_name: "Eclipse Animator".into(),
+                    ..Default::default()
+                },
+                &tiny_rbxm(),
+            )
+            .unwrap();
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        m.ui.open = true;
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(390.0, 844.0));
+        let run_frame = |m: &mut PluginManager, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                show(ui.ctx(), m, None);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 1: open Manage Plugins on a narrow mobile viewport.
+        run_frame(&mut m, vec![]);
+        let manage_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("manage_plugins"));
+        let confirm_layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::new("plugin_remove_confirm"));
+        assert!(ctx.memory(|mem| mem.areas().is_visible(&manage_layer)));
+
+        // Trigger the uninstall confirmation just like clicking `··· -> Uninstall`,
+        // then run two frames so the centered modal completes its sizing pass.
+        m.ui.confirm_remove = Some(4242);
+        m.ui.confirm_remove_opened_frame = Some(ctx.cumulative_frame_nr() + 1);
+        run_frame(&mut m, vec![]);
+        run_frame(&mut m, vec![]);
+
+        // The confirm modal must remain in Order::Foreground strictly above Manage Plugins
+        // and fit inside the 390px mobile viewport.
+        assert_eq!(m.ui.confirm_remove, Some(4242));
+        assert!(ctx.memory(|mem| mem.areas().is_visible(&confirm_layer)));
+        assert!(confirm_layer.order > manage_layer.order);
+        let modal_rect = ctx
+            .memory(|mem| mem.area_rect(confirm_layer.id))
+            .expect("confirm modal must have a laid-out rect");
+        assert!(
+            modal_rect.width() <= screen.width(),
+            "confirm modal ({modal_rect:?}) must fit within 390px mobile viewport"
+        );
+
+        // Simulate tapping the modal's Uninstall button at its exact laid-out center.
+        let btn_rect = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test_plugin_remove_confirm_btn_rect")))
+            .expect("Uninstall button rect must be laid out");
+        assert!(
+            screen.contains_rect(btn_rect),
+            "Uninstall button ({btn_rect:?}) must lie fully inside the 390x844 mobile viewport"
+        );
+        let uninstall_pos = btn_rect.center();
+        run_frame(
+            &mut m,
+            vec![
+                egui::Event::PointerMoved(uninstall_pos),
+                egui::Event::PointerButton {
+                    pos: uninstall_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_frame(
+            &mut m,
+            vec![
+                egui::Event::PointerMoved(uninstall_pos),
+                egui::Event::PointerButton {
+                    pos: uninstall_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert_eq!(m.ui.confirm_remove, None, "confirm modal should close after Uninstall");
+        assert!(
+            m.store.get("cloud_4242").is_none(),
+            "installed plugin must be removed from store after tapping Uninstall"
+        );
     }
 }

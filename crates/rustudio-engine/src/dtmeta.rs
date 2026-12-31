@@ -1006,6 +1006,7 @@ fn ctor_fast_id(ty: &str, f: &str) -> i32 {
         ("Rect", "new") => 14,
         ("NumberRange", "new") => 15,
         ("BrickColor", "new" | "New") => 16,
+        ("CFrame", "fromAxisAngle") => 17,
         _ => 0,
     }
 }
@@ -1074,6 +1075,13 @@ unsafe fn cf_ctor_fast(l: *mut ffi::lua_State, id: ffi::lua_Integer, n: c_int) -
                     rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::from_euler("XYZ", x, y, z)),
                 })
             }
+            (17, 2) => Some(Xform {
+                pos: Vec3::ZERO,
+                rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::from_axis_angle(
+                    vec_at(l, 1)?.to_array(),
+                    num_at(l, 2)?,
+                )),
+            }),
             (3, 3) => {
                 let (x, y, z) = (num_at(l, 1)?, num_at(l, 2)?, num_at(l, 3)?);
                 Some(Xform {
@@ -1353,7 +1361,10 @@ unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
         match (name, n) {
             (b"Dot", 2) => num_out(a.dot(vec_at(l, 2)?)),
             (b"Cross", 2) => vec_out(a.cross(vec_at(l, 2)?)),
-            (b"Lerp" | b"lerp", 3) => vec_out(a.lerp(vec_at(l, 2)?, num_at(l, 3)?)),
+            (b"Lerp" | b"lerp", 3) => {
+                let (o, t) = (vec_at(l, 2)?, num_at(l, 3)?);
+                vec_out(a + (o - a) * t)
+            }
             (b"Abs", 1) => vec_out(a.abs()),
             (b"Floor", 1) => vec_out(a.floor()),
             (b"Ceil", 1) => vec_out(a.ceil()),
@@ -1363,13 +1374,13 @@ unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Angle", 2) => {
                 let o = vec_at(l, 2)?;
                 let c = a.cross(o);
-                num_out(c.length().atan2(a.dot(o)))
+                num_out(rustudio_core::crt32::atan2(c.length(), a.dot(o)))
             }
             (b"Angle", 3) => {
                 let o = vec_at(l, 2)?;
                 let ax = vec_at(l, 3)?;
                 let c = a.cross(o);
-                let mut ang = c.length().atan2(a.dot(o));
+                let mut ang = rustudio_core::crt32::atan2(c.length(), a.dot(o));
                 if c.dot(ax) < 0.0 {
                     ang = -ang;
                 }
@@ -1424,7 +1435,7 @@ unsafe fn v2_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Max", 2) => v2_out(a.max(vector2_at(l, 2)?.0)),
             (b"Angle", 2) => {
                 let b = vector2_at(l, 2)?.0;
-                let ang = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+                let ang = rustudio_core::crt32::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
                 num_out(ang.abs() as f64)
             }
             (b"Angle", 3) => {
@@ -1433,7 +1444,7 @@ unsafe fn v2_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
                     _ => return None,
                 };
                 let b = vector2_at(l, 2)?.0;
-                let ang = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+                let ang = rustudio_core::crt32::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
                 num_out((if signed { ang } else { ang.abs() }) as f64)
             }
             (b"FuzzyEq", 2) => {
@@ -2476,6 +2487,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn vector3_interpolation_errors_preserve_method_spelling() {
+        let lua = lua();
+        lua.load(r#"
+            local v = Vector3.new(2, 4, 6)
+            for _, name in {"Lerp", "lerp"} do
+                local f = v[name]
+                local ok, err = pcall(f, v)
+                assert(not ok and string.find(err, "missing argument #2 to '" .. name .. "'", 1, true), err)
+                ok, err = pcall(f, v, v, false)
+                assert(not ok and string.find(err, "invalid argument #3 to '" .. name .. "'", 1, true), err)
+            end
+            local ok, err = pcall(function() return v:lerp() end)
+            assert(not ok and string.find(err, "missing argument #2 (Vector3 expected)", 1, true), err)
+        "#).exec().unwrap();
+    }
+
     /// Studio probes Vector3 rows: Luau's native vector.
     #[test]
     fn vector3_is_native() {
@@ -2950,8 +2978,9 @@ unsafe extern "C-unwind" fn ctor_color3_rgb(l: *mut ffi::lua_State) -> c_int {
         let n = ffi::lua_gettop(l);
         if n == 3 {
             if let (Some(r), Some(g), Some(b)) = (num_at(l, 1), num_at(l, 2), num_at(l, 3)) {
-                const INV255: f32 = 1.0 / 255.0;
-                crate::ltypes::color3_push(l, crate::ltypes::LColor3([r * INV255, g * INV255, b * INV255]));
+                // n / 255, not n * (1 / 255): Color3.fromRGB(196, 40, 3).R reads 0.768627465 in Roblox
+                // (REE tools/parity/expected/cframe_order.txt `rgb`).
+                crate::ltypes::color3_push(l, crate::ltypes::LColor3([r / 255.0, g / 255.0, b / 255.0]));
                 return 1;
             }
         }

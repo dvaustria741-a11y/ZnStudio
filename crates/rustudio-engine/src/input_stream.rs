@@ -79,6 +79,10 @@ impl Default for CameraState {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct InputFrame {
     pub frame: u64,
+    /// Predicted server simulation step for this input. `None` falls back to
+    /// FIFO consumption for synthetic tests without clock sync.
+    #[serde(default)]
+    pub intended_frame: Option<u64>,
     /// (client InputAction, its state).
     pub actions: Vec<(Ref, ActionValue)>,
     /// (client ControlState, its fields).

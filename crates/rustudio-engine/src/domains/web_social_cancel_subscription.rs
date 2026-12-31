@@ -15,6 +15,7 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
     })?)?;
     let module:Table=lua.load(SOURCE).set_name("=rustudio.web_social.cancel_subscription").call(ctx)?;
     lua.globals().set("__ws_subscription_override",module.get::<mlua::Function>("cached")?)?;
+    lua.globals().set("__ws_clear_subscription_cache",module.get::<mlua::Function>("clear")?)?;
     lua.globals().get::<Table>("__rs_lua_methods")?.set("PromptCancelSubscription",module.get::<Table>("methods")?.get::<mlua::Function>("PromptCancelSubscription")?)?;
     lua.set_named_registry_value("web_social.cancel_subscription",module)
 }
@@ -34,6 +35,9 @@ local function put(kind,user,id,value)
         if count>=100 then map[oldest]=nil end
     end
     sequence+=1;map[key]={at=clock(),used=sequence,value=copy(value)}
+end
+function module.clear()
+    cache.status={};cache.details={}
 end
 function module.cached(kind,user,id)
     local map=cache[kind];if not map then return end

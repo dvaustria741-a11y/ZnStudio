@@ -225,8 +225,6 @@ pub struct PartDrag {
     pub joint_highlights: Vec<JointHighlight>,
     /// Live Freeform Snap-to-Parts alignment guide segments (`TargetSoftSnapView`).
     pub soft_snap_lines: Vec<(Vec3, Vec3)>,
-    /// Per-chunk cached solid terrain triangles for exact surface raycasts during the drag.
-    terrain_tris: HashMap<[i32; 3], Vec<[Vec3; 3]>>,
 }
 
 /// FreeformDragger._updatePhysical: the grab point and Studio IK dragger session.
@@ -998,7 +996,7 @@ impl XformMul for Xform {
 
 /// Smooth trilinear solid-terrain density at world point `p`, matching the
 /// `0.5 + 0.5 * o` solid field that `rustudio_core::terrain` meshes at ISO = 0.5.
-fn terrain_solid_density(v: &rustudio_core::terrain::Voxels, p: Vec3) -> f32 {
+fn terrain_solid_density_with(sampler: &rustudio_core::terrain::Sampler<'_>, p: Vec3) -> f32 {
     let f = p / rustudio_core::terrain::VOXEL - Vec3::splat(0.5);
     let base = f.floor();
     let t = f - base;
@@ -1010,7 +1008,7 @@ fn terrain_solid_density(v: &rustudio_core::terrain::Voxels, p: Vec3) -> f32 {
             let wy = if dy == 0 { 1.0 - t.y } else { t.y };
             for dx in 0..=1 {
                 let wx = if dx == 0 { 1.0 - t.x } else { t.x };
-                let (m, o) = v.get(ix + dx, iy + dy, iz + dz);
+                let (m, o) = sampler.get(ix + dx, iy + dy, iz + dz);
                 let d = if m != 0 && m != rustudio_core::terrain::WATER {
                     0.5 + 0.5 * o
                 } else {
@@ -1062,11 +1060,205 @@ fn terrain_chunk_keys_for_aabb(lo: Vec3, hi: Vec3) -> impl Iterator<Item = [i32;
     })
 }
 
+const DRAG_TRI_GRID_N: usize = 8;
+const DRAG_TRI_GRID_CELLS: usize = DRAG_TRI_GRID_N * DRAG_TRI_GRID_N * DRAG_TRI_GRID_N;
+const DRAG_TERRAIN_CACHE_MAX_CHUNKS: usize = 256;
+
+/// Uniform 8×8×8 spatial index over one solid terrain chunk's query triangles,
+/// turning 10k-triangle linear scans into ~15-triangle 3D DDA cell lookups.
+struct TerrainChunkGrid {
+    tris: Vec<[Vec3; 3]>,
+    lo: Vec3,
+    hi: Vec3,
+    offsets: [u32; DRAG_TRI_GRID_CELLS + 1],
+    indices: Vec<u32>,
+}
+
+impl TerrainChunkGrid {
+    fn build(v: &rustudio_core::terrain::Voxels, key: [i32; 3]) -> Self {
+        let raw = rustudio_core::terrain::chunk_query_triangles(v, key, &|_| false);
+        if raw.is_empty() {
+            return Self {
+                tris: Vec::new(),
+                lo: Vec3::ZERO,
+                hi: Vec3::ZERO,
+                offsets: [0; DRAG_TRI_GRID_CELLS + 1],
+                indices: Vec::new(),
+            };
+        }
+        let mut tris = Vec::with_capacity(raw.len());
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for (p, _) in raw {
+            let tri = [Vec3::from(p[0]), Vec3::from(p[1]), Vec3::from(p[2])];
+            lo = lo.min(tri[0]).min(tri[1]).min(tri[2]);
+            hi = hi.max(tri[0]).max(tri[1]).max(tri[2]);
+            tris.push(tri);
+        }
+        let extent = (hi - lo).max(Vec3::splat(1e-3));
+        let inv_cell = Vec3::splat(DRAG_TRI_GRID_N as f32) / extent;
+        let max_c = (DRAG_TRI_GRID_N - 1) as f32;
+        let cell_of = |p: Vec3| -> [usize; 3] {
+            let c = ((p - lo) * inv_cell).floor().clamp(Vec3::ZERO, Vec3::splat(max_c));
+            [c.x as usize, c.y as usize, c.z as usize]
+        };
+        let mut counts = [0u32; DRAG_TRI_GRID_CELLS];
+        for tri in &tris {
+            let c0 = cell_of(tri[0].min(tri[1]).min(tri[2]));
+            let c1 = cell_of(tri[0].max(tri[1]).max(tri[2]));
+            for z in c0[2]..=c1[2] {
+                for y in c0[1]..=c1[1] {
+                    let row = (z * DRAG_TRI_GRID_N + y) * DRAG_TRI_GRID_N;
+                    for x in c0[0]..=c1[0] {
+                        counts[row + x] += 1;
+                    }
+                }
+            }
+        }
+        let mut offsets = [0u32; DRAG_TRI_GRID_CELLS + 1];
+        let mut total = 0u32;
+        for i in 0..DRAG_TRI_GRID_CELLS {
+            offsets[i] = total;
+            total += counts[i];
+        }
+        offsets[DRAG_TRI_GRID_CELLS] = total;
+        let mut cursor = offsets;
+        let mut indices = vec![0u32; total as usize];
+        for (ti, tri) in tris.iter().enumerate() {
+            let c0 = cell_of(tri[0].min(tri[1]).min(tri[2]));
+            let c1 = cell_of(tri[0].max(tri[1]).max(tri[2]));
+            for z in c0[2]..=c1[2] {
+                for y in c0[1]..=c1[1] {
+                    let row = (z * DRAG_TRI_GRID_N + y) * DRAG_TRI_GRID_N;
+                    for x in c0[0]..=c1[0] {
+                        let ci = row + x;
+                        indices[cursor[ci] as usize] = ti as u32;
+                        cursor[ci] += 1;
+                    }
+                }
+            }
+        }
+        Self { tris, lo, hi, offsets, indices }
+    }
+
+    fn ray(&self, origin: Vec3, dir: Vec3, t0: f32, t1: f32) -> Option<(f32, Vec3)> {
+        if self.tris.is_empty() {
+            return None;
+        }
+        let (mut ct0, mut ct1) = (t0, t1);
+        for k in 0..3 {
+            if dir[k].abs() < 1e-9 {
+                if origin[k] < self.lo[k] || origin[k] > self.hi[k] {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((self.lo[k] - origin[k]) / dir[k], (self.hi[k] - origin[k]) / dir[k]);
+            ct0 = ct0.max(a.min(b));
+            ct1 = ct1.min(a.max(b));
+        }
+        if ct0 > ct1 {
+            return None;
+        }
+        let extent = (self.hi - self.lo).max(Vec3::splat(1e-3));
+        let cell_size = extent / DRAG_TRI_GRID_N as f32;
+        let p0 = origin + dir * ct0;
+        let mut cell = [0i32; 3];
+        let mut step = [0i32; 3];
+        let mut t_max = [f32::INFINITY; 3];
+        let mut t_delta = [f32::INFINITY; 3];
+        for k in 0..3 {
+            let c = (((p0[k] - self.lo[k]) / cell_size[k]).floor() as i32)
+                .clamp(0, DRAG_TRI_GRID_N as i32 - 1);
+            cell[k] = c;
+            if dir[k] > 1e-9 {
+                step[k] = 1;
+                t_delta[k] = cell_size[k] / dir[k];
+                t_max[k] = (self.lo[k] + (c + 1) as f32 * cell_size[k] - origin[k]) / dir[k];
+            } else if dir[k] < -1e-9 {
+                step[k] = -1;
+                t_delta[k] = -cell_size[k] / dir[k];
+                t_max[k] = (self.lo[k] + c as f32 * cell_size[k] - origin[k]) / dir[k];
+            }
+        }
+        let mut best: Option<(f32, Vec3)> = None;
+        let mut best_t = ct1;
+        loop {
+            let ci = ((cell[2] as usize) * DRAG_TRI_GRID_N + cell[1] as usize) * DRAG_TRI_GRID_N
+                + cell[0] as usize;
+            let start = self.offsets[ci] as usize;
+            let end = self.offsets[ci + 1] as usize;
+            for &ti in &self.indices[start..end] {
+                if let Some((d, n)) = ray_terrain_tri(origin, dir, &self.tris[ti as usize]) {
+                    if d >= t0 && d <= best_t {
+                        best_t = d;
+                        best = Some((d, n));
+                    }
+                }
+            }
+            let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
+            if best.is_some_and(|(bt, _)| bt <= t_next + 1e-5) || t_next > ct1 {
+                break;
+            }
+            if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+                cell[0] += step[0];
+                t_max[0] += t_delta[0];
+                if !(0..DRAG_TRI_GRID_N as i32).contains(&cell[0]) {
+                    break;
+                }
+            } else if t_max[1] <= t_max[2] {
+                cell[1] += step[1];
+                t_max[1] += t_delta[1];
+                if !(0..DRAG_TRI_GRID_N as i32).contains(&cell[1]) {
+                    break;
+                }
+            } else {
+                cell[2] += step[2];
+                t_max[2] += t_delta[2];
+                if !(0..DRAG_TRI_GRID_N as i32).contains(&cell[2]) {
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Persistent editor-level cache of per-chunk solid terrain `TerrainChunkGrid`s
+/// used during part dragging, automatically invalidated on terrain edits or place switches.
+#[derive(Default)]
+pub(crate) struct DragTerrainCache {
+    sig: Option<(u64, Ref, u64, usize)>,
+    chunks: HashMap<[i32; 3], TerrainChunkGrid>,
+}
+
+impl DragTerrainCache {
+    fn sync(&mut self, sig: (u64, Ref, u64, usize)) {
+        if self.sig != Some(sig) {
+            self.chunks.clear();
+            self.sig = Some(sig);
+        }
+    }
+
+    fn get_or_build(
+        &mut self,
+        v: &rustudio_core::terrain::Voxels,
+        key: [i32; 3],
+    ) -> &TerrainChunkGrid {
+        if !self.chunks.contains_key(&key) {
+            if self.chunks.len() >= DRAG_TERRAIN_CACHE_MAX_CHUNKS {
+                self.chunks.clear();
+            }
+            self.chunks.insert(key, TerrainChunkGrid::build(v, key));
+        }
+        self.chunks.get(&key).expect("just inserted")
+    }
+}
+
 /// Exact raycast against the rendered solid terrain triangles (skipping water),
-/// meshing each touched chunk at most once into `cache`.
+/// using a 3D chunk DDA + O(1) `has_solid_near` water skip + per-chunk 8×8×8 grid.
 fn ray_terrain_tris(
     v: &rustudio_core::terrain::Voxels,
-    cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
+    cache: &mut DragTerrainCache,
     ray: &Ray,
     max_t: f32,
 ) -> Option<(f32, Vec3, Vec3)> {
@@ -1074,11 +1266,11 @@ fn ray_terrain_tris(
     if dir.length_squared() < 1e-6 || max_t <= 0.0 {
         return None;
     }
-    let (vlo, vhi) = v.bounds()?;
+    let (bmin, bmax) = v.chunk_world_bounds()?;
     let vox = rustudio_core::terrain::VOXEL;
     let pad = vox * 2.0;
-    let lo = Vec3::new(vlo[0] as f32, vlo[1] as f32, vlo[2] as f32) * vox - Vec3::splat(pad);
-    let hi = Vec3::new((vhi[0] + 1) as f32, (vhi[1] + 1) as f32, (vhi[2] + 1) as f32) * vox + Vec3::splat(pad);
+    let lo = Vec3::from(bmin) - Vec3::splat(pad);
+    let hi = Vec3::from(bmax) + Vec3::splat(pad);
 
     let (mut t0, mut t1) = (0.0f32, max_t);
     for k in 0..3 {
@@ -1096,37 +1288,62 @@ fn ray_terrain_tris(
         return None;
     }
 
+    let chunk = vox * 32.0;
+    let p0 = ray.origin + dir * t0;
+    let mut cell = [
+        (p0.x / chunk).floor() as i32,
+        (p0.y / chunk).floor() as i32,
+        (p0.z / chunk).floor() as i32,
+    ];
+    let mut step = [0i32; 3];
+    let mut t_max = [f32::INFINITY; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    for k in 0..3 {
+        if dir[k] > 1e-9 {
+            step[k] = 1;
+            t_delta[k] = chunk / dir[k];
+            t_max[k] = ((cell[k] + 1) as f32 * chunk - ray.origin[k]) / dir[k];
+        } else if dir[k] < -1e-9 {
+            step[k] = -1;
+            t_delta[k] = -chunk / dir[k];
+            t_max[k] = (cell[k] as f32 * chunk - ray.origin[k]) / dir[k];
+        }
+    }
+
     let mut best: Option<(f32, Vec3)> = None;
-    let step = vox * 16.0;
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
-    let mut t = t0;
+    let mut t_enter = t0;
     loop {
-        let seg_end = (t + step).min(t1);
-        let a = ray.origin + dir * t;
-        let b = ray.origin + dir * seg_end;
+        let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
+        let t_exit = t_next.max(t_enter).min(t1);
+        let a = ray.origin + dir * t_enter;
+        let b = ray.origin + dir * t_exit;
         for key in terrain_chunk_keys_for_aabb(a.min(b), a.max(b)) {
-            if !seen.insert(key) || !v.chunk_near(key) {
+            if !seen.insert(key) || !v.has_solid_near(key) {
                 continue;
             }
-            let tris = cache.entry(key).or_insert_with(|| {
-                let verts = rustudio_core::terrain::chunk_triangles(v, key, &|_| false);
-                verts
-                    .chunks_exact(3)
-                    .map(|tri| [Vec3::from(tri[0].pos), Vec3::from(tri[1].pos), Vec3::from(tri[2].pos)])
-                    .collect()
-            });
-            for tri in tris.iter() {
-                if let Some((d, n)) = ray_terrain_tri(ray.origin, dir, tri) {
-                    if d >= t0 && d <= t1 && best.is_none_or(|(bt, _)| d < bt) {
-                        best = Some((d, n));
-                    }
+            let cur_t1 = best.map_or(t1, |(bt, _)| bt);
+            let grid = cache.get_or_build(v, key);
+            if let Some((d, n)) = grid.ray(ray.origin, dir, t0, cur_t1) {
+                if best.is_none_or(|(bt, _)| d < bt) {
+                    best = Some((d, n));
                 }
             }
         }
-        if best.is_some_and(|(bt, _)| bt <= seg_end) || seg_end >= t1 {
+        if best.is_some_and(|(bt, _)| bt <= t_exit) || t_exit >= t1 {
             break;
         }
-        t = seg_end;
+        t_enter = t_exit;
+        if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            cell[0] += step[0];
+            t_max[0] += t_delta[0];
+        } else if t_max[1] <= t_max[2] {
+            cell[1] += step[1];
+            t_max[1] += t_delta[1];
+        } else {
+            cell[2] += step[2];
+            t_max[2] += t_delta[2];
+        }
     }
     best.map(|(d, n)| (d, ray.origin + dir * d, n))
 }
@@ -1137,7 +1354,7 @@ pub(crate) fn ray_terrain_surface(
     ray: &Ray,
     max_t: f32,
 ) -> Option<(f32, Vec3, Vec3)> {
-    let mut cache = HashMap::new();
+    let mut cache = DragTerrainCache::default();
     ray_terrain_tris(v, &mut cache, ray, max_t)
 }
 
@@ -1145,7 +1362,7 @@ pub(crate) fn ray_terrain_surface(
 /// midpoint of the dragged selection OBB sinks below curved/sloped terrain.
 fn terrain_surface_lift(
     v: &rustudio_core::terrain::Voxels,
-    cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
+    cache: &mut DragTerrainCache,
     moved_basis: &Xform,
     offset: Vec3,
     size: Vec3,
@@ -1192,11 +1409,39 @@ fn terrain_surface_lift(
 /// Whether an OBB (`xf`, `size`) penetrates solid terrain (solid field >= 0.5)
 /// by more than `tol`.
 fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Vec3, tol: f32) -> bool {
+    let Some((bmin, bmax)) = v.chunk_world_bounds() else {
+        return false;
+    };
     let half = (size * 0.5 - Vec3::splat(tol)).max(Vec3::ZERO);
     let r = xf.rot;
     let world_half = r.col(0).abs() * half.x + r.col(1).abs() * half.y + r.col(2).abs() * half.z;
+    let pad_w = Vec3::splat(rustudio_core::terrain::VOXEL * 2.0);
+    if (xf.pos + world_half).cmplt(Vec3::from(bmin) - pad_w).any()
+        || (xf.pos - world_half).cmpgt(Vec3::from(bmax) + pad_w).any()
+    {
+        return false;
+    }
     let lo = ((xf.pos - world_half) / rustudio_core::terrain::VOXEL).floor() - Vec3::ONE;
     let hi = ((xf.pos + world_half) / rustudio_core::terrain::VOXEL).ceil() + Vec3::ONE;
+    let (ix0, iy0, iz0) = (lo.x as i32, lo.y as i32, lo.z as i32);
+    let (ix1, iy1, iz1) = (hi.x as i32, hi.y as i32, hi.z as i32);
+    // O(1) chunk-level fast reject: if no touched chunk contains any solid voxel
+    // (e.g. open water ocean or air), the OBB cannot overlap solid terrain.
+    let mut any_solid_chunk = false;
+    'chunk_scan: for cz in ((iz0 - 1) >> 5)..=((iz1 + 1) >> 5) {
+        for cy in ((iy0 - 1) >> 5)..=((iy1 + 1) >> 5) {
+            for cx in ((ix0 - 1) >> 5)..=((ix1 + 1) >> 5) {
+                if v.chunk_has_solid([cx, cy, cz]) {
+                    any_solid_chunk = true;
+                    break 'chunk_scan;
+                }
+            }
+        }
+    }
+    if !any_solid_chunk {
+        return false;
+    }
+    let sampler = v.sampler();
     // Cap scan volume for huge parts to keep interactive dragging fast.
     let span = hi - lo;
     if span.x * span.y * span.z > 8_000.0 {
@@ -1204,7 +1449,7 @@ fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Ve
             for sy in [-1.0f32, 0.0, 1.0] {
                 for sz in [-1.0f32, 0.0, 1.0] {
                     let p = xf.apply(Vec3::new(sx * half.x, sy * half.y, sz * half.z));
-                    if terrain_solid_density(v, p) > 0.52 {
+                    if terrain_solid_density_with(&sampler, p) > 0.52 {
                         return true;
                     }
                 }
@@ -1213,10 +1458,10 @@ fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Ve
         return false;
     }
     let inv = r.transpose();
-    for iz in lo.z as i32..=hi.z as i32 {
-        for iy in lo.y as i32..=hi.y as i32 {
-            for ix in lo.x as i32..=hi.x as i32 {
-                let (m, o) = v.get(ix, iy, iz);
+    for iz in iz0..=iz1 {
+        for iy in iy0..=iy1 {
+            for ix in ix0..=ix1 {
+                let (m, o) = sampler.get(ix, iy, iz);
                 if m == 0 || m == rustudio_core::terrain::WATER || o <= 0.0 {
                     continue;
                 }
@@ -1224,7 +1469,7 @@ fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Ve
                 let local = inv * (wp - xf.pos);
                 let closest = local.clamp(-half, half);
                 let world_pt = xf.apply(closest);
-                if terrain_solid_density(v, world_pt) > 0.52 {
+                if terrain_solid_density_with(&sampler, world_pt) > 0.52 {
                     return true;
                 }
             }
@@ -1244,7 +1489,7 @@ impl Editor {
         &self,
         ray: &Ray,
         carried: &HashSet<Ref>,
-        terrain_cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
+        terrain_cache: &mut DragTerrainCache,
     ) -> Option<DragHit> {
         let mut best: Option<(f32, DragHit)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
@@ -1262,8 +1507,9 @@ impl Editor {
             best = Some((t, DragHit::Solid(ray.at(t), n, solid)));
             t
         });
-        if let Some((_, tr, vox)) = self.game.terrain_drawn.as_ref() {
+        if let Some((doc_id, tr, vox)) = self.game.terrain_drawn.as_ref() {
             if !matches!(self.game.doc.prop(*tr, "CanQuery"), Some(Variant::Bool(false))) {
+                terrain_cache.sync((*doc_id, *tr, self.game.terrain_rev, vox.count()));
                 let max_t = best.as_ref().map_or(2000.0, |(bt, _)| *bt);
                 if let Some((t, hit, n)) = ray_terrain_tris(vox, terrain_cache, ray, max_t) {
                     best = Some((t, DragHit::Surface(hit, n)));
@@ -1402,7 +1648,6 @@ impl Editor {
             prepared_joints,
             joint_highlights: Vec::new(),
             soft_snap_lines: Vec::new(),
-            terrain_tris: HashMap::new(),
         });
         true
     }
@@ -1422,19 +1667,15 @@ impl Editor {
         }
         let carried = d.carried.clone();
         let mut free = d.free.clone();
-        let mut terrain_cache = self
-            .part_drag
-            .as_mut()
-            .map(|d| std::mem::take(&mut d.terrain_tris))
-            .unwrap_or_default();
+        let mut terrain_cache = std::mem::take(&mut self.drag_terrain_cache);
         let hit = self.drag_hit(&ray, &carried, &mut terrain_cache);
         let opts = self.drag_opts(
             self.part_drag.as_ref().is_some_and(|d| d.shift),
             self.part_drag.as_ref().is_some_and(|d| d.alt),
         );
         let Some(surface) = free.surface_hit(&ray, hit) else {
+            self.drag_terrain_cache = terrain_cache;
             if let Some(d) = self.part_drag.as_mut() {
-                d.terrain_tris = terrain_cache;
                 d.soft_snap_lines.clear();
                 d.last = Some((rect, p));
             }
@@ -1443,7 +1684,8 @@ impl Editor {
         let surf_n = surface.m.rot.col(1);
         let (pivot_old, mut pivot_new, trot, soft_snap_lines) = free.target_with_snaps_rel(surface, opts);
         if matches!(hit, Some(DragHit::Surface(_, _))) {
-            if let Some((_, _, vox)) = self.game.terrain_drawn.as_ref() {
+            if let Some((doc_id, tr, vox)) = self.game.terrain_drawn.as_ref() {
+                terrain_cache.sync((*doc_id, *tr, self.game.terrain_rev, vox.count()));
                 let moved_basis = free.bbox.basis.apply_about(pivot_old, pivot_new, trot);
                 let lift = terrain_surface_lift(
                     vox,
@@ -1458,6 +1700,7 @@ impl Editor {
                 }
             }
         }
+        self.drag_terrain_cache = terrain_cache;
         let Some(d) = self.part_drag.as_ref() else {
             return;
         };
@@ -1490,7 +1733,6 @@ impl Editor {
         };
         if let Some(d) = self.part_drag.as_mut() {
             d.free = free;
-            d.terrain_tris = terrain_cache;
             d.soft_snap_lines = soft_snap_lines;
             d.joint_highlights = joint_highlights;
             if let Some(asm) = computed_asm {
@@ -1513,11 +1755,7 @@ impl Editor {
         let Some((rect, p)) = d.last else { return };
         let (shift, alt) = (d.shift, d.alt);
         let carried = d.carried.clone();
-        let mut terrain_cache = self
-            .part_drag
-            .as_mut()
-            .map(|d| std::mem::take(&mut d.terrain_tris))
-            .unwrap_or_default();
+        let mut terrain_cache = std::mem::take(&mut self.drag_terrain_cache);
         let ray = self.game.cam.ray(rect, p);
         let hit = self.drag_hit(&ray, &carried, &mut terrain_cache);
         let m = self
@@ -1525,9 +1763,7 @@ impl Editor {
             .as_ref()
             .and_then(|d| d.free.surface_hit(&ray, hit))
             .map(|s| s.m);
-        if let Some(d) = self.part_drag.as_mut() {
-            d.terrain_tris = terrain_cache;
-        }
+        self.drag_terrain_cache = terrain_cache;
         let axis = if tilt { Some(self.game.cam.right()) } else { m.map(|m| m.rot.col(1)) };
         let Some(axis) = axis else { return };
         let align = self.drag_opts(shift, alt).align;
@@ -3588,5 +3824,41 @@ mod mode_tests {
         assert!((moved.pos.y - (hit.y + 1.0)).abs() < 0.05, "part should sit flush on terrain: {moved:?} vs hit {hit:?}");
         assert!(obb_overlaps_terrain(&vox, &Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: Mat3::IDENTITY }, part_size, 0.02));
         assert!(!obb_overlaps_terrain(&vox, &Xform { pos: Vec3::new(0.0, 10.0, 0.0), rot: Mat3::IDENTITY }, part_size, 0.02));
+    }
+
+    #[test]
+    fn terrain_drag_raycast_skips_water_chunks_and_matches_exact_tris() {
+        let mut vox = rustudio_core::terrain::Voxels::empty();
+        // 8 chunks of water along +X (1024 studs) with a small solid island only in chunk [6, 0, 0].
+        for cx in 0..8 {
+            let vx0 = cx * 32;
+            vox.set([vx0 + 16, 0, 16], rustudio_core::terrain::WATER, 1.0);
+        }
+        for x in 196..=204 {
+            for z in 12..=20 {
+                vox.set([x, 0, z], 2, 1.0);
+                vox.set([x, 1, z], 2, 1.0);
+            }
+        }
+        let mut cache = DragTerrainCache::default();
+        // Ray flying across chunks 0..5 (pure water) and hitting the island in chunk 6.
+        let ray = Ray {
+            origin: Vec3::new(10.0, 40.0, 64.0),
+            dir: Vec3::new(790.0, -34.0, 0.0).normalize(),
+        };
+        let (t, hit, n) = ray_terrain_tris(&vox, &mut cache, &ray, 2000.0).expect("hits distant island across water");
+        assert!(t > 700.0 && t < 850.0, "unexpected hit distance {t} at {hit:?}");
+        assert!(n.length() > 0.99);
+        // Pure-water chunks 0..=4 must never be meshed or cached.
+        for cx in 0..=4 {
+            assert!(!cache.chunks.contains_key(&[cx, 0, 0]), "water-only chunk {cx} should not be meshed");
+        }
+        // OBB over pure water fast-rejects immediately.
+        assert!(!obb_overlaps_terrain(
+            &vox,
+            &Xform { pos: Vec3::new(64.0, 2.0, 64.0), rot: Mat3::IDENTITY },
+            Vec3::splat(8.0),
+            0.02,
+        ));
     }
 }

@@ -21,13 +21,17 @@
 //! input) run at the next `dispatch`, before deferred threads.
 //!
 //! Re-entrancy limits :
-//! - Deferred: FInt `MaxDeferReentrancyDepth` (name, value
-//! default 80); past it logs at error level
-//! "Maximum event re-entrancy depth (%d) exceeded for %s.%s"
-//!   and drops the invocation.
+//! - Deferred: handlers and task.defer share one invocation depth. A rejected
+//!   wait stays suspended; a rejected Once is consumed just like a normal fire.
 //! - Immediate: "Maximum event re-entrancy depth exceeded for {}.{} when
 //! calling {} on line {} in {}". The
 //!   depth constant for this path wasn't located; it uses the same 80.
+//! - ScriptContext.Error, immediate: an error its own handler raises fires it
+//!   again inside that handler, so the depth above ends a handler that always
+//!   raises. At the limit the outermost fire drops the errors still queued:
+//!   with two such handlers each level would otherwise fire two more, and the
+//!   script timeout can't end that (past it every handler raises at once).
+//!   Dropping them is an estimate: Studio's own cut wasn't measured.
 
 use super::*;
 
@@ -102,6 +106,9 @@ impl SignalMode {
 pub struct Reentry {
     pub map: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u32>,
     pub inline: Option<((Ref, rbx_dom_weak::Ustr), u32)>,
+    /// ScriptContext.Error reached the limit: its fires are dropped until
+    /// the outermost one returns.
+    errors_cut: bool,
 }
 
 impl Reentry {
@@ -209,7 +216,10 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
         Some(d) => d,
         None => return false,
     };
-    if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
+    let is_error = name == rustudio_core::ukey!("Error");
+    if is_error && unsafe { lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.errors_cut) } == Some(true) {
+        // Dropped: this chain of errors was cut already.
+    } else if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
         let (func, line, src) = signals(lua)
             .ok()
             .and_then(|s| s.conns.get(&key).and_then(|v| v.first().map(|c| c.func.info())))
@@ -232,13 +242,112 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
         if let Ok(mut w) = world(lua) {
             w.output.push((Level::Error, msg));
         }
+        if is_error {
+            unsafe {
+                lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.errors_cut = true);
+            }
+        }
     } else {
         deliver(lua, &key, args, seq);
+        if is_error {
+            // The errors its handlers raised, one level deeper. Left to
+            // flush_immediate's own loop they'd start again from depth 1,
+            // forever when a handler always raises.
+            flush_immediate(lua);
+        }
     }
     unsafe {
-        lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.leave(&key));
+        lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| {
+            re.leave(&key);
+            if is_error && depth == 1 {
+                re.errors_cut = false;
+            }
+        });
     }
     true
+}
+
+/// At the limit a Wait subscription is consumed at the fire, even though
+/// its thread cannot be resumed. Later subscriptions are unaffected.
+fn reject_waiters(s: &mut Signals, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> usize {
+    let Some(list) = s.waiters.get_mut(key) else { return 0 };
+    let before = list.len();
+    list.retain(|(id, th)| {
+        if *id > seq { return true }
+        s.waiter_threads.remove(&(th.to_pointer() as usize));
+        false
+    });
+    let count = before - list.len();
+    if list.is_empty() { s.waiters.remove(key); }
+    count
+}
+
+fn log_waiter_cuts(w: &mut World, count: usize) {
+    for _ in 0..count {
+        w.output.push((Level::Error, format!("Maximum re-entrancy depth ({MAX_REENTRANCY}) exceeded")));
+    }
+}
+
+pub(super) fn reject_defer(lua: &Lua) {
+    let Ok(mut w) = world(lua) else { return };
+    // A Wait resumption and task.defer report at scheduling time, before
+    // the corresponding handler diagnostics at the next dispatch point.
+    if let Ok(mut s) = signals(lua) {
+        if !s.waiters.is_empty() {
+            let count = w.events.iter().filter(|e| e.4 >= MAX_REENTRANCY)
+                .map(|e| reject_waiters(&mut s, &(e.0, e.1), e.3)).sum();
+            log_waiter_cuts(&mut w, count);
+        }
+    }
+    w.output.push((Level::Error, format!("Maximum re-entrancy depth ({MAX_REENTRANCY}) exceeded calling task.defer")));
+}
+
+fn reject_signal(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) {
+    let Ok(mut s) = signals(lua) else { return };
+    let waits = reject_waiters(&mut s, key, seq);
+    let mut errors = Vec::new();
+    for retired in [false, true] {
+        let list = if retired {
+            s.retired.get(key).filter(|(cut, _)| seq <= *cut).map(|(_, v)| v)
+        } else {
+            s.conns.get(key).map(|v| &**v)
+        };
+        let Some(list) = list else { continue };
+        let mut once = false;
+        for c in list.iter().rev().filter(|c| c.id <= seq) {
+            errors.push(c.func.info());
+            once |= c.once;
+        }
+        if once { s.remove_connections(key, retired, |c| c.once && c.id <= seq); }
+    }
+    drop(s);
+    if waits != 0 || !errors.is_empty() {
+        actor_scheduler::forget(lua, key);
+        prune_listener(lua, key.0);
+    }
+    let name = super::sig_text(lua, key.1.as_str());
+    let event = match name.strip_prefix("Changed:") {
+        Some(prop) => format!("Object.{prop}Changed"),
+        None => format!("{}.{}", class_of(lua, key.0), event_name(&name)),
+    };
+    if let Ok(mut w) = world(lua) {
+        log_waiter_cuts(&mut w, waits);
+        for info in errors {
+            let func = info.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("anonymous function");
+            let line = info.line_defined.unwrap_or(0);
+            let src = info.short_src.or(info.source).unwrap_or_default();
+            w.output.push((Level::Error, format!(
+                "Maximum event re-entrancy depth exceeded for {event} when calling {func} on line {line} in {}",
+                src.trim_start_matches('='))));
+        }
+    }
+}
+
+pub(super) fn deliver_collection(lua: &Lua, args: &[Value], depth: u32) {
+    if depth >= MAX_REENTRANCY { return }
+    let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
+    domains::services::run_collection_hook(lua, args);
+    if let (Some(p), Ok(mut w)) = (prev, world(lua)) { w.defer_depth = p; }
 }
 
 /// Runs a deferred fire's handlers at a resumption point; fires they make
@@ -246,17 +355,7 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
 pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64, depth: u32) {
     let key = (r, name);
     if depth >= MAX_REENTRANCY {
-        if !has_handlers(lua, &key, seq) {
-            return;
-        }
-        let msg = format!(
-            "Maximum event re-entrancy depth ({MAX_REENTRANCY}) exceeded for {}.{}",
-            class_of(lua, r),
-            event_name(&super::sig_text(lua, key.1.as_str()))
-        );
-        if let Ok(mut w) = world(lua) {
-            w.output.push((Level::Error, msg));
-        }
+        reject_signal(lua, &key, seq);
         return;
     }
     let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
@@ -343,38 +442,6 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     }
 }
 
-/// Pooled reset handler threads keyed by `(f_script, owner, ident)` so repeated
-/// fires (Heartbeat, RenderStepped, BindableEvent, Changed) reuse a thread that
-/// already has the exact memory category, script owner, identity, and clean globals
-/// without `exec_raw` protected calls or per-fire `script_of` lookups.
-#[derive(Default)]
-struct FastHandlerPool {
-    last: Option<((Option<Ref>, Option<Ref>, u8), Thread)>,
-    map: rustc_hash::FxHashMap<(Option<Ref>, Option<Ref>, u8), Vec<Thread>>,
-}
-
-impl FastHandlerPool {
-    #[inline(always)]
-    fn pop(&mut self, key: (Option<Ref>, Option<Ref>, u8)) -> Option<Thread> {
-        if self.last.as_ref().is_some_and(|(k, _)| *k == key) {
-            return self.last.take().map(|(_, th)| th);
-        }
-        self.map.get_mut(&key).and_then(Vec::pop)
-    }
-
-    #[inline(always)]
-    fn push(&mut self, key: (Option<Ref>, Option<Ref>, u8), th: Thread) {
-        if self.last.is_none() {
-            self.last = Some((key, th));
-            return;
-        }
-        let v = self.map.entry(key).or_default();
-        if v.len() < rustudio_core::mech::HANDLER_SPARE_THREADS {
-            v.push(th);
-        }
-    }
-}
-
 /// Pushes `args` directly onto Luau thread stack `co` (fast primitive C pushes,
 /// zero `MultiValue` / `VecDeque` allocation).
 #[inline]
@@ -403,26 +470,50 @@ unsafe fn push_args_raw(raw: &mlua::state::RawLua, cur: *mut mlua::ffi::lua_Stat
     }
 }
 
-/// Runs one handler `f` on an already-prepared reset thread `th` using direct `ffi::lua_resume`.
-/// Returns `true` if `th` finished cleanly without being exposed and was reset for immediate reuse.
+/// The thread a run of connection `c`'s handler starts on, and whether it is
+/// new (its function already on it). Measured in a 0.747 client and server
+/// (REE engine_threads "handler-threads two-connections 010010" and
+/// "after-wait-and-error", callback_threads "handler-delay",
+/// "handler-setfenv"): the thread the connection's last run returned on
+/// (not one that yielded or raised), rawequal to the one before, keeping
+/// what that run gave it (its memory category, its `getfenv(0)`) even while
+/// a resumption it queued is pending (task.wait in it then raises); else a
+/// new one, taking the memory category its connecting thread has now
+/// ("connector m1:parity-connector") and the connection's environment.
+fn conn_thread(lua: &Lua, c: &Conn) -> mlua::Result<(Thread, bool)> {
+    if let Some(th) = c.kept.take() {
+        if th.status() == ThreadStatus::Finished {
+            return Ok((th, false));
+        }
+    }
+    let th = if c.parallel || super::in_actor_vm(lua) {
+        actor_vm::signal_thread(lua, &c.func, c.parallel)?
+    } else {
+        domains::assets_cloud::scene::create_thread(lua, c.func.clone())?
+    };
+    super::security::set_fresh(&th, c.ident);
+    super::security::set_script(lua, &th, c.owner);
+    crate::globals_parity::set_thread_env(lua, &th, c.env.as_ref());
+    crate::globals_parity::copy_memory_category(c.connector, th.to_pointer() as usize);
+    Ok((th, true))
+}
+
+/// Runs a handler on `th` straight through `lua_resume`: `f` first goes back
+/// to the bottom of a reused thread. True when the run returned.
 #[inline]
-fn run_handler_direct(lua: &Lua, th: &Thread, f: &Function, args: &[Value], need_globals: bool) -> bool {
+fn run_handler_direct(lua: &Lua, th: &Thread, f: Option<&Function>, args: &[Value]) -> bool {
     use mlua::ffi;
     let co = th.state();
     let status = unsafe {
         lua.exec_raw_lua(|raw| {
             let cur = raw.state();
-            let ref_thread = Lua::rs_ref_thread(cur);
             ffi::luaL_checkstack(co, args.len() as std::ffi::c_int + 4, std::ptr::null());
-            ffi::lua_xpush(ref_thread, co, f.rs_ref_index());
-            if need_globals {
-                ffi::luaL_checkstack(cur, 2, std::ptr::null());
-                ffi::lua_pushvalue(cur, ffi::LUA_GLOBALSINDEX);
-                ffi::lua_xmove(cur, co, 1);
-                ffi::lua_replace(co, ffi::LUA_GLOBALSINDEX);
+            if let Some(f) = f {
+                ffi::lua_xpush(Lua::rs_ref_thread(cur), co, f.rs_ref_index());
             }
             let nargs = push_args_raw(raw, cur, co, args);
             let mut nres: std::ffi::c_int = 0;
+            super::note_entry_raw(cur);
             let st = ffi::lua_resume(co, cur, nargs, &mut nres);
             if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
                 ffi::lua_settop(co, 0);
@@ -431,157 +522,92 @@ fn run_handler_direct(lua: &Lua, th: &Thread, f: &Function, args: &[Value], need
         })
     };
     if status == ffi::LUA_OK {
-        return !unsafe { super::security::exposed_state(co) };
+        return true;
     }
-    if status == ffi::LUA_YIELD {
-        return false;
+    if status != ffi::LUA_YIELD {
+        let err = unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, status)) };
+        report_frames(lua, &err, thread_frames(lua, th));
     }
-    let err = unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, status)) };
-    report_frames(lua, &err, thread_frames(lua, th));
     false
 }
 
-#[inline(always)]
-fn pop_pool_thread(lua: &Lua, pool_key: (Option<Ref>, Option<Ref>, u8)) -> Option<Thread> {
-    unsafe { lua.with_fast_slot_mut::<SLOT_FAST_POOL, FastHandlerPool, _>(|p| p.pop(pool_key)) }.flatten()
-}
-
-#[inline(always)]
-unsafe fn pop_pool_thread_raw(
-    l: *mut mlua::ffi::lua_State,
-    pool_key: (Option<Ref>, Option<Ref>, u8),
-) -> Option<Thread> {
-    Lua::rs_fast_app_mut::<SLOT_FAST_POOL, FastHandlerPool, _>(l, |p| p.pop(pool_key)).flatten()
-}
-
-#[inline(always)]
-fn push_pool_thread(lua: &Lua, pool_key: (Option<Ref>, Option<Ref>, u8), th: Thread) {
-    let mut slot = Some(th);
-    let pushed = unsafe {
-        lua.with_fast_slot_mut::<SLOT_FAST_POOL, FastHandlerPool, _>(|p| {
-            if let Some(t) = slot.take() {
-                p.push(pool_key, t);
-            }
-        })
+/// Runs connection `id` of `key` alone, if it is still connected (a fire
+/// replayed for it: runtime.rs replay_equipped); a Once one is used up.
+pub(super) fn run_connection(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), id: u64, args: Vec<Value>) {
+    let (conn, removed) = {
+        let Ok(mut s) = signals(lua) else { return };
+        let conn = s.conns.get(key).and_then(|v| v.iter().find(|c| c.id == id).cloned());
+        let removed = conn.as_ref().is_some_and(|c| c.once) && s.remove_conn_by_id(key, id);
+        (conn, removed)
     };
-    if pushed.is_none() {
-        if let Some(t) = slot {
-            let mut pool = FastHandlerPool::default();
-            pool.push(pool_key, t);
-            lua.set_app_data(pool);
-        }
+    let Some(conn) = conn else { return };
+    invoke_handler(lua, &key.1, &conn, std::borrow::Cow::Owned(args));
+    if removed {
+        actor_scheduler::forget(lua, key);
+        super::prune_listener(lua, key.0);
     }
 }
 
-#[inline(always)]
-unsafe fn push_pool_thread_raw(
-    l: *mut mlua::ffi::lua_State,
-    pool_key: (Option<Ref>, Option<Ref>, u8),
-    th: Thread,
-) {
-    let mut slot = Some(th);
-    let pushed = Lua::rs_fast_app_mut::<SLOT_FAST_POOL, FastHandlerPool, _>(l, |p| {
-        if let Some(t) = slot.take() {
-            p.push(pool_key, t);
+/// Runs connection `c`'s handler for one fire of `event` (conn_thread).
+fn invoke_handler(lua: &Lua, event: &str, c: &Conn, args: std::borrow::Cow<'_, [Value]>) {
+    let (th, fresh) = match conn_thread(lua, c) {
+        Ok(t) => t,
+        Err(e) => {
+            report(lua, &e);
+            return;
         }
-    });
-    if pushed.is_none() {
-        if let Some(t) = slot {
-            let lua = Lua::get_or_init_from_ptr(l);
-            let mut pool = FastHandlerPool::default();
-            pool.push(pool_key, t);
-            lua.set_app_data(pool);
-        }
-    }
-}
-
-/// Invokes a single event handler on a pooled thread with profiling hooks.
-#[inline]
-fn invoke_handler(
-    lua: &Lua,
-    event: &str,
-    f: Function,
-    f_script: Option<Ref>,
-    ident: u8,
-    owner: Option<Ref>,
-    env: Option<Table>,
-    call_args: Vec<Value>,
-    parallel: bool,
-) {
+    };
     // (An Actor's VM routes each resumption by phase: actor_vm::route.)
-    let can_pool = env.is_none()
-        && !parallel
+    let direct = !c.parallel
         && !super::in_actor_vm(lua)
         && !rustudio_core::bench::lua_prof_on()
         && !crate::script_profiler::on()
-        && !rustudio_core::bench::hitch_on()
-        && (f_script.is_some()
-            || unsafe { lua.exec_raw_lua(|raw| super::security::script_slot_of_state(raw.state())) } == 0);
-    if can_pool {
-        let pool_key = (f_script, owner, ident);
+        && !rustudio_core::bench::hitch_on();
+    if direct {
         let outermost = super::begin_budget(lua);
-        if let Some(th) = pop_pool_thread(lua, pool_key) {
-            let reuse = run_handler_direct(lua, &th, &f, &call_args, true);
-            if outermost {
-                super::end_budget(lua);
-            }
-            if reuse {
-                push_pool_thread(lua, pool_key, th);
-            }
-            return;
+        let returned = run_handler_direct(lua, &th, (!fresh).then_some(&c.func), &args);
+        if outermost {
+            super::end_budget(lua);
         }
-        match domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident) {
-            Ok((th, _)) => {
-                super::security::set_script(lua, &th, owner);
-                if outermost {
-                    super::end_budget(lua);
-                }
-                resume(lua, &th, call_args);
-                if th.status() == ThreadStatus::Finished && !super::security::exposed(&th) {
-                    push_pool_thread(lua, pool_key, th);
-                }
-            }
-            Err(e) => {
-                if outermost {
-                    super::end_budget(lua);
-                }
-                report(lua, &e);
-            }
+        if returned && !c.once {
+            c.kept.set(Some(th));
         }
         return;
     }
-    let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).and_then(|(th, reusable)| {
-        actor_vm::set_parallel(lua, &th, parallel)?;
-        super::security::set_script(lua, &th, owner);
-        crate::globals_parity::set_thread_env(lua, &th, env.as_ref());
-        Ok((th, reusable))
-    });
-    match th {
-        Ok((th, reusable)) => {
-            if rustudio_core::bench::lua_prof_on() {
-                rustudio_core::bench::lua_timed(
-                    f.to_pointer() as usize ^ name_key(event),
-                    || format!("{} {}", function_label(&f), super::sig_text(lua, event)),
-                    || resume(lua, &th, call_args),
-                )
-            } else {
-                crate::script_profiler::with_entry(
-                    crate::script_profiler::EntryKind::Event,
-                    || (Some(function_label(&f)), Some(super::sig_text(lua, event))),
-                    || resume(lua, &th, call_args),
-                )
-            }
-            if reusable {
-                domains::assets_cloud::scene::recycle(lua, th);
-            }
-        }
-        Err(e) => report(lua, &e),
+    if !fresh {
+        // SAFETY: `th` returned (dead, its stack empty): its function goes
+        // back to its bottom, as a new thread's.
+        unsafe {
+            lua.exec_raw_lua(|raw| {
+                let co = th.state();
+                mlua::ffi::luaL_checkstack(co, 2, std::ptr::null());
+                mlua::ffi::lua_xpush(Lua::rs_ref_thread(raw.state()), co, c.func.rs_ref_index());
+            })
+        };
+    }
+    let call_args = args.into_owned();
+    let f = &c.func;
+    if rustudio_core::bench::lua_prof_on() {
+        rustudio_core::bench::lua_timed(
+            f.to_pointer() as usize ^ name_key(event),
+            || format!("{} {}", function_label(f), super::sig_text(lua, event)),
+            || resume(lua, &th, call_args),
+        )
+    } else {
+        crate::script_profiler::with_entry(
+            crate::script_profiler::EntryKind::Event,
+            || (Some(function_label(f)), Some(super::sig_text(lua, event))),
+            || resume(lua, &th, call_args),
+        );
+    }
+    if th.status() == ThreadStatus::Finished && !c.once {
+        c.kept.set(Some(th));
     }
 }
 
 /// Zero-allocation direct C fast path for `BindableEvent:Fire(...)`:
 /// reads args `2..=n` straight off Luau stack `l`, clones only `Arc<Vec<Conn>>`,
-/// and resumes all handlers in one tight C loop on a single reused `FastHandlerPool` thread.
+/// and resumes each handler on its connection's thread (conn_thread).
 /// Returns `true` if handled completely, `false` to fall back to standard `World::fire`.
 pub(crate) unsafe fn fire_bindable_direct(
     l: *mut mlua::ffi::lua_State,
@@ -611,7 +637,6 @@ pub(crate) unsafe fn fire_bindable_direct(
             return false;
         }
         let key = (r, rustudio_core::ukey!("Event"));
-        let cur_script_slot = super::security::script_slot_of_state(l);
         let snap = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
             if !s.waiters.is_empty() && s.waiters.get(&key).is_some_and(|w| !w.is_empty()) {
                 return None;
@@ -622,12 +647,10 @@ pub(crate) unsafe fn fire_bindable_direct(
             if arc.is_empty() {
                 return Some(None);
             }
-            for c in arc.iter() {
-                if c.id <= seq
-                    && (c.once || c.env.is_some() || (c.f_script.is_none() && cur_script_slot != 0))
-                {
-                    return None;
-                }
+            // (a stopped script's connection goes as the event delivers: the
+            // general path purges it, runtime.rs Signals::dead)
+            if arc.iter().any(|c| c.id <= seq && (c.once || c.parallel)) || !s.dead.is_empty() {
+                return None;
             }
             let gen_arc = s.disconnect_gen.clone();
             let init_gen = gen_arc.load(Ordering::Relaxed);
@@ -649,7 +672,7 @@ pub(crate) unsafe fn fire_bindable_direct(
         let nargs = n - 1;
         let outermost = super::begin_budget_raw(l);
         let ref_thread = Lua::rs_ref_thread(l);
-        let mut held: Option<((Option<Ref>, Option<Ref>, u8), Thread)> = None;
+        let lua = Lua::get_or_init_from_ptr(l);
         let mut i = conns.len();
         while i > 0 {
             i -= 1;
@@ -662,115 +685,40 @@ pub(crate) unsafe fn fire_bindable_direct(
                     s.conns
                         .get(&key)
                         .is_some_and(|v| v.binary_search_by_key(&c.id, |x| x.id).is_ok())
+                        && !s.dead.contains(&c.id)
                 })
                 .unwrap_or(false);
                 if !live {
                     continue;
                 }
             }
-            let pool_key = (c.f_script, c.owner, c.ident);
-            let mut need_globals = false;
-            let th = match held.take() {
-                Some((hk, th)) if hk == pool_key => Some(th),
-                Some((hk, old_th)) => {
-                    push_pool_thread_raw(l, hk, old_th);
-                    need_globals = c.f_script.is_none();
-                    pop_pool_thread_raw(l, pool_key)
-                }
-                None => {
-                    need_globals = c.f_script.is_none();
-                    pop_pool_thread_raw(l, pool_key)
+            let (th, fresh) = match conn_thread(lua, c) {
+                Ok(t) => t,
+                Err(e) => {
+                    report(lua, &e);
+                    continue;
                 }
             };
-            let th = match th {
-                Some(th) => th,
-                None => {
-                    let lua = Lua::get_or_init_from_ptr(l);
-                    match domains::assets_cloud::scene::handler_thread(lua, c.func.clone(), c.ident) {
-                        Ok((th, _)) => {
-                            super::security::set_script(lua, &th, c.owner);
-                            let co = th.state();
-                            ffi::luaL_checkstack(co, nargs + 4, std::ptr::null());
-                            for a in 2..=n {
-                                ffi::lua_xpush(l, co, a);
-                            }
-                            let mut nres: std::ffi::c_int = 0;
-                            let st = ffi::lua_resume(co, l, nargs, &mut nres);
-                            if st == ffi::LUA_OK {
-                                ffi::lua_settop(co, 0);
-                                if !super::security::exposed_state(co) {
-                                    held = Some((pool_key, th));
-                                }
-                            } else if st == ffi::LUA_YIELD {
-                                ffi::lua_settop(co, 0);
-                            } else {
-                                let err = lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st));
-                                report_frames(lua, &err, thread_frames(lua, &th));
-                            }
-                            continue;
-                        }
-                        Err(e) => {
-                            report(lua, &e);
-                            continue;
-                        }
-                    }
-                }
-            };
-            // Zero-lock direct C batch loop: pushes each handler straight from `ref_thread`
-            // onto `co` via `lua_xpush`, avoiding `exec_raw_lua` / `ReentrantMutex` entirely!
             let co = th.state();
-            let mut batch_err: Option<std::ffi::c_int> = None;
-            let mut keep_held = true;
             ffi::luaL_checkstack(co, nargs + 4, std::ptr::null());
-            if need_globals {
-                ffi::luaL_checkstack(l, 2, std::ptr::null());
-                ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
-                ffi::lua_xmove(l, co, 1);
-                ffi::lua_replace(co, ffi::LUA_GLOBALSINDEX);
+            if !fresh {
+                ffi::lua_xpush(ref_thread, co, c.func.rs_ref_index());
             }
-            loop {
-                let hc = &conns[i];
-                ffi::lua_xpush(ref_thread, co, hc.func.rs_ref_index());
-                for a in 2..=n {
-                    ffi::lua_xpush(l, co, a);
-                }
-                let mut nres: std::ffi::c_int = 0;
-                let st = ffi::lua_resume(co, l, nargs, &mut nres);
-                if st == ffi::LUA_OK {
-                    ffi::lua_settop(co, 0);
-                    if super::security::exposed_state(co) {
-                        keep_held = false;
-                        break;
-                    }
-                } else if st == ffi::LUA_YIELD {
-                    ffi::lua_settop(co, 0);
-                    keep_held = false;
-                    break;
-                } else {
-                    batch_err = Some(st);
-                    keep_held = false;
-                    break;
-                }
-                if i == 0 || gen_arc.load(Ordering::Relaxed) != init_gen {
-                    break;
-                }
-                let next_c = &conns[i - 1];
-                if next_c.id <= seq && (next_c.f_script, next_c.owner, next_c.ident) == pool_key {
-                    i -= 1;
-                } else {
-                    break;
-                }
+            for a in 2..=n {
+                ffi::lua_xpush(l, co, a);
             }
-            if let Some(st) = batch_err {
-                let lua = Lua::get_or_init_from_ptr(l);
+            let mut nres: std::ffi::c_int = 0;
+            super::note_entry_raw(l);
+            let st = ffi::lua_resume(co, l, nargs, &mut nres);
+            if st == ffi::LUA_OK {
+                ffi::lua_settop(co, 0);
+                c.kept.set(Some(th));
+            } else if st == ffi::LUA_YIELD {
+                ffi::lua_settop(co, 0);
+            } else {
                 let err = lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st));
                 report_frames(lua, &err, thread_frames(lua, &th));
-            } else if keep_held {
-                held = Some((pool_key, th));
             }
-        }
-        if let Some((hk, th)) = held {
-            push_pool_thread_raw(l, hk, th);
         }
         if outermost {
             super::end_budget_raw(l);
@@ -785,17 +733,35 @@ pub(crate) unsafe fn fire_bindable_direct(
 }
 
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
+/// While LogService.MessageOut's handlers run, what they log is dropped:
+/// it reaches neither MessageOut nor the history (REE logservice "nested
+/// |Hear,nested-after-call,out(MessageWarning:parity-log outer)",
+/// logservice_edit "nested history MessageWarning:parity-log outer").
 fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
+    if key.1 != rustudio_core::ukey!("MessageOut") {
+        return deliver_to(lua, key, args, seq);
+    }
+    if let Ok(mut w) = world(lua) {
+        w.message_out_depth += 1;
+    }
+    deliver_to(lua, key, args, seq);
+    if let Ok(mut w) = world(lua) {
+        w.message_out_depth -= 1;
+    }
+}
+
+fn deliver_to(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
+    if key.1 == rustudio_core::ukey!("Equipped") {
+        if let Ok(mut w) = world(lua) {
+            w.tools_equipped.insert(key.0);
+        }
+    }
     // Fast path: no waiters and no retired AncestryChanged handlers (the 99% case:
     // Heartbeat, RenderStepped, Changed, BindableEvent:Fire, etc.).
     enum FastPlan {
         Empty,
         One {
-            func: Function,
-            f_script: Option<Ref>,
-            ident: u8,
-            owner: Option<Ref>,
-            env: Option<Table>,
+            conn: Conn,
             removed: bool,
         },
         Many {
@@ -812,6 +778,11 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let in_actor = super::in_actor_vm(lua);
     let plan = match unsafe {
         lua.with_fast_slot_mut::<SLOT_SIGNALS, Signals, _>(|s| {
+            // (a stopped script's connections go as their event delivers:
+            // runtime.rs Signals::dead)
+            if !s.dead.is_empty() {
+                s.purge_dead(key);
+            }
             let has_waiters = !s.waiters.is_empty() && s.waiters.get(key).is_some_and(|w| !w.is_empty());
             let has_retired = !s.retired.is_empty()
                 && s.retired.get(key)
@@ -830,16 +801,13 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 if count == 0 {
                     FastPlan::Empty
                 } else if count == 1 {
-                    let (id, func, f_script, ident, owner, env, once) = {
-                        let c = v.iter().find(|c| c.id <= seq).unwrap();
-                        (c.id, c.func.clone(), c.f_script, c.ident, c.owner, c.env.clone(), c.once)
-                    };
-                    let removed = if once {
-                        s.remove_conn_by_id(key, id)
+                    let conn = v.iter().find(|c| c.id <= seq).unwrap().clone();
+                    let removed = if conn.once {
+                        s.remove_conn_by_id(key, conn.id)
                     } else {
                         false
                     };
-                    FastPlan::One { func, f_script, ident, owner, env, removed }
+                    FastPlan::One { conn, removed }
                 } else {
                     let gen_arc = s.disconnect_gen.clone();
                     let init_gen = gen_arc.load(std::sync::atomic::Ordering::Relaxed);
@@ -855,10 +823,10 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
 
     match plan {
         FastPlan::Empty => return,
-        FastPlan::One { func, f_script, ident, owner, env, removed } => {
+        FastPlan::One { conn, removed } => {
             rustudio_core::bench::add("dis_resumes", 0.0, 1);
             let call_args = super::table_copy::materialize_args_owned(lua, args);
-            invoke_handler(lua, &key.1, func, f_script, ident, owner, env, call_args, false);
+            invoke_handler(lua, &key.1, &conn, std::borrow::Cow::Owned(call_args));
             if removed {
                 actor_scheduler::forget(lua, key);
                 super::prune_listener(lua, key.0);
@@ -868,23 +836,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         FastPlan::Many { conns, gen_arc, init_gen, count } => {
             use std::sync::atomic::Ordering;
             rustudio_core::bench::add("dis_resumes", 0.0, count as u64);
-            let fast_mode = !rustudio_core::bench::lua_prof_on()
-                && !crate::script_profiler::on()
-                && !rustudio_core::bench::hitch_on();
             let has_tables = args.iter().any(|v| matches!(v, Value::Table(_)));
             let mut removed = false;
-            let mut args_opt = Some(args);
-            let outermost = if fast_mode { super::begin_budget(lua) } else { false };
-            let cur_script_slot = if fast_mode {
-                unsafe { lua.exec_raw_lua(|raw| super::security::script_slot_of_state(raw.state())) }
-            } else {
-                1
-            };
-            // Keep one pooled reset thread across consecutive handlers with the same
-            // `(f_script, owner, ident)` and run consecutive matching handlers inside ONE
-            // `exec_raw_lua` call with `lua_settop(co, 0)` between handlers (and one
-            // `lua_resetthread(co)` when returning to the pool at the end).
-            let mut held: Option<((Option<Ref>, Option<Ref>, u8), Thread)> = None;
             let mut seen = 0usize;
             let mut i = conns.len();
             while i > 0 {
@@ -902,7 +855,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                         let live = s
                             .conns
                             .get(key)
-                            .is_some_and(|l| l.binary_search_by_key(&c.id, |x| x.id).is_ok());
+                            .is_some_and(|l| l.binary_search_by_key(&c.id, |x| x.id).is_ok())
+                            && !s.dead.contains(&c.id);
                         if live && c.once {
                             removed |= s.remove_conn_by_id(key, c.id);
                         }
@@ -912,156 +866,12 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                         continue;
                     }
                 }
-                if fast_mode
-                    && c.env.is_none()
-                    && (c.f_script.is_some() || cur_script_slot == 0)
-                    && !has_tables
-                {
-                    let pool_key = (c.f_script, c.owner, c.ident);
-                    let mut need_globals = false;
-                    let th = match held.take() {
-                        Some((hk, th)) if hk == pool_key => Some(th),
-                        Some((hk, old_th)) => {
-                            push_pool_thread(lua, hk, old_th);
-                            need_globals = c.f_script.is_none();
-                            pop_pool_thread(lua, pool_key)
-                        }
-                        None => {
-                            need_globals = c.f_script.is_none();
-                            pop_pool_thread(lua, pool_key)
-                        }
-                    };
-                    let th = match th {
-                        Some(th) => th,
-                        None => match domains::assets_cloud::scene::handler_thread(lua, c.func.clone(), c.ident) {
-                            Ok((th, _)) => {
-                                super::security::set_script(lua, &th, c.owner);
-                                let co = th.state();
-                                let st = unsafe {
-                                    lua.exec_raw_lua(|raw| {
-                                        let cur = raw.state();
-                                        let nargs = push_args_raw(raw, cur, co, args_opt.as_deref().unwrap());
-                                        let mut nres: std::ffi::c_int = 0;
-                                        let st = mlua::ffi::lua_resume(co, cur, nargs, &mut nres);
-                                        if st == mlua::ffi::LUA_OK || st == mlua::ffi::LUA_YIELD {
-                                            mlua::ffi::lua_settop(co, 0);
-                                        }
-                                        st
-                                    })
-                                };
-                                if st == mlua::ffi::LUA_OK {
-                                    if !unsafe { super::security::exposed_state(co) } {
-                                        held = Some((pool_key, th));
-                                    }
-                                } else if st != mlua::ffi::LUA_YIELD {
-                                    let err = unsafe { lua.exec_raw_lua(|raw| raw.rs_pop_error(co, st)) };
-                                    report_frames(lua, &err, thread_frames(lua, &th));
-                                }
-                                continue;
-                            }
-                            Err(e) => {
-                                report(lua, &e);
-                                continue;
-                            }
-                        },
-                    };
-                    let co = th.state();
-                    let args_slice = args_opt.as_deref().unwrap();
-                    let mut batch_err: Option<mlua::Error> = None;
-                    let mut keep_held = true;
-                    // Pre-classify 0-arg and 1-f64-arg (Heartbeat/RenderStepped/Changed) outside loop.
-                    let single_num: Option<f64> = match args_slice {
-                        [Value::Number(x)] => Some(*x),
-                        [Value::Integer(x)] => Some(*x as f64),
-                        _ => None,
-                    };
-                    let empty_args = args_slice.is_empty();
-                    unsafe {
-                        lua.exec_raw_lua(|raw| {
-                            use mlua::ffi;
-                            let cur = raw.state();
-                            let ref_thread = Lua::rs_ref_thread(cur);
-                            ffi::luaL_checkstack(co, args_slice.len() as std::ffi::c_int + 4, std::ptr::null());
-                            if need_globals {
-                                ffi::luaL_checkstack(cur, 2, std::ptr::null());
-                                ffi::lua_pushvalue(cur, ffi::LUA_GLOBALSINDEX);
-                                ffi::lua_xmove(cur, co, 1);
-                                ffi::lua_replace(co, ffi::LUA_GLOBALSINDEX);
-                            }
-                            loop {
-                                let hc = &conns[i];
-                                ffi::lua_xpush(ref_thread, co, hc.func.rs_ref_index());
-                                let nargs = if empty_args {
-                                    0
-                                } else if let Some(x) = single_num {
-                                    ffi::lua_pushnumber(co, x);
-                                    1
-                                } else {
-                                    push_args_raw(raw, cur, co, args_slice)
-                                };
-                                let mut nres: std::ffi::c_int = 0;
-                                let st = ffi::lua_resume(co, cur, nargs, &mut nres);
-                                if st == ffi::LUA_OK {
-                                    ffi::lua_settop(co, 0);
-                                    if super::security::exposed_state(co) {
-                                        keep_held = false;
-                                        break;
-                                    }
-                                } else if st == ffi::LUA_YIELD {
-                                    ffi::lua_settop(co, 0);
-                                    keep_held = false;
-                                    break;
-                                } else {
-                                    batch_err = Some(raw.rs_pop_error(co, st));
-                                    keep_held = false;
-                                    break;
-                                }
-                                if i == 0 || gen_arc.load(Ordering::Relaxed) != init_gen {
-                                    break;
-                                }
-                                let next_c = &conns[i - 1];
-                                if next_c.id <= seq
-                                    && !next_c.once
-                                    && next_c.env.is_none()
-                                    && (next_c.f_script, next_c.owner, next_c.ident) == pool_key
-                                {
-                                    i -= 1;
-                                    seen += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    if let Some(err) = batch_err {
-                        report_frames(lua, &err, thread_frames(lua, &th));
-                    } else if keep_held {
-                        held = Some((pool_key, th));
-                    }
-                    continue;
-                }
-                let call_args = if seen == count {
-                    super::table_copy::materialize_args_owned(lua, args_opt.take().unwrap())
+                let call_args = if has_tables {
+                    std::borrow::Cow::Owned(super::table_copy::materialize_args(lua, &args))
                 } else {
-                    super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
+                    std::borrow::Cow::Borrowed(args.as_slice())
                 };
-                invoke_handler(
-                    lua,
-                    &key.1,
-                    c.func.clone(),
-                    c.f_script,
-                    c.ident,
-                    c.owner,
-                    c.env.clone(),
-                    call_args,
-                    false,
-                );
-            }
-            if let Some((hk, th)) = held {
-                push_pool_thread(lua, hk, th);
-            }
-            if outermost {
-                super::end_budget(lua);
+                invoke_handler(lua, &key.1, c, call_args);
             }
             if removed {
                 actor_scheduler::forget(lua, key);
@@ -1076,15 +886,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     // interleaved in LIFO (newest-connected first) order.
     enum Target {
         Handler {
-            id: u64,
-            func: Function,
-            f_script: Option<Ref>,
-            ident: u8,
-            owner: Option<Ref>,
-            env: Option<Table>,
-            once: bool,
+            conn: Conn,
             retired: bool,
-            parallel: bool,
         },
         Waiter {
             id: u64,
@@ -1096,34 +899,14 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
         let mut targets: Vec<Target> = Vec::new();
         if let Some(v) = s.conns.get(key) {
             for c in v.iter().filter(|c| c.id <= seq) {
-                targets.push(Target::Handler {
-                    id: c.id,
-                    func: c.func.clone(),
-                    f_script: c.f_script,
-                    ident: c.ident,
-                    owner: c.owner,
-                    env: c.env.clone(),
-                    once: c.once,
-                    retired: false,
-                    parallel: c.parallel,
-                });
+                targets.push(Target::Handler { conn: c.clone(), retired: false });
             }
         }
         if !s.retired.is_empty() {
             if let Some((cutoff, v)) = s.retired.get(key) {
                 if seq <= *cutoff {
                     for c in v.iter().filter(|c| c.id <= seq) {
-                        targets.push(Target::Handler {
-                            id: c.id,
-                            func: c.func.clone(),
-                            f_script: c.f_script,
-                            ident: c.ident,
-                            owner: c.owner,
-                            env: c.env.clone(),
-                            once: c.once,
-                            retired: true,
-                            parallel: c.parallel,
-                        });
+                        targets.push(Target::Handler { conn: c.clone(), retired: true });
                     }
                 }
             }
@@ -1138,7 +921,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     // Sort descending by connection/waiter id (LIFO).
     targets.sort_by(|a, b| {
         let id_of = |t: &Target| match t {
-            Target::Handler { id, .. } | Target::Waiter { id, .. } => *id,
+            Target::Handler { conn, .. } => conn.id,
+            Target::Waiter { id, .. } => *id,
         };
         id_of(b).cmp(&id_of(a))
     });
@@ -1148,7 +932,8 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
     let mut args_opt = Some(args);
     for (idx, target) in targets.into_iter().enumerate() {
         match target {
-            Target::Handler { id, func: f, f_script, ident, owner, env, once, retired, parallel } => {
+            Target::Handler { conn, retired } => {
+                let (id, once) = (conn.id, conn.once);
                 // Verify connection was not disconnected by an earlier handler in this fire,
                 // and consume `Once` connections atomically before invoking them.
                 let still_live = {
@@ -1158,7 +943,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                     } else {
                         s.conns.get(key).map(|v| &**v)
                     };
-                    let live = list.is_some_and(|l| l.iter().any(|c| c.id == id));
+                    let live = list.is_some_and(|l| l.iter().any(|c| c.id == id)) && !s.dead.contains(&id);
                     if live && once {
                         removed |= s.remove_connections(key, retired, |c| c.id == id);
                     }
@@ -1172,7 +957,7 @@ fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u6
                 } else {
                     super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
                 };
-                invoke_handler(lua, &key.1, f, f_script, ident, owner, env, call_args, parallel);
+                invoke_handler(lua, &key.1, &conn, std::borrow::Cow::Owned(call_args));
             }
             Target::Waiter { th, .. } => {
                 let call_args = if idx + 1 == len {
@@ -1273,7 +1058,7 @@ mod tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(
             line(&out, "SYNC"),
-            "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c",
+            "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c",
             "{out:?}"
         );
     }
@@ -1300,8 +1085,8 @@ mod tests {
     fn immediate_runs_handlers_before_the_call_returns() {
         let out = run(Some(1), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
-        assert_eq!(line(&out, "SYNC"), "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c");
-        assert_eq!(line(&out, "LATER"), "changed5,prop,a,childP,descP,b,bind1,bind2,inner,c");
+        assert_eq!(line(&out, "SYNC"), "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c");
+        assert_eq!(line(&out, "LATER"), "changed5,prop,a,descP,childP,b,bind1,bind2,inner,c");
     }
 
     #[test]
@@ -1309,7 +1094,31 @@ mod tests {
         let out = run(Some(2), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "a,b,c");
-        assert_eq!(line(&out, "LATER"), "a,b,c,changed5,prop,childP,descP,bind1,inner,bind2");
+        assert_eq!(line(&out, "LATER"), "a,b,c,prop,changed5,descP,childP,bind1,inner,bind2");
+    }
+
+    #[test]
+    fn deferred_values_only_notify_eligible_listeners_in_class_order() {
+        let out = run(Some(2), r#"
+            local log = {}
+            local n = Instance.new('NumberValue')
+            local b = Instance.new('BoolValue')
+            assert(n.Changed ~= n.changed)
+            n.Changed:Connect(function(v) table.insert(log, 'n' .. tostring(v)) end)
+            n.Value = 1
+            n:GetPropertyChangedSignal('Value'):Connect(function() table.insert(log, 'prop') end)
+            n:GetPropertyChangedSignal('Name'):Connect(function() table.insert(log, 'rename') end)
+            n.changed:Once(function(v) table.insert(log, 'once' .. tostring(v)) end)
+            n.Name = 'New'
+            n.Parent = workspace
+            n.Value = 2
+            b.Changed:Connect(function(v) table.insert(log, tostring(v)) end)
+            b:GetPropertyChangedSignal('Value'):Connect(function() table.insert(log, 'bool') end)
+            b.Value = true
+            task.wait()
+            print('ORDER', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "ORDER"), "n1,rename,prop,once2,n2,true,bool", "{out:?}");
     }
 
     #[test]
@@ -1317,7 +1126,7 @@ mod tests {
         let out = run(Some(3), ORDER);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "SYNC"), "changed5,prop,a,b,bind1,bind2,inner,c");
-        assert_eq!(line(&out, "LATER"), "changed5,prop,a,b,bind1,bind2,inner,c,childP,descP");
+        assert_eq!(line(&out, "LATER"), "changed5,prop,a,b,bind1,bind2,inner,c,descP,childP");
     }
 
     #[test]
@@ -1491,6 +1300,333 @@ mod tests {
         assert_eq!(line(&out, "VALUE"), (MAX_REENTRANCY + 1).to_string(), "{out:?}");
         let errs: Vec<_> = out.iter().filter(|(l, _)| *l == Level::Error).collect();
         assert_eq!(errs.len(), 1, "{out:?}");
-        assert_eq!(errs[0].1, "Maximum event re-entrancy depth (80) exceeded for IntValue.Changed");
+        assert!(errs[0].1.starts_with("Maximum event re-entrancy depth exceeded for IntValue.Changed when calling anonymous function on line "), "{out:?}");
+    }
+
+    #[test]
+    fn an_error_listener_that_raises_stops_at_the_limit() {
+        // (one listener, then two: each level would fire two more)
+        for listeners in [1, 2] {
+            let src = format!(
+                r#"
+                local n = 0
+                for i = 1, {listeners} do
+                    game:GetService("ScriptContext").Error:Connect(function()
+                        n += 1
+                        error("heard")
+                    end)
+                end
+                task.spawn(function() error("first") end)
+                task.wait(0.1)
+                print("HEARD", n)
+                n = 0
+                task.spawn(function() error("second") end)
+                task.wait(0.1)
+                print("AGAIN", n)
+                "#
+            );
+            let out = run(Some(1), &src);
+            let limit = (listeners * MAX_REENTRANCY).to_string();
+            assert_eq!(line(&out, "HEARD"), limit, "{out:?}");
+            assert_eq!(line(&out, "AGAIN"), limit, "{out:?}");
+            let cuts = out
+                .iter()
+                .filter(|(_, m)| m.starts_with("Maximum event re-entrancy depth exceeded for ScriptContext.Error when calling "))
+                .count();
+            assert_eq!(cuts, 2, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn deferred_tasks_and_fires_share_order_and_depth() {
+        let out = run(Some(2), r#"
+            local e, log = Instance.new('BindableEvent'), {}
+            local function mark(n) table.insert(log, n) end
+            e.Event:Connect(mark)
+            for i = 1, 128 do
+                task.defer(mark, i*3-2)
+                e:Fire(i*3-1)
+                task.defer(function() mark(i*3) end)
+            end
+            task.wait()
+            for i = 1, 384 do assert(log[i] == i) end
+            local n = 0
+            local chain = Instance.new('BindableEvent')
+            chain.Event:Connect(function()
+                n += 1
+                task.defer(function() n += 1; chain:Fire() end)
+            end)
+            chain:Fire()
+            task.wait()
+            task.wait()
+            print('DEPTH', n)
+        "#);
+        assert_eq!(line(&out, "DEPTH"), MAX_REENTRANCY.to_string());
+        assert_eq!(out.iter().filter(|(l, _)| *l == Level::Error).count(), 1, "{out:?}");
+    }
+
+    #[test]
+    fn collection_callbacks_ignore_changes_before_entry_and_between_visits() {
+        let out = run(Some(2), r#"
+            local root = Instance.new('Folder', workspace)
+            local h = game:GetService('CollectionService'):CreateCollection('.Tracked', root)
+            local log = {}
+            local function mark(v) table.insert(log, v) end
+            h.OnAdded = function() mark('added') end
+            h.OnChanged = function(_, key) mark(key) end
+            local p = Instance.new('Part')
+            p.Name = 'outside'
+            p:AddTag('Tracked')
+            task.defer(mark, 'before')
+            p.Parent = root
+            task.defer(mark, 'after')
+            task.wait()
+            p.Parent = nil
+            p.Name = 'away'
+            p.Parent = root
+            task.wait()
+            print('ORDER', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "ORDER"), "before,added,Parent,after,Parent", "{out:?}");
+    }
+
+    #[test]
+    fn destroyed_signal_delivers_pending_work_unless_disconnected() {
+        let out = run(Some(2), r#"
+            local e, log = Instance.new('BindableEvent'), {}
+            local function mark(n) table.insert(log, n) end
+            local removed = e.Event:Connect(mark)
+            e.Event:Once(mark)
+            e:Fire('first')
+            e:Fire('second')
+            e:Destroy()
+            removed:Disconnect()
+            task.wait()
+            print('SEEN', table.concat(log, ','))
+        "#);
+        assert_eq!(line(&out, "SEEN"), "first");
+    }
+
+    /// Runs `src` as a deferred-mode server Script through `frames` play
+    /// frames as Game::play_tick drives them: task waits and delays (one
+    /// deferred round), Heartbeat (the rest), the legacy queue, then the
+    /// BindToRenderStep functions.
+    fn run_frames(src: &str, frames: usize) -> Vec<(Level, String)> {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(DomEnum::from_u32(2)));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let rs = rt.world_mut().and_then(|w| w.d().find_child(root, "RunService")).expect("RunService");
+        let dt = 1.0 / 60.0;
+        for _ in 0..frames {
+            rt.step_tasks(dt);
+            rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt)]);
+            rt.resume_legacy(dt);
+            let render: mlua::Function = rt.lua.globals().get("__rs_run_render_steps").unwrap();
+            render.call::<()>(dt).unwrap();
+        }
+        rt.leave().output
+    }
+
+    /// BindToRenderStep calls share pooled threads: a call that returned
+    /// leaves its thread to the next, even one the script holds; a call that
+    /// yields keeps it; each starts in its binder's memory category (Roblox
+    /// 0.747: REE render_step_threads).
+    #[test]
+    fn bound_calls_reuse_the_threads_returned_calls_left() {
+        let out = run_frames(
+            r#"
+            local seen, cats, n = {}, {}, 0
+            debug.setmemorycategory("binder")
+            game:GetService("RunService"):BindToRenderStep("t", 1, function()
+                n += 1
+                if n > 4 then return end
+                table.insert(seen, coroutine.running())
+                table.insert(cats, debug.getmemorycategory())
+                debug.setmemorycategory("inside")
+                if n == 2 then task.wait() end
+            end)
+            for _ = 1, 8 do task.wait() end
+            local ids = {}
+            for _, th in seen do
+                ids[#ids + 1] = tostring(table.find(seen, th))
+            end
+            print("BOUND", table.concat(ids, " "), table.concat(cats, " "))
+            "#,
+            12,
+        );
+        assert_eq!(line(&out, "BOUND"), "1 1 3 3 binder binder binder binder", "{out:?}");
+    }
+
+    /// The legacy queue resumes after Heartbeat, and the work it defers runs
+    /// to the end there; a task wait's deferred work gets one round before
+    /// Heartbeat.
+    #[test]
+    fn legacy_queue_resumes_after_heartbeat_with_a_full_flush() {
+        let out = run_frames(
+            r#"
+            local log = {}
+            local function chain(tag)
+                table.insert(log, tag)
+                task.defer(function()
+                    table.insert(log, tag .. "1")
+                    task.defer(function()
+                        table.insert(log, tag .. "2")
+                        if tag == "l" then print("ORDER", table.concat(log, " ")) end
+                    end)
+                end)
+            end
+            game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
+            task.wait()
+            task.spawn(function() task.wait() chain("t") end)
+            task.spawn(function() wait() chain("l") end)
+            "#,
+            10,
+        );
+        // (the wait() made at frame F's task point is due after frame F+1's
+        // Heartbeat: the legacy clock reads a frame ahead)
+        assert_eq!(line(&out, "ORDER"), "| t t1 | t2 l l1 l2", "{out:?}");
+    }
+
+    /// A WaitForChild that a delay's child ends resumes after Heartbeat, at
+    /// the legacy queue's point and before the legacy waits due there
+    /// (Roblox 0.747: REE waiter_expiry "added at delay").
+    #[test]
+    fn wait_for_child_resumes_first_at_the_legacy_point() {
+        let out = run_frames(
+            r#"
+            local log = {}
+            game:GetService("RunService").Heartbeat:Connect(function() table.insert(log, "|") end)
+            local p = Instance.new("Folder")
+            p.Parent = workspace
+            task.wait()
+            task.spawn(function() table.insert(log, "wfc=" .. p:WaitForChild("C").Name) end)
+            task.spawn(function() wait() table.insert(log, "legacy") end)
+            task.delay(0, function()
+                local c = Instance.new("Folder")
+                c.Name = "C"
+                c.Parent = p
+                table.insert(log, "add")
+            end)
+            task.wait()
+            task.wait()
+            task.wait()
+            print("ORDER", table.concat(log, " "))
+            "#,
+            10,
+        );
+        assert_eq!(line(&out, "ORDER"), "| add | wfc=C legacy |", "{out:?}");
+    }
+
+    /// Threads deferred to one flush share the script timeout's time: the
+    /// second of two 0.25 s threads under a 0.3 s limit is cut "for the
+    /// current resumption point"; a wait resumed alone has its own time; a
+    /// thread busy in a function it called is cut at the line of the call.
+    #[test]
+    fn script_timeout_is_shared_by_a_resumption_point() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.find_child(root, "Workspace").unwrap();
+        d.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("SignalBehavior2"), Variant::Enum(DomEnum::from_u32(2)));
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                // (level 1: the stack names `spin`'s caller, which -O2 inlines)
+                r#"--!optimize 1
+                local done = {}
+                local function spin(t) local s = os.clock() while os.clock() - s < t do end end
+                local function busy(name, t)
+                    return function() spin(t) done[name] = true end
+                end
+                task.wait()
+                task.defer(busy("a", 0.25))
+                task.defer(busy("b", 0.25))
+                task.wait()
+                task.wait()
+                task.spawn(function() task.wait() busy("c", 0.25)() end)
+                task.spawn(function() task.wait() busy("d", 0.25)() end)
+                task.wait()
+                task.wait()
+                task.defer(function()
+                    spin(0.35)
+                end)
+                task.wait()
+                task.wait()
+                print("DONE", tostring(done.a), tostring(done.b), tostring(done.c), tostring(done.d))
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.world_mut().unwrap().script_timeout = Some(0.3);
+        // (on the game clock: the spins and the timeout count os.clock's
+        // virtual time, so each thread is cut at the same call on a loaded
+        // machine; on the wall the timeout is checked every 100 ms, and the
+        // 0.35 s spin outran a 0.3 s limit when a check fell past its end)
+        crate::runtime::use_game_clock(&rt.lua);
+        rt.run_script(s);
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "DONE"), "true nil true true", "{out:?}");
+        let errors: Vec<&str> = out.iter().filter(|(l, _)| *l == Level::Error).map(|(_, m)| m.as_str()).collect();
+        assert_eq!(errors.len(), 2, "{out:?}");
+        assert!(errors[0].starts_with("Script timeout: exhausted allowed execution time for the current resumption point\n"), "{out:?}");
+        // (the line of the spin call in the deferred function: 17 of the source)
+        assert!(errors[1].contains(":17: Script timeout: exhausted allowed execution time"), "{out:?}");
+    }
+
+    /// Roblox's chat scripts listen to ScriptContext.Error: past the script
+    /// timeout each error makes that listener time out too, which is one more
+    /// error to hear.
+    #[test]
+    fn a_script_timeout_heard_by_an_error_listener_ends() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                game:GetService("ScriptContext").Error:Connect(function()
+                    os.clock()
+                end)
+                task.delay(0.1, function() print("DONE", "yes") end)
+                local v = Instance.new("IntValue")
+                v.Changed:Connect(function()
+                    local s = os.clock()
+                    while os.clock() - s < 5 do end
+                end)
+                v.Value = 1
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.world_mut().unwrap().script_timeout = Some(0.3);
+        crate::runtime::use_game_clock(&rt.lua);
+        rt.run_script(s);
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "DONE"), "yes", "{out:?}");
+        // (line 3 of the source: the listener's os.clock)
+        let heard = out.iter().filter(|(l, m)| *l == Level::Error && m.contains("Script timeout") && m.contains(", Line 3\n")).count();
+        assert_eq!(heard, MAX_REENTRANCY as usize, "{out:?}");
     }
 }

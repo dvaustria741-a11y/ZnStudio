@@ -29,6 +29,7 @@ fn should_show_startup_dialog() -> bool {
                 | "--selftest"
                 | "--bench"
                 | "--play-only"
+                | "--playtest-only"
                 | "--ui-shots"
                 | "--fidelity"
                 | "--help"

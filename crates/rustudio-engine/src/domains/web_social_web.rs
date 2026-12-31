@@ -16,7 +16,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PlayerOwnsBundle", "MarketplaceService"),
     ("PlayerOwnsBundleAsync", "MarketplaceService"),
     ("UserOwnsGamePassAsync", "MarketplaceService"),
-    ("PlayerHasPass", "MarketplaceService"),
+    ("PlayerHasPass", "GamePassService"),
     ("GetDeveloperProductsAsync", "MarketplaceService"),
     ("GetBadgeInfoAsync", "BadgeService"),
     ("UserHasBadgeAsync", "BadgeService"),
@@ -53,6 +53,18 @@ fn id_arg(a: &Table, i: usize) -> mlua::Result<u64> {
 fn session_cookie() -> Option<String> {
     rustudio_core::assets::session_client()
         .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|cl| cl.session.downloader().cookie_value())))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn status_err(code: u16) -> String {
@@ -179,7 +191,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let url = if cursor.is_empty() {
                         format!("https://apis.roblox.com/developer-products/v2/universes/{universe}/developerproducts?limit=50")
                     } else {
-                        format!("https://apis.roblox.com/developer-products/v2/universes/{universe}/developerproducts?limit=50&cursor={cursor}")
+                        let encoded = percent_encode_query(&cursor);
+                        format!("https://apis.roblox.com/developer-products/v2/universes/{universe}/developerproducts?limit=50&cursor={encoded}")
                     };
                     Req { method: "GET", url, body: None, fallback_json: None }
                 }

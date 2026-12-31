@@ -13,6 +13,9 @@ use std::sync::Mutex;
 /// prewarming is skipped and GPU resource drops/destroys stay on the calling
 /// thread instead of contending from background threads.
 static SINGLE_THREAD_GPU: AtomicBool = AtomicBool::new(false);
+/// Latched once any speculative prewarm or caller reports GPU memory pressure,
+/// stopping background prewarming from starving critical renderer allocations.
+static PREWARM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_single_thread_gpu(single: bool) {
     SINGLE_THREAD_GPU.store(single, Ordering::Release);
@@ -20,6 +23,13 @@ pub fn set_single_thread_gpu(single: bool) {
 
 pub fn single_thread_gpu() -> bool {
     SINGLE_THREAD_GPU.load(Ordering::Acquire)
+}
+
+/// Disables further speculative prewarming and releases any already-pooled
+/// speculative textures to reclaim VRAM under memory pressure.
+pub fn disable_after_oom() {
+    PREWARM_DISABLED.store(true, Ordering::Release);
+    drop_except(&[]);
 }
 
 /// What a pooled texture is (2D, one layer, one sample).
@@ -58,7 +68,10 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
 }
 
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
-    if single_thread_gpu() || device.adapter_info().backend == wgpu::Backend::Gl {
+    if single_thread_gpu()
+        || PREWARM_DISABLED.load(Ordering::Acquire)
+        || device.adapter_info().backend == wgpu::Backend::Gl
+    {
         return;
     }
     {
@@ -70,6 +83,10 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
     }
     let (device, queue) = (device.clone(), queue.clone());
     let spawned = std::thread::Builder::new().name("gpu-prewarm".into()).spawn(move || {
+        // Guard speculative texture allocation so an OutOfMemory failure never
+        // submits invalid clear passes or hands out an invalid texture from `take()`.
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("prewarmed"),
             size: wgpu::Extent3d { width: key.width, height: key.height, depth_or_array_layers: 1 },
@@ -80,6 +97,27 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
             usage: key.usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        let val_err = crate::renderer::pop_error_scope(val_scope);
+        let oom_err = crate::renderer::pop_error_scope(oom_scope);
+        if oom_err.is_some() || val_err.is_some() {
+            if let Some(err) = oom_err {
+                log::warn!(
+                    "egui_wgpu: skipping speculative prewarm {}x{} ({} mips) under GPU memory pressure: {err}",
+                    key.width, key.height, key.mip_levels
+                );
+                PREWARM_DISABLED.store(true, Ordering::Release);
+            } else if let Some(err) = val_err {
+                log::warn!(
+                    "egui_wgpu: skipping speculative prewarm {}x{} ({} mips): {err}",
+                    key.width, key.height, key.mip_levels
+                );
+            }
+            pool().making.retain(|k| *k != key);
+            if PREWARM_DISABLED.load(Ordering::Acquire) {
+                drop_except(&[]);
+            }
+            return;
+        }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prewarm clear") });
         for level in 0..key.mip_levels {
             let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -104,7 +142,12 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
         queue.submit([enc.finish()]);
         let mut p = pool();
         p.making.retain(|k| *k != key);
-        p.ready.push((key, texture));
+        if PREWARM_DISABLED.load(Ordering::Acquire) {
+            drop(p);
+            drop_gpu_later(texture);
+        } else {
+            p.ready.push((key, texture));
+        }
     });
     if spawned.is_err() {
         pool().making.retain(|k| *k != key);

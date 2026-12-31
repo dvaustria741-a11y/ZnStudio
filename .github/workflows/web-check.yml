@@ -31,10 +31,9 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
       - name: Cache wasi-sdk 34.0 (for Luau wasm32 build)
         id: wasi-sdk
         uses: actions/cache@v4

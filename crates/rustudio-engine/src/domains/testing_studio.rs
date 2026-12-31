@@ -288,7 +288,16 @@ pub fn call(
             if !matches!(f, Value::Nil | Value::Function(_)) {
                 return Err(rt_err(format!("Unable to cast {} to Function", f.type_name())));
             }
-            store(lua, this)?.set("__close", f)?;
+            let st = store(lua, this)?;
+            let is_fn = matches!(f, Value::Function(_));
+            st.set("__close", f)?;
+            if is_fn {
+                st.set("__close_ident", crate::runtime::security::current(lua))?;
+                st.set("__close_slot", crate::runtime::security::current_script_slot(lua))?;
+            } else {
+                st.set("__close_ident", Value::Nil)?;
+                st.set("__close_slot", Value::Nil)?;
+            }
             ret0()
         })(),
         _ => return None,

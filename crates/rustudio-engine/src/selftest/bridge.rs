@@ -401,7 +401,7 @@ fn bridge_settings_globals_are_instances() {
         print("ugs", typeof(ugs), ugs.ClassName, ugs.Parent == us, us.GameSettings == ugs, ugs.MouseSensitivity)
         local changed
         ugs.Changed:Connect(function(k) changed = k end)
-        ugs.MouseSensitivity = 1
+        ugs.MouseSensitivity = 2
         task.wait()
         print("ugs2", ugs.MouseSensitivity, changed, us:IsUserFeatureEnabled("UserNewPoppercam4"), select(2, pcall(us.IsUserFeatureEnabled, us, "Bogus")))
         print("stats", typeof(stats()), tostring(stats()), stats() == game:GetService("Stats"))
@@ -413,8 +413,8 @@ fn bridge_settings_globals_are_instances() {
         &text,
         &[
             "us Instance GlobalBasicSettings UserSettings true true",
-            "ugs Instance UserGameSettings true true 0.52",
-            "ugs2 1 MouseSensitivity true Flag Bogus does not exist",
+            "ugs Instance UserGameSettings true true 1",
+            "ugs2 2 MouseSensitivity true Flag Bogus does not exist",
             "stats Instance Stats true",
             "dm false The current thread cannot call 'DebuggerManager' (lacking capability Plugin)",
         ],

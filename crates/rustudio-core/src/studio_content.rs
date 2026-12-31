@@ -25,7 +25,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// (package, folder it unpacks into, relative to the Studio root).
@@ -73,13 +74,35 @@ pub fn installed() -> Option<PathBuf> {
 
 static MESSAGES: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
 
-/// Messages for Output from the background download: (is_error, text).
+/// Messages for Output from code without a way to it (the background download,
+/// collision data): (is_error, text).
 pub fn take_messages() -> Vec<(bool, String)> {
     MESSAGES.lock().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default()
 }
-fn post(err: bool, t: String) {
+pub fn post(err: bool, t: String) {
     if let Ok(mut m) = MESSAGES.lock() {
         m.push((err, t));
+    }
+}
+
+static CONTENT_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever Studio content installation or backfill
+/// finishes, so the editor and GUI font cache refresh automatically.
+pub fn generation() -> u64 {
+    CONTENT_GEN.load(Ordering::Acquire)
+}
+
+/// True while a background Studio content download or backfill is currently
+/// running on this machine.
+pub fn is_installing() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        BG_INSTALL_IN_FLIGHT.load(Ordering::Acquire)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
     }
 }
 
@@ -106,7 +129,9 @@ pub fn spawn_background_install_if_missing() {
         let need_vs = !has_view_selector(&root);
         let need_lp = !has_lua_package_assets(&root);
         let need_ui = !has_studio_ui_textures(&root);
-        if root == install_dir() && (need_vs || need_lp || need_ui) {
+        let need_rm = !has_reflection_metadata(&root);
+        let need_fonts = !has_fonts(&root);
+        if root == install_dir() && (need_vs || need_lp || need_ui || need_rm || need_fonts) {
             if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -115,20 +140,39 @@ pub fn spawn_background_install_if_missing() {
                     let version = version.to_owned();
                     let spawned = std::thread::Builder::new().name("studio-content-upgrade".into()).spawn(move || {
                         let a = agent();
+                        let mut updated = false;
+                        if need_fonts {
+                            match install_fonts(&a, &version, &root) {
+                                Ok(()) => updated = true,
+                                Err(e) => post(true, format!("Couldn't download Studio's fonts: {e}")),
+                            }
+                        }
                         if need_vs {
-                            if let Err(e) = install_view_selector(&a, &version, &root) {
-                                post(true, format!("Couldn't download Studio's View Selector: {e}"));
+                            match install_view_selector(&a, &version, &root) {
+                                Ok(()) => updated = true,
+                                Err(e) => post(true, format!("Couldn't download Studio's View Selector: {e}")),
                             }
                         }
                         if need_lp {
-                            if let Err(e) = install_lua_package_assets(&a, &version, &root) {
-                                post(true, format!("Couldn't download Studio's LuaPackages assets: {e}"));
+                            match install_lua_package_assets(&a, &version, &root) {
+                                Ok(()) => updated = true,
+                                Err(e) => post(true, format!("Couldn't download Studio's LuaPackages assets: {e}")),
                             }
                         }
                         if need_ui {
-                            if let Err(e) = install_studio_ui_textures(&a, &version, &root) {
-                                post(true, format!("Couldn't download Studio's UI textures: {e}"));
+                            match install_studio_ui_textures(&a, &version, &root) {
+                                Ok(()) => updated = true,
+                                Err(e) => post(true, format!("Couldn't download Studio's UI textures: {e}")),
                             }
+                        }
+                        if need_rm {
+                            match install_reflection_metadata(&a, &version, &root) {
+                                Ok(()) => updated = true,
+                                Err(e) => post(true, format!("Couldn't download Studio's ReflectionMetadata.xml: {e}")),
+                            }
+                        }
+                        if updated {
+                            CONTENT_GEN.fetch_add(1, Ordering::AcqRel);
                         }
                         BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
                     });
@@ -160,7 +204,7 @@ pub fn spawn_background_install_if_missing() {
         post(false, "No Roblox Studio install found: downloading Studio's built-in content (default character, player scripts, fonts, textures, sounds; about 60 MB) from Roblox's CDN…".into());
         match install(&|_| {}) {
             Ok(v) => post(false, format!(
-                "Studio content {v} installed in {}. Play now uses Roblox's default character and player scripts; restart rustudio to use Studio's fonts everywhere.",
+                "Studio content {v} installed in {}. Play now uses Roblox's default character, player scripts, and Studio fonts.",
                 install_dir().display()
             )),
             Err(e) => post(true, format!(
@@ -575,6 +619,50 @@ fn has_studio_ui_textures(root: &Path) -> bool {
         && root.join("StudioContent/textures/StudioToolbox/RoundedBackground.png").is_file()
 }
 
+fn has_fonts(root: &Path) -> bool {
+    root.join("content/fonts/families/SourceSansPro.json").is_file()
+        && root.join("content/fonts/families/FredokaOne.json").is_file()
+        && root.join("content/fonts/FredokaOne-Regular.ttf").is_file()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_fonts(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+    let pkg = "content-fonts.zip";
+    let url = format!("{CDN}/{version}-{pkg}");
+    let base = root.join("content/fonts");
+    let tmp = root.join(format!(".{pkg}-{}.part", std::process::id()));
+    extract_remote_zip(agent, &url, tmp, &url, false, |e, file| {
+        if e.name.ends_with(['/', '\\']) {
+            return Ok(());
+        }
+        let data = Zip::read_entry_from_file(file, e)
+            .map_err(|err| format!("{url} {}: {err}", e.name))?;
+        write_file(&base, &e.name, &data)
+    })?;
+    has_fonts(root)
+        .then_some(())
+        .ok_or_else(|| "Studio packages are missing content/fonts files".into())
+}
+
+fn has_reflection_metadata(root: &Path) -> bool {
+    SINGLE_FILES.iter().all(|(_, file)| root.join(file).is_file())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_reflection_metadata(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+    for (pkg, file) in SINGLE_FILES {
+        if root.join(file).is_file() {
+            continue;
+        }
+        let url = format!("{CDN}/{version}-{pkg}");
+        let data = fetch_one(agent, &url, file)?;
+        write_file(root, file, &data)?;
+    }
+    has_reflection_metadata(root)
+        .then_some(())
+        .ok_or_else(|| "Studio packages are missing ReflectionMetadata.xml".into())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     for (pkg, sub) in [
@@ -617,17 +705,34 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
 
     let dest = install_dir();
     if std::fs::read_to_string(dest.join(MARKER)).is_ok_and(|s| s.trim() == format!("{version} {CONTENT_REVISION}")) {
+        let mut updated = false;
+        if !has_fonts(&dest) {
+            progress("downloading Studio fonts");
+            install_fonts(&agent, &version, &dest)?;
+            updated = true;
+        }
         if !has_view_selector(&dest) {
             progress("downloading Studio View Selector");
             install_view_selector(&agent, &version, &dest)?;
+            updated = true;
         }
         if !has_lua_package_assets(&dest) {
             progress("downloading Studio LuaPackages UI assets");
             install_lua_package_assets(&agent, &version, &dest)?;
+            updated = true;
         }
         if !has_studio_ui_textures(&dest) {
             progress("downloading Studio UI textures");
             install_studio_ui_textures(&agent, &version, &dest)?;
+            updated = true;
+        }
+        if !has_reflection_metadata(&dest) {
+            progress("fetching ReflectionMetadata.xml");
+            install_reflection_metadata(&agent, &version, &dest)?;
+            updated = true;
+        }
+        if updated {
+            CONTENT_GEN.fetch_add(1, Ordering::AcqRel);
         }
         progress("already installed");
         return Ok(version);
@@ -722,6 +827,7 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&stage, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    CONTENT_GEN.fetch_add(1, Ordering::AcqRel);
     progress(&format!("installed in {}", dest.display()));
     Ok(version)
 }
@@ -1175,5 +1281,31 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn has_reflection_metadata_detects_missing_and_present() {
+        let dir = std::env::temp_dir().join(format!("rs-sc-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_reflection_metadata(&dir));
+        std::fs::write(dir.join("ReflectionMetadata.xml"), "<roblox/>").unwrap();
+        assert!(has_reflection_metadata(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_fonts_detects_missing_and_present() {
+        let dir = std::env::temp_dir().join(format!("rs-sc-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("content/fonts/families")).unwrap();
+        assert!(!has_fonts(&dir));
+        std::fs::write(dir.join("content/fonts/families/SourceSansPro.json"), "{}").unwrap();
+        assert!(!has_fonts(&dir));
+        std::fs::write(dir.join("content/fonts/families/FredokaOne.json"), "{}").unwrap();
+        assert!(!has_fonts(&dir));
+        std::fs::write(dir.join("content/fonts/FredokaOne-Regular.ttf"), b"ttf").unwrap();
+        assert!(has_fonts(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

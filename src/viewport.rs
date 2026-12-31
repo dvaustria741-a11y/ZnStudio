@@ -33,6 +33,10 @@ pub(crate) fn gizmo_color(axis: usize) -> Color32 {
 
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 
+fn color_rgba(c: Color32) -> [f32; 4] {
+    [c.r(), c.g(), c.b(), c.a()].map(|v| v as f32 / 255.0)
+}
+
 fn selection_sig(sel: &[Ref]) -> (usize, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -144,6 +148,88 @@ pub struct PinchScaleDrag {
     pub(crate) pivots: Vec<crate::part_drag::PivotSnapshot>,
     pub last_good_factor: f32,
     pub current_factor: f32,
+}
+
+/// Hold delay before snapped arrow-key camera rotation starts repeating (s).
+/// Long enough that any tap always produces strictly one snap.
+pub(crate) const ARROW_SNAP_HOLD_DELAY_SECS: f32 = 0.40;
+/// Repeat interval between consecutive snapped turns while an arrow key is held (s).
+pub(crate) const ARROW_SNAP_REPEAT_INTERVAL_SECS: f32 = 0.14;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ArrowSnapAxisState {
+    dir: i8,
+    held_secs: f32,
+    next_repeat_secs: f32,
+}
+
+impl ArrowSnapAxisState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advances one axis and returns `(step_dir, wait_until_next_repeat_secs)`.
+    /// Guarantees a tap (single press or same-frame press+release) fires at
+    /// most one snap, and continuous holding repeats only after
+    /// `ARROW_SNAP_HOLD_DELAY_SECS` when `hold_repeat` is enabled.
+    fn step(&mut self, held_dir: i8, fresh_tap_dir: i8, dt: f32, hold_repeat: bool) -> (i8, Option<f32>) {
+        if held_dir == 0 {
+            let was_idle = self.dir == 0;
+            self.reset();
+            if was_idle && fresh_tap_dir != 0 {
+                return (fresh_tap_dir, None);
+            }
+            return (0, None);
+        }
+        if held_dir != self.dir {
+            self.dir = held_dir;
+            self.held_secs = 0.0;
+            self.next_repeat_secs = ARROW_SNAP_HOLD_DELAY_SECS;
+            return (held_dir, hold_repeat.then_some(ARROW_SNAP_HOLD_DELAY_SECS));
+        }
+        if !hold_repeat {
+            return (0, None);
+        }
+        self.held_secs += dt.max(0.0);
+        if self.held_secs + 1e-5 >= self.next_repeat_secs {
+            self.next_repeat_secs = self.held_secs + ARROW_SNAP_REPEAT_INTERVAL_SECS;
+            (held_dir, Some(ARROW_SNAP_REPEAT_INTERVAL_SECS))
+        } else {
+            (0, Some((self.next_repeat_secs - self.held_secs).max(0.01)))
+        }
+    }
+}
+
+/// Tap/hold repeat tracker for snapped arrow-key viewport camera rotation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ArrowCameraSnapState {
+    yaw: ArrowSnapAxisState,
+    pitch: ArrowSnapAxisState,
+}
+
+impl ArrowCameraSnapState {
+    pub fn reset(&mut self) {
+        self.yaw.reset();
+        self.pitch.reset();
+    }
+
+    fn step(
+        &mut self,
+        held_yaw: i8,
+        held_pitch: i8,
+        tap_yaw: i8,
+        tap_pitch: i8,
+        dt: f32,
+        hold_repeat: bool,
+    ) -> (i8, i8, Option<f32>) {
+        let (sy, wy) = self.yaw.step(held_yaw, tap_yaw, dt, hold_repeat);
+        let (sp, wp) = self.pitch.step(held_pitch, tap_pitch, dt, hold_repeat);
+        let wait = match (wy, wp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        (sy, sp, wait)
+    }
 }
 
 pub fn fly_boost_at(held: f32) -> f32 {
@@ -660,15 +746,19 @@ impl Editor {
         }
         let r = self.game.gui.object_at(p)?;
         let doc = &self.game.doc;
+        let mut in_screen_gui = false;
         let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
         while let Some(a) = cur.filter(|a| a.is_some()) {
             let inst = doc.dom.get_by_ref(a)?;
-            if inst.class == "ScreenGui" {
-                return Some(r);
+            match inst.class.as_str() {
+                "ScreenGui" => in_screen_gui = true,
+                // Roblox's own interface over a running client is not the place's.
+                "CoreGui" => return None,
+                _ => {}
             }
             cur = Some(inst.parent());
         }
-        None
+        in_screen_gui.then_some(r)
     }
 
     /// Fly speed multiplier over the base step, Studio's rule:
@@ -843,7 +933,7 @@ impl Editor {
         Some(next_locked)
     }
 
-    fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
+    pub(crate) fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
         let lock_tool = self.tool == Tool::Lock;
         let key = HoverKey {
             mesh_generation: rustudio_core::assets::mesh_generation(),
@@ -955,7 +1045,7 @@ impl Editor {
     /// Screen-space handle shapes for the active tool, sorted back-to-front by
     /// camera-space depth so closer handles always paint on top of farther ones
     /// (never drawing a back-facing up/down handle over a closer horizontal handle).
-    fn handles(&self, rect: Rect) -> Vec<(Handle, Vec<Pos2>)> {
+    pub(crate) fn handles(&self, rect: Rect) -> Vec<(Handle, Vec<Pos2>)> {
         let mut with_depth = if self.tool == Tool::Transform {
             [Tool::Move, Tool::Scale, Tool::Rotate]
                 .into_iter()
@@ -1050,7 +1140,7 @@ impl Editor {
         out
     }
 
-    fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+    pub(crate) fn handle_at(&self, rect: Rect, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
         self.handle_at_excluding(rect, handles, p, None)
     }
 
@@ -2266,26 +2356,22 @@ impl Editor {
             .doc
             .record_drag_with_removed(label, changes, created_joints, drag.prepared_joints.broken);
     }
+}
 
-    pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
-        self.viewport_ui_inner(ui, false);
-    }
+struct DeviceSimFrame {
+    panel: Rect,
+    rect: Rect,
+    device: Option<rustudio_player::device_view::DeviceView>,
+    frame_art: Option<rustudio_core::devices::FrameArt>,
+    sim_actions: Vec<String>,
+    mobile: bool,
+}
 
-    pub(crate) fn immersive_viewport_ui(&mut self, ui: &mut egui::Ui) {
-        self.viewport_ui_inner(ui, true);
-    }
-
-    fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
-        let full = ui.available_rect_before_wrap();
+impl Editor {
+    fn begin_device_sim_frame(&mut self, ui: &mut egui::Ui, full: Rect, enabled: bool) -> DeviceSimFrame {
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        // Test > Device Simulator: its bar over the view; the 3D view, its
-        // tools and picking live in the simulated device's screen; the rest
-        // of the panel is letterbox (presses there do nothing).
-        // On Mobile UI, the floating glass Device Simulator bar is drawn in
-        // `mobile_editor_ui` so it sits cleanly below the floating mobile HUD
-        // instead of underneath it.
         let mut sim_actions = Vec::new();
-        let panel = if self.device_sim.shown && !immersive {
+        let panel = if enabled && self.device_sim.shown {
             if mobile {
                 self.mobile_device_sim_panel(full, ui.ctx(), self.game.is_playing())
             } else {
@@ -2297,28 +2383,34 @@ impl Editor {
         } else {
             full
         };
-        self.game.view_panel = panel;
         let view_area = if mobile {
             panel
         } else {
             Rect::from_min_max(panel.min, egui::pos2(panel.max.x - mech::DEVICE_SCROLLBAR, panel.max.y))
         };
-        self.game.device = if immersive { None } else { self.device_sim.view(view_area, ui.ctx().pixels_per_point()) };
-        self.game.controller_on = !immersive && self.device_sim.controller;
-        let frame_art = self.game.device.as_ref().and_then(|v| rustudio_core::devices::frame_art(&v.device.id));
-        let rect = match &self.game.device {
+        let device = if enabled {
+            self.device_sim.view(view_area, ui.ctx().pixels_per_point())
+        } else {
+            None
+        };
+        let frame_art = device
+            .as_ref()
+            .and_then(|v| rustudio_core::devices::frame_art(&v.device.id));
+        let rect = match &device {
             Some(v) => {
                 // (a device bigger than the panel: its scroll bar and the
                 // wheel over the letterbox scroll it)
                 let over = self.device_sim.overflow(v, view_area);
                 let track = crate::device_sim::frames::scrollbar_track(panel);
-                let bar = ui.interact(track, egui::Id::new("devsim_scroll"), Sense::drag());
+                let bar = ui.interact(track, ui.id().with("devsim_scroll"), Sense::drag());
                 let mut scroll = self.device_sim.scroll;
                 if bar.dragged() && over.y > 0.0 {
                     scroll.y += bar.drag_delta().y * (track.height() + over.y) / track.height();
                 }
                 let wheel = ui.input(|i| i.smooth_scroll_delta);
-                let on_letterbox = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| panel.contains(p) && !v.screen_win.contains(p));
+                let on_letterbox = ui
+                    .input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| panel.contains(p) && !v.screen_win.contains(p));
                 if on_letterbox && over != Vec2::ZERO {
                     scroll -= wheel;
                 }
@@ -2347,8 +2439,146 @@ impl Editor {
             }
             None => if mobile { full } else { panel },
         };
+        DeviceSimFrame {
+            panel,
+            rect,
+            device,
+            frame_art,
+            sim_actions,
+            mobile,
+        }
+    }
+
+    fn finish_device_sim_frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        sim: DeviceSimFrame,
+        show_windows: bool,
+    ) {
+        // The frame's rounded screen corners and cut-out, over the picture.
+        if let (Some(v), Some(art)) = (&sim.device, &sim.frame_art) {
+            crate::device_sim::frames::paint_over(&ui.painter_at(sim.panel), v, art);
+        }
+        if !sim.mobile {
+            if show_windows {
+                self.device_sim_windows(ctx, sim.panel, sim.sim_actions);
+            } else {
+                for a in sim.sim_actions {
+                    self.run_action(&a);
+                }
+            }
+        }
+    }
+
+    /// Renders a multi-window Play Client viewport (`Tab::PlayClient`, mobile
+    /// Play, or fullscreen Client) wrapped in the Device Simulator bar,
+    /// letterbox, bezel, and simulated screen rect whenever Device Simulator
+    /// is active (instead of showing the Device Simulator only on the Server
+    /// viewport). Returns the active client screen rect in window points.
+    pub(crate) fn play_client_viewport_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        idx: usize,
+        is_focused: bool,
+        in_app: bool,
+        immersive: bool,
+    ) -> Rect {
+        let full = ui.available_rect_before_wrap();
+        let ctx = ui.ctx().clone();
+        let sim = self.begin_device_sim_frame(ui, full, !immersive);
+        self.game.controller_on = !immersive && self.device_sim.controller;
+        if is_focused || !self.device_sim.shown {
+            self.game.view_panel = sim.panel;
+        }
+        let saved_device = if !is_focused && self.game.device.is_some() {
+            Some(self.game.device.clone())
+        } else {
+            None
+        };
+        self.game.device = sim.device.clone();
+
+        let rect = sim.rect;
+        if rect.is_positive() {
+            let mut client_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            client_ui.set_clip_rect(rect);
+            if immersive {
+                self.game.render_client_window_opts(
+                    &mut client_ui,
+                    idx,
+                    self.harness.run.started,
+                    self.ui.play_client_frame_dt,
+                    is_focused,
+                    in_app,
+                );
+            } else {
+                self.client_view_ui(&mut client_ui, idx, is_focused, in_app);
+            }
+        }
+
+        if let Some(prev) = saved_device {
+            self.game.device = prev;
+        }
+        let show_windows = !immersive && (is_focused || self.game.focused_play_client().is_none());
+        self.finish_device_sim_frame(ui, &ctx, sim, show_windows);
+        rect
+    }
+}
+
+impl Editor {
+    pub fn viewport_ui(&mut self, ui: &mut egui::Ui) {
+        self.viewport_ui_inner(ui, false);
+    }
+
+    pub(crate) fn immersive_viewport_ui(&mut self, ui: &mut egui::Ui) {
+        self.viewport_ui_inner(ui, true);
+    }
+
+    fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
+        let full = ui.available_rect_before_wrap();
+        if self.game.renderer.as_ref().is_some_and(|r| r.texture_id.is_none())
+            && (self.harness.plain()
+                || (self.harness.run.screenshot.is_some() && std::env::var_os("RUSTUDIO_PREVIEW_WARMUP").is_some()))
+            && self.game.preparing_editor_viewport()
+        {
+            let painter = ui.painter_at(full);
+            painter.rect_filled(full, 0.0, theme::panel_dark());
+            painter.text(
+                full.center(), egui::Align2::CENTER_CENTER, "Preparing 3D view…",
+                egui::FontId::proportional(14.0), theme::text(),
+            );
+            ui.allocate_rect(full, Sense::hover());
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        // Test > Device Simulator: its bar over the view; the 3D view, its
+        // tools and picking live in the simulated device's screen; the rest
+        // of the panel is letterbox (presses there do nothing).
+        // On Mobile UI, the floating glass Device Simulator bar is drawn in
+        // `mobile_editor_ui` so it sits cleanly below the floating mobile HUD
+        // instead of underneath it.
+        // In multi-window Play (`is_multi_window()`), this viewport is the
+        // Server view; Device Simulator runs on Client viewports instead.
+        let server_multi_window = self.game.is_multi_window();
+        let allow_device_sim = !immersive && !server_multi_window;
+        let sim = self.begin_device_sim_frame(ui, full, allow_device_sim);
+        let rect = sim.rect;
+        if allow_device_sim {
+            self.game.view_panel = sim.panel;
+            self.game.device = sim.device.clone();
+        } else if immersive || !self.device_sim.shown {
+            self.game.view_panel = sim.panel;
+            self.game.device = None;
+        }
+        self.game.controller_on = !immersive && self.device_sim.controller;
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
+        if self.game.play.is_some() {
+            if !self.game.is_multi_window() {
+                self.game.drain_play_clients_for_render(None);
+            }
+            self.prune_play_selection();
+        }
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = !immersive
@@ -2388,11 +2618,15 @@ impl Editor {
         let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
         let mobile_ui_on = rustudio_core::rustudio_settings::mobile_ui();
+        let dock_sep_dragging = egui_dock::is_dragging_separator(&ctx);
         let is_viewport_layer = |ed: &Editor, p: Pos2| -> bool {
             if modal_open && !immersive {
                 return false;
             }
             if !rect.contains(p) {
+                return false;
+            }
+            if dock_sep_dragging || egui_dock::point_hits_separator(&ctx, p) {
                 return false;
             }
             match ctx.layer_id_at(p) {
@@ -2483,6 +2717,9 @@ impl Editor {
         // While playing (the client's view), the mouse and keys belong to the
         // game: its camera scripts turn and zoom the view.
         let driving = self.game.play_game_input();
+        // A tool picked while the client is shown has the left button there;
+        // the keyboard, the wheel and the right button stay the game's.
+        let tool_in_play = driving && !immersive && !inspecting_pixel && self.game.studio_tool_active(None);
         let wheel = crate::game_view::wheel_events(&ctx);
         let notches: f32 = wheel.iter().sum();
         if !driving && (self.game.game_grab.is_some() || self.game.game_cursor_hidden) {
@@ -2491,6 +2728,17 @@ impl Editor {
         let exclusive_user_plugin = !driving && self.plugins.has_exclusive_user_plugin();
         if driving {
             self.game.update_game_mouse(&ctx, &resp, delta, &wheel);
+        } else if !context_menu_open
+            && !over_selector
+            && !over_ui_layer
+            && resp.hovered()
+            && notches != 0.0
+            && !ctrl
+            && !alt
+            && resp.hover_pos().is_some_and(|p| self.scroll_edit_gui(rect, p, notches, shift))
+        {
+            // A ScrollingFrame under the pointer took the wheel.
+            ctx.request_repaint();
         } else if !context_menu_open
             && !over_selector
             && !over_ui_layer
@@ -2558,7 +2806,10 @@ impl Editor {
         // WASD / Q / E fly the camera wherever the mouse is , except
         // while a text field or the script editor has the keyboard, a game
         // TextBox is focused, the game has the input (Play), an in-app Client
-        // window is focused, or Ctrl is held.
+        // window is focused, or Ctrl is held. Optional arrow-key camera
+        // rotation (disabled by default in Studio Settings -> rustudio ->
+        // Camera) also yields to Explorer tree navigation, GUI gizmo
+        // pixel-nudging, popups, and Alt shortcuts.
         let client_window_focused = self.game.is_multi_window() && self.game.focused_play_client().is_some();
         let keyboard_ok = !driving
             && !client_window_focused
@@ -2570,7 +2821,79 @@ impl Editor {
             && self.ui.insert_popup.is_none()
             && self.explorer.renaming.is_none()
             && !ctrl;
+        let playing = self.game.is_playing();
+        let arrow_setting_on = if playing {
+            rustudio_core::rustudio_settings::arrow_key_camera_rotate_playtest()
+        } else {
+            rustudio_core::rustudio_settings::arrow_key_camera_rotate()
+        };
+        let arrow_rotate_ok = keyboard_ok
+            && arrow_setting_on
+            && !alt
+            && !ui_popup_open
+            && !self.explorer.focused
+            && !self.gui_gizmo_owns_arrows(&ctx);
         let dt = self.game.fixed_dt.unwrap_or(dt);
+        if arrow_rotate_ok {
+            use egui::Key;
+            let yaw_dir = self.game.phys.down(Key::ArrowRight) as i8
+                - self.game.phys.down(Key::ArrowLeft) as i8;
+            let pitch_dir = self.game.phys.down(Key::ArrowDown) as i8
+                - self.game.phys.down(Key::ArrowUp) as i8;
+            if rustudio_core::rustudio_settings::arrow_key_camera_snap() {
+                let (tap_yaw, tap_pitch) = ctx.input(|i| {
+                    let mut right = false;
+                    let mut left = false;
+                    let mut down = false;
+                    let mut up = false;
+                    for ev in &i.events {
+                        if let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        } = ev
+                        {
+                            match key {
+                                Key::ArrowRight => right = true,
+                                Key::ArrowLeft => left = true,
+                                Key::ArrowDown => down = true,
+                                Key::ArrowUp => up = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    (right as i8 - left as i8, down as i8 - up as i8)
+                });
+                let hold_repeat = rustudio_core::rustudio_settings::arrow_key_camera_snap_hold();
+                let (step_yaw, step_pitch, wait_secs) =
+                    self.arrow_cam_snap
+                        .step(yaw_dir, pitch_dir, tap_yaw, tap_pitch, dt, hold_repeat);
+                if step_yaw != 0 || step_pitch != 0 {
+                    let step_deg =
+                        rustudio_core::rustudio_settings::arrow_key_camera_snap_degrees();
+                    let prefs = crate::studio_settings::camera_prefs();
+                    self.game.cam.snap_rotate(step_yaw, step_pitch, step_deg, &prefs);
+                    cam_rotating = true;
+                    ctx.request_repaint();
+                } else if let Some(delay) = wait_secs {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32(delay));
+                }
+            } else {
+                self.arrow_cam_snap.reset();
+                if yaw_dir != 0 || pitch_dir != 0 {
+                    // 90 deg/s at default sensitivity (0.3x when Shift is held).
+                    let deg_per_sec = if shift { 27.0 } else { 90.0 };
+                    let px = (deg_per_sec / rustudio_core::mech::LOOK_DEG_PER_PX) * dt;
+                    let prefs = crate::studio_settings::camera_prefs();
+                    self.game.cam.rotate(yaw_dir as f32 * px, pitch_dir as f32 * px, &prefs);
+                    cam_rotating = true;
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            self.arrow_cam_snap.reset();
+        }
         let mut moving = false;
         let mut ramp_mag = 0.0_f32;
         if !driving && !context_menu_open {
@@ -2640,6 +2963,9 @@ impl Editor {
             } else {
                 Default::default()
             };
+            if let Some(preview) = self.ugc.preview.as_mut() {
+                self.toolbox_vf.extend(preview.frames(&mut self.game.doc));
+            }
             let mut roots = self.game.gui.viewport_frames().clone();
             roots.extend(self.toolbox_vf.keys().copied());
             self.plugin_ui.collect_viewport_frames(&mut roots);
@@ -2653,7 +2979,8 @@ impl Editor {
         // unified virtual cursor engine knows when RMB over the 3D viewport
         // should lock cursor position for 3D camera orbit.
         let vm_rect = self.virtual_mouse.active_rect();
-        let vm_active = crate::virtual_mouse::is_virtual_mouse_active();
+        let vm_active = crate::virtual_mouse::is_virtual_mouse_active()
+            || crate::virtual_mouse::is_physical_mouse_active();
         {
             let mut vm_blocked = Vec::new();
             if let Some(r) = vm_rect {
@@ -2720,6 +3047,9 @@ impl Editor {
                 self.game.cam.pitch.to_bits(),
             )
         });
+        if tool_in_play {
+            cam_rotating = ctx.input(|i| i.pointer.secondary_down());
+        }
         let hover_handle = if self.drag.is_none() && !cam_rotating {
             pointer.and_then(|p| self.handle_at(rect, &handles, p))
         } else {
@@ -2729,7 +3059,7 @@ impl Editor {
         // while rotating/orbiting the camera, nor on touchscreens where fingers
         // don't hover and dragging the camera would otherwise flash hover
         // highlights over every part under the thumb.)
-        let in_play = driving;
+        let in_play = driving && !tool_in_play;
         let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
@@ -2769,7 +3099,9 @@ impl Editor {
         };
 
         self.game.sync_view_draws(&ctx);
-        self.sync_bee_preview(immersive);
+        let anim_showcase =
+            rustudio_core::rustudio_settings::mobile_ui() && self.mobile_anim_showcase_active();
+        self.sync_bee_preview(immersive || anim_showcase);
         let mut lines: Vec<LineVertex> = Vec::new();
         // (RUSTUDIO_NO_GRID hides it for lighting comparisons with Studio;
         // Studio's Play view has none, tools/fidelity demo shots.)
@@ -2783,7 +3115,9 @@ impl Editor {
             scene::grid_lines_at(&mut lines, self.ui.grid_size, [self.game.cam.pos.x, self.game.cam.pos.z]);
         }
         if !immersive {
-            self.native_plugins_viewport_lines(&mut lines);
+            if !anim_showcase {
+                self.native_plugins_viewport_lines(&mut lines);
+            }
             if !self.clean_view && !driving {
                 self.append_light_guide_lines(&mut lines);
                 self.append_explosion_guide_lines(&mut lines);
@@ -2794,10 +3128,13 @@ impl Editor {
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
-            // Performance resolution, bypassing any device/test size override).
+            // Performance resolution, bypassing any device/test size override),
+            // hiding editor gizmos from both scene and overlay adornment passes.
+            let adorn = std::mem::take(&mut self.game.extra_adorn);
             let previous = self.game.view_render_size.take();
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
+            self.game.extra_adorn = adorn;
         } else {
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
@@ -2807,6 +3144,13 @@ impl Editor {
         let playing = self.game.is_playing();
         let show_gui = self.ui.show_gui;
         self.game.show_core_gui = self.ui.show_core_gui;
+        // On a multi-window Server viewport, keep the Client's DeviceView off
+        // the Server's GUI pass without clearing it for the Client threads.
+        let saved_client_device = if server_multi_window {
+            self.game.device.take()
+        } else {
+            None
+        };
         let gui_took = self.game.draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
         // What plugins put in CoreGui, over the edit view, and the edit-mode
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
@@ -2832,10 +3176,18 @@ impl Editor {
             self.game.render_viewport_frames(&extra);
             if let (Some(r), Some(rs)) = (self.game.renderer.as_ref(), self.game.render_state.as_ref()) {
                 self.toolbox.preview.set_texture(|vf| r.vf_texture(vf));
+                if let Some(preview) = self.ugc.preview.as_mut() {
+                    preview.set_texture(|vf| r.vf_texture(vf));
+                }
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
                 for &(snap_id, vf) in &vf_snaps {
                     if !extra.contains_key(&vf) {
-                        rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        let in_client_win = self.game.play.as_ref().is_some_and(|s| {
+                            s.client_windows.iter().any(|w| w.doc.dom.get_by_ref(vf).is_some())
+                        });
+                        if !in_client_win {
+                            rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        }
                     } else if let Some(png) = r.readback_vf_png(rs, vf) {
                         let uri = format!("rbxtemp://rustudio/vf_snap_{snap_id}.png");
                         rustudio_core::assets::register_generated(&uri, png);
@@ -2852,6 +3204,9 @@ impl Editor {
             let adorn = std::mem::take(&mut self.game.extra_adorn);
             let highlights = std::mem::take(&mut self.game.extra_highlights);
             self.game.finish_view_gui(&ctx, rect, dt);
+            if saved_client_device.is_some() {
+                self.game.device = saved_client_device;
+            }
             self.game.extra_adorn = adorn;
             self.game.extra_highlights = highlights;
             // Same game input path, without editor gizmos, selection, context
@@ -2859,18 +3214,12 @@ impl Editor {
             self.game.game_viewport(ui, rect, &resp, gui_took);
             return;
         }
-        if self.game.play.is_none() {
-            self.game
-                .extra_adorn
-                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc));
-        }
         self.game.finish_view_gui(&ctx, rect, dt);
-        // The frame's rounded screen corners and cut-out, over the picture.
-        if let (Some(v), Some(art)) = (&self.game.device, &frame_art) {
-            crate::device_sim::frames::paint_over(&ui.painter_at(panel), v, art);
+        if saved_client_device.is_some() {
+            self.game.device = saved_client_device;
         }
-        if !mobile {
-            self.device_sim_windows(&ctx, panel, sim_actions);
+        if allow_device_sim {
+            self.finish_device_sim_frame(ui, &ctx, sim, true);
         }
 
         // Team Create collaborator camera name labels (Studio 0.748        // CloudEditAdornable): projected sphere center,
@@ -2907,13 +3256,7 @@ impl Editor {
         if !held && !pressed {
             self.plugin_ui.press_taken = false;
         }
-        // Gizmo handles on a part selected in Explorer stay usable even in
-        // Client Play view (including Alt+Scale), without sending a game click underneath them.
-        let over_handle = self.drag.is_some()
-            || (self.tool != Tool::None
-                && self.weld_place.is_none()
-                && pointer.is_some_and(|p| self.handle_at(rect, &handles, p).is_some()));
-        let in_game = self.game.game_viewport(ui, rect, &resp, gui_took || over_handle) || plugin_took;
+        let in_game = (self.game.game_viewport(ui, rect, &resp, gui_took) && !tool_in_play) || plugin_took;
         if let Some(Some(p0)) = self.weld_place {
             let valid = self.game.doc.exists(p0)
                 && self
@@ -2990,8 +3333,29 @@ impl Editor {
                         || self.mobile_ui.altitude_zone_rect.contains(p)
                         || vm_rect.is_some_and(|r| r.contains(p))
                 }));
+        let customizing = self.mobile_ui.customize_mode || self.mobile_ui.desktop_fly_customize;
+        // 2D ScreenGui editing takes priority over 3D native plugins (such as
+        // an open Animation Editor / Clip Editor+ panel, even when idle with no
+        // rig attached), while still yielding to active terrain brush strokes.
+        let gui_gizmo_took = self.gui_gizmo_input(
+            &ctx,
+            rect,
+            &resp,
+            pointer,
+            customizing
+                || in_game
+                || press_taken
+                || self.terrain_ed.stroke_active()
+                || modal_pick
+                || self.tool == Tool::Lock,
+        );
         let mut plugin_resp = resp.clone();
-        if plugin_on_pad || over_ui_layer {
+        if plugin_on_pad
+            || over_ui_layer
+            || gui_gizmo_took
+            || self.gui_gizmo.is_dragging()
+            || self.gui_gizmo.is_editing_text()
+        {
             plugin_resp.sense = Sense::hover();
         }
 
@@ -3000,6 +3364,10 @@ impl Editor {
         // Alt normally bypasses plugin picking. Let a keyboard-only pose
         // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
+            && !anim_showcase
+            && !gui_gizmo_took
+            && !self.gui_gizmo.is_dragging()
+            && !self.gui_gizmo.is_editing_text()
             && (!alt || (resp.hovered()
                 && !ctx.input(|i| i.pointer.any_down())
                 && crate::anim_editor::shortcuts::reset_pressed(&ctx)
@@ -3011,6 +3379,9 @@ impl Editor {
         // The Terrain Editor's brush has the left button while one is picked
         // (and an already-started stroke stays owned even if Alt is pressed mid-stroke).
         let terrain_brushing = !native_plugin_blocked
+            && !gui_gizmo_took
+            && !self.gui_gizmo.is_dragging()
+            && !self.gui_gizmo.is_editing_text()
             && !in_game
             && (!alt || self.terrain_ed.stroke_active())
             && !modal_pick
@@ -3018,18 +3389,7 @@ impl Editor {
             && self.terrain_brush_ui(&ctx, rect, &resp, pointer, &painter);
         let brushing = native_plugin_blocked || terrain_brushing;
 
-        if self.part_drag.is_some() {
-            for (key, tilt) in [(egui::Key::R, false), (egui::Key::T, true)] {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
-                    self.rotate_part_drag(tilt);
-                }
-            }
-        }
-        if self.part_drag.is_some() || self.drag.is_some() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H)) {
-                crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        self.drag_keys(&ctx);
         // Studio Shift+C toggles Snap to Parts; Shift+X toggles Grid Snap;
         // plain C toggles Comment Cursor (Roblox Studio's Toggle Comment Cursor).
         if !ctx.egui_wants_keyboard_input() && !self.plugin_ui.has_text_focus() && !driving {
@@ -3049,14 +3409,6 @@ impl Editor {
             }
         }
         // -------------------------------------------------- select & gizmo
-        let customizing = self.mobile_ui.customize_mode || self.mobile_ui.desktop_fly_customize;
-        let gui_gizmo_took = self.gui_gizmo_input(
-            &ctx,
-            rect,
-            &resp,
-            pointer,
-            customizing || in_game || press_taken || brushing || modal_pick || self.tool == Tool::Lock,
-        );
         let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
 
         // Multi-touch gizmo routing: allows pressing 2 gizmos at once (e.g.
@@ -3109,6 +3461,8 @@ impl Editor {
                     egui::TouchPhase::Start => {
                         let pad_busy = self.mobile_ui.joystick_active || self.mobile_ui.altitude_touch.is_some();
                         if !rect.contains(pos)
+                            || dock_sep_dragging
+                            || egui_dock::point_hits_separator(&ctx, pos)
                             || self.plugin_ui.core_gui_at(pos)
                             || self.plugin_ui.core_adornment_at(pos, 14.0)
                             || self.gui_gizmo_wants_pointer(rect, pos)
@@ -3227,6 +3581,7 @@ impl Editor {
         if pressed
             && !has_raw_touch
             && resp.is_pointer_button_down_on()
+            && !in_play
             && !customizing
             && !gui_gizmo_took
             && !matches!(self.tool, Tool::None | Tool::Lock)
@@ -3248,6 +3603,7 @@ impl Editor {
             }
         }
         if resp.drag_started_by(PointerButton::Primary)
+            && !in_play
             && !customizing
             && !gui_gizmo_took
             && !matches!(self.tool, Tool::None | Tool::Lock)
@@ -3278,36 +3634,77 @@ impl Editor {
                     };
                     self.marquee_centres.begin_drag(&self.marquee_base);
                 } else if touch_look_mode && !(vm_active && !has_raw_touch) {
-                    // On touchscreens / Mobile UI, only allow instant 1-finger free-drag
-                    // of a selected part in `Tool::Select`. In Move/Scale/Rotate/Transform,
-                    // gizmo handles manipulate the part while dragging anywhere off a handle
-                    // (even over the selected part body) cleanly orbits the camera.
-                    let can_touch_drag_part = !self.mobile_ui.joystick_active
+                    // A mouse in the Mobile UI drags a selected part in `Tool::Select` at
+                    // once; a finger has to hold it first (below).
+                    let can_drag_part = !has_raw_touch
+                        && !self.mobile_ui.joystick_active
                         && self.mobile_ui.altitude_touch.is_none()
                         && self.mobile_ui.viewport_touches.len() <= 1
                         && self.screen_gui_at(p).is_none()
                         && self.tool == Tool::Select
                         && self.is_selected_draggable_at(rect, p);
-                    if can_touch_drag_part && self.start_part_drag(rect, p, false) {
+                    if can_drag_part && self.start_part_drag(rect, p, false) {
                         self.mobile_ui.context_popover = None;
                         self.mobile_ui.look_touch = None;
                         self.mobile_ui.long_press = None;
                         crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     }
-                } else if self.screen_gui_at(p).is_some() {
-                    // A ScreenGui object under the pointer blocks 3D part drag /
-                    // 3D marquee (UIEditor handles GUI dragging when active).
-                    // SurfaceGuis / BillboardGuis on parts don't: the part under
-                    // them still drags and hovers.
-                } else if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
-                    && self.start_part_drag(rect, p, ctrl || shift)
-                {
-                    // Studio: pressing on a part and dragging moves it (src/part_drag.rs).
                 } else {
-                    self.marquee = Some(p);
-                    self.marquee_base = if ctrl || shift { self.game.doc.selection.clone() } else { Vec::new() };
-                    self.marquee_centres.begin_drag(&self.marquee_base);
+                    self.begin_body_drag(rect, p, ctrl || shift);
                 }
+            }
+        }
+        // On touchscreens / Mobile UI, 1-finger free-drag of a selected part needs
+        // `Tool::Select` and a short hold: a finger that moves at once turns the camera.
+        // In Move/Scale/Rotate/Transform, gizmo handles manipulate the part while dragging
+        // anywhere off a handle (even over the selected part body) cleanly orbits the camera.
+        // Held longer, the finger has opened the long-press menu: moving on closes it and
+        // carries the part. (Not from `drag_started_by`, which also fires for a finger that
+        // only stays down.)
+        let mut touch_drag_started = false;
+        // The finger is forgotten here, once it is up or another comes down, and not in the
+        // touch block below: that one is skipped while a menu or popup is open.
+        let another_or_up = raw_touch_events.iter().any(|&(tid, phase, _)| {
+            phase == egui::TouchPhase::Start
+                || (phase != egui::TouchPhase::Move
+                    && self.mobile_ui.part_touch.is_some_and(|(id, ..)| id == tid))
+        });
+        if another_or_up || ctx.input(|i| !i.any_touches() || i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.mobile_ui.part_touch = None;
+        }
+        if let Some((id, since, origin)) = self.mobile_ui.part_touch {
+            let slop = ctx.options(|o| o.input_options.max_click_dist);
+            let moved = raw_touch_events.iter().any(|&(tid, phase, pos)| {
+                tid == id && phase == egui::TouchPhase::Move && (pos - origin).length() > slop
+            });
+            if moved
+                && ctx.input(|i| i.time) - since >= mech::TOUCH_PART_DRAG_HOLD_S
+                && !in_play
+                && !in_game
+                && !alt
+                && !customizing
+                && !gui_gizmo_took
+                && !press_taken
+                && !brushing
+                && !modal_pick
+                && !box_select_active
+                && self.drag.is_none()
+                && self.part_drag.is_none()
+                && self.pinch_scale.is_none()
+                && !self.mobile_ui.joystick_active
+                && self.mobile_ui.altitude_touch.is_none()
+                && self.mobile_ui.viewport_touches.len() <= 1
+                && self.tool == Tool::Select
+                && self.is_selected_draggable_at(rect, origin)
+                && self.start_part_drag(rect, origin, false)
+            {
+                touch_drag_started = true;
+                self.mobile_ui.context_popover = None;
+                self.ui.viewport_menu_pos = None;
+                self.ui.viewport_menu_rect = None;
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.long_press = None;
+                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
             }
         }
         if primary_drag {
@@ -3319,21 +3716,7 @@ impl Editor {
                 .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
                 .or_else(|| self.drag.as_ref().map(|d| d.primary_last_pos));
             if let Some(p) = drag_pos {
-                if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
-                    self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
-                } else if let Some(d) = self.part_drag.as_mut() {
-                    // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
-                    d.shift = shift;
-                    // Alt held: keep the starting orientation (no Align Dragged Objects).
-                    d.alt = alt;
-                    self.update_part_drag(rect, p);
-                } else if let Some(start) = self.marquee {
-                    // Studio highlights what the box holds while it is dragged.
-                    // From 3 px of mouse travel (DragSelector.updateDrag).
-                    if (p - start).length() >= mech::DRAG_SELECT_MIN_PX {
-                        self.marquee_pick_live(rect, Rect::from_two_pos(start, p));
-                    }
-                }
+                self.drag_tools_to(rect, p, ctrl, alt, shift);
             }
         }
         let mut suppress_click_after_long_press = false;
@@ -3362,7 +3745,8 @@ impl Editor {
                 self.mobile_ui.suppress_look_until_no_touches = false;
             }
             self.finish_pinch_scale();
-            if self.part_drag.is_some() {
+            // (`ui_popup_open` can be the menu that a drag begun just now has closed)
+            if self.part_drag.is_some() && !touch_drag_started {
                 self.finish_part_drag();
             }
         }
@@ -3536,6 +3920,13 @@ impl Editor {
             {
                 self.mobile_ui.two_finger_tap.invalidate();
             }
+            if dock_sep_dragging {
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.look_touch_origin = None;
+                self.mobile_ui.look_touch_engaged = false;
+                self.mobile_ui.viewport_touches.clear();
+                self.mobile_ui.two_finger_tap.invalidate();
+            }
             for &(id, phase, pos) in &raw_touch_events {
                 if pad_ids.contains(&Some(id))
                     || self.virtual_mouse.is_touch_owned(id)
@@ -3585,13 +3976,13 @@ impl Editor {
                                 && self.is_selected_draggable_at(rect, pos);
                             if self.mobile_ui.viewport_touches.len() == 1 {
                                 self.mobile_ui.touch_tap_origin = Some(pos);
+                                self.mobile_ui.part_touch = on_selected_part.then_some((id, touch_now, pos));
                             } else {
                                 self.mobile_ui.touch_tap_origin = None;
                             }
                             if self.mobile_ui.look_touch.is_none()
                                 && self.mobile_ui.viewport_touches.len() == 1
                                 && !self.mobile_ui.suppress_look_until_no_touches
-                                && !on_selected_part
                                 && !self.plugin_ui.adorn_or_gui_taken
                             {
                                 self.mobile_ui.look_touch = Some((id, pos));
@@ -3605,6 +3996,7 @@ impl Editor {
                         if let Some(slot) = self.mobile_ui.viewport_touches.iter_mut().find(|(tid, _)| *tid == id) {
                             slot.1 = pos;
                         }
+                        let mut part_takes_touch = false;
                         if let Some((lid, prev)) = &mut self.mobile_ui.look_touch {
                             if *lid == id {
                                 const LOOK_DEADZONE_DP: f32 = 10.0;
@@ -3612,7 +4004,13 @@ impl Editor {
                                 if !self.mobile_ui.look_touch_engaged {
                                     let offset = pos - origin;
                                     let dist = offset.length();
-                                    if dist > LOOK_DEADZONE_DP {
+                                    let part_held = self.mobile_ui.part_touch.is_some_and(|(pid, since, _)| {
+                                        pid == id && touch_now - since >= mech::TOUCH_PART_DRAG_HOLD_S
+                                    });
+                                    if dist > LOOK_DEADZONE_DP && part_held {
+                                        part_takes_touch = true;
+                                    } else if dist > LOOK_DEADZONE_DP {
+                                        self.mobile_ui.part_touch = None;
                                         self.mobile_ui.look_touch_engaged = true;
                                         secondary_look_delta += offset * ((dist - LOOK_DEADZONE_DP) / dist);
                                         *prev = pos;
@@ -3624,6 +4022,10 @@ impl Editor {
                                     secondary_look_active = true;
                                 }
                             }
+                        }
+                        if part_takes_touch {
+                            self.mobile_ui.look_touch = None;
+                            self.mobile_ui.look_touch_origin = None;
                         }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
@@ -3650,7 +4052,7 @@ impl Editor {
                     }
                 }
             }
-            if two_finger_undo_fired && !in_game && !driving && !customizing {
+            if two_finger_undo_fired && !in_game && !driving && !customizing && !anim_showcase {
                 if self.mobile_anim_split_active() {
                     self.anim_history_step(true);
                 } else {
@@ -3718,7 +4120,8 @@ impl Editor {
                 self.mobile_ui.context_popover = None;
                 let t1 = self.mobile_ui.viewport_touches[0];
                 let t2 = self.mobile_ui.viewport_touches[1];
-                let can_pinch_scale = self.tool == Tool::Scale && self.has_selected_parts();
+                let can_pinch_scale =
+                    self.tool == Tool::Scale && self.has_selected_parts() && !anim_showcase;
                 let matches_existing = can_pinch_scale
                     && self
                         .pinch_scale
@@ -3846,22 +4249,11 @@ impl Editor {
         // camera rotation while holding LMB can fire `drag_stopped_by(Primary)` in
         // egui even though LMB is still held down).
         if !primary_down && (mouse_drag_active || self.marquee.is_some() || self.part_drag.is_some()) {
-            if mouse_drag_active {
-                self.finish_drag();
+            if self.part_drag.is_some() && !self.mobile_ui.viewport_touches.is_empty() {
+                self.mobile_ui.suppress_look_until_no_touches = true;
+                self.mobile_ui.look_touch = None;
             }
-            if self.part_drag.is_some() {
-                self.finish_part_drag();
-                if !self.mobile_ui.viewport_touches.is_empty() {
-                    self.mobile_ui.suppress_look_until_no_touches = true;
-                    self.mobile_ui.look_touch = None;
-                }
-            }
-            if let Some(start) = self.marquee.take() {
-                self.marquee_centres.clear_live_query();
-                if let Some(end) = ctx.input(|i| i.pointer.interact_pos()) {
-                    self.marquee_select(rect, Rect::from_two_pos(start, end));
-                }
-            }
+            self.release_tools(rect, ctx.input(|i| i.pointer.interact_pos()));
         }
         let primary_clicked = resp.clicked_by(PointerButton::Primary);
         let click_pointer = if touch_look_mode {
@@ -4002,29 +4394,7 @@ impl Editor {
             if let Some(p) = click_pointer {
                 self.mobile_ui.context_popover = None;
                 self.mobile_ui.open_dropdown = None;
-                // A ScreenGui object under the cursor is picked first, as in Studio.
-                // SurfaceGuis / BillboardGuis on parts fall through to 3D part selection.
-                // Alt+Click over overlapping ScreenGui objects cycles through the stack.
-                let gui_hit = if self.ui.show_gui {
-                    if alt {
-                        let stack = self.screen_guis_at(p);
-                        if stack.len() > 1 {
-                            let cur = self.game.doc.selection.last().copied();
-                            let next = cur
-                                .and_then(|c| stack.iter().position(|&r| r == c))
-                                .map(|i| stack[(i + 1) % stack.len()])
-                                .unwrap_or(stack[0]);
-                            Some(next)
-                        } else {
-                            self.screen_gui_at(p)
-                        }
-                    } else {
-                        self.screen_gui_at(p)
-                    }
-                } else {
-                    None
-                };
-                let hit = gui_hit.or_else(|| self.pick(rect, p, alt));
+                let hit = self.click_target(rect, p, alt);
                 let add_mode = ctrl
                     || shift
                     || (touch_look_mode
@@ -4041,27 +4411,13 @@ impl Editor {
                 if touch_look_mode {
                     self.mobile_ui.last_tap = Some((rustudio_core::time::Instant::now(), p, hit));
                 }
-                match (hit, add_mode) {
-                    (Some(r), true) => {
-                        if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
-                            self.game.doc.selection.remove(pos);
-                        } else {
-                            self.game.doc.selection.push(r);
-                        }
-                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                    }
-                    (Some(r), false) => {
-                        self.select(vec![r]);
-                        if is_double_tap {
-                            self.focus_selection();
-                            self.mobile_ui.last_tap = None;
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
-                        } else {
-                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
-                        }
-                    }
-                    (None, false) => self.game.doc.selection.clear(),
-                    (None, true) => {}
+                self.select_clicked(hit, add_mode);
+                if is_double_tap && !add_mode && !tool_in_play {
+                    self.focus_selection();
+                    self.mobile_ui.last_tap = None;
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                } else if hit.is_some() {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                 }
             }
         }
@@ -4071,6 +4427,7 @@ impl Editor {
         // in Desktop UI mode, egui's desktop context menu handles RMB.
         if mobile_on {
             if resp.clicked_by(PointerButton::Secondary)
+                && !driving
                 && self.game.look_grab.is_none()
                 && !self.game.look_grab_ended
                 && !customizing
@@ -4104,33 +4461,15 @@ impl Editor {
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);
         let _overlays = rustudio_core::bench::scope("viewport_overlays");
-        let gpu_px_per_pt = self
-            .game
-            .renderer
-            .as_ref()
-            .and_then(|r| r.display_size())
-            .filter(|_| self.game.render_state.is_some())
-            .map(|size| size[0] as f32 / rect.width().max(1.0));
+        let gpu_px_per_pt = self.gpu_px_per_pt(rect, None);
         let mut gpu_sel: Option<(std::rc::Rc<Vec<Ref>>, [f32; 4], f32)> = None;
         let mut gpu_hover: Option<([f32; 4], f32)> = None;
-        let color_rgba = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0];
         // Comparison captures show the scene alone (clean_view).
         // When a hosted native plugin draws its own per-part/joint selection
         // adornments (e.g. Animation Editor), suppress Studio's whole-model outline.
         let suppress_studio_selection = self.native_plugins_suppress_selection();
         if !self.clean_view && !suppress_studio_selection {
-            let _s = rustudio_core::bench::scope("vp_selection_outline");
-            if let Some(px_per_pt) = gpu_px_per_pt {
-                let refs = self.selected_parts_shared();
-                let stroke_px = crate::studio_settings::selection_outline_px();
-                if stroke_px > 0.0 && !refs.is_empty() {
-                    let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
-                    gpu_sel = Some((refs, color_rgba(col), (stroke_px * px_per_pt).max(0.5)));
-                }
-                self.draw_primary_part_boxes(&painter, rect);
-            } else {
-                self.draw_selection(&painter, rect);
-            }
+            gpu_sel = self.draw_selection_outline(&painter, rect, gpu_px_per_pt);
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
             let msg = if cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui() {
@@ -4245,94 +4584,26 @@ impl Editor {
                     || suppress_studio_selection
                     || !self.selection_contains(h))
         }) {
-            let _s = rustudio_core::bench::scope("vp_hover_outline");
-            self.sync_hover_refs(h);
-            let stroke_color = if self.tool == Tool::Lock {
-                if self.is_lock_target_locked(h) {
-                    Color32::from_rgb(245, 130, 56)
-                } else {
-                    Color32::from_rgb(66, 170, 255)
-                }
-            } else if weld_pick {
-                Color32::from_rgb(80, 196, 255)
-            } else {
-                crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
-            };
-            let stroke_px = if self.tool == Tool::Lock || weld_pick {
-                crate::studio_settings::hover_outline_px().max(2.0)
-            } else {
-                crate::studio_settings::hover_outline_px()
-            };
-            if let Some(px_per_pt) = gpu_px_per_pt {
-                if stroke_px > 0.0 && !self.hover_outline_refs.1.is_empty() {
-                    gpu_hover = Some((color_rgba(stroke_color), (stroke_px * px_per_pt).max(0.5)));
-                }
-            } else {
-                const HOVER_OUTLINE_MAX_PARTS: usize = 256;
-                let stroke = Stroke::new(stroke_px, stroke_color);
-                if self.hover_outline_refs.1.len() > HOVER_OUTLINE_MAX_PARTS {
-                    let mut lo = Vec3::splat(f32::INFINITY);
-                    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    let mut found = false;
-                    for &r in &self.hover_outline_refs.1 {
-                        if let Some(p) = self.game.scene.get(r) {
-                            let (mn, mx) = part_aabb(p);
-                            lo = lo.min(mn);
-                            hi = hi.max(mx);
-                            found = true;
-                        }
-                    }
-                    if found {
-                        let xf = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
-                        self.draw_box(&painter, rect, &xf, hi - lo, stroke);
-                    }
-                } else {
-                    let refs = std::mem::take(&mut self.hover_outline_refs.1);
-                    self.draw_outline_union(&painter, rect, &refs, stroke, false);
-                    self.hover_outline_refs.1 = refs;
-                }
-            }
+            gpu_hover = self.draw_hover(&painter, rect, h, weld_pick, gpu_px_per_pt);
         }
-        if gpu_sel.is_some() || gpu_hover.is_some() || gpu_weld_p0.is_some() {
-            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
-            if let Some((ref refs, outline, outline_px)) = gpu_sel {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: refs,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let Some((ref refs, outline, outline_px)) = gpu_weld_p0 {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: refs,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let Some((outline, outline_px)) = gpu_hover {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
-                    items: &self.hover_outline_refs.1,
-                    fill: [0.0; 4],
-                    outline,
-                    on_top: true,
-                    outline_px,
-                    include_invisible: true,
-                });
-            }
-            if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
-                r.draw_highlights_borrowed(rs, &gpu_outlines);
-            }
-        }
+        let hover_refs = std::mem::take(&mut self.hover_outline_refs.1);
+        self.draw_gpu_outlines(
+            None,
+            [
+                gpu_sel.as_ref().map(|(refs, c, px)| (refs.as_slice(), *c, *px)),
+                gpu_weld_p0.as_ref().map(|(refs, c, px)| (refs.as_slice(), *c, *px)),
+                gpu_hover.map(|(c, px)| (hover_refs.as_slice(), c, px)),
+            ],
+        );
+        self.hover_outline_refs.1 = hover_refs;
         self.game.finish_pixel_inspect();
         self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() || plugin_owns_viewport || self.weld_place.is_some() {
+        let handles = if self.part_drag.is_some()
+            || plugin_owns_viewport
+            || self.weld_place.is_some()
+            || self.terrain_tool_owns_view()
+        {
             Vec::new()
         } else if pre_handles_state.is_some_and(|pre| {
             !self.game.is_playing()
@@ -4354,6 +4625,359 @@ impl Editor {
         } else {
             self.handles(rect)
         };
+        self.draw_tool_handles(&painter, rect, &handles, hover_handle, shift);
+        // Roblox Studio-style Lock Tool padlock cursor badge: closed padlock
+        // over locked parts (click to unlock), open padlock over unlocked parts
+        // (click to lock), neutral padlock over empty viewport space.
+        if self.tool == Tool::Lock
+            && !self.clean_view
+            && !in_game
+            && !picking_ref
+            && !customizing
+            && (!touch_ui || vm_active)
+            && !plugin_owns_viewport
+            && resp.hovered()
+        {
+            if let Some(p) = pointer {
+                self.draw_lock_badge(&ctx, &painter, rect, p);
+            }
+        }
+        // Native 2D GUI gizmos (hover/selection outlines, single & multi-select
+        // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
+        if !self.clean_view {
+            self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
+        }
+        if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
+            if self.game.play.is_some() || self.game.is_play_starting() {
+                self.ui.addon_host.render_viewport_overlays(
+                    &painter,
+                    rect,
+                    &self.game.cam,
+                    &self.game.scene,
+                );
+            } else {
+                self.ui.addon_host.with_doc(&self.game.doc, |h| {
+                    h.render_viewport_overlays(
+                        &painter,
+                        rect,
+                        &self.game.cam,
+                        &self.game.scene,
+                    );
+                });
+            }
+            self.apply_addon_doc_commands();
+        }
+        if !self.clean_view {
+            self.draw_marquee(&painter, pointer);
+            self.draw_drag_overlays(&painter, rect);
+        }
+        // Studio's Client Play view shows the game alone: no tool readout, axis
+        // compass or border; Server view and Run mode keep editing overlays.
+        if !driving && !self.clean_view {
+            let _s = rustudio_core::bench::scope("vp_view_selector");
+            self.draw_viewport_hud(ui, rect);
+            let author_name = self
+                .game
+                .account
+                .names()
+                .map(|(u, _)| u)
+                .unwrap_or_else(|| "Local".to_string());
+            let author_id = self.game.account.user_id().unwrap_or(0);
+            let is_live_tc = self.is_live_annotations_active();
+            if let Some(clicked_ref) = self.part_comments.draw_viewport_overlay(
+                ui,
+                rect,
+                &mut self.game.doc,
+                &self.game.cam,
+                &author_name,
+                author_id,
+                is_live_tc,
+            ) {
+                self.select(vec![clicked_ref]);
+            }
+            self.flush_annotation_rpcs();
+        }
+        if !self.clean_view {
+            self.draw_drag_hotkeys(&painter, rect);
+        }
+        // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
+        // above Studio's 3D gizmos, selection boxes, and ViewCube, matching
+        // Roblox Studio's layer order.
+        if !immersive && !playing && show_gui {
+            self.plugin_ui.flush_core_gui(&painter);
+        }
+        self.game.draw_pixel_inspect_overlay(&ctx, &painter, rect, pointer);
+        // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
+        if !driving
+            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID)
+        {
+            self.toolbox_viewport_drop(ui, rect, &resp);
+        }
+    }
+
+    /// The keys a running drag takes: R / T turn and tilt what a free drag
+    /// carries, H hides the key hints.
+    pub(crate) fn drag_keys(&mut self, ctx: &egui::Context) {
+        if self.part_drag.is_some() {
+            for (key, tilt) in [(egui::Key::R, false), (egui::Key::T, true)] {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                    self.rotate_part_drag(tilt);
+                }
+            }
+        }
+        if (self.part_drag.is_some() || self.drag.is_some())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::H))
+        {
+            crate::part_drag::HOTKEY_HELP_HIDDEN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A left drag that began off the handles: the part under `p` is carried
+    /// along (src/part_drag.rs), else a selection box starts. `add` keeps
+    /// what is selected.
+    pub(crate) fn begin_body_drag(&mut self, rect: Rect, p: Pos2, add: bool) {
+        // A ScreenGui object under the pointer blocks 3D part drag /
+        // 3D marquee (UIEditor handles GUI dragging when active).
+        // SurfaceGuis / BillboardGuis on parts don't: the part under
+        // them still drags and hovers.
+        if self.screen_gui_at(p).is_some() {
+            return;
+        }
+        if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
+            && self.start_part_drag(rect, p, add)
+        {
+            return;
+        }
+        self.marquee = Some(p);
+        self.marquee_base = if add { self.game.doc.selection.clone() } else { Vec::new() };
+        self.marquee_centres.begin_drag(&self.marquee_base);
+    }
+
+    /// The held mouse is at `p`: moves the running handle drag, free drag or
+    /// selection box.
+    pub(crate) fn drag_tools_to(&mut self, rect: Rect, p: Pos2, ctrl: bool, alt: bool, shift: bool) {
+        if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
+            self.update_drag_with_modifiers(rect, p, ctrl, alt, shift);
+        } else if let Some(d) = self.part_drag.as_mut() {
+            // Shift held: no grid snapping (DraggerContext.shouldGridSnap).
+            d.shift = shift;
+            // Alt held: keep the starting orientation (no Align Dragged Objects).
+            d.alt = alt;
+            self.update_part_drag(rect, p);
+        } else if let Some(start) = self.marquee {
+            // Studio highlights what the box holds while it is dragged.
+            // From 3 px of mouse travel (DragSelector.updateDrag).
+            if (p - start).length() >= mech::DRAG_SELECT_MIN_PX {
+                self.marquee_pick_live(rect, Rect::from_two_pos(start, p));
+            }
+        }
+    }
+
+    /// The left button came up (at `end`, when known): ends whatever mouse
+    /// drag runs.
+    pub(crate) fn release_tools(&mut self, rect: Rect, end: Option<Pos2>) {
+        if self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none()) {
+            self.finish_drag();
+        }
+        if self.part_drag.is_some() {
+            self.finish_part_drag();
+        }
+        if let Some(start) = self.marquee.take() {
+            self.marquee_centres.clear_live_query();
+            if let Some(end) = end {
+                self.marquee_select(rect, Rect::from_two_pos(start, end));
+            }
+        }
+    }
+
+    /// What a click at `p` selects. A ScreenGui object under the cursor is
+    /// picked first, as in Studio; SurfaceGuis / BillboardGuis on parts fall
+    /// through to 3D part selection. Alt+Click over overlapping ScreenGui
+    /// objects cycles through the stack.
+    pub(crate) fn click_target(&self, rect: Rect, p: Pos2, alt: bool) -> Option<Ref> {
+        let gui = self.screen_gui_at(p);
+        let gui = if alt && gui.is_some() {
+            let stack = self.screen_guis_at(p);
+            let cur = self.game.doc.selection.last().copied();
+            cur.and_then(|c| stack.iter().position(|&r| r == c))
+                .map(|i| stack[(i + 1) % stack.len()])
+                .or(gui)
+        } else {
+            gui
+        };
+        gui.or_else(|| self.pick(rect, p, alt))
+    }
+
+    /// A click on `hit` (None: empty space); `add` toggles it in the selection.
+    pub(crate) fn select_clicked(&mut self, hit: Option<Ref>, add: bool) {
+        let selection = &mut self.game.doc.selection;
+        match (hit, add) {
+            (Some(r), true) => match selection.iter().position(|s| *s == r) {
+                Some(at) => {
+                    selection.remove(at);
+                }
+                None => selection.push(r),
+            },
+            (Some(r), false) => self.select(vec![r]),
+            (None, false) => selection.clear(),
+            (None, true) => {}
+        }
+    }
+
+    pub(crate) fn draw_marquee(&self, painter: &egui::Painter, pointer: Option<Pos2>) {
+        let (Some(start), Some(end)) = (self.marquee, pointer) else { return };
+        if (end - start).length() <= mech::DRAG_SELECT_MIN_PX {
+            return;
+        }
+        let r = Rect::from_two_pos(start, end);
+        painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 170, 255, 30));
+        painter.rect_stroke(
+            r,
+            0.0,
+            Stroke::new(1.0, Color32::from_rgb(90, 170, 255)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    /// Display pixels per point of the view last rendered over `rect` (the
+    /// main view, or Client window `client`), None without a GPU target.
+    pub(crate) fn gpu_px_per_pt(&self, rect: Rect, client: Option<u64>) -> Option<f32> {
+        self.game.render_state.as_ref()?;
+        let r = self.game.renderer.as_ref()?;
+        let size = match client {
+            Some(slot) => r.extra_viewport_size(slot),
+            None => r.display_size(),
+        }?;
+        Some(size[0] as f32 / rect.width().max(1.0))
+    }
+
+    /// The selection's outline. With a GPU target (`px_per_pt`) it returns the
+    /// parts, colour and width for `draw_gpu_outlines`, else it is painted here.
+    pub(crate) fn draw_selection_outline(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        px_per_pt: Option<f32>,
+    ) -> Option<(std::rc::Rc<Vec<Ref>>, [f32; 4], f32)> {
+        let _s = rustudio_core::bench::scope("vp_selection_outline");
+        let Some(px_per_pt) = px_per_pt else {
+            self.draw_selection(painter, rect);
+            return None;
+        };
+        self.draw_primary_part_boxes(painter, rect);
+        let refs = self.selected_parts_shared();
+        let stroke_px = crate::studio_settings::selection_outline_px();
+        (stroke_px > 0.0 && !refs.is_empty()).then(|| {
+            let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
+            (refs, color_rgba(col), (stroke_px * px_per_pt).max(0.5))
+        })
+    }
+
+    /// Draws outlines (parts, colour, width in display pixels) into the
+    /// picture the view was last rendered to: the main view's, or Client
+    /// window `client`'s.
+    pub(crate) fn draw_gpu_outlines(
+        &mut self,
+        client: Option<u64>,
+        outlines: [Option<(&[Ref], [f32; 4], f32)>; 3],
+    ) {
+        let list: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = outlines
+            .into_iter()
+            .flatten()
+            .map(|(items, outline, outline_px)| rustudio_render::highlight::HighlightDrawRef {
+                items,
+                fill: [0.0; 4],
+                outline,
+                on_top: true,
+                outline_px,
+                include_invisible: true,
+            })
+            .collect();
+        if list.is_empty() {
+            return;
+        }
+        if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
+            if let Some(slot) = client {
+                r.begin_extra_viewport(&rs.device, slot);
+            }
+            r.draw_highlights_borrowed(rs, &list);
+            if let Some(slot) = client {
+                r.end_extra_viewport(slot);
+            }
+        }
+    }
+
+    /// Studio's hover outline on `h`. With a GPU target (`px_per_pt`) it returns
+    /// the colour and width for `draw_gpu_outlines`, else it is painted here.
+    pub(crate) fn draw_hover(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        h: Ref,
+        weld_pick: bool,
+        px_per_pt: Option<f32>,
+    ) -> Option<([f32; 4], f32)> {
+        let mut gpu_hover = None;
+        let _s = rustudio_core::bench::scope("vp_hover_outline");
+        self.sync_hover_refs(h);
+        let stroke_color = if self.tool == Tool::Lock {
+            if self.is_lock_target_locked(h) {
+                Color32::from_rgb(245, 130, 56)
+            } else {
+                Color32::from_rgb(66, 170, 255)
+            }
+        } else if weld_pick {
+            Color32::from_rgb(80, 196, 255)
+        } else {
+            crate::studio_settings::color("Studio", "Hover Over Color", theme::hover_3d())
+        };
+        let stroke_px = if self.tool == Tool::Lock || weld_pick {
+            crate::studio_settings::hover_outline_px().max(2.0)
+        } else {
+            crate::studio_settings::hover_outline_px()
+        };
+        if let Some(px_per_pt) = px_per_pt {
+            if stroke_px > 0.0 && !self.hover_outline_refs.1.is_empty() {
+                gpu_hover = Some((color_rgba(stroke_color), (stroke_px * px_per_pt).max(0.5)));
+            }
+        } else {
+            const HOVER_OUTLINE_MAX_PARTS: usize = 256;
+            let stroke = Stroke::new(stroke_px, stroke_color);
+            if self.hover_outline_refs.1.len() > HOVER_OUTLINE_MAX_PARTS {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                let mut found = false;
+                for &r in &self.hover_outline_refs.1 {
+                    if let Some(p) = self.game.scene.get(r) {
+                        let (mn, mx) = part_aabb(p);
+                        lo = lo.min(mn);
+                        hi = hi.max(mx);
+                        found = true;
+                    }
+                }
+                if found {
+                    let xf = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
+                    self.draw_box(&painter, rect, &xf, hi - lo, stroke);
+                }
+            } else {
+                let refs = std::mem::take(&mut self.hover_outline_refs.1);
+                self.draw_outline_union(&painter, rect, &refs, stroke, false);
+                self.hover_outline_refs.1 = refs;
+            }
+        }
+        gpu_hover
+    }
+
+    /// The selected tool's handles, what a running handle drag shows (guide
+    /// line, protractor, distance pill) and the pivot dot.
+    pub(crate) fn draw_tool_handles(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        handles: &[(Handle, Vec<Pos2>)],
+        hover_handle: Option<Handle>,
+        shift: bool,
+    ) {
         // A grab point per handle: arrow/handle tips, and 45° along each ring
         // (where no other ring crosses it).
         self.gizmo_points = handles
@@ -4594,117 +5218,39 @@ impl Editor {
                 painter.circle_filled(c, 4.0, Color32::WHITE);
             }
         }
-        // Roblox Studio-style Lock Tool padlock cursor badge: closed padlock
-        // over locked parts (click to unlock), open padlock over unlocked parts
-        // (click to lock), neutral padlock over empty viewport space.
-        if self.tool == Tool::Lock
-            && !self.clean_view
-            && !in_game
-            && !picking_ref
-            && !customizing
-            && (!touch_ui || vm_active)
-            && !plugin_owns_viewport
-            && resp.hovered()
-        {
-            if let Some(p) = pointer {
-                let target_locked = self.hover.map(|h| self.is_lock_target_locked(h));
-                let (icon_name, accent, border) = match target_locked {
-                    Some(true) => (
-                        "lock",
-                        Color32::from_rgb(255, 162, 82),
-                        Color32::from_rgb(245, 130, 56),
-                    ),
-                    Some(false) => (
-                        "lock-open",
-                        Color32::from_rgb(100, 195, 255),
-                        Color32::from_rgb(66, 170, 255),
-                    ),
-                    None => (
-                        "lock",
-                        Color32::from_rgb(215, 220, 232),
-                        Color32::from_rgba_unmultiplied(180, 188, 204, 180),
-                    ),
-                };
-                if target_locked.is_some() {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let center = egui::pos2(
-                    (p.x + 16.0).clamp(rect.min.x + 13.0, rect.max.x - 13.0),
-                    (p.y + 18.0).clamp(rect.min.y + 13.0, rect.max.y - 13.0),
-                );
-                let badge = Rect::from_center_size(center, Vec2::splat(22.0));
-                painter.rect_filled(badge, 5.0, Color32::from_rgba_unmultiplied(22, 25, 32, 225));
-                painter.rect_stroke(badge, 5.0, Stroke::new(1.25, border), egui::StrokeKind::Inside);
-                rustudio_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
-            }
+    }
+
+    /// The Lock Tool's padlock beside the pointer at `p`.
+    pub(crate) fn draw_lock_badge(&self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, p: Pos2) {
+        let target_locked = self.hover.map(|h| self.is_lock_target_locked(h));
+        let (icon_name, accent, border) = match target_locked {
+            Some(true) => (
+                "lock",
+                Color32::from_rgb(255, 162, 82),
+                Color32::from_rgb(245, 130, 56),
+            ),
+            Some(false) => (
+                "lock-open",
+                Color32::from_rgb(100, 195, 255),
+                Color32::from_rgb(66, 170, 255),
+            ),
+            None => (
+                "lock",
+                Color32::from_rgb(215, 220, 232),
+                Color32::from_rgba_unmultiplied(180, 188, 204, 180),
+            ),
+        };
+        if target_locked.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        // Native 2D GUI gizmos (hover/selection outlines, single & multi-select
-        // handles, rotation handle, AnchorPoint, snap/gap guides, rulers, and inline text).
-        if !self.clean_view {
-            self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
-        }
-        if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
-            self.ui.addon_host.render_viewport_overlays(
-                &painter,
-                rect,
-                &self.game.cam,
-                &self.game.scene,
-            );
-            self.apply_addon_doc_commands();
-        }
-        if let (Some(start), Some(end), false) = (self.marquee, pointer, self.clean_view) {
-            if (end - start).length() > mech::DRAG_SELECT_MIN_PX {
-                let r = Rect::from_two_pos(start, end);
-                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(90, 170, 255, 30));
-                painter.rect_stroke(
-                    r,
-                    0.0,
-                    Stroke::new(1.0, Color32::from_rgb(90, 170, 255)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-        }
-        // Studio's Client Play view shows the game alone: no tool readout, axis
-        // compass or border; Server view and Run mode keep editing overlays.
-        if !driving && !self.clean_view {
-            let _s = rustudio_core::bench::scope("vp_view_selector");
-            self.draw_drag_overlays(&painter, rect);
-            self.draw_viewport_hud(ui, rect);
-            self.draw_drag_hotkeys(&painter, rect);
-            let author_name = self
-                .game
-                .account
-                .names()
-                .map(|(u, _)| u)
-                .unwrap_or_else(|| "Local".to_string());
-            let author_id = self.game.account.user_id().unwrap_or(0);
-            let is_live_tc = self.is_live_annotations_active();
-            if let Some(clicked_ref) = self.part_comments.draw_viewport_overlay(
-                ui,
-                rect,
-                &mut self.game.doc,
-                &self.game.cam,
-                &author_name,
-                author_id,
-                is_live_tc,
-            ) {
-                self.select(vec![clicked_ref]);
-            }
-            self.flush_annotation_rpcs();
-        }
-        // Paint CoreGui 2D ScreenGuis (floating plugin windows, dialogs, menus)
-        // above Studio's 3D gizmos, selection boxes, and ViewCube, matching
-        // Roblox Studio's layer order.
-        if !immersive && !playing && show_gui {
-            self.plugin_ui.flush_core_gui(&painter);
-        }
-        self.game.draw_pixel_inspect_overlay(&ctx, &painter, rect, pointer);
-        // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
-        if !driving
-            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID)
-        {
-            self.toolbox_viewport_drop(ui, rect, &resp);
-        }
+        let center = egui::pos2(
+            (p.x + 16.0).clamp(rect.min.x + 13.0, rect.max.x - 13.0),
+            (p.y + 18.0).clamp(rect.min.y + 13.0, rect.max.y - 13.0),
+        );
+        let badge = Rect::from_center_size(center, Vec2::splat(22.0));
+        painter.rect_filled(badge, 5.0, Color32::from_rgba_unmultiplied(22, 25, 32, 225));
+        painter.rect_stroke(badge, 5.0, Stroke::new(1.25, border), egui::StrokeKind::Inside);
+        rustudio_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
     }
 
     pub(crate) fn draw_box(
@@ -4850,10 +5396,6 @@ impl Editor {
                 p.circle_filled(dot_px, 4.5, Color32::WHITE);
             }
         }
-    }
-
-    pub(crate) fn draw_outline(&self, painter: &egui::Painter, rect: Rect, sp: &ScenePart, stroke: Stroke) {
-        self.draw_outline_union(painter, rect, &[sp.r], stroke, false);
     }
 
     fn draw_outline_union(&self, painter: &egui::Painter, rect: Rect, refs: &[Ref], stroke: Stroke, selection: bool) {
@@ -6034,6 +6576,10 @@ impl Editor {
                 (screen.max.x - insets[2].max(4.0) - drawer_w).max(screen.min.x + 160.0),
                 screen.max.y - insets[3].max(4.0),
             ];
+            if let Some(view) = self.mobile_ui.panel_view() {
+                let size = (view.height()*0.21).clamp(36.0, 74.0);
+                return Rect::from_min_size(egui::pos2(view.right()-size-4.0, view.top()+2.0), Vec2::splat(size));
+            }
             if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
                 let pl = w.placement(portrait);
                 let base_sz = match w.kind {
@@ -6088,14 +6634,8 @@ impl Editor {
         // The selector's meshes depend only on the view's rotation and where
         // it sits: kept until either changes (SelectorCache).
         let rot = glam::Mat3::from_mat4(view);
-        let view_key: [u32; 11] = {
-            let c = rot.to_cols_array();
-            let mut k = [0u32; 11];
-            for (i, v) in c.iter().enumerate() { k[i] = v.to_bits(); }
-            k[9] = center.x.to_bits();
-            k[10] = center.y.to_bits();
-            k
-        };
+        let view_key = selector_key(rot, center, cube_scale);
+        let now = rustudio_core::time::Instant::now();
         let pointer = ui
             .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
             .filter(|p| !self.plugin_ui.core_gui_at(*p));
@@ -6123,8 +6663,10 @@ impl Editor {
         // An existing content download can gain the selector while this
         // editor is running. Only cache a mesh after a successful read.
         if SELECTOR.get().is_none() {
-            if let Some(geometry) = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")
-                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
+            if let Some(geometry) = self.selector_cache.try_load(0, now, || {
+                let bytes = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")?;
+                rustudio_core::mesh::parse(&bytes).ok()
+            })
             {
                 let _ = SELECTOR.set(geometry);
             }
@@ -6180,7 +6722,8 @@ impl Editor {
             // Retain that rasterization instead of re-typesetting projected text.
             let texture_key = egui::Id::new(("selector-decal", label, inside));
             let texture = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(texture_key));
-            let texture = texture.or_else(|| {
+            let slot = 1 + face_index * 2 + usize::from(inside);
+            let texture = texture.or_else(|| self.selector_cache.try_load(slot, now, || {
                 let id = format!("rbxasset://textures/ViewSelector/{}{}.png", label.to_lowercase(), if inside { "_hover" } else { "" });
                 let bytes = selector_bytes(&id)?;
                 let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
@@ -6188,7 +6731,7 @@ impl Editor {
                 let t = ui.ctx().load_texture(id, image, egui::TextureOptions::LINEAR);
                 ui.ctx().data_mut(|d| d.insert_temp(texture_key,t.clone()));
                 Some(t)
-            });
+            }));
             if let Some(texture) = texture {
                 let face_key = (label, texture.id());
                 if let Some((_, mesh)) = self.selector_cache.faces.iter().find(|f| f.0 == (face_key, view_key)) {
@@ -6661,9 +7204,57 @@ fn selector_prep(geometry: &'static rustudio_core::mesh::MeshData) -> &'static S
 /// texture).
 #[derive(Default)]
 pub struct SelectorCache {
-    body: Option<([u32; 11], std::sync::Arc<egui::Mesh>)>,
+    retry_at: [Option<rustudio_core::time::Instant>; 1 + SELECTOR_FACES.len() * 2],
+    body: Option<([u32; 12], std::sync::Arc<egui::Mesh>)>,
     #[allow(clippy::type_complexity)]
-    faces: Vec<(((&'static str, egui::TextureId), [u32; 11]), std::sync::Arc<egui::Mesh>)>,
+    faces: Vec<(((&'static str, egui::TextureId), [u32; 12]), std::sync::Arc<egui::Mesh>)>,
+}
+
+fn selector_key(rotation: glam::Mat3, center: egui::Pos2, scale: f32) -> [u32; 12] {
+    let mut key = [0; 12];
+    key[..9].copy_from_slice(&rotation.to_cols_array().map(f32::to_bits));
+    key[9..].copy_from_slice(&[center.x.to_bits(), center.y.to_bits(), scale.to_bits()]);
+    key
+}
+
+impl SelectorCache {
+    fn try_load<T>(&mut self, slot: usize, now: rustudio_core::time::Instant, load: impl FnOnce() -> Option<T>) -> Option<T> {
+        let retry = &mut self.retry_at[slot];
+        if retry.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        let loaded = load();
+        *retry = loaded.is_none().then(|| now + std::time::Duration::from_secs(1));
+        loaded
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn scale_invalidates_projected_mesh() {
+        let key = |scale| selector_key(glam::Mat3::IDENTITY, egui::Pos2::ZERO, scale);
+        assert_ne!(key(20.0), key(29.0));
+    }
+
+    #[test]
+    fn missing_files_retry_independently_and_recover() {
+        let mut cache = SelectorCache::default();
+        let now = rustudio_core::time::Instant::now();
+        for slot in [0, SELECTOR_FACES.len() * 2] {
+            assert_eq!(cache.try_load(slot, now, || None::<u8>), None);
+            for ms in 1..1000 {
+                let t = now + std::time::Duration::from_millis(ms);
+                assert_eq!(cache.try_load(slot, t, || panic!("repeated read")), None::<u8>);
+            }
+            assert_eq!(cache.try_load(1, now, || Some(1)), Some(1));
+            let later = now + std::time::Duration::from_secs(1);
+            assert_eq!(cache.try_load(slot, later, || Some(2)), Some(2));
+            assert_eq!(cache.try_load(slot, later, || Some(3)), Some(3));
+        }
+    }
 }
 
 /// Outlines kept from earlier frames (newest last), at most this many.
@@ -8114,6 +8705,89 @@ pub(crate) mod gizmo_tests {
     }
 
     #[test]
+    fn edit_viewport_collects_workspace_and_core_gui_adornments_once() {
+        use rustudio_render::adorn::AdornShape;
+
+        let (mut app, part, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 2.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let root = ed.game.doc.dom.root_ref();
+        let cg = ed.game.doc.find_child(root, "CoreGui").unwrap_or_else(|| {
+            ed.game.doc.insert(root, rbx_dom_weak::InstanceBuilder::new("CoreGui"))
+        });
+
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SurfaceSelection")
+                .with_property("Adornee", Variant::Ref(part)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("SelectionSphere")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("AlwaysOnTop", Variant::Bool(false)),
+        );
+
+        // Populate `plugin_ui.core` just like `plugin_ui_after_tick` does in interactive Edit mode.
+        ed.plugin_ui.core.sync_plugin(&ed.game.doc, &rustudio_core::doc::Marks::All);
+        ed.game.extra_adorn.clear();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| ed.viewport_ui(ui));
+            },
+        );
+        out.textures_delta.clear();
+
+        // Interactive Edit viewport must not inject `plugin_ui.core` adornments into `extra_adorn`,
+        // because `finish_view_gui` already collects Workspace + CoreGui adornments via `self.game.gui`.
+        assert!(
+            ed.game.extra_adorn.is_empty(),
+            "viewport_ui must not duplicate doc adornments into extra_adorn (got {})",
+            ed.game.extra_adorn.len()
+        );
+
+        let draws = ed.game.collect_viewport_adornments();
+        // SelectionBox (1 surface + 12 edge bars) + SurfaceSelection (4 bars)
+        // + SelectionSphere (1 surface + 1 outline) + BoxHandleAdornment (1 box) = 20 draws total.
+        assert_eq!(draws.len(), 20, "expected each Workspace/CoreGui adornment exactly once");
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Box).count(), 18);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Sphere).count(), 1);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::OutlineSphere).count(), 1);
+
+        // Editor gizmos in `extra_adorn` still combine cleanly alongside the single doc collection.
+        let att = ed.game.doc.insert(
+            part,
+            rbx_dom_weak::InstanceBuilder::new("Attachment")
+                .with_name("Att0")
+                .with_property("Visible", Variant::Bool(true)),
+        );
+        ed.game.doc.selection = vec![att];
+        ed.collect_attachment_gizmos();
+        assert_eq!(ed.game.extra_adorn.len(), 5);
+        assert_eq!(ed.game.collect_viewport_adornments().len(), 25);
+    }
+
+    #[test]
     fn mesh_pick_uses_the_rendered_initial_size_and_hover_cache() {
         use rbx_dom_weak::types::{ContentId, Vector3};
         let (mut app, _, _) = scale_test_editor(Vec3::ONE, Vec3::splat(100.0));
@@ -8978,6 +9652,81 @@ pub(crate) mod gizmo_tests {
         assert!(ed.game.doc.undo().is_some(), "WASD gizmo drag must record an undo step");
     }
 
+    /// #188: a drag that missed the region's handles moved the part behind it.
+    #[test]
+    fn a_region_tool_keeps_the_left_button_from_parts_until_a_ribbon_tool_is_picked() {
+        use crate::terrain_editor::{RegionBox, Tool as TerrainTool};
+        let orig_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), orig_pos);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Move;
+        ed.game.snap_move = false;
+        let on_part = ed.game.cam.project(rect, orig_pos).expect("part on screen");
+        let on_arrow = ed
+            .handles(rect)
+            .iter()
+            .find(|(h, _)| h.tool == Tool::Move && h.axis == 0 && h.sign > 0.0)
+            .map(|(_, pts)| pts[1])
+            .expect("+X move handle");
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| ed.viewport_ui(ui));
+            });
+            out.textures_delta.clear();
+        };
+        let mut drag = |ed: &mut Editor, from: Pos2| {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let to = from + egui::vec2(60.0, 0.0);
+            frame(ed, vec![egui::Event::PointerMoved(from)]);
+            frame(ed, vec![button(from, true)]);
+            frame(ed, vec![egui::Event::PointerMoved(from + egui::vec2(30.0, 0.0))]);
+            frame(ed, vec![egui::Event::PointerMoved(to)]);
+            frame(ed, vec![button(to, false)]);
+            frame(ed, vec![]);
+        };
+        // (a box far from the part, so no handle of it is under the mouse)
+        let far = RegionBox { lo: [2000, 0, 2000], size: [1; 3] };
+        ed.terrain_ed.selection = Some(far);
+        ed.terrain_ed.sea = far;
+        for tool in [TerrainTool::Transform, TerrainTool::SeaLevel] {
+            for from in [on_part, on_arrow] {
+                ed.select(vec![r]);
+                ed.terrain_ed.tool = Some(tool);
+                drag(ed, from);
+                assert_eq!(part_size_pos(ed, r).1, orig_pos, "{tool:?} from {from:?}");
+                assert_eq!(ed.terrain_ed.tool, Some(tool));
+            }
+        }
+        // The ribbon tool already on, clicked: it stays, the terrain tool ends.
+        ed.tool = Tool::None;
+        drag(ed, Pos2::new(5.0, 5.0));
+        assert_eq!((ed.terrain_ed.tool, ed.tool), (None, Tool::Move));
+        ed.select(vec![r]);
+        drag(ed, on_arrow);
+        assert!(part_size_pos(ed, r).1.x > orig_pos.x, "Move works again");
+        // Another ribbon tool.
+        ed.terrain_ed.tool = Some(TerrainTool::Transform);
+        drag(ed, Pos2::new(5.0, 5.0));
+        ed.tool = Tool::Rotate;
+        drag(ed, Pos2::new(5.0, 5.0));
+        assert_eq!((ed.terrain_ed.tool, ed.tool), (None, Tool::Rotate));
+    }
+
     #[test]
     fn gizmo_hitboxes_are_20_percent_larger_without_changing_center_deadzone() {
         let (mut app, _r, rect) = scale_test_editor(Vec3::new(4.0, 2.0, 2.0), Vec3::new(0.0, 4.0, 0.0));
@@ -9201,6 +9950,231 @@ pub(crate) mod gizmo_tests {
             ed.mobile_ui.context_popover.is_none(),
             "pausing after a camera drag must never open the long-press popover"
         );
+    }
+
+    /// One finger pressed on a selected part, kept still for `hold` seconds, then
+    /// dragged `travel` points; with `touch` false the same press comes from a mouse.
+    /// Gives how far the part went, how far the camera turned, and whether the
+    /// long-press menu was open before the drag and after the release.
+    fn drag_selected_part(hold: f64, travel: f32, touch: bool) -> (f32, f32, bool, bool) {
+        struct MobileUiGuard(Option<bool>);
+        impl Drop for MobileUiGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MobileUiGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let part_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Select;
+        ed.start.visible = false;
+        assert!(ed.mobile_ui.layout.long_press_menu, "on by default");
+        // Something behind it: a carried part rests on what the pointer is over.
+        let ws = ed.game.doc.workspace().unwrap();
+        let wall = rustudio_core::doc::new_part("Wall", 1, Vec3::new(0.0, 4.0, -30.0), Vec3::new(400.0, 400.0, 1.0), [99, 95, 98]);
+        ed.game.doc.insert(ws, wall);
+        ed.game.scene.sync(&mut ed.game.doc);
+        let start = ed.game.cam.project(rect, part_pos).expect("part on screen");
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut run_frame = |ed: &mut Editor, time: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.016,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.mobile_editor_ui(ui, &ctx));
+            out.textures_delta.clear();
+        };
+        let finger = |phase, pos| {
+            touch.then_some(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            })
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        run_frame(ed, 0.0, vec![]);
+        run_frame(ed, 0.05, vec![]);
+        let yaw = ed.game.cam.yaw;
+        let mut events: Vec<_> = finger(egui::TouchPhase::Start, start).into_iter().collect();
+        events.extend([egui::Event::PointerMoved(start), button(start, true)]);
+        run_frame(ed, 0.1, events);
+        // The long press is timed by the wall clock (380ms), the rest by egui's time.
+        // Anchor `started_at` deterministically instead of racing `thread::sleep`
+        // against slow parallel CI frames.
+        if hold > 0.0 {
+            let sync_long_press_clock = |ed: &mut Editor| {
+                if let Some((started_at, _, _)) = &mut ed.mobile_ui.long_press {
+                    let now = rustudio_core::time::Instant::now();
+                    if hold >= 0.38 {
+                        *started_at = now
+                            .checked_sub(std::time::Duration::from_secs_f64(hold))
+                            .unwrap_or(now);
+                    } else {
+                        *started_at = now;
+                    }
+                }
+            };
+            sync_long_press_clock(ed);
+            run_frame(ed, 0.1 + hold - 0.01, vec![]);
+            sync_long_press_clock(ed);
+            run_frame(ed, 0.1 + hold, vec![]);
+        }
+        let menu_before = ed.mobile_ui.context_popover.is_some();
+        let mut pos = start;
+        for step in 1..=10 {
+            pos = start + egui::vec2(travel / 10.0 * step as f32, 0.0);
+            let mut events: Vec<_> = finger(egui::TouchPhase::Move, pos).into_iter().collect();
+            events.push(egui::Event::PointerMoved(pos));
+            run_frame(ed, 0.1 + hold + 0.016 * step as f64, events);
+        }
+        let mut events: Vec<_> = finger(egui::TouchPhase::End, pos).into_iter().collect();
+        events.push(button(pos, false));
+        run_frame(ed, 0.3 + hold, events);
+        assert_eq!(ed.game.doc.selection, vec![r]);
+        run_frame(ed, 0.35 + hold, vec![]);
+        assert!(ed.part_drag.is_none() && ed.mobile_ui.part_touch.is_none());
+        (
+            (part_size_pos(ed, r).1 - part_pos).length(),
+            (ed.game.cam.yaw - yaw).abs(),
+            menu_before,
+            ed.mobile_ui.context_popover.is_some(),
+        )
+    }
+
+    #[test]
+    fn mobile_touch_drag_on_a_selected_part_turns_the_camera_unless_held_first() {
+        let (moved, turned, ..) = drag_selected_part(0.0, 80.0, true);
+        assert!(moved < 1e-4, "a drag started at once must leave the part in place, moved {moved}");
+        assert!(turned > 1e-3, "a drag started at once must turn the camera");
+
+        let (moved, turned, menu, _) = drag_selected_part(mech::TOUCH_PART_DRAG_HOLD_S + 0.02, 80.0, true);
+        assert!(!menu, "this hold is shorter than a long press");
+        assert!(moved > 0.5, "a drag after a short hold must carry the part, moved {moved}");
+        assert!(turned < 1e-6, "carrying a part must not turn the camera");
+    }
+
+    #[test]
+    fn mobile_touch_drag_after_the_long_press_menu_opened_closes_it_and_moves_the_part() {
+        // (past 0.8 s, egui calls even a still finger a drag)
+        for hold in [0.5, 1.0] {
+            let (moved, turned, before, after) = drag_selected_part(hold, 80.0, true);
+            assert!(before, "a still finger opens the menu ({hold} s)");
+            assert!(moved > 0.5, "moving on must carry the part ({hold} s), moved {moved}");
+            assert!(!after, "and close the menu ({hold} s)");
+            assert!(turned < 1e-6);
+        }
+        let (moved, _, before, after) = drag_selected_part(1.0, 2.0, true);
+        assert!(before && after, "without moving on, the menu stays for a choice");
+        assert!(moved < 1e-4);
+    }
+
+    /// The desktop UI on a touch device: a finger holds the selected part until the
+    /// touch menu opens. Either it moves on, or it lifts and a new touch, with the
+    /// same id as Android gives it, swipes over the menu.
+    #[test]
+    fn desktop_ui_touch_menu_forgets_a_lifted_finger_and_yields_to_one_that_moves_on() {
+        let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+        for lift in [false, true] {
+            let part_pos = Vec3::new(0.0, 4.0, 0.0);
+            let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+            let ed = &mut app.ed;
+            ed.tool = Tool::Select;
+            // Something behind it: a carried part rests on what the pointer is over.
+            let ws = ed.game.doc.workspace().unwrap();
+            let wall = rustudio_core::doc::new_part("Wall", 1, Vec3::new(0.0, 4.0, -30.0), Vec3::new(400.0, 400.0, 1.0), [99, 95, 98]);
+            ed.game.doc.insert(ws, wall);
+            ed.game.scene.sync(&mut ed.game.doc);
+            let start = ed.game.cam.project(rect, part_pos).expect("part on screen");
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let mut time = 0.0;
+            let mut frame = |ed: &mut Editor, touch: Option<(egui::TouchPhase, Pos2)>| {
+                time += 0.02;
+                let mut events = Vec::new();
+                if let Some((phase, pos)) = touch {
+                    events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(0),
+                        phase,
+                        pos,
+                        force: None,
+                    });
+                    events.push(egui::Event::PointerMoved(pos));
+                    if phase != egui::TouchPhase::Move {
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: phase == egui::TouchPhase::Start,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    predicted_dt: 0.02,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| ed.viewport_ui(ui));
+                });
+                out.textures_delta.clear();
+            };
+
+            frame(ed, None);
+            frame(ed, Some((egui::TouchPhase::Start, start)));
+            // The long press is timed by the wall clock, the hold by egui's time.
+            std::thread::sleep(std::time::Duration::from_millis(440));
+            for _ in 0..20 {
+                frame(ed, None);
+            }
+            assert!(ed.ui.viewport_menu_pos.is_some(), "a still finger opens the menu");
+            let mut from = start;
+            if lift {
+                frame(ed, Some((egui::TouchPhase::End, start)));
+                frame(ed, None);
+                from = ed.ui.viewport_menu_rect.expect("the menu stays open").center();
+                frame(ed, Some((egui::TouchPhase::Start, from)));
+            }
+            for step in 1..=10 {
+                frame(ed, Some((egui::TouchPhase::Move, from + egui::vec2(8.0 * step as f32, 0.0))));
+                assert!(!lift || ed.part_drag.is_none(), "a new touch must not carry the part");
+            }
+            frame(ed, Some((egui::TouchPhase::End, from + egui::vec2(80.0, 0.0))));
+            frame(ed, None);
+            let moved = (part_size_pos(ed, r).1 - part_pos).length();
+            if lift {
+                assert!(moved < 1e-4, "moved {moved}");
+            } else {
+                assert!(moved > 0.5, "the same finger moving on must carry the part, moved {moved}");
+                assert!(ed.ui.viewport_menu_pos.is_none(), "and close the menu");
+            }
+            assert!(ed.part_drag.is_none() && ed.mobile_ui.part_touch.is_none());
+        }
+    }
+
+    #[test]
+    fn mobile_mouse_drag_on_a_selected_part_moves_it_at_once() {
+        let (moved, turned, ..) = drag_selected_part(0.0, 80.0, false);
+        assert!(moved > 0.5, "a mouse drag must carry the part at once, moved {moved}");
+        assert!(turned < 1e-6);
     }
 
     #[test]
@@ -10703,5 +11677,446 @@ pub(crate) mod gizmo_tests {
             .filter(|(lvl, _)| *lvl == rustudio_core::log::Level::Error)
             .collect();
         assert!(errs.is_empty(), "unexpected plugin errors: {errs:?}");
+    }
+
+    #[test]
+    fn arrow_keys_rotate_viewport_camera_when_enabled_and_yield_to_explorer_and_gui_selection() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.harness.no_plugins = false;
+        ed.clean_view = false;
+        ed.sync_native_builtins();
+        ed.game.cam.pos = Vec3::new(0.0, 10.0, 20.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        ed.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+        ed.explorer.focused = false;
+
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            ed.game.phys.ingest(&raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.viewport_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+        let key_ev = |k: egui::Key, pressed: bool, modifiers: egui::Modifiers| egui::Event::Key {
+            key: k,
+            physical_key: Some(k),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+
+        let _guard = ARROW_CAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_setting = rustudio_core::rustudio_settings::arrow_key_camera_rotate();
+        let prev_snap = rustudio_core::rustudio_settings::arrow_key_camera_snap();
+        let prev_invert = rustudio_core::rustudio_settings::camera_invert_y();
+        rustudio_core::rustudio_settings::set(
+            "camera_invert_y",
+            Some(serde_json::Value::Bool(false)),
+        );
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap", false);
+
+        // Warm up frame.
+        run_frame(ed, vec![]);
+
+        // 0) Default off: arrow keys neither move nor rotate the camera.
+        assert!(
+            !rustudio_core::rustudio_settings::bool_default("arrow_key_camera_rotate"),
+            "arrow_key_camera_rotate must default off"
+        );
+        rustudio_core::rustudio_settings::set(
+            "arrow_key_camera_rotate",
+            Some(serde_json::Value::Bool(false)),
+        );
+        let start_pos = ed.game.cam.pos;
+        let start_yaw = ed.game.cam.yaw;
+        let start_pitch = ed.game.cam.pitch;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pos, start_pos);
+        assert_eq!(ed.game.cam.yaw, start_yaw);
+        assert_eq!(ed.game.cam.pitch, start_pitch);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, egui::Modifiers::NONE)]);
+
+        // Enable the toggle.
+        rustudio_core::rustudio_settings::set(
+            "arrow_key_camera_rotate",
+            Some(serde_json::Value::Bool(true)),
+        );
+
+        // 1) ArrowUp tilts pitch up without moving camera position.
+        let before_pos = ed.game.cam.pos;
+        let before_pitch = ed.game.cam.pitch;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowUp, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pos, before_pos, "ArrowUp must rotate, not translate");
+        assert!(ed.game.cam.pitch > before_pitch + 0.01, "ArrowUp must pitch up: {before_pitch} -> {}", ed.game.cam.pitch);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowUp, false, egui::Modifiers::NONE)]);
+
+        // 2) ArrowDown tilts pitch down without moving camera position.
+        let before_pos = ed.game.cam.pos;
+        let before_pitch = ed.game.cam.pitch;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowDown, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pos, before_pos, "ArrowDown must rotate, not translate");
+        assert!(ed.game.cam.pitch < before_pitch - 0.01, "ArrowDown must pitch down: {before_pitch} -> {}", ed.game.cam.pitch);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowDown, false, egui::Modifiers::NONE)]);
+
+        // 3) ArrowRight turns right (yaw decreases) and ArrowLeft turns left (yaw increases).
+        let before_pos = ed.game.cam.pos;
+        let before_yaw = ed.game.cam.yaw;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pos, before_pos, "ArrowRight must rotate, not translate");
+        assert!(ed.game.cam.yaw < before_yaw - 0.01, "ArrowRight must yaw right: {before_yaw} -> {}", ed.game.cam.yaw);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, egui::Modifiers::NONE)]);
+
+        let before_pos = ed.game.cam.pos;
+        let before_yaw = ed.game.cam.yaw;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowLeft, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pos, before_pos, "ArrowLeft must rotate, not translate");
+        assert!(ed.game.cam.yaw > before_yaw + 0.01, "ArrowLeft must yaw left: {before_yaw} -> {}", ed.game.cam.yaw);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowLeft, false, egui::Modifiers::NONE)]);
+
+        // 4) Explorer focus blocks arrow-key camera rotation.
+        ed.explorer.focused = true;
+        let before_pitch = ed.game.cam.pitch;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowUp, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.pitch, before_pitch, "ArrowUp must not rotate camera while Explorer is focused");
+        run_frame(ed, vec![key_ev(egui::Key::ArrowUp, false, egui::Modifiers::NONE)]);
+        ed.explorer.focused = false;
+
+        // 5) Selected ScreenGui GuiObject owns arrow keys for pixel nudging.
+        let sg = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "StarterGui")
+            .unwrap_or_else(|| ed.game.doc.insert(
+                ed.game.doc.dom.root_ref(),
+                rbx_dom_weak::InstanceBuilder::new("StarterGui"),
+            ));
+        let screen_gui = ed.game.doc.insert(sg, rbx_dom_weak::InstanceBuilder::new("ScreenGui"));
+        let frame = ed.game.doc.insert(
+            screen_gui,
+            rbx_dom_weak::InstanceBuilder::new("Frame")
+                .with_property("Size", rbx_dom_weak::types::UDim2::new(
+                    rbx_dom_weak::types::UDim::new(0.0, 100),
+                    rbx_dom_weak::types::UDim::new(0.0, 100),
+                )),
+        );
+        ed.game.doc.selection = vec![frame];
+        run_frame(ed, vec![]);
+        assert!(ed.game.gui.layout.contains_key(&frame), "Frame should be laid out");
+
+        let before_yaw = ed.game.cam.yaw;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, egui::Modifiers::NONE)]);
+        assert_eq!(ed.game.cam.yaw, before_yaw, "ArrowRight must yield to selected ScreenGui GuiObject nudging");
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, egui::Modifiers::NONE)]);
+
+        // 6) Alt modifier blocks arrow-key camera rotation.
+        ed.game.doc.selection.clear();
+        let before_yaw = ed.game.cam.yaw;
+        run_frame(
+            ed,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+                key_ev(egui::Key::ArrowLeft, true, egui::Modifiers::ALT),
+            ],
+        );
+        assert_eq!(ed.game.cam.yaw, before_yaw, "Alt+ArrowLeft must not rotate camera");
+        run_frame(
+            ed,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                key_ev(egui::Key::ArrowLeft, false, egui::Modifiers::NONE),
+            ],
+        );
+
+        rustudio_core::rustudio_settings::set(
+            "arrow_key_camera_rotate",
+            Some(serde_json::Value::Bool(prev_setting)),
+        );
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap", prev_snap);
+        rustudio_core::rustudio_settings::set(
+            "camera_invert_y",
+            Some(serde_json::Value::Bool(prev_invert)),
+        );
+    }
+
+    static ARROW_CAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn arrow_key_camera_playtest_toggle_and_snapping_tap_vs_hold() {
+        let _guard = ARROW_CAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.harness.no_plugins = false;
+        ed.clean_view = false;
+        ed.sync_native_builtins();
+        ed.game.cam.pos = Vec3::new(0.0, 10.0, 20.0);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        ed.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+        ed.explorer.focused = false;
+        ed.game.fixed_dt = Some(0.05);
+
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                events,
+                ..Default::default()
+            };
+            ed.game.phys.ingest(&raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ed.viewport_ui(ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+        let key_ev = |key: egui::Key, pressed: bool, repeat: bool| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let prev_edit = rustudio_core::rustudio_settings::arrow_key_camera_rotate();
+        let prev_play = rustudio_core::rustudio_settings::arrow_key_camera_rotate_playtest();
+        let prev_snap = rustudio_core::rustudio_settings::arrow_key_camera_snap();
+        let prev_deg = rustudio_core::rustudio_settings::arrow_key_camera_snap_degrees();
+        let prev_hold = rustudio_core::rustudio_settings::arrow_key_camera_snap_hold();
+        let prev_inv = rustudio_core::rustudio_settings::camera_invert_y();
+
+        rustudio_core::rustudio_settings::set_bool("camera_invert_y", false);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate", true);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate_playtest", false);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap", true);
+        rustudio_core::rustudio_settings::set_float("arrow_key_camera_snap_degrees", 45.0, 15.0, 1.0, 180.0);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap_hold", true);
+
+        // Warm up frame with zeroed yaw/pitch.
+        run_frame(ed, vec![]);
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = 0.0;
+        let start_pos = ed.game.cam.pos;
+
+        // 1) Multi-frame quick tap (pressed + 5 frames = 250ms < 400ms delay + release)
+        // must snap strictly ONCE (0° -> -45°), never double-snapping even if OS repeats arrive.
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, false)]);
+        assert!((ed.game.cam.yaw.to_degrees() + 45.0).abs() < 1e-2, "first snap: {}", ed.game.cam.yaw.to_degrees());
+        assert_eq!(ed.game.cam.pos, start_pos);
+        for _ in 0..5 {
+            run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, true)]);
+            assert!(
+                (ed.game.cam.yaw.to_degrees() + 45.0).abs() < 1e-2,
+                "tap under hold delay must not snap again: {}",
+                ed.game.cam.yaw.to_degrees()
+            );
+        }
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, false)]);
+        assert!((ed.game.cam.yaw.to_degrees() + 45.0).abs() < 1e-2);
+
+        // 2) Same-frame press+release tap snaps strictly ONCE (-45° -> -90°).
+        run_frame(
+            ed,
+            vec![
+                key_ev(egui::Key::ArrowRight, true, false),
+                key_ev(egui::Key::ArrowRight, false, false),
+            ],
+        );
+        assert!((ed.game.cam.yaw.to_degrees() + 90.0).abs() < 1e-2, "same-frame tap: {}", ed.game.cam.yaw.to_degrees());
+        run_frame(ed, vec![]);
+        assert!((ed.game.cam.yaw.to_degrees() + 90.0).abs() < 1e-2);
+
+        // 3) Holding past 400ms with hold-repeat ON snaps once on press (-90° -> -135°),
+        // stays there until 400ms (8 frames of 0.05s), then repeats continuously!
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, false)]);
+        assert!((ed.game.cam.yaw.to_degrees() + 135.0).abs() < 1e-2);
+        for _ in 0..7 {
+            run_frame(ed, vec![]);
+        }
+        assert!(
+            (ed.game.cam.yaw.to_degrees() + 135.0).abs() < 1e-2,
+            "at 350ms still 1 snap: {}",
+            ed.game.cam.yaw.to_degrees()
+        );
+        // Frame 8 hits 400ms -> continuous snap #2 (-135° -> -180° / +180°).
+        run_frame(ed, vec![]);
+        assert!(
+            (ed.game.cam.yaw.to_degrees().abs() - 180.0).abs() < 1e-2,
+            "at 400ms should repeat snap: {}",
+            ed.game.cam.yaw.to_degrees()
+        );
+        // 3 more frames (150ms >= 140ms interval) -> continuous snap #3 (+180° -> +135°).
+        for _ in 0..3 {
+            run_frame(ed, vec![]);
+        }
+        assert!(
+            (ed.game.cam.yaw.to_degrees() - 135.0).abs() < 1e-2,
+            "at 550ms should repeat snap again: {}",
+            ed.game.cam.yaw.to_degrees()
+        );
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, false)]);
+
+        // 4) Holding with hold-repeat OFF snaps once on press (+135° -> +90°) and NEVER repeats.
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap_hold", false);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, false)]);
+        assert!((ed.game.cam.yaw.to_degrees() - 90.0).abs() < 1e-2);
+        for _ in 0..20 {
+            run_frame(ed, vec![]);
+        }
+        assert!(
+            (ed.game.cam.yaw.to_degrees() - 90.0).abs() < 1e-2,
+            "hold-repeat off must never repeat: {}",
+            ed.game.cam.yaw.to_degrees()
+        );
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, false)]);
+
+        // 5) Separate Playtest toggle: Edit toggle ON + Playtest toggle OFF must NOT rotate in Run mode.
+        ed.start_play(rustudio_engine::runtime::RunMode::Run);
+        assert!(ed.game.is_playing(), "Run mode should be active");
+        ed.game.cam.yaw = 0.0;
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, false)]);
+        assert!(
+            ed.game.cam.yaw.abs() < 1e-5,
+            "Edit toggle must NOT rotate camera during Playtest: {}",
+            ed.game.cam.yaw
+        );
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, false)]);
+
+        // Enabling Playtest toggle (even with Edit toggle OFF) rotates camera in Run mode.
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate", false);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate_playtest", true);
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, true, false)]);
+        assert!(
+            (ed.game.cam.yaw.to_degrees() + 45.0).abs() < 1e-2,
+            "Playtest toggle must rotate camera during Playtest: {}",
+            ed.game.cam.yaw.to_degrees()
+        );
+        run_frame(ed, vec![key_ev(egui::Key::ArrowRight, false, false)]);
+        ed.stop_play();
+
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate", prev_edit);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_rotate_playtest", prev_play);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap", prev_snap);
+        rustudio_core::rustudio_settings::set_float("arrow_key_camera_snap_degrees", prev_deg, 15.0, 1.0, 180.0);
+        rustudio_core::rustudio_settings::set_bool("arrow_key_camera_snap_hold", prev_hold);
+        rustudio_core::rustudio_settings::set_bool("camera_invert_y", prev_inv);
+    }
+
+    #[test]
+    fn device_simulator_applies_to_play_client_and_not_multi_window_server() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.device_sim.shown = true;
+        ed.device_sim.select(Some("iphone_16"));
+
+        let mut time = 0.0_f64;
+        let run_edit = |ed: &mut Editor, time: &mut f64| {
+            *time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(*time),
+                predicted_dt: 0.05,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| ed.viewport_ui(ui));
+            })
+            .textures_delta
+            .clear();
+        };
+
+        // In Edit mode, Device Simulator frames the main viewport.
+        run_edit(ed, &mut time);
+        let edit_dev = ed.game.device.clone().expect("Edit mode must have DeviceView");
+        assert_eq!(ed.game.viewport_rect, edit_dev.screen_win);
+        assert!(edit_dev.screen_win.width() < rect.width() - 10.0);
+
+        // Enter multi-window Play with one Client window.
+        ed.game.fixed_dt = Some(1.0 / 60.0);
+        ed.start_play_multi(1);
+        {
+            let s = ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 1;
+            s.client_windows = vec![rustudio_player::play::ClientWindowState::new(1, "Client".into())];
+            s.focused_client = Some(0);
+        }
+        assert!(ed.game.is_multi_window());
+
+        // Client viewport gets the Device Simulator toolbar, bezel, and shrunk screen rect.
+        time += 0.05;
+        let mut client_screen = Rect::NOTHING;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.05,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        client_screen = ed.play_client_viewport_ui(ui, 0, true, true, false);
+                    });
+            },
+        )
+        .textures_delta
+        .clear();
+        let client_dev = ed.game.device.clone().expect("Client tab must keep DeviceView active");
+        assert_eq!(client_screen, client_dev.screen_win);
+        let win_rect = ed.game.play.as_ref().unwrap().client_windows[0].viewport_rect;
+        let d_min = (win_rect.min - client_dev.screen_win.min).length();
+        let d_max = (win_rect.max - client_dev.screen_win.max).length();
+        assert!(
+            d_min < 0.5 && d_max < 0.5,
+            "ClientWindowState must render inside the simulated device screen rect: d_min={d_min} d_max={d_max} got=({}, {}, {}, {}) expected=({}, {}, {}, {})",
+            win_rect.min.x, win_rect.min.y, win_rect.max.x, win_rect.max.y,
+            client_dev.screen_win.min.x, client_dev.screen_win.min.y, client_dev.screen_win.max.x, client_dev.screen_win.max.y,
+        );
+
+        // Server viewport (`viewport_ui`) in multi-window Play must NOT show Device Simulator
+        // framing, AND must preserve `ed.game.device` for the Client!
+        run_edit(ed, &mut time);
+        assert_eq!(
+            ed.game.viewport_rect, rect,
+            "Server viewport in multi-window Play must fill the panel without Device Simulator framing"
+        );
+        assert_eq!(
+            ed.game.device.as_ref().map(|d| d.device.id.as_str()),
+            Some("iphone_16"),
+            "Server viewport must not clobber the Client's DeviceView"
+        );
     }
 }

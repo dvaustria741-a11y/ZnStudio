@@ -14,6 +14,7 @@
 use egui::{Color32, Pos2, Rect, Stroke};
 use glam::Vec3;
 use rbx_dom_weak::types::{BinaryString, Ref, Variant};
+use serde::{Deserialize, Serialize};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
@@ -160,7 +161,7 @@ impl RegionBox {
 
 /// Fill's two modes: the whole box takes the material, or only one
 /// material in it is swapped for another.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FillMode {
     Fill,
     Replace,
@@ -295,23 +296,62 @@ pub struct TerrainEditor {
     /// Inclusive voxel bounds dirtied mid-stroke so Team Create streams `0x8d`
     /// chunks continuously at 20 Hz while dragging (matching Roblox Studio).
     pub live_dirty_box: Option<([i32; 3], [i32; 3])>,
+    /// The ribbon tool while a terrain tool is picked (picking another ends it).
+    ribbon_tool: Option<crate::app::Tool>,
+    /// True while persisted settings were updated in memory (e.g. mid-slider drag
+    /// or `B`-resize) and still need to be flushed to disk on release.
+    settings_dirty: bool,
+    /// Whether the desktop panel was open last frame (closing it ends the tool).
+    panel_seen: bool,
 }
 
-/// A Generate on a worker thread: it decodes the grid, generates the box
-/// (on all cores) and encodes the result, which is committed as one undo
-/// step when it arrives (if the place's Terrain is still the same one).
-struct GenJob {
-    rx: std::sync::mpsc::Receiver<Vec<u8>>,
-    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    columns: usize,
-    terrain: Ref,
+const SETTINGS_KEY: &str = "terrain_editor";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct SavedSettings {
+    tab: usize,
+    // Brush Settings
+    size: f32,
+    strength: f32,
+    shape: Shape,
+    pivot: Pivot,
+    snap_voxels: bool,
+    plane_lock: PlaneLock,
+    ignore_water: bool,
+    ignore_parts: bool,
+    subtract: bool,
+    flatten: FlattenMode,
+    height: f32,
+    height_locked: bool,
+    flatten_fixed: bool,
+    fixed_y: f32,
+    plane_pos: [f32; 3],
+    plane_rot: [f32; 3],
+    // Material Settings
+    auto_material: bool,
+    material: u8,
+    target_material: u8,
+    paint_replace: bool,
+    // Selection / Transform / Fill Settings
+    snap_selection: bool,
+    merge_empty: bool,
+    live_edit: bool,
+    fill_mode: FillMode,
+    // Biome Settings
+    biomes: [bool; 9],
+    blending: f32,
+    caves: bool,
+    biome_size: f32,
+    seed: i64,
+    // Heightmap Settings
+    import_material: u8,
 }
 
-impl Default for TerrainEditor {
+impl Default for SavedSettings {
     fn default() -> Self {
-        TerrainEditor {
+        Self {
             tab: 1,
-            tool: None,
             size: brush::DEFAULT_SIZE,
             strength: brush::DEFAULT_STRENGTH,
             shape: Shape::Sphere,
@@ -328,27 +368,114 @@ impl Default for TerrainEditor {
             fixed_y: 0.0,
             plane_pos: [0.0; 3],
             plane_rot: [0.0; 3],
-            editing_plane: false,
-            b_resize: None,
             auto_material: false,
             material: 2,
             target_material: 8,
             paint_replace: false,
-            // Studio's global default: 64 × 32 × 64 at the origin.
-            selection: Some(RegionBox::from_studs([0.0; 3], [64.0, 32.0, 64.0])),
             snap_selection: true,
             merge_empty: false,
             live_edit: true,
             fill_mode: FillMode::Fill,
-            sea: RegionBox::from_studs([0.0; 3], [64.0, 32.0, 64.0]),
             biomes: gen::DEFAULT_BIOMES,
             blending: 0.25,
             caves: false,
             biome_size: 100.0,
             seed: 618033988,
+            import_material: 2,
+        }
+    }
+}
+
+impl SavedSettings {
+    fn sanitized(mut self) -> Self {
+        let def = Self::default();
+        let clamp_finite = |v: f32, lo: f32, hi: f32, fallback: f32| {
+            let v = if v.is_finite() { v.clamp(lo, hi) } else { fallback };
+            if v == 0.0 { 0.0 } else { v }
+        };
+        self.tab = self.tab.min(1);
+        self.size = clamp_finite(self.size, brush::SIZE_MIN, brush::SIZE_MAX, def.size);
+        self.height = if self.height_locked {
+            self.size
+        } else {
+            clamp_finite(self.height, brush::SIZE_MIN, brush::SIZE_MAX, def.height)
+        };
+        self.strength = clamp_finite(self.strength, brush::STRENGTH_MIN, 1.0, def.strength);
+        self.fixed_y = clamp_finite(self.fixed_y, -1e6, 1e6, def.fixed_y);
+        for v in &mut self.plane_pos {
+            *v = clamp_finite(*v, -1e6, 1e6, 0.0);
+        }
+        for v in &mut self.plane_rot {
+            *v = clamp_finite(*v, -360.0, 360.0, 0.0);
+        }
+        if !PICKER.contains(&self.material) {
+            self.material = def.material;
+        }
+        if !PICKER.contains(&self.target_material) {
+            self.target_material = def.target_material;
+        }
+        if !PICKER.contains(&self.import_material) {
+            self.import_material = def.import_material;
+        }
+        self.blending = clamp_finite(self.blending, 0.0, 1.0, def.blending);
+        self.biome_size = clamp_finite(self.biome_size, gen::BIOME_SIZE_MIN, gen::BIOME_SIZE_MAX, def.biome_size);
+        self
+    }
+}
+
+/// A Generate on a worker thread: it decodes the grid, generates the box
+/// (on all cores) and encodes the result, which is committed as one undo
+/// step when it arrives (if the place's Terrain is still the same one).
+struct GenJob {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    columns: usize,
+    terrain: Ref,
+}
+
+impl Default for TerrainEditor {
+    fn default() -> Self {
+        let s = SavedSettings::default();
+        TerrainEditor {
+            tab: s.tab,
+            tool: None,
+            size: s.size,
+            strength: s.strength,
+            shape: s.shape,
+            pivot: s.pivot,
+            snap_voxels: s.snap_voxels,
+            plane_lock: s.plane_lock,
+            ignore_water: s.ignore_water,
+            ignore_parts: s.ignore_parts,
+            subtract: s.subtract,
+            flatten: s.flatten,
+            height: s.height,
+            height_locked: s.height_locked,
+            flatten_fixed: s.flatten_fixed,
+            fixed_y: s.fixed_y,
+            plane_pos: s.plane_pos,
+            plane_rot: s.plane_rot,
+            editing_plane: false,
+            b_resize: None,
+            auto_material: s.auto_material,
+            material: s.material,
+            target_material: s.target_material,
+            paint_replace: s.paint_replace,
+            // Studio's global default: 64 × 32 × 64 at the origin.
+            selection: Some(RegionBox::from_studs([0.0; 3], [64.0, 32.0, 64.0])),
+            snap_selection: s.snap_selection,
+            merge_empty: s.merge_empty,
+            live_edit: s.live_edit,
+            fill_mode: s.fill_mode,
+            sea: RegionBox::from_studs([0.0; 3], [64.0, 32.0, 64.0]),
+            biomes: s.biomes,
+            blending: s.blending,
+            caves: s.caves,
+            biome_size: s.biome_size,
+            seed: s.seed,
             heightmap: None,
             colormap: None,
-            import_material: 2,
+            import_material: s.import_material,
             hover: None,
             stroke: None,
             clipboard: None,
@@ -358,14 +485,117 @@ impl Default for TerrainEditor {
             gen_job: None,
             gen_progress: None,
             live_dirty_box: None,
+            ribbon_tool: None,
+            settings_dirty: false,
+            panel_seen: false,
         }
     }
 }
 
 impl TerrainEditor {
+    /// Loads persisted Terrain Editor settings from `rustudio_settings`
+    /// (only in interactive runs where `rustudio_settings::init(true)` loaded them).
+    pub fn load() -> Self {
+        let mut te = Self::default();
+        if let Some(v) = rustudio_core::rustudio_settings::saved_value(SETTINGS_KEY) {
+            if let Ok(saved) = serde_json::from_value::<SavedSettings>(v) {
+                te.apply_settings(saved.sanitized());
+            }
+        }
+        te
+    }
+
+    fn saved_settings(&self) -> SavedSettings {
+        SavedSettings {
+            tab: self.tab,
+            size: self.size,
+            strength: self.strength,
+            shape: self.shape,
+            pivot: self.pivot,
+            snap_voxels: self.snap_voxels,
+            plane_lock: self.plane_lock,
+            ignore_water: self.ignore_water,
+            ignore_parts: self.ignore_parts,
+            subtract: self.subtract,
+            flatten: self.flatten,
+            height: self.height,
+            height_locked: self.height_locked,
+            flatten_fixed: self.flatten_fixed,
+            fixed_y: self.fixed_y,
+            plane_pos: self.plane_pos,
+            plane_rot: self.plane_rot,
+            auto_material: self.auto_material,
+            material: self.material,
+            target_material: self.target_material,
+            paint_replace: self.paint_replace,
+            snap_selection: self.snap_selection,
+            merge_empty: self.merge_empty,
+            live_edit: self.live_edit,
+            fill_mode: self.fill_mode,
+            biomes: self.biomes,
+            blending: self.blending,
+            caves: self.caves,
+            biome_size: self.biome_size,
+            seed: self.seed,
+            import_material: self.import_material,
+        }
+    }
+
+    fn apply_settings(&mut self, s: SavedSettings) {
+        self.tab = s.tab;
+        self.size = s.size;
+        self.strength = s.strength;
+        self.shape = s.shape;
+        self.pivot = s.pivot;
+        self.snap_voxels = s.snap_voxels;
+        self.plane_lock = s.plane_lock;
+        self.ignore_water = s.ignore_water;
+        self.ignore_parts = s.ignore_parts;
+        self.subtract = s.subtract;
+        self.flatten = s.flatten;
+        self.height = s.height;
+        self.height_locked = s.height_locked;
+        self.flatten_fixed = s.flatten_fixed;
+        self.fixed_y = s.fixed_y;
+        self.plane_pos = s.plane_pos;
+        self.plane_rot = s.plane_rot;
+        self.auto_material = s.auto_material;
+        self.material = s.material;
+        self.target_material = s.target_material;
+        self.paint_replace = s.paint_replace;
+        self.snap_selection = s.snap_selection;
+        self.merge_empty = s.merge_empty;
+        self.live_edit = s.live_edit;
+        self.fill_mode = s.fill_mode;
+        self.biomes = s.biomes;
+        self.blending = s.blending;
+        self.caves = s.caves;
+        self.biome_size = s.biome_size;
+        self.seed = s.seed;
+        self.import_material = s.import_material;
+    }
+
+    fn persist_settings(&mut self, flush_now: bool) {
+        let current = self.saved_settings().sanitized();
+        let v = serde_json::to_value(&current).ok();
+        let default = serde_json::to_value(SavedSettings::default()).ok();
+        rustudio_core::rustudio_settings::set(SETTINGS_KEY, v.filter(|v| Some(v) != default.as_ref()));
+        if flush_now {
+            rustudio_core::rustudio_settings::flush();
+            self.settings_dirty = false;
+        } else {
+            self.settings_dirty = true;
+        }
+    }
+
     /// Whether a terrain brush stroke or region handle drag is currently active.
     pub fn stroke_active(&self) -> bool {
         self.stroke.is_some() || self.region_drag.is_some()
+    }
+
+    /// Whether a terrain region was copied.
+    pub(crate) fn has_clipboard(&self) -> bool {
+        self.clipboard.is_some()
     }
 
     /// Clears the active tool, brush stroke, region drag, and hover state
@@ -424,6 +654,36 @@ impl Editor {
         );
     }
 
+    /// Whether Copy, Cut, Paste, Duplicate and Delete are about the terrain
+    /// box: a region tool is picked in an open Terrain Editor and nothing else
+    /// has been selected since (picking the tool or dragging the box empties
+    /// the selection, so what was selected last wins). The Terrain itself, which
+    /// undo may select, can't be copied or deleted: the box keeps the actions.
+    /// An estimate, not checked against Studio.
+    pub(crate) fn terrain_region_owns_edit(&self) -> bool {
+        let terrain = self.terrain_ref();
+        self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
+            && self.terrain_ed.tool.is_some_and(Tool::is_region)
+            && !self.terrain_panel_closed()
+            && self.terrain_editing_allowed()
+            && self.game.doc.selection.iter().all(|r| Some(*r) == terrain)
+    }
+
+    /// The desktop panel was open and no longer is. (The phone's drawer isn't
+    /// this panel and ends its tool itself.)
+    fn terrain_panel_closed(&self) -> bool {
+        self.terrain_ed.panel_seen && !self.ui.panels_open.contains("Terrain Editor")
+    }
+
+    /// Closing the Terrain Editor ends its tool, as closing a plugin's window
+    /// does in Studio (an estimate, not checked against Studio).
+    fn end_tool_of_closed_panel(&mut self) {
+        if self.terrain_panel_closed() {
+            self.terrain_ed.clear_active_tool();
+        }
+        self.terrain_ed.panel_seen = self.ui.panels_open.contains("Terrain Editor");
+    }
+
     fn terrain_editing_allowed(&self) -> bool {
         self.game.play.is_none() && self.game.doc.kind == rustudio_core::doc::DocKind::Place
     }
@@ -440,6 +700,49 @@ impl Editor {
         self.terrain_ed.selection = Some(b);
     }
 
+    /// Cheaply checks whether Workspace.Terrain has any voxels without decoding
+    /// a full SmoothGrid blob.
+    pub(crate) fn dom_has_terrain(&self) -> bool {
+        let Some(Ok(bytes)) = Voxels::smooth_grid_bytes(&self.game.doc.dom) else {
+            return false;
+        };
+        if let Some(shared) = rustudio_core::terrain_store::resolve(bytes) {
+            return shared.is_ok_and(|s| s.read(|v| v.count() > 0));
+        }
+        // Valid SmoothGrid header is 2 bytes (version, chunk_exp); chunks follow.
+        bytes.len() > 2
+    }
+
+    /// A picked terrain tool has the 3D view's left button to itself: no part
+    /// is picked, dragged or boxed, and the selected parts show no handles, as
+    /// while a plugin holds the mouse (`Plugin:Activate(true)`). The phone's UI
+    /// keeps the finger for the camera.
+    pub(crate) fn terrain_tool_owns_view(&self) -> bool {
+        self.terrain_ed.tool.is_some()
+            && self.terrain_editing_allowed()
+            && self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && !rustudio_core::rustudio_settings::mobile_ui()
+    }
+
+    /// Picking a ribbon tool (Select, Move, …) ends the terrain tool, as it
+    /// deactivates a plugin. Clicking the ribbon tool that was already on
+    /// switches it off: here it goes back to that tool instead.
+    fn end_tool_for_ribbon_tool(&mut self) {
+        let now = self.tool;
+        let before = self.terrain_ed.ribbon_tool.replace(now);
+        if !self.terrain_tool_owns_view() {
+            self.terrain_ed.ribbon_tool = None;
+        } else if let Some(before) = before.filter(|b| *b != now) {
+            self.terrain_ed.clear_active_tool();
+            self.terrain_ed.ribbon_tool = None;
+            // (an activated plugin switches the ribbon tool off too, and keeps it off)
+            if now == crate::app::Tool::None && self.plugins.active_plugin().is_none() {
+                self.tool = before;
+            }
+        }
+    }
+
     /// The Terrain Editor panel.
     pub fn terrain_editor_ui(&mut self, ui: &mut egui::Ui) {
         if self.poll_terrain_job(false) {
@@ -449,10 +752,21 @@ impl Editor {
         let mut action: Option<&'static str> = None;
         let sel_before = self.terrain_ed.selection;
         let tool_before = self.terrain_ed.tool;
+        let settings_before = self.terrain_ed.saved_settings();
         let has_terrain = self.game.terrain_brushed.as_ref().is_some_and(|(v, _, _)| v.count() > 0)
             || self.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() > 0)
-            || self.terrain_voxels().count() > 0;
+            || self.dom_has_terrain();
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Graphics quality can hide grass locally. Always show the place's
+        // actual property here, even on devices that never render blades.
+        let decoration = self.terrain_ref().and_then(|r| {
+            if self.game.doc.class_of(r).as_deref() != Some("Terrain") {
+                return None;
+            }
+            let enabled = matches!(self.game.doc.prop(r, "Decoration"), Some(Variant::Bool(true)));
+            Some((r, enabled))
+        });
+        let writable = !self.live_team_create_read_only();
         let te = &mut self.terrain_ed;
         if tui::tabs(ui, &["Create", "Edit"], &mut te.tab) {
             te.tool = None;
@@ -473,6 +787,18 @@ impl Editor {
                     te.tool = if te.tool == Some(t) { None } else { Some(t) };
                 }
                 ui.add_space(6.0);
+                if let Some((terrain, mut enabled)) = decoration {
+                    ui.add_enabled_ui(writable, |ui| {
+                        if tui::checkbox(ui, &mut enabled, Some("Grass decoration in this place")) {
+                            self.game.doc.set_props(
+                                "Set Terrain Decoration",
+                                vec![(terrain, ustr("Decoration"), Variant::Bool(enabled))],
+                                None,
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 if let Some(tool) = te.tool {
                     action = settings_panel(ui, te, tool, has_terrain);
                 }
@@ -485,6 +811,9 @@ impl Editor {
             self.terrain_ed.stroke = None;
             if self.terrain_ed.tool.is_some_and(Tool::uses_selection) {
                 self.ensure_selection();
+            }
+            if self.terrain_ed.tool.is_some_and(Tool::is_region) {
+                self.select(Vec::new());
             }
         }
         // A box typed in: Transform carries the terrain with it.
@@ -505,6 +834,15 @@ impl Editor {
         }
         if let Some(a) = action {
             self.terrain_action(a);
+        }
+        if crate::layout_store::enabled(&self.harness) {
+            let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+            if self.terrain_ed.saved_settings() != settings_before {
+                self.terrain_ed.persist_settings(!pointer_down);
+            } else if self.terrain_ed.settings_dirty && !pointer_down {
+                rustudio_core::rustudio_settings::flush();
+                self.terrain_ed.settings_dirty = false;
+            }
         }
     }
 
@@ -690,12 +1028,14 @@ impl Editor {
         pointer: Option<Pos2>,
         painter: &egui::Painter,
     ) -> bool {
+        self.end_tool_of_closed_panel();
         if self.poll_terrain_job(false) {
             // No edits while a Generate runs: it would overwrite them.
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             self.terrain_ed.hover = None;
             return false;
         }
+        self.end_tool_for_ribbon_tool();
         let allowed = self.terrain_editing_allowed();
         let tool = match self.terrain_ed.tool {
             Some(t) if allowed => t,
@@ -740,6 +1080,7 @@ impl Editor {
         // B held: drag sideways to resize (Shift: strength), as Studio's
         // ShortcutController.onBrushChanged (ΔX / 10 per move).
         if b_held && rect.contains(pointer.unwrap_or_default()) {
+            let settings_before = self.terrain_ed.saved_settings();
             let te = &mut self.terrain_ed;
             let acc = te.b_resize.get_or_insert((te.size, te.strength, 0.0));
             acc.2 += delta.x / 10.0;
@@ -751,9 +1092,16 @@ impl Editor {
                     te.height = te.size;
                 }
             }
+            if crate::layout_store::enabled(&self.harness) && self.terrain_ed.saved_settings() != settings_before {
+                self.terrain_ed.persist_settings(false);
+            }
             ctx.request_repaint();
-        } else {
-            self.terrain_ed.b_resize = None;
+        } else if self.terrain_ed.b_resize.take().is_some()
+            && self.terrain_ed.settings_dirty
+            && crate::layout_store::enabled(&self.harness)
+        {
+            rustudio_core::rustudio_settings::flush();
+            self.terrain_ed.settings_dirty = false;
         }
         let mut params = self.brush_params(op);
         if matches!(op, BrushOp::Draw | BrushOp::Sculpt) {
@@ -817,17 +1165,25 @@ impl Editor {
             } else {
                 hit.map(|(p, _)| brush::convert_for_pivot(params.pivot, p, params.height_studs()).y).unwrap_or(0.0)
             };
-            // (decoded from the grid before the stroke; skipped for very
-            // large terrains, where it would stall the click)
-            let small = self
+            // Clone the already-decoded grid when available instead of
+            // re-decoding SmoothGrid on the UI thread; skipped for very large
+            // terrains, where cloning would stall the click.
+            let terrain_ref = self.terrain_ref();
+            let live_voxels = self
                 .game
                 .terrain_brushed
                 .as_ref()
-                .map(|(v, _, _)| v.count() < 2_000_000)
-                .or_else(|| self.game.terrain_drawn.as_ref().map(|(_, _, v)| v.count() < 2_000_000))
-                .unwrap_or(true);
+                .map(|(v, _, _)| v)
+                .or_else(|| {
+                    self.game
+                        .terrain_drawn
+                        .as_ref()
+                        .filter(|(id, r, _)| *id == self.game.doc.id && Some(*r) == terrain_ref)
+                        .map(|(_, _, v)| v)
+                });
+            let small = live_voxels.map_or(true, |v| v.count() < 2_000_000);
             let snapshot = (op == BrushOp::Draw && self.terrain_ed.plane_lock == PlaneLock::Off && small)
-                .then(|| grid_of(before.as_ref()));
+                .then(|| live_voxels.cloned().unwrap_or_else(|| grid_of(before.as_ref())));
             self.terrain_ed.stroke = Some(BrushStroke {
                 before,
                 plane,
@@ -1352,31 +1708,175 @@ fn brush_rows(ui: &mut egui::Ui, te: &mut TerrainEditor, tool: Tool) {
 
 /// First solid point along a ray through the voxels (half-stud steps),
 /// with the occupancy gradient's normal there.
+///
+/// Uses a two-level 3D Amanatides–Woo DDA clipped to `chunk_world_bounds()`
+/// (128-stud chunks skipping absent chunks in O(1), then 4-stud voxels via
+/// `Voxels::sampler()`), refining hit voxels on the exact 0.5-stud grid to
+/// preserve the surface hit position and occupancy-gradient normal.
 pub fn ray_voxels(v: &Voxels, origin: Vec3, dir: Vec3, max: f32, ignore_water: bool) -> Option<(Vec3, Vec3)> {
+    if !origin.is_finite() || !dir.is_finite() || !max.is_finite() || max <= 0.0 || v.count() == 0 {
+        return None;
+    }
     let dir = dir.normalize_or_zero();
-    let occ = |p: Vec3| -> f32 {
-        let q = (p / VOXEL).floor();
-        let (m, o) = v.get(q.x as i32, q.y as i32, q.z as i32);
+    let sampler = v.sampler();
+    let occ_cell = |vx: i32, vy: i32, vz: i32| -> f32 {
+        let (m, o) = sampler.get(vx, vy, vz);
         if m != 0 && !(ignore_water && m == WATER) {
             o
         } else {
             0.0
         }
     };
-    let mut t = 0.0;
-    while t < max {
-        let p = origin + dir * t;
-        if occ(p) > 0.0 {
-            let e = VOXEL;
-            let g = Vec3::new(
-                occ(p - Vec3::X * e) - occ(p + Vec3::X * e),
-                occ(p - Vec3::Y * e) - occ(p + Vec3::Y * e),
-                occ(p - Vec3::Z * e) - occ(p + Vec3::Z * e),
-            );
-            let n = if g.length_squared() > 1e-6 { g.normalize() } else { -dir };
-            return Some((p, n));
+    let occ_pt = |p: Vec3| -> f32 {
+        let q = (p / VOXEL).floor();
+        occ_cell(q.x as i32, q.y as i32, q.z as i32)
+    };
+    let hit_result = |p: Vec3| -> (Vec3, Vec3) {
+        let e = VOXEL;
+        let g = Vec3::new(
+            occ_pt(p - Vec3::X * e) - occ_pt(p + Vec3::X * e),
+            occ_pt(p - Vec3::Y * e) - occ_pt(p + Vec3::Y * e),
+            occ_pt(p - Vec3::Z * e) - occ_pt(p + Vec3::Z * e),
+        );
+        let n = if g.length_squared() > 1e-6 { g.normalize() } else { -dir };
+        (p, n)
+    };
+
+    if dir == Vec3::ZERO {
+        return (occ_pt(origin) > 0.0).then(|| hit_result(origin));
+    }
+
+    let (bmin, bmax) = v.chunk_world_bounds()?;
+    let orig = [origin.x as f64, origin.y as f64, origin.z as f64];
+    let d = [dir.x as f64, dir.y as f64, dir.z as f64];
+    const AABB_PAD: f64 = 0.01;
+    let mut t_enter = 0.0f64;
+    let mut t_exit = max as f64;
+    for k in 0..3 {
+        let lo = bmin[k] as f64 - AABB_PAD;
+        let hi = bmax[k] as f64 + AABB_PAD;
+        if d[k].abs() < 1e-12 {
+            if orig[k] < lo || orig[k] > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[k];
+            let t0 = (lo - orig[k]) * inv;
+            let t1 = (hi - orig[k]) * inv;
+            t_enter = t_enter.max(t0.min(t1));
+            t_exit = t_exit.min(t0.max(t1));
         }
-        t += 0.5;
+    }
+    if t_enter > t_exit || t_exit < 0.0 || t_enter >= max as f64 {
+        return None;
+    }
+    let t_start = t_enter.max(0.0);
+    let t_end = t_exit.min(max as f64);
+
+    const CHUNK_STUDS: f64 = 32.0 * VOXEL as f64;
+    const VOXEL_STUDS: f64 = VOXEL as f64;
+
+    let mut ck = [0i32; 3];
+    let mut c_step = [0i32; 3];
+    let mut c_tmax = [f64::INFINITY; 3];
+    let mut c_tdelta = [f64::INFINITY; 3];
+    for k in 0..3 {
+        let pk = orig[k] + d[k] * t_start;
+        ck[k] = (pk / CHUNK_STUDS).floor() as i32;
+        if d[k] > 1e-12 {
+            c_step[k] = 1;
+            c_tdelta[k] = CHUNK_STUDS / d[k];
+            c_tmax[k] = ((ck[k] + 1) as f64 * CHUNK_STUDS - orig[k]) / d[k];
+        } else if d[k] < -1e-12 {
+            c_step[k] = -1;
+            c_tdelta[k] = -CHUNK_STUDS / d[k];
+            c_tmax[k] = (ck[k] as f64 * CHUNK_STUDS - orig[k]) / d[k];
+        }
+    }
+
+    let mut t_cur = t_start;
+    loop {
+        let c_next_axis = if c_tmax[0] <= c_tmax[1] && c_tmax[0] <= c_tmax[2] {
+            0
+        } else if c_tmax[1] <= c_tmax[2] {
+            1
+        } else {
+            2
+        };
+        let t_c1 = c_tmax[c_next_axis].min(t_end);
+
+        if v.contains_chunk(ck) {
+            let base = [ck[0] << 5, ck[1] << 5, ck[2] << 5];
+            let mut vk = [0i32; 3];
+            let mut v_step = [0i32; 3];
+            let mut v_tmax = [f64::INFINITY; 3];
+            let mut v_tdelta = [f64::INFINITY; 3];
+            let mut valid = true;
+            for k in 0..3 {
+                let pk = orig[k] + d[k] * t_cur;
+                let raw = (pk / VOXEL_STUDS).floor() as i32;
+                if d[k].abs() <= 1e-12 {
+                    if raw < base[k] || raw >= base[k] + 32 {
+                        valid = false;
+                        break;
+                    }
+                    vk[k] = raw;
+                } else {
+                    vk[k] = raw.clamp(base[k], base[k] + 31);
+                    if d[k] > 0.0 {
+                        v_step[k] = 1;
+                        v_tdelta[k] = VOXEL_STUDS / d[k];
+                        v_tmax[k] = ((vk[k] + 1) as f64 * VOXEL_STUDS - orig[k]) / d[k];
+                    } else {
+                        v_step[k] = -1;
+                        v_tdelta[k] = -VOXEL_STUDS / d[k];
+                        v_tmax[k] = (vk[k] as f64 * VOXEL_STUDS - orig[k]) / d[k];
+                    }
+                }
+            }
+            if valid {
+                let mut tv_cur = t_cur;
+                loop {
+                    let v_next_axis = if v_tmax[0] <= v_tmax[1] && v_tmax[0] <= v_tmax[2] {
+                        0
+                    } else if v_tmax[1] <= v_tmax[2] {
+                        1
+                    } else {
+                        2
+                    };
+                    let tv_next = v_tmax[v_next_axis].min(t_c1);
+
+                    if occ_cell(vk[0], vk[1], vk[2]) > 0.0 {
+                        let mut ts = ((tv_cur - 2e-3).max(0.0) * 2.0).floor() * 0.5;
+                        let t_hi = (tv_next + 2e-3).min(max as f64);
+                        while ts <= t_hi && (ts as f32) < max {
+                            let p = origin + dir * (ts as f32);
+                            if occ_pt(p) > 0.0 {
+                                return Some(hit_result(p));
+                            }
+                            ts += 0.5;
+                        }
+                    }
+
+                    if v_tmax[v_next_axis] >= t_c1 {
+                        break;
+                    }
+                    tv_cur = v_tmax[v_next_axis];
+                    vk[v_next_axis] += v_step[v_next_axis];
+                    v_tmax[v_next_axis] += v_tdelta[v_next_axis];
+                    if vk[v_next_axis] < base[v_next_axis] || vk[v_next_axis] >= base[v_next_axis] + 32 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if c_tmax[c_next_axis] >= t_end {
+            break;
+        }
+        t_cur = c_tmax[c_next_axis];
+        ck[c_next_axis] += c_step[c_next_axis];
+        c_tmax[c_next_axis] += c_tdelta[c_next_axis];
     }
     None
 }
@@ -1472,8 +1972,9 @@ impl Editor {
             "paste" => {
                 // Studio pastes where it was copied, then hands over to
                 // Transform to place it (RegionSelect.paste).
+                // No terrain copied: Paste is about instances.
                 let Some((content, at)) = self.terrain_ed.clipboard.clone() else {
-                    return true;
+                    return false;
                 };
                 let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
                 self.terrain_ed.selection = Some(at);
@@ -1826,6 +2327,9 @@ impl Editor {
                     _ => None,
                 };
                 if let Some(d) = drag {
+                    if tool.is_region() {
+                        self.select(Vec::new());
+                    }
                     if d.handle.is_none() {
                         self.terrain_ed.selection = Some(d.start);
                         self.terrain_ed.lift = None;
@@ -1835,7 +2339,8 @@ impl Editor {
             }
         }
         let Some(mut drag) = self.terrain_ed.region_drag.take() else {
-            return pointer.is_some_and(|p| rect.contains(p)) && hovered.is_some();
+            let owns = self.terrain_tool_owns_view() && !ctx.input(|i| i.any_touches());
+            return pointer.is_some_and(|p| rect.contains(p)) && (hovered.is_some() || owns);
         };
         // Held: the box follows the mouse in whole voxels.
         let mut turn_k = 0;
@@ -1948,6 +2453,237 @@ fn convex_hull(mut pts: Vec<Pos2>) -> Vec<Pos2> {
 mod tests {
     use super::*;
 
+    /// An editor with a Part and two voxels of terrain in the region box, the
+    /// Terrain Editor open and Select picked in it (#188).
+    fn region_editor(ctx: &egui::Context) -> (crate::app::RustudioApp, Ref) {
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("Tower"));
+        let mut grid = Voxels::empty();
+        region::set_box(&mut grid, [0; 3], [2, 1, 1], 1);
+        ed.commit_terrain("Seed", &grid);
+        ed.terrain_ed.selection = Some(RegionBox { lo: [0; 3], size: [2, 1, 1] });
+        ed.terrain_ed.tool = Some(Tool::Select);
+        ed.terrain_ed.panel_seen = true;
+        ed.ui.panels_open.insert("Terrain Editor");
+        ed.game.doc.selection.clear();
+        (app, part)
+    }
+
+    fn towers(ed: &Editor) -> usize {
+        ed.game.doc.dom.descendants().filter(|i| i.name == "Tower").count()
+    }
+
+    #[test]
+    fn edit_actions_go_to_the_part_selected_after_a_region_tool() {
+        let ctx = egui::Context::default();
+        // By run_action (shortcuts) and by ui_action (the menus).
+        for menu in [false, true] {
+            let (mut app, part) = region_editor(&ctx);
+            let ed = &mut app.ed;
+            let act = |ed: &mut Editor, a: &str| if menu { ed.ui_action(&ctx, a) } else { ed.run_action(a) };
+            ed.select(vec![part]);
+            act(ed, "duplicate");
+            assert_eq!(towers(ed), 2, "Duplicate, menu {menu}");
+            act(ed, "delete");
+            assert_eq!(towers(ed), 1, "Delete, menu {menu}");
+            ed.select(vec![part]);
+            ed.clipboard = None;
+            act(ed, "copy");
+            assert!(ed.clipboard.is_some() && !ed.terrain_ed.has_clipboard(), "Copy, menu {menu}");
+            ed.select(vec![part]);
+            act(ed, "cut");
+            assert_eq!(towers(ed), 0, "Cut, menu {menu}");
+            assert_eq!(ed.terrain_voxels().count(), 2, "the terrain is untouched");
+            assert_eq!(ed.terrain_ed.tool, Some(Tool::Select));
+        }
+    }
+
+    #[test]
+    fn edit_actions_go_to_the_region_when_no_part_is_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.run_action("copy");
+        assert!(ed.terrain_ed.has_clipboard() && ed.clipboard.is_none());
+        ed.run_action("delete");
+        assert_eq!((ed.terrain_voxels().count(), towers(ed)), (0, 1));
+        // Undo may select the Terrain: still the region's.
+        ed.select(vec![ed.terrain_ref().unwrap()]);
+        ed.run_action("paste");
+        assert_eq!(ed.terrain_voxels().count(), 2);
+    }
+
+    #[test]
+    fn copying_a_part_leaves_no_terrain_note_on_the_system_clipboard() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let copied_text = |ed: &mut Editor| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| ed.note_os_clipboard(&ctx));
+            out.textures_delta.clear();
+            out.platform_output.commands.iter().find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t.clone()),
+                _ => None,
+            })
+        };
+        ed.run_action("copy");
+        assert_eq!(copied_text(ed).as_deref(), Some("rustudio: terrain region copied"));
+        ed.select(vec![part]);
+        ed.run_action("copy");
+        assert_eq!(copied_text(ed).as_deref(), Some("rustudio: 1 object(s) copied"));
+    }
+
+    #[test]
+    fn the_menus_offer_a_region_only_what_it_can_do() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let on = |ed: &Editor, a: &str| ed.action_state(a).0;
+        const EDITS: [&str; 4] = ["copy", "cut", "duplicate", "delete"];
+        for a in EDITS {
+            assert!(on(ed, a), "{a} with a region");
+        }
+        for a in ["group", "ungroup", "rename", "lock", "anchor", "paste", "paste_into"] {
+            assert!(!on(ed, a), "{a} with only a region");
+        }
+        // Each does it, through the same check.
+        ed.ui_action(&ctx, "copy");
+        assert!(ed.terrain_ed.has_clipboard() && on(ed, "paste"));
+        ed.ui_action(&ctx, "delete");
+        assert_eq!(ed.terrain_voxels().count(), 0);
+        ed.ui_action(&ctx, "paste");
+        assert_eq!(ed.terrain_voxels().count(), 2);
+        ed.ui_action(&ctx, "cut");
+        assert_eq!(ed.terrain_voxels().count(), 0);
+        // Neither a region nor a part; then a part and no region.
+        ed.terrain_ed.tool = None;
+        for a in EDITS {
+            assert!(!on(ed, a), "{a} with nothing");
+        }
+        ed.select(vec![part]);
+        for a in EDITS {
+            assert!(on(ed, a), "{a} with a part");
+        }
+        assert_eq!(towers(ed), 1);
+    }
+
+    #[test]
+    fn ctrl_d_duplicates_the_region_when_no_part_is_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        let modifiers = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let raw = egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key { key: egui::Key::D, physical_key: None, pressed: true, repeat: false, modifiers },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ed.shortcuts(ui.ctx());
+        });
+        out.textures_delta.clear();
+        // A copy is lifted in place, for Transform to move.
+        assert_eq!(ed.terrain_ed.tool, Some(Tool::Transform));
+        assert!(ed.terrain_ed.lift.is_some());
+        assert_eq!(towers(ed), 1);
+    }
+
+    #[test]
+    fn closing_the_terrain_editor_ends_its_tool() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.ui.panels_open.remove("Terrain Editor");
+        // At once, before the 3D view is drawn again.
+        ed.select(vec![part]);
+        ed.run_action("delete");
+        assert_eq!(towers(ed), 0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| ed.viewport_ui(ui));
+        out.textures_delta.clear();
+        assert_eq!(ed.terrain_ed.tool, None);
+    }
+
+    #[test]
+    fn picking_a_region_tool_leaves_no_part_selected() {
+        let ctx = egui::Context::default();
+        let (mut app, part) = region_editor(&ctx);
+        let ed = &mut app.ed;
+        ed.terrain_ed.tab = 1;
+        ed.terrain_ed.tool = None;
+        ed.select(vec![part]);
+        let frame = |ed: &mut Editor, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.terrain_editor_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+        frame(ed, vec![]);
+        let pos = frame(ed, vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Fill" => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        for pressed in [true, false] {
+            frame(ed, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(ed.terrain_ed.tool, Some(Tool::Fill));
+        assert!(ed.game.doc.selection.is_empty());
+    }
+
+    #[test]
+    fn terrain_decoration_checkbox_changes_published_snapshot_and_undoes() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        let terrain = ed.terrain_ref().unwrap();
+        ed.game.doc.set_props("Seed", vec![(terrain, ustr("Decoration"), Variant::Bool(true))], None);
+        let mut frame = |events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 390.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.terrain_editor_ui(ui));
+            out.textures_delta.clear();
+            out
+        };
+        frame(vec![]);
+        let pos = frame(vec![]).shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Grass decoration in this place" =>
+                Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap();
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let mut bytes = Vec::new();
+        ed.game.doc.save_snapshot_async().encode_binary_zstd(&mut bytes).unwrap();
+        let saved = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let t = saved.descendants().find(|i| i.class == "Terrain").unwrap();
+        assert_eq!(t.properties.get(&ustr("Decoration")), Some(&Variant::Bool(false)));
+        ed.game.doc.undo().unwrap();
+        assert_eq!(ed.game.doc.prop(terrain, "Decoration"), Some(Variant::Bool(true)));
+    }
+
     #[test]
     fn terrain_preview_survives_ui_updates_but_cannot_overwrite_new_edits() {
         let ctx = egui::Context::default();
@@ -1973,5 +2709,194 @@ mod tests {
         ed.place_lift("Stale drag");
         assert_eq!(ed.terrain_voxels().count(), 0);
         assert!(ed.game.terrain_brushed.is_none());
+    }
+
+    fn naive_ray_voxels(v: &Voxels, origin: Vec3, dir: Vec3, max: f32, ignore_water: bool) -> Option<(Vec3, Vec3)> {
+        let dir = dir.normalize_or_zero();
+        let occ = |p: Vec3| -> f32 {
+            let q = (p / VOXEL).floor();
+            let (m, o) = v.get(q.x as i32, q.y as i32, q.z as i32);
+            if m != 0 && !(ignore_water && m == WATER) { o } else { 0.0 }
+        };
+        let mut t = 0.0;
+        while t < max {
+            let p = origin + dir * t;
+            if occ(p) > 0.0 {
+                let e = VOXEL;
+                let g = Vec3::new(
+                    occ(p - Vec3::X * e) - occ(p + Vec3::X * e),
+                    occ(p - Vec3::Y * e) - occ(p + Vec3::Y * e),
+                    occ(p - Vec3::Z * e) - occ(p + Vec3::Z * e),
+                );
+                let n = if g.length_squared() > 1e-6 { g.normalize() } else { -dir };
+                return Some((p, n));
+            }
+            t += 0.5;
+        }
+        None
+    }
+
+    #[test]
+    fn ray_voxels_dda_matches_naive_march() {
+        let mut v = Voxels::empty();
+        // Multi-chunk terrain across negative and positive coordinates, plus water.
+        v.fill_box([-40, -4, -36], [40, 0, 36], 2);
+        v.fill_box([50, 2, -10], [66, 8, 10], 8);
+        v.fill_box([-12, 0, -12], [12, 3, 12], WATER);
+        v.set([15, 2, 15], 8, 0.45);
+        v.set([-33, 5, -33], 6, 0.75);
+
+        let cases = [
+            // Direct downward hit onto water / ground
+            (Vec3::new(0.0, 50.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 500.0),
+            // Diagonal across empty chunk gap into distant chunk
+            (Vec3::new(-300.0, 100.0, -250.0), Vec3::new(1.0, -0.25, 0.7), 2000.0),
+            // Miss into sky
+            (Vec3::new(0.0, 50.0, 0.0), Vec3::new(0.3, 0.9, -0.2), 10000.0),
+            // Negative direction entering chunk max boundary
+            (Vec3::new(400.0, 20.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), 2000.0),
+            // Starting inside solid
+            (Vec3::new(4.0, -8.0, 4.0), Vec3::new(0.5, 0.5, 0.5), 100.0),
+            // Starting inside water
+            (Vec3::new(2.0, 4.0, 2.0), Vec3::new(0.0, -1.0, 0.0), 100.0),
+            // Axis-aligned along chunk border (x = 128, y = 0)
+            (Vec3::new(128.0, 20.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 100.0),
+            // Negative chunk voxel
+            (Vec3::new(-200.0, 80.0, -200.0), Vec3::new(0.5, -0.42, 0.5), 1000.0),
+            // Zero dir inside solid / outside solid
+            (Vec3::new(2.0, -6.0, 2.0), Vec3::ZERO, 100.0),
+            (Vec3::new(0.0, 500.0, 0.0), Vec3::ZERO, 100.0),
+            // Very short max distance
+            (Vec3::new(0.0, 50.0, 0.0), Vec3::new(0.0, -1.0, 0.0), 10.0),
+        ];
+
+        for ignore_water in [false, true] {
+            for (origin, dir, max) in cases {
+                let got = ray_voxels(&v, origin, dir, max, ignore_water);
+                let want = naive_ray_voxels(&v, origin, dir, max, ignore_water);
+                match (got, want) {
+                    (None, None) => {}
+                    (Some((gp, gn)), Some((wp, wn))) => {
+                        assert!((gp - wp).length() < 1e-4, "pos mismatch ({origin:?} -> {dir:?}, iw={ignore_water}): {gp:?} vs {wp:?}");
+                        assert!((gn - wn).length() < 1e-4, "nrm mismatch ({origin:?} -> {dir:?}, iw={ignore_water}): {gn:?} vs {wn:?}");
+                    }
+                    _ => panic!("hit mismatch ({origin:?} -> {dir:?}, iw={ignore_water}): got {got:?}, want {want:?}"),
+                }
+            }
+        }
+        // Empty grid returns None immediately.
+        assert!(ray_voxels(&Voxels::empty(), Vec3::ZERO, Vec3::NEG_Y, 10000.0, false).is_none());
+    }
+
+    #[test]
+    fn saved_settings_round_trip_all_fields() {
+        let mut te = TerrainEditor::default();
+        te.tab = 0;
+        te.tool = Some(Tool::Draw);
+        te.size = 18.0;
+        te.strength = 0.42;
+        te.shape = Shape::Cylinder;
+        te.pivot = Pivot::Bottom;
+        te.snap_voxels = true;
+        te.plane_lock = PlaneLock::Manual;
+        te.ignore_water = true;
+        te.ignore_parts = false;
+        te.subtract = true;
+        te.flatten = FlattenMode::Grow;
+        te.height = 12.0;
+        te.height_locked = false;
+        te.flatten_fixed = true;
+        te.fixed_y = 24.5;
+        te.plane_pos = [10.0, 20.0, -30.0];
+        te.plane_rot = [15.0, -45.0, 90.0];
+        te.editing_plane = true;
+        te.auto_material = true;
+        te.material = 10; // Snow
+        te.target_material = 6; // Sand
+        te.paint_replace = true;
+        te.snap_selection = false;
+        te.merge_empty = true;
+        te.live_edit = false;
+        te.fill_mode = FillMode::Replace;
+        te.biomes = [true, false, true, false, true, false, true, false, true];
+        te.blending = 0.75;
+        te.caves = true;
+        te.biome_size = 250.0;
+        te.seed = -987654321;
+        te.import_material = 14; // Ground
+
+        let encoded = serde_json::to_value(te.saved_settings().sanitized()).unwrap();
+        let decoded: SavedSettings = serde_json::from_value(encoded).unwrap();
+        let mut restored = TerrainEditor::default();
+        restored.apply_settings(decoded.sanitized());
+
+        assert_eq!(restored.saved_settings(), te.saved_settings());
+        // Transient session state is never restored across launches.
+        assert_eq!(restored.tool, None);
+        assert!(!restored.editing_plane);
+    }
+
+    #[test]
+    fn saved_settings_partial_json_uses_defaults_and_sanitizes() {
+        let partial = serde_json::json!({
+            "size": 999.0,
+            "strength": -5.0,
+            "shape": "Cube",
+            "height": 3.0,
+            "height_locked": true,
+            "ignore_water": true,
+            "material": 250,
+            "tab": 9,
+            "blending": 2.5,
+            "biome_size": 0.0,
+            "plane_rot": [720.0, -720.0, 0.0]
+        });
+        let parsed: SavedSettings = serde_json::from_value(partial).unwrap();
+        let s = parsed.sanitized();
+        let def = SavedSettings::default();
+        assert_eq!(s.tab, 1);
+        assert_eq!(s.size, brush::SIZE_MAX);
+        // Locked height follows sanitized size.
+        assert_eq!(s.height, brush::SIZE_MAX);
+        assert_eq!(s.strength, brush::STRENGTH_MIN);
+        assert_eq!(s.shape, Shape::Cube);
+        assert!(s.ignore_water);
+        // Omitted fields keep defaults.
+        assert_eq!(s.ignore_parts, def.ignore_parts);
+        assert_eq!(s.pivot, def.pivot);
+        // Invalid material byte falls back to default.
+        assert_eq!(s.material, def.material);
+        assert_eq!(s.blending, 1.0);
+        assert_eq!(s.biome_size, gen::BIOME_SIZE_MIN);
+        assert_eq!(s.plane_rot, [360.0, -360.0, 0.0]);
+    }
+
+    #[test]
+    fn terrain_editor_settings_persist_through_rustudio_settings() {
+        let mut te = TerrainEditor::default();
+        te.subtract = true;
+        te.shape = Shape::Cube;
+        te.size = 14.0;
+        te.height = 14.0;
+        te.pivot = Pivot::Top;
+        te.snap_voxels = true;
+        te.plane_lock = PlaneLock::Auto;
+        te.ignore_water = true;
+        te.ignore_parts = false;
+        te.auto_material = true;
+        te.material = 10;
+
+        let expected = te.saved_settings();
+        te.persist_settings(false);
+        assert!(te.settings_dirty);
+
+        let loaded = TerrainEditor::load();
+        assert_eq!(loaded.saved_settings(), expected);
+        assert_eq!(loaded.tool, None);
+
+        // Restoring defaults removes the key cleanly from settings storage.
+        let mut back = TerrainEditor::default();
+        back.persist_settings(false);
+        assert!(rustudio_core::rustudio_settings::saved_value(SETTINGS_KEY).is_none());
     }
 }

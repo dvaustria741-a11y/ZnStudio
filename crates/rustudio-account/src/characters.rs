@@ -21,6 +21,170 @@ pub struct Outfit {
     pub name: String,
 }
 
+/// One avatar catalog item returned by `catalog.roblox.com/v1/search/items/details`
+/// or a direct `economy.roblox.com/v2/assets/{id}/details` lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogItem {
+    pub id: u64,
+    pub name: String,
+    pub creator: String,
+    pub asset_type: u32,
+}
+
+/// One page of avatar catalog search results.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogPage {
+    pub items: Vec<CatalogItem>,
+    pub next_cursor: Option<String>,
+}
+
+fn percent_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Extracts a numeric Roblox asset ID from a bare number, `rbxassetid://…`,
+/// or a `roblox.com/catalog/<id>` / `library/<id>` URL.
+pub fn parse_catalog_asset_id(query: &str) -> Option<u64> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    if let Ok(id) = q.parse::<u64>() {
+        return (id > 0).then_some(id);
+    }
+    if let Some(rest) = q.strip_prefix("rbxassetid://") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    for marker in ["/catalog/", "/library/", "/asset/?id=", "id="] {
+        if let Some(idx) = q.find(marker) {
+            let rest = &q[idx + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn get_json_maybe_auth(s: Option<&Session>, url: &str) -> Result<serde_json::Value> {
+    let (status, text) = match s {
+        Some(sess) => sess.get(url)?,
+        None => {
+            let mut r = agent().get(url).call()?;
+            let status = r.status().as_u16();
+            let text = r.body_mut().read_to_string()?;
+            (status, text)
+        }
+    };
+    if status == 429 {
+        return Err(Error("Roblox catalog rate limited — try again in a moment".into()));
+    }
+    if status != 200 {
+        return Err(Error(format!("{url} returned HTTP {status}")));
+    }
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Fetches one catalog item's metadata by asset id (`economy.roblox.com/v2/assets/{id}/details`).
+pub fn catalog_asset_details(s: Option<&Session>, asset_id: u64) -> Result<CatalogItem> {
+    let v = get_json_maybe_auth(
+        s,
+        &format!("https://economy.roblox.com/v2/assets/{asset_id}/details"),
+    )?;
+    let id = v.get("AssetId").and_then(|x| x.as_u64()).unwrap_or(asset_id);
+    let name = v
+        .get("Name")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Catalog Item")
+        .to_string();
+    let creator = v
+        .pointer("/Creator/Name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let asset_type = v.get("AssetTypeId").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    Ok(CatalogItem { id, name, creator, asset_type })
+}
+
+/// Searches Roblox's Avatar Catalog (`catalog.roblox.com/v1/search/items/details`)
+/// for accessories and clothing. Works both signed in and anonymously.
+pub fn catalog_search(
+    s: Option<&Session>,
+    category: u32,
+    subcategory: u32,
+    keyword: &str,
+    cursor: Option<&str>,
+    limit: u32,
+) -> Result<CatalogPage> {
+    let q = keyword.trim();
+    let mut items = Vec::new();
+    let direct_id = if cursor.is_none() { parse_catalog_asset_id(q) } else { None };
+    if let Some(id) = direct_id {
+        if let Ok(item) = catalog_asset_details(s, id) {
+            items.push(item);
+        }
+        // When the user explicitly entered an asset ID or URL, return that exact item
+        // without also hitting the keyword search endpoint.
+        if !items.is_empty() {
+            return Ok(CatalogPage { items, next_cursor: None });
+        }
+    }
+    let lim = match limit {
+        0..=10 => 10,
+        11..=28 => 28,
+        _ => 30,
+    };
+    let mut url = format!(
+        "https://catalog.roblox.com/v1/search/items/details?Category={category}&Subcategory={subcategory}&Limit={lim}"
+    );
+    if !q.is_empty() {
+        url.push_str("&Keyword=");
+        url.push_str(&percent_encode(q));
+    }
+    if let Some(cur) = cursor.filter(|c| !c.is_empty()) {
+        url.push_str("&Cursor=");
+        url.push_str(&percent_encode(cur));
+    }
+    let v = get_json_maybe_auth(s, &url)?;
+    let next_cursor = v
+        .get("nextPageCursor")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+        for row in arr {
+            let Some(id) = row.get("id").and_then(|x| x.as_u64()) else { continue };
+            let item_type = row.get("itemType").and_then(|x| x.as_str()).unwrap_or("Asset");
+            if item_type != "Asset" {
+                continue;
+            }
+            let name = row
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("Catalog Item")
+                .to_string();
+            let creator = row
+                .get("creatorName")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let asset_type = row.get("assetType").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            items.push(CatalogItem { id, name, creator, asset_type });
+        }
+    }
+    Ok(CatalogPage { items, next_cursor })
+}
+
 fn json(s: &Session, url: &str) -> Result<serde_json::Value> {
     let (status, text) = s.get(url)?;
     if status != 200 {
@@ -212,6 +376,20 @@ pub fn thumbnails(kind: Thumb, ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_catalog_asset_id_accepts_bare_uri_and_urls() {
+        assert_eq!(parse_catalog_asset_id("1103003368"), Some(1103003368));
+        assert_eq!(parse_catalog_asset_id(" rbxassetid://417457461 "), Some(417457461));
+        assert_eq!(
+            parse_catalog_asset_id("https://www.roblox.com/catalog/607785314/ROBLOX-Jacket"),
+            Some(607785314)
+        );
+        assert_eq!(parse_catalog_asset_id("https://create.roblox.com/store/asset/12345?id=999"), Some(999));
+        assert_eq!(parse_catalog_asset_id("black hair"), None);
+        assert_eq!(parse_catalog_asset_id("0"), None);
+        assert_eq!(parse_catalog_asset_id(""), None);
+    }
 
     #[test]
     fn outfit_scale_reads_as_scales() {

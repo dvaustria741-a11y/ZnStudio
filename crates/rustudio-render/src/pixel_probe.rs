@@ -16,8 +16,8 @@ use rustudio_core::profiler::pixel_inspect::{
 };
 
 pub const TAP_SCENE: usize = 0;
-pub const TAP_SPLIT: usize = 1;
-pub const TAP_SSAO: usize = 2;
+pub const TAP_SSAO: usize = 1;
+pub const TAP_SPLIT: usize = 2;
 pub const TAP_WORLD_GUI: usize = 3;
 pub const TAP_FORCEFIELD: usize = 4;
 pub const TAP_DOF: usize = 5;
@@ -494,8 +494,8 @@ fn decode_capture(buf: &[u8], active: &ActiveCapture) -> PixelInspectResult {
 
     let defs: [(&str, &str, Option<&str>, ColorSpace); TAP_COUNT] = [
         ("scene", "Scene (opaque, terrain, sky, decals)", Some("gpu: scene (opaque, terrain, blends)"), ColorSpace::HdrLinear),
-        ("split_see_through", "Water, Glass & Transparent", Some("gpu: water, glass, split see-through"), ColorSpace::HdrLinear),
         ("ssao", "SSAO Apply", Some("gpu: ssao"), ColorSpace::HdrLinear),
+        ("split_see_through", "Water, Glass & Transparent", Some("gpu: water, glass, split see-through"), ColorSpace::HdrLinear),
         ("world_gui_fx", "World GUI & 3D FX (Particles/Beams)", Some("gpu: world gui effects"), ColorSpace::HdrLinear),
         ("forcefield", "Enhanced ForceField", None, ColorSpace::HdrLinear),
         ("dof", "PostFX: Depth of Field", Some("gpu: dof"), ColorSpace::HdrLinear),

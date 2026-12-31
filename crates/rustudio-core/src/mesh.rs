@@ -156,11 +156,51 @@ pub(crate) fn parse_for_upload(bytes: &[u8]) -> Result<(MeshData, MeshLods), Str
     Ok((mesh, request.lods))
 }
 
-fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
+fn is_zlib_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 || bytes[0] != 0x78 {
+        return false;
+    }
+    let cmf = bytes[0] as u16;
+    let flg = bytes[1] as u16;
+    matches!(bytes[1], 0x01 | 0x5e | 0x9c | 0xda) && ((cmf << 8) | flg) % 31 == 0
+}
+
+fn decompress_if_wrapped(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    const CAP: u64 = 64 * 1024 * 1024;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        use std::io::Read;
         let mut decoded = Vec::new();
-        flate2::read::GzDecoder::new(bytes).take(64 * 1024 * 1024).read_to_end(&mut decoded).map_err(|e| e.to_string())?;
+        flate2::read::GzDecoder::new(bytes)
+            .take(CAP)
+            .read_to_end(&mut decoded)
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(decoded));
+    }
+    if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        let mut decoded = Vec::new();
+        zstd::stream::read::Decoder::new(bytes)
+            .map_err(|e| e.to_string())?
+            .take(CAP)
+            .read_to_end(&mut decoded)
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(decoded));
+    }
+    if is_zlib_header(bytes) {
+        let mut decoded = Vec::new();
+        if flate2::read::ZlibDecoder::new(bytes)
+            .take(CAP)
+            .read_to_end(&mut decoded)
+            .is_ok()
+            && !decoded.is_empty()
+        {
+            return Ok(Some(decoded));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
+    if let Some(decoded) = decompress_if_wrapped(bytes)? {
         return parse_impl(&decoded, lods);
     }
     if bytes.starts_with(b"<roblox!") || bytes.starts_with(b"<roblox") {
@@ -224,6 +264,21 @@ pub fn studio_format(bytes: &[u8]) -> bool {
         let mut head = Vec::new();
         let _ = flate2::read::GzDecoder::new(bytes).take(64).read_to_end(&mut head);
         return studio_format(&head) || !head.is_empty() && head.starts_with(b"<roblox");
+    }
+    if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        if let Ok(d) = zstd::stream::read::Decoder::new(bytes) {
+            let _ = d.take(64).read_to_end(&mut head);
+        }
+        return !head.is_empty() && (studio_format(&head) || head.starts_with(b"<roblox"));
+    }
+    if is_zlib_header(bytes) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        if flate2::read::ZlibDecoder::new(bytes).take(64).read_to_end(&mut head).is_ok() && !head.is_empty() {
+            return studio_format(&head) || head.starts_with(b"<roblox");
+        }
     }
     bytes.starts_with(b"<roblox")
         || solid_mesh_start(bytes).is_some()
@@ -494,19 +549,45 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut LodRequest>
     let (faces, off) = read_faces(body, off, num_faces, 12)?;
     let lods = read_lods(body, off, num_lods, 4)?;
     let upload = render_lods.as_ref().is_some_and(|r| r.upload);
-    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
-        return Err("Facial animation requires a separate import.".into());
-    }
     let (mut m, render_faces) = build_lods(&verts, &faces, lods, render_lods, lod_type, body[22])?;
     if num_bones > 0 && header_size >= 24 {
         // Header (v4+): …, u16 bones at 14, u32 bone-name bytes at 16, u16
         // subsets at 20. Bones, names and subsets follow the LOD offsets.
         let names_len = u32_at(body, 16) as usize;
         let subsets = u16::from_le_bytes([body[20], body[21]]) as usize;
-        let bones_at = off + num_lods * 4;
-        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        if let Some(bones_at) = num_lods.checked_mul(4).and_then(|n| off.checked_add(n)) {
+            m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        }
         if upload && m.skin.is_none() {
             return Err("Mesh contains invalid skinning data.".into());
+        }
+    }
+    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
+        // Native v5 uploads preserve the FACS tail verbatim. Require a complete
+        // rig and reject unbound poses instead of falling back to static GLB.
+        let invalid = || "Invalid facial animation data.".to_string();
+        let skin = m.skin.as_ref().ok_or_else(invalid)?;
+        let size = u32_at(body, 28) as usize;
+        let lod_bytes = num_lods.checked_mul(4).ok_or_else(invalid)?;
+        let bone_bytes = num_bones.checked_mul(60).ok_or_else(invalid)?;
+        let names_len = u32_at(body, 16) as usize;
+        let subset_bytes = (u16::from_le_bytes([body[20], body[21]]) as usize)
+            .checked_mul(72)
+            .ok_or_else(invalid)?;
+        let start = off
+            .checked_add(lod_bytes)
+            .and_then(|v| v.checked_add(bone_bytes))
+            .and_then(|v| v.checked_add(names_len))
+            .and_then(|v| v.checked_add(subset_bytes))
+            .ok_or_else(invalid)?;
+        let block = body.get(start..).filter(|b| b.len() == size).ok_or_else(invalid)?;
+        let f = parse_facs_block(block).ok_or_else(invalid)?;
+        if u32_at(body, 24) != 1 || f.bones.is_empty() || f.controls.is_empty()
+            || f.controls.len() + f.two.len() + f.three.len() != f.cols
+            || f.bones.iter().any(|name| !skin.bones.iter().any(|bone| bone.name == *name))
+            || f.mats.iter().any(|m| m.len() != f.bones.len() * f.cols || !m.iter().all(|x| x.is_finite()))
+        {
+            return Err(invalid());
         }
     }
     Ok(m)
@@ -1037,9 +1118,10 @@ fn f32_at(rec: &[u8], off: usize) -> f32 {
 // ---------------------------------------------------------------------------
 
 /// Where a `SolidMesh` blob starts: at 0, or after the SolidMeshHolder's
-/// header (14 bytes `03 01 <u32 size> … <u32 size>` in the places seen).
+/// header (14 bytes `03 01 <u32 size> … <u32 size>`, or longer multi-LOD
+/// holder headers in newer Studio builds).
 fn solid_mesh_start(bytes: &[u8]) -> Option<usize> {
-    let head = &bytes[..bytes.len().min(64)];
+    let head = &bytes[..bytes.len().min(1024)];
     head.windows(9).position(|w| w == b"SolidMesh")
 }
 
@@ -1145,11 +1227,19 @@ fn csgmdl_key() -> [u8; 31] {
 }
 
 /// A legacy union mesh (PartOperation.MeshData2 / MeshData): its first 10
-/// bytes, un-hidden, read `CSGMDL` + u32 version.
-fn csgmdl_header(bytes: &[u8]) -> Option<u32> {
+/// bytes, un-hidden (or raw unobfuscated), read `CSGMDL` + u32 version.
+fn csgmdl_header_kind(bytes: &[u8]) -> Option<(u32, bool)> {
+    let head = bytes.get(..10)?;
+    if &head[..6] == b"CSGMDL" {
+        return Some((u32::from_le_bytes([head[6], head[7], head[8], head[9]]), false));
+    }
     let k = csgmdl_key();
-    let h: Vec<u8> = bytes.get(..10)?.iter().enumerate().map(|(i, b)| b ^ k[i % 31]).collect();
-    (&h[..6] == b"CSGMDL").then(|| u32::from_le_bytes([h[6], h[7], h[8], h[9]]))
+    let h: Vec<u8> = head.iter().enumerate().map(|(i, b)| b ^ k[i % 31]).collect();
+    (&h[..6] == b"CSGMDL").then(|| (u32::from_le_bytes([h[6], h[7], h[8], h[9]]), true))
+}
+
+fn csgmdl_header(bytes: &[u8]) -> Option<u32> {
+    csgmdl_header_kind(bytes).map(|(v, _)| v)
 }
 
 fn is_csgmdl(bytes: &[u8]) -> bool {
@@ -1158,18 +1248,24 @@ fn is_csgmdl(bytes: &[u8]) -> bool {
 
 // Legacy cloud PartOperationAsset meshes encrypt the entire stream. Version 2
 // has a 32-byte identifier, then fixed-stride vertices and u32 triangle indices.
-fn parse_csgmdl_legacy(bytes: &[u8], version: u32) -> Result<MeshData, String> {
-    let key = csgmdl_key();
-    let decoded: Vec<u8> = bytes.iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect();
-    let mut r = Reader::new(&decoded);
+fn parse_csgmdl_legacy(bytes: &[u8], version: u32, obfuscated: bool) -> Result<MeshData, String> {
+    let decoded_owned;
+    let decoded: &[u8] = if obfuscated {
+        let key = csgmdl_key();
+        decoded_owned = bytes.iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect::<Vec<u8>>();
+        &decoded_owned
+    } else {
+        bytes
+    };
+    let mut r = Reader::new(decoded);
     r.take(42)?;
     let count = r.u32()? as usize;
-    if count > 60000 { return Err("CSGMDL: vertex count over 60000".into()); }
+    if count > 500_000 { return Err("CSGMDL: vertex count over 500000".into()); }
     let stride = r.u32()? as usize;
-    if stride != 84 { return Err(format!("CSGMDL v2: unsupported vertex stride {stride}")); }
+    if !(40..=256).contains(&stride) { return Err(format!("CSGMDL v2: unsupported vertex stride {stride}")); }
     let raw = r.take(count.checked_mul(stride).ok_or("CSGMDL v2: vertex count")?)?;
     let ni = r.u32()? as usize;
-    if ni > 120000 || ni % 3 != 0 { return Err("CSGMDL: index count".into()); }
+    if ni > 2_000_000 || ni % 3 != 0 { return Err("CSGMDL: index count".into()); }
     let indices = r.take(ni.checked_mul(4).ok_or("CSGMDL v2: index count")?)?;
     // Studio v4 branch: raw u32 indices, followed by
     // a u32-counted LOD offset array, not v5 delta coding.
@@ -1185,7 +1281,11 @@ fn parse_csgmdl_legacy(bytes: &[u8], version: u32) -> Result<MeshData, String> {
         for ix in indices.chunks_exact(4) {
             if u32_at(ix, 0) as usize >= count { return Err("CSGMDL v4: index out of range".into()); }
         }
-        &indices[lods[0] * 4..lods[1] * 4]
+        if lods[0] < lods[1] {
+            &indices[lods[0] * 4..lods[1] * 4]
+        } else {
+            indices
+        }
     } else { indices };
     let mut out = TriBuilder::with_capacity(indices.len() / 12);
     let mut colors = Vec::with_capacity(ni);
@@ -1222,20 +1322,16 @@ fn parse_csgmdl_legacy(bytes: &[u8], version: u32) -> Result<MeshData, String> {
 /// count and that many u32 offsets: LOD 0 is indices[lod0..lod1].
 /// Version 4 uses the legacy reader with an explicit LOD array.
 fn parse_csgmdl(bytes: &[u8]) -> Result<MeshData, String> {
-    let version = csgmdl_header(bytes).ok_or("CSGMDL: bad header")?;
+    let (version, obfuscated) = csgmdl_header_kind(bytes).ok_or("CSGMDL: bad header")?;
     if version == 2 || version == 3 || version == 4 {
-        return parse_csgmdl_legacy(bytes, version);
+        return parse_csgmdl_legacy(bytes, version, obfuscated);
     }
     if version != 5 && version != 6 {
         return Err(format!("CSGMDL version {version} isn't read yet"));
     }
     let mut r = Reader::new(&bytes[10..]);
     let count = |r: &mut Reader| -> Result<usize, String> {
-        let n = r.u16()? as usize;
-        if n > 60000 {
-            return Err("CSGMDL: count over 60000".into());
-        }
-        Ok(n)
+        Ok(r.u16()? as usize)
     };
     let packed = |r: &mut Reader, n: usize| -> Result<Vec<Vec3>, String> {
         let nb = r.u32()? as usize;
@@ -1278,7 +1374,7 @@ fn parse_csgmdl(bytes: &[u8]) -> Result<MeshData, String> {
         packed(&mut r, nt)?;
     }
     let ni = r.u32()? as usize;
-    if ni == 0 || ni > 120000 {
+    if ni == 0 || ni > 2_000_000 {
         return Err("CSGMDL: index count".into());
     }
     let nb = r.u32()? as usize;
@@ -1299,7 +1395,7 @@ fn parse_csgmdl(bytes: &[u8]) -> Result<MeshData, String> {
         lods.push(r.u32()? as usize);
     }
     let (a, b) = match lods.as_slice() {
-        [a, b, ..] if a <= b && *b <= idx.len() => (*a, *b),
+        [a, b, ..] if a < b && *b <= idx.len() => (*a, *b),
         _ => (0, idx.len()),
     };
     let tris = &idx[a..b - (b - a) % 3];
@@ -1370,6 +1466,587 @@ fn delta_u32s(r: &mut Reader) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
+/// Encodes a u32 index list with Roblox's 7/23-bit signed delta coding
+/// (exact inverse of [`delta_u32s`]).
+fn write_delta_u32s(out: &mut Vec<u8>, values: &[u32]) -> Result<(), String> {
+    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    let mut prev: i64 = 0;
+    for (i, &v) in values.iter().enumerate() {
+        let cur = v as i64;
+        let d = if i == 0 { cur } else { cur - prev };
+        if !(-(1 << 22)..(1 << 22)).contains(&d) {
+            return Err(format!("SolidMesh: delta {d} out of 23-bit range"));
+        }
+        let d = d as i32;
+        if (-64..64).contains(&d) {
+            out.push((d & 0x7f) as u8);
+        } else {
+            out.push(0x80 | ((d >> 16) & 0x7f) as u8);
+            out.push(((d >> 8) & 0xff) as u8);
+            out.push((d & 0xff) as u8);
+        }
+        prev = cur;
+    }
+    Ok(())
+}
+
+fn canon_f32(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn vec3_key(v: Vec3) -> [u32; 3] {
+    [canon_f32(v.x).to_bits(), canon_f32(v.y).to_bits(), canon_f32(v.z).to_bits()]
+}
+
+/// Validates that an indexed triangle mesh is a closed, consistently oriented
+/// 2-manifold required when deserializing `SolidMeshHolder`.
+///
+/// When `SolidMeshHolder` fails this check, Roblox replaces the entire union
+/// with a 1x1x1 unit fallback cube.
+pub fn is_valid_solid_mesh_manifold(num_verts: usize, pos_idx: &[u32]) -> bool {
+    if num_verts == 0 || pos_idx.is_empty() || pos_idx.len() % 3 != 0 {
+        return false;
+    }
+    let n_tris = pos_idx.len() / 3;
+    const NONE: u32 = u32::MAX;
+    let mut head = vec![NONE; num_verts];
+    let mut next = vec![NONE; pos_idx.len()];
+    for t in 0..n_tris {
+        let base = t * 3;
+        let a = pos_idx[base] as usize;
+        let b = pos_idx[base + 1] as usize;
+        let c = pos_idx[base + 2] as usize;
+        if a >= num_verts || b >= num_verts || c >= num_verts || a == b || b == c || c == a {
+            return false;
+        }
+        for k in 0..3 {
+            let corner = base + k;
+            let v = pos_idx[corner] as usize;
+            next[corner] = head[v];
+            head[v] = corner as u32;
+        }
+    }
+
+    // Per-vertex 1-ring scratch: pairs[u] = [outgoing_tri (v -> u), incoming_tri (u -> v)].
+    let mut pairs = vec![[NONE, NONE]; num_verts];
+    for v in 0..num_verts {
+        let mut corner = head[v];
+        if corner == NONE {
+            return false;
+        }
+        let mut count = 0usize;
+        let mut last_prev = 0usize;
+        while corner != NONE {
+            let c = corner as usize;
+            let t = c / 3;
+            let k = c % 3;
+            let v_next = pos_idx[t * 3 + (k + 1) % 3] as usize;
+            let v_prev = pos_idx[t * 3 + (k + 2) % 3] as usize;
+            last_prev = v_prev;
+            if pairs[v_prev][1] != NONE {
+                return false;
+            }
+            pairs[v_prev][1] = t as u32;
+            if pairs[v_next][0] != NONE {
+                return false;
+            }
+            pairs[v_next][0] = t as u32;
+            count += 1;
+            corner = next[c];
+        }
+        if count == 0 {
+            return false;
+        }
+        let mut walked = 0usize;
+        let mut cur = last_prev;
+        loop {
+            let [t_out, t_in] = pairs[cur];
+            if t_out == NONE || t_in == NONE {
+                return false;
+            }
+            let base = t_out as usize * 3;
+            let mut pos_in_tri = 0usize;
+            while pos_in_tri < 3 && pos_idx[base + pos_in_tri] as usize != cur {
+                pos_in_tri += 1;
+            }
+            if pos_in_tri >= 3 {
+                return false;
+            }
+            let nxt_v = pos_idx[base + (pos_in_tri + 1) % 3] as usize;
+            pairs[cur] = [NONE, NONE];
+            cur = nxt_v;
+            walked += 1;
+            if cur == last_prev {
+                break;
+            }
+            if walked > count {
+                return false;
+            }
+        }
+        if walked != count {
+            return false;
+        }
+    }
+    true
+}
+
+fn wrap_solid_mesh_holder(
+    positions: &[Vec3],
+    normals: &[Vec3],
+    colors: &[Vec3],
+    pos_idx: &[u32],
+    nrm_idx: &[u32],
+    col_idx: &[u32],
+) -> Result<Vec<u8>, String> {
+    if positions.is_empty() || pos_idx.is_empty() || pos_idx.len() % 3 != 0 {
+        return Err("SolidMesh: empty geometry".into());
+    }
+    if !is_valid_solid_mesh_manifold(positions.len(), pos_idx) {
+        return Err("SolidMesh: non-manifold geometry".into());
+    }
+    let mut body = Vec::with_capacity(
+        13 + 8 * 8 + positions.len() * 12 + normals.len() * 12 + colors.len() * 12 + pos_idx.len() * 4,
+    );
+    body.extend_from_slice(b"SolidMesh");
+    body.extend_from_slice(&0u32.to_le_bytes()); // version 0
+    let write_vec3s = |dst: &mut Vec<u8>, arr: &[Vec3]| {
+        dst.extend_from_slice(&(arr.len() as u64).to_le_bytes());
+        for v in arr {
+            dst.extend_from_slice(&canon_f32(v.x).to_le_bytes());
+            dst.extend_from_slice(&canon_f32(v.y).to_le_bytes());
+            dst.extend_from_slice(&canon_f32(v.z).to_le_bytes());
+        }
+    };
+    write_vec3s(&mut body, positions);
+    write_vec3s(&mut body, normals);
+    body.extend_from_slice(&0u64.to_le_bytes()); // uvs (empty: planar box-projected from face normal)
+    write_vec3s(&mut body, colors);
+    write_delta_u32s(&mut body, pos_idx)?;
+    write_delta_u32s(&mut body, nrm_idx)?;
+    body.extend_from_slice(&0u64.to_le_bytes()); // uv_idx (empty)
+    write_delta_u32s(&mut body, col_idx)?;
+
+    let body_len = u32::try_from(body.len()).map_err(|_| "SolidMesh: payload exceeds 4 GiB".to_string())?;
+    let mut holder = Vec::with_capacity(14 + body.len());
+    holder.extend_from_slice(&[0x03, 0x01]);
+    holder.extend_from_slice(&body_len.to_le_bytes());
+    holder.extend_from_slice(&0u32.to_le_bytes());
+    holder.extend_from_slice(&body_len.to_le_bytes());
+    holder.extend_from_slice(&body);
+    Ok(holder)
+}
+
+/// Encodes local-space CSG triangles (`([Vec3; 3], sRGB [f32; 3])`) into
+/// Roblox's modern `PartOperation.SolidMeshHolder` (`NetAssetRef`) format:
+/// 14-byte holder header (`03 01 <len:u32> <0:u32> <len:u32>`) followed by
+/// `SolidMesh` v0 (matching modern Studio).
+pub fn encode_solid_mesh_holder(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    if tris.is_empty() {
+        return Err("SolidMesh: empty geometry".into());
+    }
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<Vec3> = Vec::new();
+    let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut nrm_map: HashMap<[i32; 3], u32> = HashMap::new();
+    let mut col_map: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut pos_idx = Vec::with_capacity(tris.len() * 3);
+    let mut nrm_idx = Vec::with_capacity(tris.len() * 3);
+    let mut col_idx = Vec::with_capacity(tris.len() * 3);
+    for (t, c) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let ni = *nrm_map.entry(nq).or_insert_with(|| {
+            let i = normals.len() as u32;
+            normals.push(n);
+            i
+        });
+        let c8 = [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        let ci = *col_map.entry(c8).or_insert_with(|| {
+            let i = colors.len() as u32;
+            colors.push(Vec3::new(c8[0] as f32 / 255.0, c8[1] as f32 / 255.0, c8[2] as f32 / 255.0));
+            i
+        });
+        for &p in t {
+            let pi = *pos_map.entry(vec3_key(p)).or_insert_with(|| {
+                let i = positions.len() as u32;
+                positions.push(p);
+                i
+            });
+            pos_idx.push(pi);
+            nrm_idx.push(ni);
+            col_idx.push(ci);
+        }
+    }
+    wrap_solid_mesh_holder(&positions, &normals, &colors, &pos_idx, &nrm_idx, &col_idx)
+}
+
+/// Encodes an already-parsed [`MeshData`] (e.g. a legacy `CSGMDL` v5 blob)
+/// into a modern `PartOperation.SolidMeshHolder` (`NetAssetRef`) payload.
+pub fn encode_solid_mesh_holder_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let n_corners = m.positions.len();
+    if n_corners == 0 || n_corners % 3 != 0 {
+        return Err("SolidMesh: empty or non-triangle mesh".into());
+    }
+    let has_colors = m.colors.len() == n_corners;
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<Vec3> = Vec::new();
+    let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut nrm_map: HashMap<[i32; 3], u32> = HashMap::new();
+    let mut col_map: HashMap<[u8; 3], u32> = HashMap::new();
+    let mut pos_idx = Vec::with_capacity(n_corners);
+    let mut nrm_idx = Vec::with_capacity(n_corners);
+    let mut col_idx = Vec::with_capacity(if has_colors { n_corners } else { 0 });
+    for i in 0..n_corners {
+        let p = m.positions[i];
+        let pi = *pos_map.entry(vec3_key(p)).or_insert_with(|| {
+            let idx = positions.len() as u32;
+            positions.push(p);
+            idx
+        });
+        pos_idx.push(pi);
+
+        let n = m.normals.get(i).copied().unwrap_or(Vec3::Y).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let ni = *nrm_map.entry(nq).or_insert_with(|| {
+            let idx = normals.len() as u32;
+            normals.push(n);
+            idx
+        });
+        nrm_idx.push(ni);
+
+        if has_colors {
+            let c = m.colors[i];
+            let c8 = [
+                (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            let ci = *col_map.entry(c8).or_insert_with(|| {
+                let idx = colors.len() as u32;
+                colors.push(Vec3::new(c8[0] as f32 / 255.0, c8[1] as f32 / 255.0, c8[2] as f32 / 255.0));
+                idx
+            });
+            col_idx.push(ci);
+        }
+    }
+    wrap_solid_mesh_holder(&positions, &normals, &colors, &pos_idx, &nrm_idx, &col_idx)
+}
+
+/// Returns `true` when `bytes` is a `CSGMDL` v5/v6 blob with vertices
+/// (`n > 0`) and missing tangents (`nt == 0`). Earlier Rustudio builds wrote
+/// this form into `MeshData2`, which Rustudio's own parser tolerated while
+/// Roblox Studio / Player rejected it on upload/play.
+pub fn csgmdl_missing_tangents(bytes: &[u8]) -> bool {
+    let Some(version) = csgmdl_header(bytes) else {
+        return false;
+    };
+    if version != 5 && version != 6 {
+        return false;
+    }
+    let mut r = Reader::new(&bytes[10..]);
+    let Ok(n) = r.u16() else { return false };
+    let n = n as usize;
+    if n == 0 || n > 60000 {
+        return false;
+    }
+    if r.take(n * 12).is_err() {
+        return false;
+    }
+    let Ok(nn) = r.u16() else { return false };
+    if nn > 0 {
+        let Ok(nb) = r.u32() else { return false };
+        if r.take(nb as usize).is_err() {
+            return false;
+        }
+    }
+    let Ok(nc) = r.u16() else { return false };
+    if r.take(nc as usize * 4).is_err() {
+        return false;
+    }
+    let Ok(nd) = r.u16() else { return false };
+    if r.take(nd as usize).is_err() {
+        return false;
+    }
+    let Ok(nu) = r.u16() else { return false };
+    if r.take(nu as usize * 8).is_err() {
+        return false;
+    }
+    let Ok(nt) = r.u16() else { return false };
+    nt == 0
+}
+
+/// CSGMDL v5 projection plane tag (`1..=6`, matching Studio and
+/// `shader.wgsl`: `1 = +X, 2 = +Y, 3 = +Z, 4 = -X, 5 = -Y, 6 = -Z`).
+fn csgmdl_projection_plane(a: Vec3, b: Vec3, c: Vec3) -> u8 {
+    let cross = (b - a).cross(c - a);
+    let n = cross / (cross.length() + f32::MIN_POSITIVE);
+    let biased = n.abs() + Vec3::new(0.01, 0.02, 0.0);
+    let axis = if biased.x >= biased.y && biased.x >= biased.z {
+        0
+    } else if biased.y >= biased.z {
+        1
+    } else {
+        2
+    };
+    (axis + if n[axis] < 0.0 { 3 } else { 0 } + 1) as u8
+}
+
+fn csgmdl_planar_uv(p: Vec3, tag: u8) -> [f32; 2] {
+    match tag {
+        1 => [-p.z, -p.y],
+        2 => [-p.x, -p.z],
+        3 => [p.x, -p.y],
+        4 => [p.z, -p.y],
+        5 => [p.x, -p.z],
+        _ => [-p.x, -p.y],
+    }
+}
+
+fn csgmdl_pack_unit(out: &mut Vec<u8>, v: Vec3) {
+    for c in [v.x, v.y, v.z] {
+        let q = ((c.clamp(-1.0, 1.0) * 32767.0).round() as i32 + 0x7fff).clamp(0, 0xffff) as u16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+}
+
+fn csgmdl_write_delta(out: &mut Vec<u8>, d: i32) {
+    if (-64..64).contains(&d) {
+        out.push((d & 0x7f) as u8);
+    } else {
+        out.push(0x80 | ((d >> 16) & 0x7f) as u8);
+        out.push(((d >> 8) & 0xff) as u8);
+        out.push((d & 0xff) as u8);
+    }
+}
+
+fn finalize_csgmdl_v5(
+    pos: &[Vec3],
+    nrm: &[Vec3],
+    col: &[[u8; 4]],
+    tag: &[u8],
+    uvs: &[[f32; 2]],
+    idx: &[u32],
+) -> Result<Vec<u8>, String> {
+    if pos.is_empty() || idx.is_empty() || idx.len() % 3 != 0 {
+        return Err("CSGMDL: empty geometry".into());
+    }
+    if pos.len() > 60000 {
+        return Err(format!("CSGMDL: {} vertices exceeds 60000", pos.len()));
+    }
+    if idx.len() > 120000 {
+        return Err(format!("CSGMDL: {} indices exceeds 120000", idx.len()));
+    }
+    let n = pos.len() as u16;
+    let k = csgmdl_key();
+    let mut out: Vec<u8> = b"CSGMDL".to_vec();
+    out.extend_from_slice(&5u32.to_le_bytes());
+    for (i, b) in out.iter_mut().enumerate() {
+        *b ^= k[i % 31];
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    for p in pos {
+        for c in p.to_array() {
+            out.extend_from_slice(&canon_f32(c).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(n as u32 * 6).to_le_bytes());
+    for &v in nrm {
+        csgmdl_pack_unit(&mut out, v);
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    for c in col {
+        out.extend_from_slice(c);
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&n.to_le_bytes());
+    for uv in uvs {
+        for c in *uv {
+            out.extend_from_slice(&canon_f32(c).to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&(n as u32 * 6).to_le_bytes());
+    for (&v, &t) in nrm.iter().zip(tag) {
+        let base = match t {
+            1 => Vec3::NEG_Z,
+            2 => Vec3::NEG_X,
+            3 => Vec3::X,
+            4 => Vec3::Z,
+            5 => Vec3::X,
+            _ => Vec3::NEG_X,
+        };
+        let mut tan = base - v * base.dot(v);
+        if tan.length_squared() < 1e-8 {
+            let alt = if v.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            tan = v.cross(alt);
+        }
+        csgmdl_pack_unit(&mut out, tan.normalize_or_zero());
+    }
+    out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+    let mut body = Vec::new();
+    let mut prev = 0i64;
+    for (i, &v) in idx.iter().enumerate() {
+        let d = if i == 0 { v as i64 } else { v as i64 - prev };
+        csgmdl_write_delta(&mut body, d as i32);
+        prev = v as i64;
+    }
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out.push(2);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(idx.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
+/// Encodes local-space CSG triangles (`([Vec3; 3], sRGB [f32; 3])`) into a
+/// Studio-valid `CSGMDL` v5 blob (including packed tangents and `1..=6`
+/// projection tags so it passes CSGMDL v5 validation with no manifold requirement).
+pub fn encode_csgmdl_v5(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let mut pos: Vec<Vec3> = Vec::new();
+    let mut nrm: Vec<Vec3> = Vec::new();
+    let mut col: Vec<[u8; 4]> = Vec::new();
+    let mut tag: Vec<u8> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let mut map: HashMap<([u32; 3], [i32; 3], [u8; 4], u8), u32> = HashMap::new();
+    for (t, c) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        let nq = [
+            (n.x * 1000.0).round() as i32,
+            (n.y * 1000.0).round() as i32,
+            (n.z * 1000.0).round() as i32,
+        ];
+        let plane = csgmdl_projection_plane(t[0], t[1], t[2]);
+        let c8 = [
+            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ];
+        for &p in t {
+            let k = (vec3_key(p), nq, c8, plane);
+            let i = *map.entry(k).or_insert_with(|| {
+                pos.push(p);
+                nrm.push(n);
+                col.push(c8);
+                tag.push(plane);
+                uvs.push(csgmdl_planar_uv(p, plane));
+                (pos.len() - 1) as u32
+            });
+            idx.push(i);
+        }
+    }
+    finalize_csgmdl_v5(&pos, &nrm, &col, &tag, &uvs, &idx)
+}
+
+/// Encodes an already-parsed [`MeshData`] (e.g., a legacy `CSGMDL` v5 blob
+/// missing tangents, or a `SolidMeshHolder` being transcoded for Team Create)
+/// into a Studio-valid `CSGMDL` v5 blob with packed tangents (`nt == n`) and
+/// valid `1..=6` projection tags.
+pub fn encode_csgmdl_v5_from_mesh(m: &MeshData) -> Result<Vec<u8>, String> {
+    use std::collections::HashMap;
+    let n_corners = m.positions.len();
+    if n_corners == 0 || n_corners % 3 != 0 {
+        return Err("CSGMDL: empty or non-triangle mesh".into());
+    }
+    let has_colors = m.colors.len() == n_corners;
+    let has_uvs = m.uvs.len() == n_corners
+        && m.uvs.iter().any(|u| u.is_finite() && (u.x != 0.0 || u.y != 0.0));
+    let has_tags = m.projection_tags.len() == n_corners;
+    let default_c8 = [163u8, 162, 165, 255];
+
+    let mut pos: Vec<Vec3> = Vec::new();
+    let mut nrm: Vec<Vec3> = Vec::new();
+    let mut col: Vec<[u8; 4]> = Vec::new();
+    let mut tag: Vec<u8> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut idx: Vec<u32> = Vec::new();
+    let mut map: HashMap<([u32; 3], [i32; 3], [u8; 4], u8, [u32; 2]), u32> = HashMap::new();
+
+    for tri in 0..(n_corners / 3) {
+        let base = tri * 3;
+        let (p0, p1, p2) = (m.positions[base], m.positions[base + 1], m.positions[base + 2]);
+        let face_n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(Vec3::Y);
+        let fallback_plane = csgmdl_projection_plane(p0, p1, p2);
+        for k in 0..3 {
+            let i = base + k;
+            let p = m.positions[i];
+            let n = m
+                .normals
+                .get(i)
+                .copied()
+                .and_then(Vec3::try_normalize)
+                .unwrap_or(face_n);
+            let nq = [
+                (n.x * 1000.0).round() as i32,
+                (n.y * 1000.0).round() as i32,
+                (n.z * 1000.0).round() as i32,
+            ];
+            let raw_tag = if has_tags { m.projection_tags[i] } else { 0 };
+            let plane = if (1..=6).contains(&raw_tag) {
+                raw_tag
+            } else if (9..=14).contains(&raw_tag) {
+                raw_tag - 8
+            } else {
+                fallback_plane
+            };
+            let c8 = if has_colors {
+                let c = m.colors[i];
+                [
+                    (c.x.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.y.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
+                ]
+            } else {
+                default_c8
+            };
+            let uv = if has_uvs && m.uvs[i].is_finite() {
+                [canon_f32(m.uvs[i].x), canon_f32(m.uvs[i].y)]
+            } else {
+                csgmdl_planar_uv(p, plane)
+            };
+            let key = (vec3_key(p), nq, c8, plane, [uv[0].to_bits(), uv[1].to_bits()]);
+            let vi = *map.entry(key).or_insert_with(|| {
+                pos.push(p);
+                nrm.push(n);
+                col.push(c8);
+                tag.push(plane);
+                uvs.push(uv);
+                (pos.len() - 1) as u32
+            });
+            idx.push(vi);
+        }
+    }
+    finalize_csgmdl_v5(&pos, &nrm, &col, &tag, &uvs, &idx)
+}
+
+/// Repairs a legacy `CSGMDL` v5 blob (with `nt == 0`) into a Studio-valid
+/// `CSGMDL` v5 blob with packed tangents and valid `1..=6` projection tags.
+pub fn repair_csgmdl_missing_tangents(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let m = parse(bytes)?;
+    encode_csgmdl_v5_from_mesh(&m)
+}
+
 // ---------------------------------------------------------------------------
 // Wavefront OBJ
 // ---------------------------------------------------------------------------
@@ -1378,7 +2055,127 @@ fn delta_u32s(r: &mut Reader) -> Result<Vec<u32>, String> {
 /// Polygons are fan-triangulated; corners without a normal get the flat face
 /// normal, corners without a texture coordinate get (0,0). OBJ v points up, so
 /// it is flipped to `1 - v`.
-fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
+/// One named object/material subset extracted from a Wavefront OBJ file.
+#[derive(Debug, Clone)]
+pub struct ObjGroup {
+    pub name: String,
+    pub material: Option<String>,
+    pub mesh: MeshData,
+}
+
+/// Parses a Wavefront OBJ file into separate object/material groups (`o`/`g`
+/// and `usemtl`) so multi-part models preserve their sub-meshes instead of
+/// collapsing into one single mesh.
+pub fn parse_obj_groups(bytes: &[u8]) -> Result<Vec<ObjGroup>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut vcols: Vec<glam::Vec4> = Vec::new();
+    let mut vnorms: Vec<Vec3> = Vec::new();
+    let mut vtex: Vec<Vec2> = Vec::new();
+
+    let mut cur_obj = String::new();
+    let mut cur_mat: Option<String> = None;
+    let mut order: Vec<(String, Option<String>)> = Vec::new();
+    let mut builders: std::collections::HashMap<(String, Option<String>), TriBuilder> =
+        std::collections::HashMap::new();
+
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let mut it = line.split_whitespace();
+        let err = |msg: &str| format!("obj line {}: {msg}", lineno + 1);
+        match it.next() {
+            Some("o") | Some("g") => {
+                let name = line[1..].trim();
+                if !name.is_empty() {
+                    cur_obj = name.to_string();
+                }
+            }
+            Some("usemtl") => {
+                let mat = line["usemtl".len()..].trim();
+                cur_mat = (!mat.is_empty()).then(|| mat.to_string());
+            }
+            Some("v") => {
+                verts.push(obj_vec3(&mut it).ok_or_else(|| err("bad vertex"))?);
+                let rest: Vec<f32> = it.map_while(|s| s.parse::<f32>().ok()).collect();
+                vcols.push(match rest.as_slice() {
+                    [r, g, b, a, ..] => glam::Vec4::new(*r, *g, *b, *a),
+                    [r, g, b] => glam::Vec4::new(*r, *g, *b, 1.0),
+                    _ => glam::Vec4::ONE,
+                }.clamp(glam::Vec4::ZERO, glam::Vec4::ONE));
+            }
+            Some("vn") => vnorms.push(obj_vec3(&mut it).ok_or_else(|| err("bad normal"))?),
+            Some("vt") => {
+                let mut f = || it.next().map(str::parse::<f32>);
+                let u = f()
+                    .and_then(Result::ok)
+                    .ok_or_else(|| err("bad texture coordinate"))?;
+                let v = f()
+                    .unwrap_or(Ok(0.0))
+                    .map_err(|_| err("bad texture coordinate"))?;
+                vtex.push(Vec2::new(u, 1.0 - v));
+            }
+            Some("f") => {
+                let mut corners: Vec<(Vec3, Option<Vec3>, Vec2, glam::Vec4)> = Vec::new();
+                for tok in it {
+                    let mut parts = tok.split('/');
+                    let vi = parts.next().unwrap_or("");
+                    let vt = parts.next().filter(|s| !s.is_empty());
+                    let vn = parts.next().filter(|s| !s.is_empty());
+                    let pi = obj_index(vi, verts.len())
+                        .ok_or_else(|| err(&format!("bad vertex index {tok:?}")))?;
+                    let (p, col) = (verts[pi], vcols[pi]);
+                    let n = match vn {
+                        Some(s) => Some(
+                            obj_index(s, vnorms.len())
+                                .map(|i| vnorms[i])
+                                .ok_or_else(|| err(&format!("bad normal index {tok:?}")))?,
+                        ),
+                        None => None,
+                    };
+                    let t = match vt {
+                        Some(s) => obj_index(s, vtex.len())
+                            .map(|i| vtex[i])
+                            .ok_or_else(|| err(&format!("bad texture index {tok:?}")))?,
+                        None => Vec2::ZERO,
+                    };
+                    corners.push((p, n, t, col));
+                }
+                if corners.len() < 3 {
+                    return Err(err("face with fewer than 3 vertices"));
+                }
+                let key = (cur_obj.clone(), cur_mat.clone());
+                let out = builders.entry(key.clone()).or_insert_with(|| {
+                    order.push(key);
+                    TriBuilder::with_capacity(0)
+                });
+                for i in 1..corners.len() - 1 {
+                    let c = [corners[0], corners[i], corners[i + 1]];
+                    out.push(c.map(|c| c.0), c.map(|c| c.1), c.map(|c| c.2));
+                    out.push_colors(c.map(|c| c.3));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut groups = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(b) = builders.remove(&key) {
+            if !b.positions.is_empty() {
+                groups.push(ObjGroup {
+                    name: key.0,
+                    material: key.1,
+                    mesh: b.finish(),
+                });
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Err("not a Roblox mesh, and no OBJ faces found".into());
+    }
+    Ok(groups)
+}
+
+pub fn parse_obj(bytes: &[u8]) -> Result<MeshData, String> {
     let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
     // `v x y z r g b [a]` (the common vertex-colour extension), 0..1.
@@ -2251,6 +3048,114 @@ mod csg_projection_tests {
         let m = parse(&b).unwrap();
         assert_eq!(m.projection_tags, [1,5,0]);
         assert_eq!(m.uvs[0], Vec2::new(0.25,0.75));
+        assert!(csgmdl_missing_tangents(&b));
+
+        // Open single-triangle mesh is non-manifold, so SolidMeshHolder must reject it
+        // (Roblox's manifold check would replace it with a 1x1x1 fallback cube),
+        // while CSGMDL v5 repair produces a valid mesh with tangents and tags in 1..=6.
+        assert!(encode_solid_mesh_holder_from_mesh(&m).is_err());
+        let repaired = repair_csgmdl_missing_tangents(&b).expect("repair CSGMDL v5");
+        assert!(!csgmdl_missing_tangents(&repaired));
+        let parsed = parse(&repaired).expect("parse repaired CSGMDL v5");
+        assert_eq!(parsed.positions, m.positions);
+        assert!(parsed.projection_tags.iter().all(|&t| (1..=6).contains(&t)));
+    }
+
+    fn unit_box_tris(offset: Vec3, col: [f32; 3]) -> Vec<([Vec3; 3], [f32; 3])> {
+        let p = |x: f32, y: f32, z: f32| offset + Vec3::new(x, y, z);
+        let v = [
+            p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(1.0, 1.0, 0.0), p(0.0, 1.0, 0.0),
+            p(0.0, 0.0, 1.0), p(1.0, 0.0, 1.0), p(1.0, 1.0, 1.0), p(0.0, 1.0, 1.0),
+        ];
+        // Outward-facing CCW triangles for a closed unit box.
+        let faces = [
+            [0, 2, 1], [0, 3, 2], // -Z
+            [4, 5, 6], [4, 6, 7], // +Z
+            [0, 4, 7], [0, 7, 3], // -X
+            [1, 2, 6], [1, 6, 5], // +X
+            [0, 1, 5], [0, 5, 4], // -Y
+            [3, 7, 6], [3, 6, 2], // +Y
+        ];
+        faces.into_iter().map(|[a, b, c]| ([v[a], v[b], v[c]], col)).collect()
+    }
+
+    #[test]
+    fn encode_solid_mesh_holder_round_trips_colors_and_large_deltas() {
+        // 12 disjoint closed boxes (96 unique vertices) exercise 23-bit signed
+        // deltas (> 64) while staying strictly closed 2-manifold.
+        let mut tris: Vec<([Vec3; 3], [f32; 3])> = Vec::new();
+        for i in 0..12 {
+            let col = if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 0.5, 1.0] };
+            tris.extend(unit_box_tris(Vec3::new(i as f32 * 3.0, 0.0, 0.0), col));
+        }
+
+        let holder = encode_solid_mesh_holder(&tris).expect("encode manifold holder");
+        assert_eq!(&holder[..2], &[0x03, 0x01]);
+        let body_len = (holder.len() - 14) as u32;
+        assert_eq!(u32::from_le_bytes(holder[2..6].try_into().unwrap()), body_len);
+        assert_eq!(u32::from_le_bytes(holder[6..10].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(holder[10..14].try_into().unwrap()), body_len);
+        assert_eq!(&holder[14..23], b"SolidMesh");
+        let m = parse(&holder).expect("parse holder");
+        assert_eq!(m.positions.len(), tris.len() * 3);
+        assert_eq!(m.colors.len(), tris.len() * 3);
+        assert!((m.colors[0].x - 1.0).abs() < 1e-3 && m.colors[0].y < 1e-3);
+        // Box 1 starts at triangle 12 -> corner 36.
+        assert!(m.colors[36].x < 1e-3 && (m.colors[36].z - 1.0).abs() < 1e-3);
+        assert_eq!(m.projection_tags.len(), tris.len() * 3);
+        assert!(m.projection_tags.iter().all(|&t| (9..=14).contains(&t)));
+
+        // Round-trip via encode_solid_mesh_holder_from_mesh also preserves manifoldness.
+        let holder2 = encode_solid_mesh_holder_from_mesh(&m).expect("re-encode manifold mesh");
+        assert_eq!(&holder2[14..23], b"SolidMesh");
+    }
+
+    #[test]
+    fn solid_mesh_manifold_rejects_non_manifold_corner_touching_boxes() {
+        // Two boxes touching along a single vertical corner edge (x=1, z=1):
+        // that edge has 4 incident triangles, which Studio's manifold check rejects.
+        let mut tris = unit_box_tris(Vec3::ZERO, [1.0, 0.0, 0.0]);
+        tris.extend(unit_box_tris(Vec3::new(1.0, 0.0, 1.0), [0.0, 0.0, 1.0]));
+        assert!(encode_solid_mesh_holder(&tris).is_err());
+        // CSGMDL v5 accepts non-manifold corner-touching boxes without fallback cubes.
+        let csg = encode_csgmdl_v5(&tris).expect("encode CSGMDL v5");
+        assert!(!csgmdl_missing_tangents(&csg));
+        let parsed = parse(&csg).expect("parse CSGMDL v5");
+        assert_eq!(parsed.positions.len(), tris.len() * 3);
+    }
+
+    #[test]
+    fn parse_v5_rejects_overflowing_names_len_header() {
+        let mut bytes = b"version 5.00\n".to_vec();
+        bytes.extend_from_slice(&32u16.to_le_bytes()); // header_size
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // lod_type
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // num_verts
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // num_faces
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // num_lods
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // num_bones
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // names_len (overflowing on 32-bit, OOB on 64-bit)
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // num_subsets
+        bytes.push(0); // hq_lods
+        bytes.push(0); // pad
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // facs_format
+        bytes.extend_from_slice(&16u32.to_le_bytes()); // facs_size
+        // 3 vertices (40 bytes each)
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for f in [v[0], v[1], v[2], 0.0, 0.0, 1.0, 0.0, 0.0] {
+                bytes.extend_from_slice(&f.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[127, 127, 254, 254, 255, 255, 255, 255]);
+        }
+        // 3 envelopes (8 bytes each)
+        bytes.extend_from_slice(&[0, 0, 0, 0, 255, 0, 0, 0].repeat(3));
+        // 1 face (12 bytes)
+        for ix in [0u32, 1, 2] {
+            bytes.extend_from_slice(&ix.to_le_bytes());
+        }
+        // Should not panic; render parse drops invalid skin, upload parse rejects it.
+        let m = parse(&bytes).expect("render parse handles invalid skin without panicking");
+        assert!(m.skin.is_none());
+        assert!(parse_for_upload(&bytes).is_err());
     }
 }
 
@@ -2347,6 +3252,25 @@ pub struct Facs {
     pub cols: usize,
     pub two: Vec<[u16; 2]>,
     pub three: Vec<[u16; 3]>,
+}
+
+/// Encode a skinned mesh with its facial poses in the native v5 header.
+pub fn encode_dynamic_head(g: &crate::fbx::Geometry, facs: &Facs) -> Result<Vec<u8>, String> {
+    let data = crate::fbx::mesh_v4_skinned(g).ok_or("Could not encode the face weights.")?;
+    // Version 5 extends the v4 skinned header by a format and byte count.
+    let block = encode_facs_block(facs);
+    let block_len = u32::try_from(block.len())
+        .map_err(|_| "Facial animation data exceeds mesh size limit.".to_string())?;
+    let header = b"version 4.00\n".len();
+    let mut out = Vec::with_capacity(data.len() + 8 + block.len());
+    out.extend_from_slice(b"version 5.00\n");
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&data[header + 2..header + 24]);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&block_len.to_le_bytes());
+    out.extend_from_slice(&data[header + 24..]);
+    out.extend_from_slice(&block);
+    Ok(out)
 }
 
 struct Rd<'a> {
@@ -2706,6 +3630,170 @@ mod facs_tests {
         let fallback = union_mesh(&doc3, u3r).expect("AssetId fallback");
         assert_eq!(fallback.id, "rbxassetid://123456");
     }
+
+    #[test]
+    fn union_mesh_accepts_solid_mesh_variants_compression_and_csgmdl_edge_cases() {
+        use rbx_dom_weak::types::{BinaryString, SharedString};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        use std::io::Write;
+
+        // Build a closed unit box encoded as SolidMeshHolder.
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let v = [
+            p(-1.0, -1.0, -1.0), p(1.0, -1.0, -1.0), p(1.0, 1.0, -1.0), p(-1.0, 1.0, -1.0),
+            p(-1.0, -1.0, 1.0), p(1.0, -1.0, 1.0), p(1.0, 1.0, 1.0), p(-1.0, 1.0, 1.0),
+        ];
+        let faces = [
+            [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 4, 7], [0, 7, 3],
+            [1, 2, 6], [1, 6, 5], [0, 1, 5], [0, 5, 4], [3, 7, 6], [3, 6, 2],
+        ];
+        let tris: Vec<([Vec3; 3], [f32; 3])> = faces
+            .into_iter()
+            .map(|[a, b, c]| ([v[a], v[b], v[c]], [0.8, 0.2, 0.2]))
+            .collect();
+        let holder = encode_solid_mesh_holder(&tris).expect("encode holder");
+
+        // 1. SolidMeshHolder stored as SharedString and BinaryString (e.g. XML/legacy).
+        for (label, prop) in [
+            ("shared", Variant::SharedString(SharedString::new(holder.clone()))),
+            ("binary", Variant::BinaryString(BinaryString::from(holder.clone()))),
+        ] {
+            let u = InstanceBuilder::new("UnionOperation").with_property("SolidMeshHolder", prop);
+            let ur = u.referent();
+            let doc = Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(u)),
+                format!("holder-{label}"),
+            );
+            let asset = union_mesh(&doc, ur).unwrap_or_else(|| panic!("SolidMeshHolder ({label}) should resolve"));
+            assert!(asset.id.starts_with("rbxtemp://rustudio/union/"));
+        }
+
+        // 2. Extended (>64 byte) multi-LOD header before "SolidMesh" magic.
+        let solid_start = solid_mesh_start(&holder).unwrap();
+        let mut extended = vec![0x03, 0x04];
+        extended.resize(128, 0);
+        extended.extend_from_slice(&holder[solid_start..]);
+        let m_ext = parse(&extended).expect("extended SolidMesh header parses");
+        assert_eq!(m_ext.positions.len(), 36);
+
+        // 3. Zstd- and zlib-wrapped SolidMeshHolder payloads parse cleanly.
+        let zstd_wrapped = zstd::stream::encode_all(holder.as_slice(), 1).expect("zstd encode");
+        assert!(studio_format(&zstd_wrapped));
+        assert_eq!(parse(&zstd_wrapped).expect("zstd SolidMesh parses").positions.len(), 36);
+
+        let mut zlib_enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        zlib_enc.write_all(&holder).unwrap();
+        let zlib_wrapped = zlib_enc.finish().unwrap();
+        assert!(studio_format(&zlib_wrapped));
+        assert_eq!(parse(&zlib_wrapped).expect("zlib SolidMesh parses").positions.len(), 36);
+
+        // 4. Unobfuscated CSGMDL v5 + empty [0, 0] LOD0 fallback.
+        let mut csg = encode_csgmdl_v5(&tris).expect("encode CSGMDL v5");
+        // Un-XOR header bytes 0..10 to produce raw unobfuscated "CSGMDL" magic.
+        let key = csgmdl_key();
+        for i in 0..10 {
+            csg[i] ^= key[i % key.len()];
+        }
+        assert_eq!(&csg[..6], b"CSGMDL");
+        // Overwrite LOD table at end (1 byte count=2, two u32s [0, ni]) to [0, 0].
+        let len = csg.len();
+        csg[len - 9] = 2;
+        csg[len - 8..len - 4].copy_from_slice(&0u32.to_le_bytes());
+        csg[len - 4..len].copy_from_slice(&0u32.to_le_bytes());
+        let m_csg = parse(&csg).expect("unobfuscated CSGMDL with [0, 0] LOD0 parses");
+        assert_eq!(m_csg.positions.len(), 36);
+    }
+
+    #[test]
+    fn union_mesh_resolves_from_child_data_ladder_and_negate() {
+        use rbx_dom_weak::types::{BinaryString, CFrame, Color3, Matrix3, SharedString, Vector3};
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        // Build a synthetic Studio "Ladder" ChildData2 RBXM: 2 vertical rails + 3 rungs.
+        let mut child_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let cr = child_dom.root_ref();
+        let add_part = |dom: &mut WeakDom, name: &str, pos: [f32; 3], size: [f32; 3]| {
+            dom.insert(
+                cr,
+                InstanceBuilder::new("Part")
+                    .with_name(name)
+                    .with_property("Size", Variant::Vector3(Vector3::new(size[0], size[1], size[2])))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(CFrame::new(Vector3::new(pos[0], pos[1], pos[2]), Matrix3::identity())),
+                    )
+                    .with_property("Color", Variant::Color3(Color3::new(0.6, 0.4, 0.2))),
+            )
+        };
+        let r1 = add_part(&mut child_dom, "LeftRail", [-1.0, 0.0, 0.0], [0.4, 8.0, 0.4]);
+        let r2 = add_part(&mut child_dom, "RightRail", [1.0, 0.0, 0.0], [0.4, 8.0, 0.4]);
+        let s1 = add_part(&mut child_dom, "Rung1", [0.0, -2.5, 0.0], [2.0, 0.3, 0.3]);
+        let s2 = add_part(&mut child_dom, "Rung2", [0.0, 0.0, 0.0], [2.0, 0.3, 0.3]);
+        let s3 = add_part(&mut child_dom, "Rung3", [0.0, 2.5, 0.0], [2.0, 0.3, 0.3]);
+        let mut child_bytes = Vec::new();
+        rbx_binary::to_writer(&mut child_bytes, &child_dom, &[r1, r2, s1, s2, s3]).expect("encode ChildData2");
+
+        // Studio UnionOperation with empty SolidMeshHolder/MeshData/MeshData2,
+        // missing InitialSize/MeshSize, and only ChildData2 populated.
+        let ladder = InstanceBuilder::new("UnionOperation")
+            .with_name("Ladder")
+            .with_property("Size", Variant::Vector3(Vector3::new(2.4, 8.0, 0.4)))
+            .with_property("ChildData2", Variant::SharedString(SharedString::new(child_bytes.clone())));
+        let lr = ladder.referent();
+        let doc = Document::from_play_dom(
+            WeakDom::new(InstanceBuilder::new("DataModel").with_child(ladder)),
+            "studio-ladder".into(),
+        );
+        let asset = union_mesh(&doc, lr).expect("ChildData2 fallback should solve Ladder geometry");
+        assert!(asset.id.starts_with("rbxtemp://rustudio/union/child-"));
+        let resolved_bytes = crate::assets::generated(&asset.id).expect("generated mesh registered");
+        let parsed = parse(&resolved_bytes).expect("re-solved Ladder mesh parses");
+        assert!(!parsed.positions.is_empty());
+        let ext = union_mesh_extent(&doc, lr).expect("union_mesh_extent returns non-zero bounds");
+        assert!((ext - Vec3::new(2.4, 8.0, 0.4)).abs().max_element() < 1e-3, "got ext {ext:?}");
+
+        // Cloud union with AssetId + ChildData2: union_mesh prefers AssetId,
+        // while union_mesh_from_child_data provides the offline/403 fallback.
+        let cloud_u = InstanceBuilder::new("UnionOperation")
+            .with_name("CloudLadder")
+            .with_property("AssetId", rbx_dom_weak::types::ContentId::from("rbxassetid://999888777"))
+            .with_property("ChildData", Variant::BinaryString(BinaryString::from(child_bytes)));
+        let cur = cloud_u.referent();
+        let doc_cloud = Document::from_play_dom(
+            WeakDom::new(InstanceBuilder::new("DataModel").with_child(cloud_u)),
+            "cloud-ladder".into(),
+        );
+        assert_eq!(union_mesh(&doc_cloud, cur).unwrap().id, "rbxassetid://999888777");
+        let child_fallback = union_mesh_from_child_data(&doc_cloud, cur).expect("cloud fallback solves ChildData");
+        assert!(child_fallback.id.starts_with("rbxtemp://rustudio/union/child-"));
+
+        // Union with a NegateOperation in ChildData (4x4x4 box minus 2x4x4 right half -> 2x4x4).
+        let mut neg_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let nr = neg_dom.root_ref();
+        let base_p = neg_dom.insert(
+            nr,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), Matrix3::identity()))),
+        );
+        let neg_p = neg_dom.insert(
+            nr,
+            InstanceBuilder::new("NegateOperation")
+                .with_property("Size", Variant::Vector3(Vector3::new(2.0, 6.0, 6.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(1.0, 0.0, 0.0), Matrix3::identity()))),
+        );
+        let mut neg_bytes = Vec::new();
+        rbx_binary::to_writer(&mut neg_bytes, &neg_dom, &[base_p, neg_p]).expect("encode neg ChildData");
+        let cut_u = InstanceBuilder::new("UnionOperation")
+            .with_property("ChildData", Variant::BinaryString(BinaryString::from(neg_bytes)));
+        let cut_r = cut_u.referent();
+        let doc_cut = Document::from_play_dom(
+            WeakDom::new(InstanceBuilder::new("DataModel").with_child(cut_u)),
+            "cut-union".into(),
+        );
+        let cut_ext = union_mesh_extent(&doc_cut, cut_r).expect("subtracted union extent");
+        assert!((cut_ext - Vec3::new(2.0, 4.0, 4.0)).abs().max_element() < 1e-3, "got {cut_ext:?}");
+    }
     #[test]
     fn apply_smoothing_angle_dihedral_creases_and_angle_weighting() {
         // 1. Unit cube (12 tris, 90-degree edges): crisp at 45 deg, smoothed at 95 deg.
@@ -2986,7 +4074,8 @@ fn csg_dictionary_blob_in(doc: &Document, service: &str, key: &[u8]) -> Option<V
     }
 }
 
-fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
+/// The data an older file keeps under a `CSGK…` key.
+pub fn csg_dictionary_blob(doc: &Document, key: &[u8]) -> Option<Vec<u8>> {
     csg_dictionary_blob_in(doc, "CSGDictionaryService", key)
         .or_else(|| csg_dictionary_blob_in(doc, "NonReplicatedCSGDictionaryService", key))
 }
@@ -3162,45 +4251,71 @@ pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
     // Try embedded blobs in priority order (SolidMeshHolder -> MeshData2 -> MeshData),
     // verifying each parses to non-empty geometry so an unreadable/placeholder blob
     // cleanly falls through to older embedded blobs or the cloud AssetId / SolidModelContent.
-    if let Some(Variant::NetAssetRef(h)) = doc.prop(r, "SolidMeshHolder") {
-        let hash = h.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
-        if let Some(asset) = try_candidate(h.data(), Some(hash)) {
-            return Some(asset);
-        }
-    }
-    match doc.prop(r, "MeshData2") {
-        Some(Variant::SharedString(s)) => {
-            let hash = s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
-            if let Some(asset) = try_candidate(s.data(), Some(hash)) {
-                return Some(asset);
+    for prop in ["SolidMeshHolder", "MeshData2", "MeshData"] {
+        match doc.prop(r, prop) {
+            Some(Variant::NetAssetRef(h)) => {
+                let hash = h.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
+                if let Some(asset) = try_candidate(h.data(), Some(hash)) {
+                    return Some(asset);
+                }
             }
-        }
-        Some(Variant::BinaryString(b)) => {
-            if let Some(asset) = try_candidate(AsRef::<[u8]>::as_ref(&b), None) {
-                return Some(asset);
+            Some(Variant::SharedString(s)) => {
+                let hash = s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
+                if let Some(asset) = try_candidate(s.data(), Some(hash)) {
+                    return Some(asset);
+                }
             }
-        }
-        _ => {}
-    }
-    match doc.prop(r, "MeshData") {
-        Some(Variant::BinaryString(b)) => {
-            if let Some(asset) = try_candidate(AsRef::<[u8]>::as_ref(&b), None) {
-                return Some(asset);
+            Some(Variant::BinaryString(b)) => {
+                if let Some(asset) = try_candidate(AsRef::<[u8]>::as_ref(&b), None) {
+                    return Some(asset);
+                }
             }
+            _ => {}
         }
-        Some(Variant::SharedString(s)) => {
-            let hash = s.hash().as_bytes().iter().take(16).map(|b| format!("{b:02x}")).collect();
-            if let Some(asset) = try_candidate(s.data(), Some(hash)) {
-                return Some(asset);
-            }
-        }
-        _ => {}
     }
 
-    let mut id = content_string(doc.prop(r, "AssetId"))
+    if let Some(mut id) = content_string(doc.prop(r, "AssetId"))
         .or_else(|| content_string(doc.prop(r, "SolidModelContent")))
-        .or_else(|| content_string(doc.prop(r, "Content")))?;
-    id.push_str(&suffix);
+        .or_else(|| content_string(doc.prop(r, "Content")))
+    {
+        id.push_str(&suffix);
+        return Some(MeshAsset {
+            id,
+            fit_to_part: true,
+            scale: Vec3::ONE,
+            offset: Vec3::ZERO,
+            vertex_colors: true,
+            origin: false,
+        });
+    }
+
+    // No embedded mesh blob and no cloud asset id: fall back to re-solving
+    // the union's source parts from ChildData2 / ChildData.
+    union_mesh_from_child_data(doc, r)
+}
+
+/// Re-solves a `PartOperation`'s geometry from its embedded `ChildData2` /
+/// `ChildData` source-part RBXM using `crate::csg`, caching the encoded mesh
+/// under `rbxtemp://rustudio/union/child-...`. Used both when a Studio `.rbxl`
+/// union lacks an embedded mesh blob / cloud id and as a renderer fallback when
+/// a private/offline cloud `AssetId` fails to download.
+pub fn union_mesh_from_child_data(doc: &Document, r: Ref) -> Option<MeshAsset> {
+    let bytes = csg_child_data(doc, r)?;
+    let class = doc.class_of(r)?;
+    let off_centered = matches!(doc.prop(r, "OffCentered"), Some(Variant::Bool(true)));
+    let base = solve_child_data_cached(doc, &bytes, class.as_str(), off_centered, 0)?;
+    let suffix = union_suffix(doc, r);
+    let id = if suffix.is_empty() {
+        base
+    } else {
+        let id = format!("{base}{suffix}");
+        if crate::assets::generated(&id).is_none() {
+            if let Some(existing) = crate::assets::generated(&base) {
+                crate::assets::register_generated(&id, (*existing).clone());
+            }
+        }
+        id
+    };
     Some(MeshAsset {
         id,
         fit_to_part: true,
@@ -3209,6 +4324,325 @@ pub fn union_mesh(doc: &Document, r: Ref) -> Option<MeshAsset> {
         vertex_colors: true,
         origin: false,
     })
+}
+
+/// The `InitialSize` of a MeshPart showing `mesh`: the file's own bounds, which
+/// Roblox scales by Size / InitialSize. A flat axis counts as the smallest part
+/// size, as in an imported mesh. `None` for a mesh without any extent.
+pub fn initial_size(mesh: &MeshData) -> Option<Vec3> {
+    let extent = mesh.max - mesh.min;
+    (extent.is_finite() && extent.max_element() > 0.0).then(|| extent.max(Vec3::splat(crate::mech::MIN_PART_SIZE)))
+}
+
+/// The `InitialSize` a file must have for a MeshPart that has none (absent, or
+/// the class default 0, 0, 0), when its mesh is on this machine. `known` keeps
+/// the answer per mesh over one save.
+pub(crate) fn missing_initial_size(
+    inst: &rbx_dom_weak::Instance,
+    known: &mut std::collections::HashMap<String, Option<Vec3>>,
+) -> Option<Vec3> {
+    use rbx_dom_weak::types::Variant;
+    if inst.class != "MeshPart" {
+        return None;
+    }
+    if let Some(Variant::Vector3(v)) = inst.properties.get(&crate::ukey!("InitialSize")) {
+        if v.x != 0.0 || v.y != 0.0 || v.z != 0.0 {
+            return None;
+        }
+    }
+    let uri = [crate::ukey!("MeshContent"), crate::ukey!("MeshId")]
+        .iter()
+        .find_map(|key| content_string(inst.properties.get(key).cloned()).filter(|uri| !uri.is_empty()))?;
+    if let Some(&size) = known.get(&uri) {
+        return size;
+    }
+    let size = crate::assets::mesh_extent(&uri).map(|e| e.max(Vec3::splat(crate::mech::MIN_PART_SIZE)));
+    known.insert(uri, size);
+    size
+}
+
+/// Returns the parsed bounding-box extent of a `PartOperation`'s resolved local
+/// mesh (for Properties `MeshSize` fallback when `InitialSize` is missing/zero).
+pub fn union_mesh_extent(doc: &Document, r: Ref) -> Option<Vec3> {
+    let asset = union_mesh(doc, r)?;
+    let bytes = crate::assets::generated(&asset.id)?;
+    let parsed = parse(&bytes).ok()?;
+    let ext = parsed.max - parsed.min;
+    (ext.is_finite() && ext.min_element() > 1e-4).then_some(ext)
+}
+
+fn solve_child_data_cached(
+    parent_doc: &Document,
+    bytes: &[u8],
+    op_class: &str,
+    off_centered: bool,
+    depth: u8,
+) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    if bytes.is_empty() || depth > 8 {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(op_class.as_bytes());
+    hasher.update(&[u8::from(off_centered)]);
+    hasher.update(bytes);
+    let key = hasher.finalize().to_hex()[..32].to_string();
+
+    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+    if let Some(hit) = CACHE.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&key).cloned())) {
+        if let Some(ref uri) = hit {
+            if crate::assets::generated(uri).is_some() {
+                return hit;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let solved = solve_child_data_blob(parent_doc, bytes, op_class, off_centered, depth).map(|blob| {
+        let uri = format!("rbxtemp://rustudio/union/child-{key}");
+        crate::assets::register_generated(&uri, blob);
+        uri
+    });
+    if let Ok(mut g) = CACHE.lock() {
+        g.get_or_insert_with(HashMap::new).insert(key, solved.clone());
+    }
+    solved
+}
+
+fn solve_child_data_blob(
+    parent_doc: &Document,
+    bytes: &[u8],
+    op_class: &str,
+    off_centered: bool,
+    depth: u8,
+) -> Option<Vec<u8>> {
+    let dom = Document::decode(bytes).ok()?;
+    let sub = Document::from_play_dom(dom, "csg-child-data".into());
+
+    // Collect top-level BasePart operands (skipping Terrain and descending
+    // through non-BasePart containers like Model / Folder / PartOperationAsset).
+    let mut operands = Vec::new();
+    let mut stack: Vec<Ref> = sub.dom.root().children().iter().rev().copied().collect();
+    while let Some(cr) = stack.pop() {
+        let Some(inst) = sub.dom.get_by_ref(cr) else { continue };
+        if inst.class == "Terrain" {
+            continue;
+        }
+        if crate::doc::is_a(inst.class.as_str(), "BasePart") {
+            operands.push(cr);
+        } else {
+            for &k in inst.children().iter().rev() {
+                stack.push(k);
+            }
+        }
+    }
+    if operands.is_empty() {
+        return None;
+    }
+
+    let mut positive: Vec<Vec<crate::csg::Poly>> = Vec::new();
+    let mut negative: Vec<Vec<crate::csg::Poly>> = Vec::new();
+    for cr in operands {
+        let Some(polys) = child_operand_polys(&sub, parent_doc, cr, depth) else {
+            continue;
+        };
+        if polys.is_empty() {
+            continue;
+        }
+        let is_neg = sub.class_of(cr).is_some_and(|c| c == "NegateOperation");
+        if is_neg && op_class != "NegateOperation" {
+            negative.push(polys);
+        } else {
+            positive.push(polys);
+        }
+    }
+    if positive.is_empty() {
+        return None;
+    }
+
+    let mut acc = positive.remove(0);
+    for next in positive {
+        acc = if op_class == "IntersectOperation" {
+            crate::csg::intersect(acc, next)
+        } else {
+            crate::csg::union(acc, next)
+        };
+        if acc.is_empty() {
+            return None;
+        }
+    }
+    for neg in negative {
+        acc = crate::csg::subtract(acc, neg);
+        if acc.is_empty() {
+            return None;
+        }
+    }
+
+    let tris = crate::csg::triangles(&acc);
+    if tris.is_empty() || tris.len() > 60_000 {
+        return None;
+    }
+    let mut lo = glam::DVec3::splat(f64::MAX);
+    let mut hi = glam::DVec3::splat(f64::MIN);
+    for (t, _) in &tris {
+        for p in t {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let center = if off_centered { glam::DVec3::ZERO } else { (lo + hi) * 0.5 };
+    let out: Vec<([Vec3; 3], [f32; 3])> = tris
+        .iter()
+        .map(|(t, c)| (t.map(|p| (p - center).as_vec3()), *c))
+        .collect();
+    encode_solid_mesh_holder(&out)
+        .or_else(|_| encode_csgmdl_v5(&out))
+        .ok()
+}
+
+fn child_operand_polys(
+    sub: &Document,
+    parent_doc: &Document,
+    r: Ref,
+    depth: u8,
+) -> Option<Vec<crate::csg::Poly>> {
+    let class = sub.class_of(r)?;
+    let xf = crate::doc::xform_of(sub, r).unwrap_or(crate::math::Xform {
+        pos: Vec3::ZERO,
+        rot: glam::Mat3::IDENTITY,
+    });
+    let size = match sub.prop(r, "Size").or_else(|| sub.prop(r, "size")) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::ONE,
+    };
+    let color = match sub.prop(r, "Color") {
+        Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+        Some(Variant::BrickColor(b)) => {
+            let c = b.to_color3uint8();
+            [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]
+        }
+        _ => [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0],
+    };
+    let shape = if class == "WedgePart" {
+        crate::csg::Shape::Wedge
+    } else if class == "CornerWedgePart" {
+        crate::csg::Shape::CornerWedge
+    } else if crate::doc::is_a(class.as_str(), "Part") {
+        let s = match sub.prop(r, "Shape").or_else(|| sub.prop(r, "shape")) {
+            Some(Variant::Enum(e)) => Some(e.to_u32()),
+            Some(Variant::Int32(i)) => u32::try_from(i).ok(),
+            _ => None,
+        };
+        match s {
+            Some(0) => crate::csg::Shape::Ball,
+            Some(2) => crate::csg::Shape::Cylinder,
+            Some(3) => crate::csg::Shape::Wedge,
+            Some(4) => crate::csg::Shape::CornerWedge,
+            _ => crate::csg::Shape::Block,
+        }
+    } else if crate::doc::is_a(class.as_str(), "PartOperation") {
+        let nested_mesh = nested_operation_mesh(sub, parent_doc, r, depth);
+        match nested_mesh {
+            Some(m) => {
+                let ext = (m.max - m.min).max(Vec3::splat(1e-4));
+                let center = (m.max + m.min) * 0.5;
+                let off = Vec3::new(
+                    if ext.x > 1e-6 && (center.x / ext.x).abs() > 1e-5 { center.x / ext.x } else { 0.0 },
+                    if ext.y > 1e-6 && (center.y / ext.y).abs() > 1e-5 { center.y / ext.y } else { 0.0 },
+                    if ext.z > 1e-6 && (center.z / ext.z).abs() > 1e-5 { center.z / ext.z } else { 0.0 },
+                );
+                let use_part_color = matches!(sub.prop(r, "UsePartColor"), Some(Variant::Bool(true)));
+                let has_colors = !use_part_color && m.colors.len() == m.positions.len();
+                let mut tris = Vec::with_capacity(m.positions.len() / 3);
+                for (ti, tri) in m.positions.chunks_exact(3).enumerate() {
+                    let norm = [
+                        (tri[0] - center) / ext,
+                        (tri[1] - center) / ext,
+                        (tri[2] - center) / ext,
+                    ];
+                    let col = has_colors.then(|| {
+                        let c = m.colors[ti * 3];
+                        [c.x, c.y, c.z]
+                    });
+                    tris.push((norm, col));
+                }
+                if tris.is_empty() {
+                    crate::csg::Shape::Block
+                } else {
+                    crate::csg::Shape::ColoredMesh(tris, off)
+                }
+            }
+            None => crate::csg::Shape::Block,
+        }
+    } else {
+        // MeshPart / TrussPart / other BasePart: fall back to bounding block if
+        // no local mesh is cached.
+        if class == "MeshPart" {
+            let mesh_id = content_string(sub.prop(r, "MeshId"))
+                .or_else(|| content_string(sub.prop(r, "MeshContent")));
+            if let Some(tris) = mesh_id.as_deref().and_then(crate::assets::mesh_triangles) {
+                crate::csg::Shape::Mesh(tris, Vec3::ZERO)
+            } else {
+                crate::csg::Shape::Block
+            }
+        } else {
+            crate::csg::Shape::Block
+        }
+    };
+    Some(crate::csg::part_polys(&shape, &xf, size, color))
+}
+
+fn nested_operation_mesh(sub: &Document, parent_doc: &Document, r: Ref, depth: u8) -> Option<MeshData> {
+    for prop in ["SolidMeshHolder", "MeshData2", "MeshData"] {
+        let raw: Option<Vec<u8>> = match sub.prop(r, prop) {
+            Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => Some(h.data().to_vec()),
+            Some(Variant::SharedString(s)) if !s.data().is_empty() => Some(s.data().to_vec()),
+            Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(&b).is_empty() => {
+                Some(AsRef::<[u8]>::as_ref(&b).to_vec())
+            }
+            _ => None,
+        };
+        if let Some(raw) = raw {
+            let bytes = if raw.starts_with(b"CSGK") && raw.len() <= 64 {
+                csg_dictionary_blob(sub, &raw).or_else(|| csg_dictionary_blob(parent_doc, &raw))
+            } else {
+                Some(raw)
+            };
+            if let Some(bytes) = bytes {
+                if let Ok(m) = parse(&bytes) {
+                    if !m.positions.is_empty() {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+    }
+    let child_bytes = csg_child_data(sub, r).or_else(|| {
+        let raw = match sub.prop(r, "ChildData2").or_else(|| sub.prop(r, "ChildData")) {
+            Some(Variant::SharedString(s)) if !s.data().is_empty() => Some(s.data().to_vec()),
+            Some(Variant::BinaryString(b)) if !AsRef::<[u8]>::as_ref(&b).is_empty() => {
+                Some(AsRef::<[u8]>::as_ref(&b).to_vec())
+            }
+            _ => None,
+        }?;
+        if raw.starts_with(b"CSGK") && raw.len() <= 64 {
+            csg_dictionary_blob_in(parent_doc, "NonReplicatedCSGDictionaryService", &raw)
+                .or_else(|| csg_dictionary_blob_in(parent_doc, "CSGDictionaryService", &raw))
+        } else {
+            None
+        }
+    })?;
+    let class = sub.class_of(r)?;
+    let off_centered = matches!(sub.prop(r, "OffCentered"), Some(Variant::Bool(true)));
+    let uri = solve_child_data_cached(parent_doc, &child_bytes, class.as_str(), off_centered, depth + 1)?;
+    let blob = crate::assets::generated(&uri)?;
+    parse(&blob).ok().filter(|m| !m.positions.is_empty())
 }
 
 /// A MeshPart's mesh (stretched to the part's Size) or a SpecialMesh file mesh
@@ -3230,4 +4664,62 @@ pub struct MeshAsset {
     /// CharacterMesh: Studio 0.747 hangs the Boy torso's crotch below the
     /// Torso box, its top flush with the box top).
     pub origin: bool,
+}
+
+#[cfg(test)]
+mod mesh_part_size_tests {
+    use super::*;
+    use rbx_dom_weak::types::{Content, ContentId, Variant, Vector3};
+    use rbx_dom_weak::{ustr, InstanceBuilder};
+
+    /// A box of `size` far from the origin, as an OBJ.
+    fn box_obj(size: [f32; 3]) -> Vec<u8> {
+        let mut obj = String::new();
+        for i in 0..8 {
+            let at = |axis: usize| 100.0 + if i >> axis & 1 == 1 { size[axis] } else { 0.0 };
+            obj += &format!("v {} {} {}\n", at(0), at(1), at(2));
+        }
+        for [a, b, c, d] in [[1, 3, 4, 2], [5, 6, 8, 7], [1, 2, 6, 5], [3, 7, 8, 4], [1, 5, 7, 3], [2, 4, 8, 6]] {
+            obj += &format!("f {a} {b} {c}\nf {a} {c} {d}\n");
+        }
+        obj.into_bytes()
+    }
+
+    #[test]
+    fn saving_gives_a_mesh_part_without_initial_size_its_meshs() {
+        let id = "rbxtemp://test-initial-size-on-save";
+        crate::assets::register_generated(id, box_obj([400.0, 120.0, 200.0]));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = |name: &str, uri: &str| {
+            InstanceBuilder::new("MeshPart")
+                .with_name(name)
+                .with_property("Size", Vector3::new(4.0, 1.2, 2.0))
+                .with_property("MeshId", ContentId::from(uri))
+                .with_property("MeshContent", Content::from_uri(uri))
+        };
+        doc.insert(ws, part("Unset", id));
+        // What a binary file gives back for a part it had no value for.
+        doc.insert(ws, part("Zero", id).with_property("InitialSize", Vector3::new(0.0, 0.0, 0.0)));
+        doc.insert(ws, part("Studio", id).with_property("InitialSize", Vector3::new(8.0, 9.0, 10.0)));
+        doc.insert(ws, part("Unknown", "rbxassetid://990250002"));
+        let revision = doc.place_revision;
+
+        for xml in [false, true] {
+            let bytes = doc.encode_all(xml).unwrap();
+            let saved = Document::from_place_bytes(&bytes, "saved".into()).unwrap();
+            let ws = saved.workspace().unwrap();
+            let value = |part: &str, prop: &str| {
+                let r = saved.find_named(ws, part).unwrap();
+                saved.dom.get_by_ref(r).unwrap().properties.get(&ustr(prop)).cloned()
+            };
+            let mesh = Some(Variant::Vector3(Vector3::new(400.0, 120.0, 200.0)));
+            assert_eq!(value("Unset", "InitialSize"), mesh, "xml: {xml}");
+            assert_eq!(value("Zero", "InitialSize"), mesh, "xml: {xml}");
+            assert_eq!(value("Studio", "InitialSize"), Some(Variant::Vector3(Vector3::new(8.0, 9.0, 10.0))));
+            assert!(matches!(value("Unknown", "InitialSize"), None | Some(Variant::Vector3(Vector3 { x: 0.0, .. }))));
+            assert_eq!(value("Unset", "Size"), Some(Variant::Vector3(Vector3::new(4.0, 1.2, 2.0))));
+        }
+        assert_eq!(doc.place_revision, revision, "saving is not an edit");
+    }
 }

@@ -90,7 +90,7 @@ impl Datatype {
             LNumberRange, LNumberSequenceKeypoint, LNumberSequence, LColorSequenceKeypoint,
             LColorSequence, LTweenInfo, LPhysicalProperties, LFaces, LAxes, LFont, LDateTime,
             LRandom, LFloatCurveKey, LRotationCurveKey, LPath2DControlPoint, LPathWaypoint,
-            LDockWidgetPluginGuiInfo, LContent, LCaps, AdReward, ForeignConn,
+            LDockWidgetPluginGuiInfo, LCaps, AdReward, ForeignConn,
             domains::web_social::purchase::HandlerConnection);
         #[cfg(not(target_arch = "wasm32"))]
         owned!(DomainUser);
@@ -134,8 +134,11 @@ impl Datatype {
                 Ok(Value::UserData(lua.create_userdata(LCatalogSearchParams { props })?))
             })
         } else if let Ok(k) = u.borrow::<LValueCurveKey>() {
-            let (time, interp, value) = (k.time, k.interp.clone(), pack(&k.value)?);
-            Arc::new(move |lua| Ok(Value::UserData(lua.create_userdata(LValueCurveKey { time, interp: interp.clone(), value: value.unpack(lua)? })?)))
+            let (time, interp, left, right, value) = (k.time, k.interp.clone(), k.left, k.right, pack(&k.value)?);
+            Arc::new(move |lua| {
+                let value = value.unpack(lua)?;
+                Ok(Value::UserData(lua.create_userdata(LValueCurveKey { time, interp: interp.clone(), value, left, right })?))
+            })
         } else if let Some((r, name)) = u
             .borrow::<LInstSignal>()
             .ok()
@@ -147,6 +150,12 @@ impl Datatype {
                 inst_value(lua, r)?;
                 signal(lua, r, &name)
             })
+        } else if let Ok(o) = u.borrow::<LObj>() {
+            let r = o.0;
+            Arc::new(move |lua| inst_value(lua, r))
+        } else if let Ok(c) = u.borrow::<LContent>() {
+            let c = c.0.clone();
+            Arc::new(move |lua| editable::content_value(lua, &c))
         } else if u.is::<domains::gui_input::LObject>() {
             Arc::new(domains::gui_input::LObject::import)
         } else if let Some((class, fields)) = library_params(&lua, u)? {

@@ -13,6 +13,14 @@ const LOG_QUEUE_CAP: usize = 1024;
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
+// wgpu-hal logs the allocator failure and then reports only "Device is lost"
+// through wgpu. Capture it before asynchronous log delivery or queue overflow.
+static GPU_ALLOCATOR_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_gpu_allocator_error() -> Option<String> {
+    GPU_ALLOCATOR_ERROR.lock().ok()?.take()
+}
+
 enum LogCmd {
     Record {
         level: ::log::Level,
@@ -30,11 +38,7 @@ struct Session {
 }
 
 fn dir() -> PathBuf {
-    #[cfg(target_os = "android")]
-    if let Some(ext) = crate::android_ffi::logs_dir() {
-        return ext;
-    }
-    crate::paths::cache().join("rustudio").join("logs")
+    crate::paths::logs()
 }
 
 pub fn path() -> Option<&'static Path> {
@@ -172,6 +176,11 @@ impl ::log::Log for DiagnosticLogger {
             return;
         }
         let text = record.args().to_string();
+        if record.level() == ::log::Level::Error && record.target() == "wgpu_hal" && text.starts_with("gpu-allocator:") {
+            if let Ok(mut slot) = GPU_ALLOCATOR_ERROR.lock() {
+                *slot = Some(sanitize_log_text(&text).into_owned());
+            }
+        }
         #[cfg(target_os = "android")]
         write_android_logcat(record.level(), record.target(), &text);
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -326,6 +335,21 @@ pub(crate) fn fatal_note(note: &str) {
 #[cfg(test)]
 mod tests {
     use super::sanitize_log_text;
+
+    #[test]
+    fn gpu_allocator_failure_survives_followup_validation_errors() {
+        use ::log::{Level, Log, Record};
+        let failure = "gpu-allocator: Failed to map: Mapping of a memory object has failed";
+        for (target, message) in [("wgpu_hal", failure), ("rustudio::gpu", "Buffer has been destroyed")] {
+            super::DiagnosticLogger.log(&Record::builder()
+                .level(Level::Error)
+                .target(target)
+                .args(format_args!("{message}"))
+                .build());
+        }
+        assert_eq!(super::take_gpu_allocator_error().as_deref(), Some(failure));
+        assert_eq!(super::take_gpu_allocator_error(), None);
+    }
 
     #[test]
     fn redacts_secrets_but_keeps_sanitized_urls() {

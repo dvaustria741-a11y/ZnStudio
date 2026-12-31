@@ -26,12 +26,31 @@
 	<string>GPL-3.0-only. Not affiliated with Roblox Corporation.</string>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<key>UIApplicationSupportsIndirectInputEvents</key>
+	<true/>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>RustudioSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>
@@ -54,8 +73,12 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSBonjourServices</key>
+	<array><string>_rustudio._udp</string><string>_rustudio-join._udp</string></array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>While you play a place with voice chat, rustudio sends your voice to the other players in the session and lets the place react to it. rustudio asks you first, and you can mute it at any time.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Rustudio uses the local network for Rojo/Argon File Sync and local development relays.</string>
+	<string>Rustudio uses the local network for nearby PC playtests, Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

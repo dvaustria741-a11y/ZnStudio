@@ -679,8 +679,9 @@ impl Client {
 
     /// Creates a personal or group experience and returns its universe
     /// ID and start place ID.
-    /// A configuration error after creation includes both IDs.
-    pub fn create_experience(&self, name: &str, description: &str, group: Option<u64>) -> Result<(u64, u64)> {
+    /// The third value says why its name could not be set: the experience
+    /// exists then, and only its name is missing.
+    pub fn create_experience(&self, name: &str, description: &str, group: Option<u64>) -> Result<(u64, u64, Option<String>)> {
         crate::cloud::create_experience(
             &self.session,
             &crate::Endpoints::default(),
@@ -691,8 +692,8 @@ impl Client {
     }
 
     /// Adds a place to an experience this account can edit and returns its ID.
-    /// A configuration error after creation includes the new place ID.
-    pub fn create_place(&self, universe: u64, name: &str) -> Result<u64> {
+    /// The second value says why its name could not be set.
+    pub fn create_place(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
         crate::cloud::create_place(&self.session, &crate::Endpoints::default(), universe, name)
     }
 

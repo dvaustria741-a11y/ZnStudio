@@ -13,7 +13,7 @@ fn load(session: &LiveSession) -> (LiveModel, u64) {
     while Instant::now() < until {
         match session.events.recv_timeout(Duration::from_secs(1)) {
             Ok(LiveEvent::Identity(id)) => user = id,
-            Ok(LiveEvent::Stage(_) | LiveEvent::Waiting(..) | LiveEvent::InitialProgress { .. } | LiveEvent::InitialModel(_)) => {}
+            Ok(LiveEvent::Stage(_) | LiveEvent::Schema(_) | LiveEvent::Waiting(..) | LiveEvent::InitialProgress { .. } | LiveEvent::InitialModel(_)) => {}
             Ok(LiveEvent::Batch(ops)) => {
                 for op in ops {
                     model.apply(op);

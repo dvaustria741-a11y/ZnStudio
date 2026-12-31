@@ -99,25 +99,25 @@ pub fn nfc(text: &str) -> String {
     out
 }
 
+/// Failures carry the calling script's position, as Luau's library errors
+/// do (`@210: ...` from a Lua caller, none through pcall: REE
+/// utf8_normalize).
 fn normalize_call(lua: &Lua, args: MultiValue, compose: bool) -> mlua::Result<Value> {
+    use crate::cmeta::located;
     let name = if compose { "nfcnormalize" } else { "nfdnormalize" };
     let Some(value) = args.front() else {
-        return Err(mlua::Error::RuntimeError(format!(
-            "missing argument #1 to '{name}' (string expected)"
-        )));
+        return Err(located(format!("missing argument #1 to '{name}' (string expected)")));
     };
     let text = match value {
         Value::String(s) => s.clone(),
         Value::Integer(_) | Value::Number(_) => match lua.coerce_string(value.clone())? {
             Some(s) => s,
             None => {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "invalid argument #1 to '{name}' (string expected, got number)"
-                )));
+                return Err(located(format!("invalid argument #1 to '{name}' (string expected, got number)")));
             }
         },
         other => {
-            return Err(mlua::Error::RuntimeError(format!(
+            return Err(located(format!(
                 "invalid argument #1 to '{name}' (string expected, got {})",
                 crate::cmeta::type_name(other)
             )));
@@ -130,10 +130,10 @@ fn normalize_call(lua: &Lua, args: MultiValue, compose: bool) -> mlua::Result<Va
     let valid = match std::str::from_utf8(&bytes) {
         Ok(valid) => valid,
         Err(err) if err.error_len().is_none() => {
-            return Err(mlua::Error::RuntimeError("End of string is invalid UTF-8".into()));
+            return Err(located("End of string is invalid UTF-8"));
         }
         Err(_) => {
-            return Err(mlua::Error::RuntimeError("String contains invalid UTF-8".into()));
+            return Err(located("String contains invalid UTF-8"));
         }
     };
     let out = if compose { nfc(valid) } else { nfd(valid) };

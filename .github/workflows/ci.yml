@@ -37,56 +37,73 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust
       - name: Install system dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      # Linux checks all targets + runs display-independent glyph check fast (~3 min).
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev clang lld
+      # Linux checks all targets, examples too, and runs the glyph test, which
+      # builds only one small crate.
       - if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
         run: |
           cargo check --workspace --all-targets --locked
-          cargo test --test ui_glyphs --locked
+          cargo test -p rustudio-fonts --locked
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
+      # --tests is every library, program and integration test. It leaves out
+      # the examples, checked on Linux, and doc tests, which the workspace has none of.
       - if: runner.os != 'Linux'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --tests --locked --no-run
+      # Everything is built, so main keeps the cache even if a test fails or the
+      # job runs out of time (rust-cache reads this when it saves). Setting its
+      # cache-on-failure input instead would also keep half-built caches.
+      - if: runner.os != 'Linux'
+        shell: bash
+        run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+      - if: runner.os != 'Linux'
+        run: cargo test --workspace --tests --locked
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 45
     runs-on: macos-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - uses: ./.github/actions/rust
+      - run: cargo test --workspace --tests --locked --no-run
+      # As on Windows: a failing test doesn't cost main its cache.
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
+      - run: cargo test --workspace --tests --locked
 
   # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
   macos-intel:
     if: ${{ github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') }}
     timeout-minutes: 60
     runs-on: macos-15-intel
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - uses: ./.github/actions/rust
+      - run: cargo test --workspace --tests --locked
 
   # rustudio.app for Apple Silicon and Intel in one (ad-hoc signed, not
   # notarized), built once on main pushes and reused by the v* tag release job.
   macos-app:
     if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
-    timeout-minutes: 35
+    timeout-minutes: 50
     runs-on: macos-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       - run: tools/macos/bundle.sh --universal
       - name: Check the bundle
         run: |
@@ -108,10 +125,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      - run: cargo build --workspace --release --locked
+      - uses: ./.github/actions/rust
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev clang lld
+      - env:
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+        run: cargo build --bin rustudio --release --locked
       - name: Package
         run: |
           tools/linux/package.sh target/release/rustudio dist/rustudio-linux-x86_64.tar.gz
@@ -128,10 +146,11 @@ jobs:
     runs-on: ubuntu-22.04-arm
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      - run: cargo build --workspace --release --locked
+      - uses: ./.github/actions/rust
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev clang lld
+      - env:
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+        run: cargo build --bin rustudio --release --locked
       - name: Package
         run: |
           tools/linux/package.sh target/release/rustudio dist/rustudio-linux-aarch64.tar.gz
@@ -150,10 +169,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
+      - run: echo CACHE_ON_FAILURE=true >> "$GITHUB_ENV"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build iOS .ipa
@@ -175,15 +194,81 @@ jobs:
           name: rustudio-ios-ipa
           path: target/ios/rustudio-*-ios.ipa
 
+  # Signed Android APKs (arm64-v8a, armeabi-v7a, x86_64); built once on main
+  # pushes in parallel and reused by v* tag releases. Uses the repo signing
+  # keystore secrets when configured so Android installs upgrade in place.
+  android-release:
+    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+            flag: --arm64
+          - abi: armeabi-v7a
+            rust_target: armv7-linux-androideabi
+            flag: --arm32
+          - abi: x86_64
+            rust_target: x86_64-linux-android
+            flag: --x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust
+        with:
+          targets: ${{ matrix.rust_target }}
+          key: android-${{ matrix.abi }}
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android NDK 27 & SDK 35
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+      - name: Build Android APK (${{ matrix.abi }})
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          fi
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
+          chmod +x tools/android/build-apk.sh
+          tools/android/build-apk.sh ${{ matrix.flag }}
+      - name: Verify APK contents & signature
+        run: |
+          APK=$(ls target/android/rustudio-*-${{ matrix.abi }}.apk | head -n 1)
+          test -f "$APK"
+          unzip -l "$APK" | grep -q 'classes.dex'
+          unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
+          unzip -l "$APK" | grep -q 'lib/${{ matrix.abi }}/librustudio_android.so'
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          "$SDK/build-tools/35.0.0/apksigner" verify "$APK"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-android-${{ matrix.abi }}
+          path: target/android/rustudio-*-${{ matrix.abi }}.apk
+
   windows-release:
     if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     timeout-minutes: 30
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --release --locked
+      - uses: ./.github/actions/rust
+      - run: cargo build --bin rustudio --release --locked
       - name: Package
         shell: pwsh
         run: |
@@ -210,10 +295,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
       - name: Cache wasi-sdk 34.0 (for Luau wasm32 build)
         id: wasi-sdk
         uses: actions/cache@v4
@@ -264,7 +348,7 @@ jobs:
           fi
           echo "Reusing verified release artifacts from main CI run $RUN_ID ($GITHUB_SHA)"
           mkdir -p stage dist
-          for art in rustudio-macos-universal rustudio-linux-x86_64 rustudio-linux-aarch64 rustudio-windows-x64 rustudio-web rustudio-ios-ipa; do
+          for art in rustudio-macos-universal rustudio-linux-x86_64 rustudio-linux-aarch64 rustudio-windows-x64 rustudio-web rustudio-ios-ipa rustudio-android-arm64-v8a rustudio-android-armeabi-v7a rustudio-android-x86_64; do
             gh run download "$RUN_ID" -n "$art" -D "stage/$art"
           done
           find stage -mindepth 2 -type f -exec mv -t dist/ {} +
@@ -289,3 +373,24 @@ jobs:
           else
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi
+      - name: Checkout R2 upload helper
+        uses: actions/checkout@v5
+        with:
+          path: r2-tools
+          sparse-checkout: |
+            tools/web/upload-r2.py
+          sparse-checkout-cone-mode: false
+      - name: Upload static web assets to Cloudflare R2
+        continue-on-error: true
+        env:
+          CLOUDFLARE_R2_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET || 'rustudio-web-static' }}
+        run: |
+          if [ -z "$CLOUDFLARE_R2_TOKEN" ]; then
+            echo "CLOUDFLARE_R2_TOKEN not configured; skipping R2 static upload."
+            exit 0
+          fi
+          mkdir -p stage-r2
+          tar -xzf dist/rustudio-web.tar.gz -C stage-r2
+          python3 r2-tools/tools/web/upload-r2.py --dist stage-r2/rustudio-web/dist --skip-existing

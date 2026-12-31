@@ -37,9 +37,14 @@ pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static POINTER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_MOTION_IS_MOUSE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_pointer_capture_active(active: bool) {
     POINTER_CAPTURE_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub(crate) fn last_motion_is_mouse() -> bool {
+    LAST_MOTION_IS_MOUSE.load(Ordering::Relaxed)
 }
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
@@ -216,6 +221,8 @@ pub struct EventLoop<T: 'static> {
     loop_running: bool,                        // Dispatched `NewEvents<Init>`
     running: bool,
     pending_redraw: bool,
+    pending_resize: bool,
+    last_window_size: Option<PhysicalSize<u32>>,
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
@@ -268,6 +275,8 @@ impl<T: 'static> EventLoop<T> {
             loop_running: false,
             running: false,
             pending_redraw: false,
+            pending_resize: false,
+            last_window_size: None,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
@@ -321,6 +330,18 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
+    fn current_native_window_size(&self) -> Option<PhysicalSize<u32>> {
+        self.android_app.native_window().as_ref().and_then(|nw| {
+            let width = nw.width();
+            let height = nw.height();
+            if width > 0 && height > 0 {
+                Some(PhysicalSize::new(width as u32, height as u32))
+            } else {
+                None
+            }
+        })
+    }
+
     fn single_iteration<F>(&mut self, main_event: Option<MainEvent<'_>>, callback: &mut F)
     where
         F: FnMut(event::Event<T>, &RootAEL),
@@ -329,7 +350,7 @@ impl<T: 'static> EventLoop<T> {
 
         let cause = self.cause;
         let mut pending_redraw = self.pending_redraw;
-        let mut resized = false;
+        let mut resized = self.pending_resize;
 
         callback(event::Event::NewEvents(cause), self.window_target());
 
@@ -356,6 +377,11 @@ impl<T: 'static> EventLoop<T> {
         match event {
             MainEvent::InitWindow { .. } => {
                 callback(event::Event::Resumed, self.window_target());
+                if let Some(size) = self.current_native_window_size() {
+                    if self.last_window_size != Some(size) {
+                        *resized = true;
+                    }
+                }
             },
             MainEvent::TerminateWindow { .. } => {
                 self.sync_modifiers(ModifiersState::empty(), callback);
@@ -366,6 +392,11 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::WindowResized { .. } => *resized = true,
             MainEvent::RedrawNeeded { .. } => *pending_redraw = true,
             MainEvent::ContentRectChanged { .. } => {
+                if let Some(size) = self.current_native_window_size() {
+                    if self.last_window_size != Some(size) {
+                        *resized = true;
+                    }
+                }
                 warn!("TODO: find a way to notify application of content rect change");
             },
             MainEvent::GainedFocus => {
@@ -410,6 +441,12 @@ impl<T: 'static> EventLoop<T> {
                     };
                     callback(event, self.window_target());
                 }
+                if let Some(size) = self.current_native_window_size() {
+                    if self.last_window_size != Some(size) {
+                        *resized = true;
+                        *pending_redraw = true;
+                    }
+                }
             },
             MainEvent::LowMemory => {
                 callback(event::Event::MemoryWarning, self.window_target());
@@ -421,6 +458,11 @@ impl<T: 'static> EventLoop<T> {
             MainEvent::Resume { .. } => {
                 debug!("App Resumed - is running");
                 self.running = true;
+                if let Some(size) = self.current_native_window_size() {
+                    if self.last_window_size != Some(size) {
+                        *resized = true;
+                    }
+                }
             },
             MainEvent::SaveState { .. } => {
                 // XXX: how to forward this state to applications?
@@ -450,7 +492,7 @@ impl<T: 'static> EventLoop<T> {
         }
     }
 
-    fn finish_iteration<F>(&mut self, mut pending_redraw: bool, resized: bool, callback: &mut F)
+    fn finish_iteration<F>(&mut self, mut pending_redraw: bool, mut resized: bool, callback: &mut F)
     where
         F: FnMut(event::Event<T>, &RootAEL),
     {
@@ -481,14 +523,16 @@ impl<T: 'static> EventLoop<T> {
         }
 
         if self.running && !self.exiting() {
+            let current_size = self.current_native_window_size();
+            if current_size.is_some() && current_size != self.last_window_size {
+                resized = true;
+            }
             if resized {
-                let size = if let Some(native_window) = self.android_app.native_window().as_ref() {
-                    let width = native_window.width() as _;
-                    let height = native_window.height() as _;
-                    PhysicalSize::new(width, height)
-                } else {
-                    PhysicalSize::new(0, 0)
-                };
+                resized = false;
+                let size = current_size.unwrap_or_else(|| PhysicalSize::new(0, 0));
+                if size.width > 0 && size.height > 0 {
+                    self.last_window_size = Some(size);
+                }
                 let event = event::Event::WindowEvent {
                     window_id: window::WindowId(WindowId),
                     event: event::WindowEvent::Resized(size),
@@ -511,6 +555,7 @@ impl<T: 'static> EventLoop<T> {
         callback(event::Event::AboutToWait, self.window_target());
 
         self.pending_redraw = pending_redraw;
+        self.pending_resize = resized;
     }
 
     fn handle_input_event<F>(
@@ -533,9 +578,21 @@ impl<T: 'static> EventLoop<T> {
                 // (e.g. Shift+Click, Alt+Drag, Ctrl+Scroll).
                 self.sync_modifiers(modifiers_from_meta(motion_event.meta_state()), callback);
 
+                // rustudio: NativeActivity gets first refusal before ViewRootImpl
+                // dispatches to the focused View's OnCapturedPointerListener.
+                // Consuming relative X/Y here as screen positions swallows the
+                // captured stream and jumps the cursor to the top-left.
+                if motion_event.source() == Source::MouseRelative
+                    || (motion_event.source() == Source::Touchpad
+                        && POINTER_CAPTURE_ACTIVE.load(Ordering::Relaxed))
+                {
+                    return InputStatus::Unhandled;
+                }
+
                 let is_mouse_device = motion_event.source() == Source::Mouse
                     || (motion_event.pointer_count() > 0
                         && motion_event.pointer_at_index(0).tool_type() == ToolType::Mouse);
+                LAST_MOTION_IS_MOUSE.store(is_mouse_device, Ordering::Relaxed);
 
                 match action {
                     MotionAction::Scroll => {
@@ -881,11 +938,14 @@ impl<T: 'static> EventLoop<T> {
 
         self.pending_redraw |= self.redraw_flag.get_and_reset();
 
-        timeout =
-            if self.running && (self.pending_redraw || self.user_events_receiver.has_incoming()) {
-                // If we already have work to do then we don't want to block on the next poll
-                Some(Duration::ZERO)
-            } else {
+        timeout = if self.running
+            && (self.pending_redraw
+                || self.pending_resize
+                || self.user_events_receiver.has_incoming())
+        {
+            // If we already have work to do then we don't want to block on the next poll
+            Some(Duration::ZERO)
+        } else {
                 let control_flow_timeout = match self.control_flow() {
                     ControlFlow::Wait => None,
                     ControlFlow::Poll => Some(Duration::ZERO),
@@ -914,7 +974,7 @@ impl<T: 'static> EventLoop<T> {
         let app = self.android_app.clone(); // Don't borrow self as part of poll expression
         let mut started = false;
         let mut pending_redraw = self.pending_redraw;
-        let mut resized = false;
+        let mut resized = self.pending_resize;
         let mut drain_pending = false;
         let mut need_iter = false;
         let mut saw_callback = false;
@@ -1007,7 +1067,9 @@ impl<T: 'static> EventLoop<T> {
             || (!self.exiting()
                 && (need_iter
                     || (self.running
-                        && (pending_redraw || self.user_events_receiver.has_incoming()))));
+                        && (pending_redraw
+                            || resized
+                            || self.user_events_receiver.has_incoming()))));
         if should_finish {
             if !started {
                 self.update_cause(start);
@@ -1016,6 +1078,7 @@ impl<T: 'static> EventLoop<T> {
             self.finish_iteration(pending_redraw, resized, &mut callback);
         } else {
             self.pending_redraw = pending_redraw;
+            self.pending_resize = resized;
         }
     }
 

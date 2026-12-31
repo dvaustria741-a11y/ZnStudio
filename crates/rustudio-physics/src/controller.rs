@@ -346,7 +346,8 @@ fn yaw_torque(
     let cos_err = cur_u.dot(face_u).clamp(-1.0, 1.0);
     let err = sin_err.atan2(cos_err);
     let settle_t = (dt * 4.0).max(1.0 / 30.0);
-    let w_goal = (err / settle_t).clamp(-max_turn_speed, max_turn_speed);
+    // (an endless BaseTurnSpeed times a factor of 0 is no number: `clamp` panics on it)
+    let w_goal = (err / settle_t).max(-max_turn_speed).min(max_turn_speed);
     let dw = w_goal - w_yaw;
     (inertia * (up * (dw / dt))).clamp_length_max(max_torque)
 }

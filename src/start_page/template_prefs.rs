@@ -266,7 +266,7 @@ pub fn save_preview(id: &str, w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<Pa
 
 /// Shared by custom templates and recent places. Ignore an empty viewport
 /// so a blank frame never replaces a useful preview.
-pub(super) fn preview_image(w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<image::RgbImage>, String> {
+pub(crate) fn preview_image(w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<image::RgbImage>, String> {
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or("the frame has the wrong size")?;
     let (tw, th) = (528u32, 336u32);
     // The largest centred crop with the card's aspect.

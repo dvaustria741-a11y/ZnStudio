@@ -7,12 +7,37 @@
  */
 
 const RBX_HOST_RE = /^([a-z0-9-]+\.)+(roblox\.com|rbxcdn\.com)$/i;
+const ROBLOX_COOKIE_HOST_RE = /^([a-z0-9-]+\.)+roblox\.com$/i;
+const PRESIGNED_S3_HOST_RE =
+  /^([a-z0-9-]+\.)+s3(?:[.-](?:us|eu|ap|ca|sa|me|af|il)-[a-z0-9-]+-\d+)?\.amazonaws\.com$/i;
 const RBXCDN_HOST_RE = /^([a-z0-9-]+\.)+rbxcdn\.com$/i;
 const REALTIME_HOST_RE = /^realtime[a-z0-9-]*\.roblox\.com$/i;
+const MAX_PROXY_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://web.rustudio.org",
   "https://rustudio.org",
 ];
+
+function isAllowedProxyTarget(url, method) {
+  if (url.protocol !== "https:" || url.username || url.password || url.port) return false;
+  const host = url.hostname.toLowerCase();
+  if (RBX_HOST_RE.test(host)) return true;
+  return (
+    (method === "GET" || method === "HEAD") &&
+    PRESIGNED_S3_HOST_RE.test(host) &&
+    url.searchParams.has("X-Amz-Signature")
+  );
+}
+
+function ensureVaryOrigin(headers) {
+  const prev = headers.get("Vary");
+  if (!prev) {
+    headers.set("Vary", "Origin");
+  } else if (!prev.split(",").some((v) => v.trim().toLowerCase() === "origin")) {
+    headers.set("Vary", `${prev}, Origin`);
+  }
+}
 
 function parseAllowedOrigins(env) {
   const raw = typeof env?.ALLOWED_ORIGINS === "string" ? env.ALLOWED_ORIGINS : "";
@@ -69,6 +94,18 @@ function extractRoblosecurity(headers) {
     }
   }
   return null;
+}
+
+// Match serve-web.mjs. The proxy shares the editor's origin, so even clients
+// without Fetch Metadata must receive inert data from every upstream.
+function protectProxyHeaders(headers) {
+  headers.set("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'");
+  headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("Content-Disposition", "attachment");
+  const type = headers.get("Content-Type") || "";
+  if (!/^(?:application\/json|text\/plain|image\/(?:png|jpeg|webp|gif))(?:;|$)/i.test(type)) {
+    headers.set("Content-Type", "application/octet-stream");
+  }
 }
 
 function publicCacheTtl(host, upstreamPath, method, rbxCookie) {
@@ -128,11 +165,14 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   // Handle CORS preflight when served on a separate origin (e.g. proxy.rustudio.org)
   if (request.method === "OPTIONS") {
     if (!isOriginAllowed(origin, url.origin, allowedOrigins)) {
-      return new Response("Forbidden origin", { status: 403 });
+      return new Response("Forbidden origin", { status: 403, headers: { Vary: "Origin" } });
     }
     return new Response(null, {
       status: 204,
-      headers: corsHeaders(origin, url.origin, allowedOrigins),
+      headers: {
+        Vary: "Origin",
+        ...corsHeaders(origin, url.origin, allowedOrigins),
+      },
     });
   }
 
@@ -141,7 +181,15 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     !isOriginAllowed(origin, url.origin, allowedOrigins) ||
     (secFetchSite === "cross-site" && (!origin || !allowedOrigins.has(origin)))
   ) {
-    return new Response("Forbidden origin", { status: 403 });
+    return new Response("Forbidden origin", { status: 403, headers: { Vary: "Origin" } });
+  }
+
+  const dest = request.headers.get("Sec-Fetch-Dest");
+  if (
+    request.headers.get("Sec-Fetch-Mode") === "navigate" ||
+    (dest && !["empty", "image", "audio", "video", "font"].includes(dest))
+  ) {
+    return new Response("Unsupported proxy destination", { status: 403, headers: { Vary: "Origin" } });
   }
 
   // Format: /__rbx/<host>/<path>?<query>
@@ -150,17 +198,25 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const host = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase();
   const upstreamPath = slash === -1 ? "/" : rest.slice(slash);
 
-  if (!RBX_HOST_RE.test(host)) {
+  const isPresignedS3Get =
+    (request.method === "GET" || request.method === "HEAD") &&
+    PRESIGNED_S3_HOST_RE.test(host) &&
+    url.searchParams.has("X-Amz-Signature");
+
+  if (!RBX_HOST_RE.test(host) && !isPresignedS3Get) {
     return new Response("Disallowed proxy host", {
       status: 403,
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
+        Vary: "Origin",
         ...corsHeaders(origin, url.origin, allowedOrigins),
       },
     });
   }
 
-  const rbxCookie = request.headers.get("x-rbx-cookie")?.replace(/[\r\n]/g, "").trim();
+  const rbxCookie = isPresignedS3Get
+    ? null
+    : request.headers.get("x-rbx-cookie")?.replace(/[\r\n]/g, "").trim();
 
   // Quick Login (`auth-token-service` + `auth.roblox.com`) and authenticated
   // `.ROBLOSECURITY` requests require a consistent egress IP (Roblox binds
@@ -173,7 +229,27 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     host === "auth.roblox.com" ||
     (host === "apis.roblox.com" && upstreamPath.startsWith("/auth-token-service/"));
   if (passthroughHost && url.hostname.toLowerCase() === passthroughHost && (isAuthFlow || Boolean(rbxCookie))) {
-    return fetchImpl(request);
+    let upstream;
+    try {
+      upstream = await fetchImpl(request);
+    } catch (err) {
+      return new Response(`Roblox proxy error: ${err?.message || err}`, {
+        status: 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+          ...corsHeaders(origin, url.origin, allowedOrigins),
+        },
+      });
+    }
+    const response = new Response(upstream.body, upstream);
+    for (const [k, v] of Object.entries(corsHeaders(origin, url.origin, allowedOrigins))) {
+      response.headers.set(k, v);
+    }
+    ensureVaryOrigin(response.headers);
+    protectProxyHeaders(response.headers);
+    return response;
   }
 
   const targetUrl = `https://${host}${upstreamPath}${url.search}`;
@@ -216,14 +292,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     upstreamHeaders.set("Cookie", `.ROBLOSECURITY=${rbxCookie}`);
   }
 
-  const cacheTtl = publicCacheTtl(host, upstreamPath, method, rbxCookie);
-
-  const init = {
-    method,
-    headers: upstreamHeaders,
-    redirect: "follow",
-  };
-
+  let initialBody;
   if (method !== "GET" && method !== "HEAD") {
     const ctLower = (contentType || "").toLowerCase();
     const shouldBuffer =
@@ -232,34 +301,126 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
         ctLower.startsWith("text/") ||
         ctLower.includes("application/x-www-form-urlencoded"));
     if (shouldBuffer) {
-      init.body = await request.arrayBuffer();
+      initialBody = await request.arrayBuffer();
     } else {
-      init.body = request.body ?? (method === "POST" ? "" : undefined);
+      initialBody = request.body ?? (method === "POST" ? "" : undefined);
     }
   }
 
-  if (cacheTtl > 0) {
-    init.cf = {
-      cacheEverything: true,
-      cacheTtl,
-    };
-  }
+  const cacheTtl = publicCacheTtl(host, upstreamPath, method, rbxCookie);
 
+  let currentUrl = targetUrl;
+  let currentMethod = method;
+  let currentBody = initialBody;
+  const currentHeaders = new Headers(upstreamHeaders);
   let upstream;
-  try {
-    upstream = await fetchImpl(targetUrl, init);
-  } catch (err) {
-    return new Response(`Roblox proxy error: ${err?.message || err}`, {
-      status: 502,
-      headers: {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-        ...corsHeaders(origin, url.origin, allowedOrigins),
-      },
-    });
+
+  for (let hop = 0; ; hop++) {
+    const hopUrl = new URL(currentUrl);
+    const hopCacheTtl =
+      hop === 0
+        ? cacheTtl
+        : publicCacheTtl(
+            hopUrl.hostname.toLowerCase(),
+            hopUrl.pathname,
+            currentMethod,
+            currentHeaders.get("Cookie"),
+          );
+    const init = {
+      method: currentMethod,
+      headers: currentHeaders,
+      redirect: "manual",
+    };
+    if (currentMethod !== "GET" && currentMethod !== "HEAD" && currentBody !== undefined) {
+      init.body = currentBody;
+    }
+    if (hopCacheTtl > 0) {
+      init.cf = {
+        cacheEverything: true,
+        cacheTtl: hopCacheTtl,
+      };
+    }
+
+    try {
+      upstream = await fetchImpl(currentUrl, init);
+    } catch (err) {
+      return new Response(`Roblox proxy error: ${err?.message || err}`, {
+        status: 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+          ...corsHeaders(origin, url.origin, allowedOrigins),
+        },
+      });
+    }
+
+    const location = upstream.headers.get("location");
+    if (!REDIRECT_STATUSES.has(upstream.status) || !location) {
+      break;
+    }
+    upstream.body?.cancel?.().catch(() => {});
+    if (hop >= MAX_PROXY_REDIRECTS) {
+      return new Response("Too many proxy redirects", {
+        status: 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+          ...corsHeaders(origin, url.origin, allowedOrigins),
+        },
+      });
+    }
+
+    let nextUrl;
+    try {
+      nextUrl = new URL(location, currentUrl);
+    } catch {
+      return new Response("Invalid redirect location", {
+        status: 502,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+          ...corsHeaders(origin, url.origin, allowedOrigins),
+        },
+      });
+    }
+
+    let nextMethod = currentMethod;
+    if (
+      (upstream.status === 303 && currentMethod !== "GET" && currentMethod !== "HEAD") ||
+      ((upstream.status === 301 || upstream.status === 302) && currentMethod === "POST")
+    ) {
+      nextMethod = "GET";
+      currentBody = undefined;
+      currentHeaders.delete("Content-Type");
+      currentHeaders.delete("Content-Length");
+    }
+
+    if (!isAllowedProxyTarget(nextUrl, nextMethod)) {
+      return new Response("Disallowed redirect host", {
+        status: 403,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+          Vary: "Origin",
+          ...corsHeaders(origin, url.origin, allowedOrigins),
+        },
+      });
+    }
+
+    if (!ROBLOX_COOKIE_HOST_RE.test(nextUrl.hostname)) {
+      currentHeaders.delete("Cookie");
+      currentHeaders.delete("x-csrf-token");
+    }
+
+    currentUrl = nextUrl.toString();
+    currentMethod = nextMethod;
   }
 
   const outHeaders = new Headers(corsHeaders(origin, url.origin, allowedOrigins));
+  ensureVaryOrigin(outHeaders);
   outHeaders.set(
     "Cache-Control",
     cacheTtl > 0 && upstream.ok ? `public, max-age=${cacheTtl}` : "no-store"
@@ -286,6 +447,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     outHeaders.set("x-rbx-set-cookie", setCookie);
   }
 
+  protectProxyHeaders(outHeaders);
   return new Response(method === "HEAD" ? null : upstream.body, {
     status: upstream.status,
     headers: outHeaders,

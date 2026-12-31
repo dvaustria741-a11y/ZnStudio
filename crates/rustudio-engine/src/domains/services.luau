@@ -12,97 +12,116 @@ local function svc(name) return game:GetService(name) end
 
 ------------------------------------------------------------ LogService / Logger
 -- Roblox LogService template rendering: `{{` -> `{`, `}}` -> `}`, `{key}` -> context[key].
--- Unclosed `{` or nested `{a{b}}` stays literal.
+-- Unclosed `{` or nested `{a{b}}` stays literal, up to its first `}`; with no
+-- context table the text is left as it is (REE tools/parity/expected/
+-- logservice_methods.txt "L04 x={a} {{a}} }}", "L09 {a{b}} {a {} a}b").
 local function render(template, context)
-	local has_ctx = type(context) == "table"
+	if type(context) ~= "table" then return template end
 	local out = {}
-	local i = 1
+	local idx = 1
 	local len = #template
-	while i <= len do
-		local c = string.sub(template, i, i)
+	while idx <= len do
+		local c = string.sub(template, idx, idx)
 		if c == "{" then
-			if string.sub(template, i + 1, i + 1) == "{" then
+			if idx < len and string.sub(template, idx + 1, idx + 1) == "{" then
 				table.insert(out, "{")
-				i += 2
+				idx += 2
 			else
-				local j = i + 1
-				local nested = false
-				while j <= len do
-					local cj = string.sub(template, j, j)
-					if cj == "{" then
-						nested = true
-					elseif cj == "}" then
-						break
-					end
-					j += 1
-				end
-				if j <= len and not nested then
-					local key = string.sub(template, i + 1, j - 1)
-					local v = if has_ctx then context[key] else nil
-					if v ~= nil then
-						table.insert(out, tostring(v))
-					else
-						table.insert(out, string.sub(template, i, j))
-					end
-					i = j + 1
-				elseif j <= len and nested then
-					-- e.g. "{a{b}}": consume matching closing brace(s) literally
-					local close = j
-					if string.sub(template, close + 1, close + 1) == "}" then
-						close += 1
-					end
-					table.insert(out, string.sub(template, i, close))
-					i = close + 1
-				else
-					table.insert(out, string.sub(template, i, len))
+				local close = string.find(template, "}", idx + 1, true)
+				local inner_open = if close then string.find(template, "{", idx + 1, true) else nil
+				if not close then
+					table.insert(out, string.sub(template, idx))
 					break
+				elseif inner_open and inner_open < close then
+					table.insert(out, string.sub(template, idx, close))
+					idx = close + 1
+				else
+					local key = string.sub(template, idx + 1, close - 1)
+					local v = context[key]
+					table.insert(out, if v == nil then string.sub(template, idx, close) else tostring(v))
+					idx = close + 1
 				end
 			end
 		elseif c == "}" then
-			if string.sub(template, i + 1, i + 1) == "}" then
+			if idx < len and string.sub(template, idx + 1, idx + 1) == "}" then
 				table.insert(out, "}")
-				i += 2
+				idx += 2
 			else
 				table.insert(out, "}")
-				i += 1
+				idx += 1
 			end
 		else
-			local next_b = string.find(template, "[{}]", i)
-			if next_b then
-				table.insert(out, string.sub(template, i, next_b - 1))
-				i = next_b
-			else
-				table.insert(out, string.sub(template, i, len))
+			local next_b = string.find(template, "[{}]", idx)
+			if not next_b then
+				table.insert(out, string.sub(template, idx))
 				break
 			end
+			table.insert(out, string.sub(template, idx, next_b - 1))
+			idx = next_b
 		end
 	end
 	return table.concat(out)
 end
 
+local function sanitize_ctx_val(val, path)
+	local kind = typeof(val)
+	if kind == "function" then
+		return "<function>"
+	elseif kind == "Instance" then
+		return val:GetFullName()
+	elseif kind == "table" then
+		if path[val] then return nil, true end
+		path[val] = true
+		local copy = {}
+		for k, item in next, val do
+			local c, cyc = sanitize_ctx_val(item, path)
+			if cyc then return nil, true end
+			if c ~= nil then copy[k] = c end
+		end
+		path[val] = nil
+		return copy
+	elseif kind == "thread" or kind == "Enum" or kind == "userdata" then
+		return nil
+	end
+	return val
+end
+
 local function sanitize_ctx(context)
 	if type(context) ~= "table" then return {} end
-	local out = {}
-	for k, v in context do
-		local sk = tostring(k)
-		local ty = typeof(v)
-		if ty == "Instance" then
-			if v.Parent then
-				out[sk] = v:GetFullName()
+	local mixed = false
+	for k in next, context do
+		if type(k) ~= "string" then
+			mixed = true
+			break
+		end
+	end
+	local out, numbered = {}, {}
+	for k, v in next, context do
+		local ktype = type(k)
+		if ktype == "string" or ktype == "number" then
+			local converted, cyc
+			if mixed then
+				local vk = type(v)
+				converted = if vk == "string" or vk == "number" or vk == "boolean" then v else tostring(v)
 			else
-				out[sk] = v.Name
+				converted, cyc = sanitize_ctx_val(v, {})
+				if cyc then converted = tostring(v) end
 			end
-		elseif ty == "table" then
-			local mt = getmetatable(v)
-			if mt and type(mt.__tostring) == "function" then
-				out[sk] = {}
-			else
-				out[sk] = tostring(v)
+			if converted ~= nil then
+				if ktype == "string" then
+					out[k] = converted
+				else
+					local text = if k == k and k > -2147483649 and k < 2147483648
+						then string.format("%d", if k < 0 then math.ceil(k) else math.floor(k))
+						else "-2147483648"
+					numbered[text] = converted
+				end
 			end
-		elseif ty == "function" or ty == "thread" or ty == "userdata" then
-			out[sk] = tostring(v)
-		else
-			out[sk] = v
+		end
+	end
+	for text, val in numbered do
+		if out[text] == nil then
+			out[text] = val
 		end
 	end
 	return out
@@ -111,8 +130,11 @@ local MESSAGE_TYPES = {
 	[0] = "MessageOutput", [1] = "MessageInfo", [2] = "MessageWarning", [3] = "MessageError",
 }
 local function message_type(v)
+	if v == nil then fail("Argument 2 missing or nil") end
 	if typeof(v) == "EnumItem" then
-		if not string.find(tostring(v), "^Enum%.MessageType%.") then fail("Unable to cast EnumItem to MessageType") end
+		if tostring(v.EnumType) ~= "MessageType" then
+			fail("Unable to cast " .. tostring(v.EnumType) .. " to MessageType")
+		end
 		return v
 	end
 	if type(v) == "number" then
@@ -125,14 +147,20 @@ local function message_type(v)
 		if not ok then fail("Unable to cast string to MessageType") end
 		return item
 	end
-	fail("Argument 1 missing or nil")
+	fail("Unable to cast " .. typeof(v) .. " to MessageType")
 end
 
-local function message_arg(v, i)
-	if v == nil then fail(string.format("Argument %d missing or nil", i)) end
-	return tostring(v)
+local function message_arg(v, pos)
+	if v == nil then fail(string.format("Argument %d missing or nil", pos)) end
+	return rs.cast_str(v, pos - 1)
 end
 
+local function log_error_tostring(e)
+	local msg = rawget(e, "message")
+	if type(msg) == "string" then return msg end
+	if type(msg) == "number" then return tostring(msg) end
+	return "Error occurred"
+end
 -- The calling script's frames as Studio prints them after an error.
 local function stack_text(level)
 	local lines = { "Stack Begin" }
@@ -156,74 +184,249 @@ end
 
 local LEVEL = { MessageOutput = "print", MessageInfo = "info", MessageWarning = "warn", MessageError = "error" }
 
--- Logger objects (LogService:GetLogger): one per full path.
-local loggers = {}
-local logger_path = setmetatable({}, { __mode = "k" })
+-- Logger objects (LogService:GetLogger): plain Object proxies matching Studio 0.747.
+local logger_of = setmetatable({}, { __mode = "k" })
+local logger_roots = {}
+local logger_props = { Name = true, FullPath = true, ClassName = true }
+local logger_sig_mt = {}
+logger_sig_mt.__index = logger_sig_mt
+local function logger_new_signal(name)
+	return rs.make_signal({ handlers = {}, waiters = {}, __name = name }, logger_sig_mt)
+end
+local function logger_sig_connect(self, fn, once)
+	local c = { Connected = true, fn = fn, once = once == true }
+	local list = self.handlers
+	function c.Disconnect()
+		if not c.Connected then return end
+		c.Connected = false
+		local idx = table.find(list, c)
+		if idx then table.remove(list, idx) end
+	end
+	c.disconnect = c.Disconnect
+	table.insert(list, c)
+	return c
+end
+function logger_sig_mt:Connect(fn) return logger_sig_connect(self, fn, false) end
+logger_sig_mt.connect = logger_sig_mt.Connect
+function logger_sig_mt:Once(fn) return logger_sig_connect(self, fn, true) end
+function logger_sig_mt:Wait()
+	local th = coroutine.running()
+	table.insert(self.waiters, th)
+	return coroutine.yield()
+end
+local function logger_fire_signal(data, ...)
+	for _, c in table.clone(data.handlers) do
+		if c.Connected then
+			if c.once then c.Disconnect() end
+			c.fn(...)
+		end
+	end
+	local ws = data.waiters
+	if #ws > 0 then
+		data.waiters = {}
+		for _, th in ws do
+			task.spawn(th, ...)
+		end
+	end
+end
 
-local function emit(logger, mtype, message, context)
+local function emit(logger_state, mtype, message, context)
 	local text = render(message, context)
 	local ctx = sanitize_ctx(context)
-	-- A logger's MessageOut fires at once, on it and on every logger above it.
-	if logger then
-		local path = logger_path[logger]
-		while path do
-			local l = loggers[path]
-			if l then rs.fire_sync(l, "MessageOut", text, mtype, ctx) end
-			path = string.match(path, "^(.*)%.[^.]*$")
+	if logger_state then
+		local cur = logger_state
+		while cur do
+			logger_fire_signal(cur.msg_data, text, mtype, ctx)
+			cur = cur.parent
 		end
 	end
 	rs.output(LEVEL[mtype.Name], text, ctx)
 	return text, ctx
 end
 
-local function get_logger(parent_path, name)
-	if type(name) ~= "string" then fail("missing argument #2 to 'GetLogger' (string expected)") end
+local function logger_self(self, member)
+	local st = logger_of[self]
+	if not st then
+		fail("Expected ':' not '.' calling member function " .. member)
+	end
+	return st
+end
+
+local function logger_name(name)
+	name = tostring(name)
 	if name == "" then fail("Logger name cannot be empty") end
 	if string.find(name, ".", 1, true) then fail("Logger name cannot contain '.'") end
-	local path = if parent_path then parent_path .. "." .. name else name
-	local l = loggers[path]
-	if not l then
-		l = rs.create_logger(name, path)
-		loggers[path] = l
-		logger_path[l] = path
+	return name
+end
+
+local logger_methods = {}
+local new_logger
+
+local function logger_line(st, kind, msg, ctx_in, pos)
+	local mtype = Enum.MessageType[({ Info = "MessageInfo", Warn = "MessageWarning", Output = "MessageOutput", Error = "MessageError" })[kind]]
+	local tmpl = message_arg(msg, pos)
+	emit(st, mtype, tmpl, ctx_in)
+end
+
+for _, member in { "Output", "Info", "Warn", "Error" } do
+	logger_methods[member] = function(self, msg, ctx_in)
+		local st = logger_self(self, member)
+		logger_line(st, member, msg, ctx_in, 2)
 	end
-	return l
+end
+function logger_methods.Log(self, mtype_in, msg, ctx_in)
+	local st = logger_self(self, "Log")
+	local item = message_type(mtype_in)
+	local tmpl = message_arg(msg, 3)
+	emit(st, item, tmpl, ctx_in)
+end
+function logger_methods.GetLogger(self, ...)
+	local st = logger_self(self, "GetLogger")
+	local name = ...
+	if type(name) ~= "string" and type(name) ~= "number" then
+		-- (a Logger's names no function: REE logger_members "GetLogger():
+		-- error @147: missing argument #2 (string expected)")
+		if select("#", ...) == 0 then
+			error("missing argument #2 (string expected)", 2)
+		else
+			error("invalid argument #2 (string expected, got " .. typeof(name) .. ")", 2)
+		end
+	end
+	name = logger_name(name)
+	return st.children[name] or new_logger(name, st)
+end
+function logger_methods.IsA(self, ...)
+	logger_self(self, "IsA")
+	local cls = ...
+	if cls == nil then fail("Argument 1 missing or nil") end
+	return cls == "Logger" or cls == "Object"
+end
+function logger_methods.GetPropertyChangedSignal(self, ...)
+	local st = logger_self(self, "GetPropertyChangedSignal")
+	local prop = ...
+	if prop == nil then fail("Argument 1 missing or nil") end
+	if not logger_props[prop] then fail(tostring(prop) .. " is not a valid property name.") end
+	-- Each call is a new signal, == (not rawequal) to the last one for the same property
+	-- (REE tools/parity/expected/logger_members.txt `GetPropertyChangedSignal`).
+	st.prop_signals = st.prop_signals or {}
+	local data = st.prop_signals[prop]
+	if not data then
+		data = { handlers = {}, waiters = {}, __name = prop .. "Changed" }
+		st.prop_signals[prop] = data
+	end
+	return rs.make_signal(data, logger_sig_mt)
+end
+
+local function logger_member(st, key)
+	if type(key) ~= "string" then return nil end
+	if logger_props[key] then
+		return if key == "ClassName" then "Logger" else st[key]
+	elseif key == "MessageOut" then
+		return st.msg_sig
+	elseif key == "Changed" then
+		st.changed_sig = st.changed_sig or logger_new_signal("Changed")
+		return st.changed_sig
+	end
+	return logger_methods[key]
+end
+
+new_logger = function(name, parent)
+	local mt = {}
+	local proxy = rs.typed_object(mt)
+	mt.__type = "Object"
+	mt.__tostring = function() return "Logger" end
+	mt.__metatable = "The metatable is locked"
+	local msg_data = { handlers = {}, waiters = {}, __name = "MessageOut" }
+	local msg_sig = rs.make_signal(msg_data, logger_sig_mt)
+	local st = {
+		Name = name,
+		FullPath = if parent then parent.FullPath .. "." .. name else name,
+		parent = parent,
+		children = {},
+		msg_data = msg_data,
+		msg_sig = msg_sig,
+		changed_sig = nil,
+	}
+	mt.__index = function(_, key)
+		local v = logger_member(st, key)
+		if v == nil and type(key) == "string" then
+			v = logger_member(st, string.upper(string.sub(key, 1, 1)) .. string.sub(key, 2))
+		end
+		if v == nil then
+			fail(tostring(key) .. " is not a valid member of Logger")
+		end
+		return v
+	end
+	mt.__newindex = function(_, key)
+		if logger_props[key] then
+			fail("Unable to assign property " .. key .. ". Property is read only")
+		else
+			fail(tostring(key) .. " is not a valid member of Logger")
+		end
+	end
+	logger_of[proxy] = st
+	if parent then
+		parent.children[name] = proxy
+	else
+		logger_roots[name] = proxy
+	end
+	return proxy
 end
 
 local function log_call(self, kind, a, b, c)
-	local logger = if self.ClassName == "Logger" then self else nil
 	if kind == "Log" then
 		local mtype = message_type(a)
-		emit(logger, mtype, message_arg(b, 2), c)
+		local tmpl = message_arg(b, 3)
+		local text, ctx = emit(nil, mtype, tmpl, c)
+		if mtype == Enum.MessageType.MessageError then
+			local err = { message = text, stack = stack_text(3), template = tmpl, context = ctx }
+			setmetatable(err, { __tostring = log_error_tostring })
+			rs.note_log_error(err)
+			error(err, 0)
+		end
 		return
 	end
 	local mtype = Enum.MessageType[({ Info = "MessageInfo", Warn = "MessageWarning", Output = "MessageOutput", Error = "MessageError" })[kind]]
-	local text, ctx = emit(logger, mtype, message_arg(a, if logger then 2 else 1), b)
-	if kind == "Error" and not logger then
-		-- Studio LogService:Error raises a table; Logger:Error logs without throwing.
-		local err = { message = text, stack = stack_text(3), template = a, context = ctx }
-		error(setmetatable(err, { __tostring = function(e) return e.message end }), 0)
+	local tmpl = message_arg(a, 2)
+	local text, ctx = emit(nil, mtype, tmpl, b)
+	if kind == "Error" then
+		local err = { message = text, stack = stack_text(3), template = tmpl, context = ctx }
+		setmetatable(err, { __tostring = log_error_tostring })
+		-- (uncaught, it reports its stack alone: runtime.rs report_frames;
+		-- REE logservice_methods "uncaught 4 ... MessageInfo[Stack Begin]")
+		rs.note_log_error(err)
+		error(err, 0)
 	end
 end
 
 function M.log(self, kind, ...)
 	return log_call(self, kind, ...)
 end
-function M.GetLogger(self, name)
-	local parent = if self.ClassName == "Logger" then logger_path[self] else nil
-	return get_logger(parent, name)
+function M.GetLogger(self, ...)
+	local name = ...
+	if type(name) ~= "string" and type(name) ~= "number" then
+		if select("#", ...) == 0 then
+			error("\u{1}missing argument #2 to 'GetLogger' (string expected)", 0)
+		else
+			error("\u{1}invalid argument #2 to 'GetLogger' (string expected, got " .. typeof(name) .. ")", 0)
+		end
+	end
+	name = logger_name(name)
+	return logger_roots[name] or new_logger(name, nil)
 end
 
 -- LogService:Error / Logger:Error throw a table, so they can't go through
--- the Rust call path (which turns errors into strings).
-do
-	local prev = LM.Error
-	LM.Error = function(self, ...)
+-- the Rust call path (which turns errors into strings); so does
+-- Log(MessageError) (REE tools/parity/expected/logservice_methods.txt
+-- "thrown log table L37 log 1").
+for _, kind in { "Error", "Log" } do
+	local prev = LM[kind]
+	LM[kind] = function(self, ...)
 		if (typeof(self) == "Instance" or typeof(self) == "Object") and (self.ClassName == "LogService" or self.ClassName == "Logger") then
-			return log_call(self, "Error", ...)
+			return log_call(self, kind, ...)
 		end
 		if prev then return prev(self, ...) end
-		fail("Error is not a valid member")
+		fail(kind .. " is not a valid member")
 	end
 end
 -- StarterGui:GetCore runs on the caller's thread (it yields while a
@@ -273,7 +476,10 @@ end
 local function prop_check(self, fname, prop)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
 	local kind, ro = rs.member(self.ClassName, prop)
-	if kind ~= "Property" then
+	-- (one only the engine reads is no property here: REE
+	-- capability_property_names "AngleAttenuation modified error ... has no
+	-- property named")
+	if kind ~= "Property" or rs.prop_cap(self.ClassName, prop, false) == "RobloxEngine" then
 		fail(string.format("Invalid argument to %s(): Class %s has no property named `%s`", fname, self.ClassName, prop))
 	end
 	return ro
@@ -303,6 +509,12 @@ function M.ResetPropertyToDefault(self, prop)
 		fail("ResetPropertyToDefault() cannot be used on Path instances")
 	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
+	-- (after the property's own check: REE text_filter "reset Name: error
+	-- ResetPropertyToDefault() cannot be used on TextFilterResult instances",
+	-- "reset Foo: error Invalid argument ... no property named `Foo`")
+	if self.ClassName == "TextFilterResult" then
+		fail("ResetPropertyToDefault() cannot be used on TextFilterResult instances")
+	end
 	local cap = rs.prop_cap(self.ClassName, prop, true)
 	if cap then
 		fail(string.format("The current thread cannot call ResetPropertyToDefault() on %s.%s (lacking capability %s)", self.ClassName, prop, cap))
@@ -325,6 +537,9 @@ end
 function M.GetStyled(self, prop, selector)
 	if type(prop) ~= "string" then fail("Argument 1 missing or nil") end
 	local cap = rs.prop_cap(self.ClassName, prop, false)
+	if cap == "RobloxEngine" then
+		fail(string.format("GetStyled(): No such property named `%s`", prop))
+	end
 	if cap then
 		fail(string.format("The current thread cannot call GetStyled() on '%s' (lacking capability %s)", prop, cap))
 	end
@@ -376,7 +591,7 @@ local function run_binds_classic(list, dt_frame)
 			local period = 1 / b.hz
 			if b.acc + 1e-6 >= period then
 				b.acc = math.min(b.acc - period, period)
-				task.spawn(b.fn, period)
+				__rs_run_bound(nil, b.ident, 0, b.binder, b.fn, period)
 			end
 		end
 	end
@@ -400,10 +615,10 @@ end
 -- same frequency, the binding made later first (Studio 0.749: six
 -- frequencies bound Hz60 to Hz1 ran Hz60 to Hz1; two Hz60 bindings ran the
 -- second first; the two rules together are inferred from those runs), with
--- deltaTime = period / 60. Each runs in its own thread like
--- task.spawn: an error is reported like a script's and the binding stays
--- (measured), a yield lets the others run, a Disconnect inside stops the next
--- call (measured).
+-- deltaTime = period / 60. Each runs at once on a thread of its own, one
+-- a call that returned left (`__rs_run_bound`): an error is reported like a
+-- script's and the binding stays (measured), a yield lets the others run, a
+-- Disconnect inside stops the next call (measured).
 function M.run_binds(kind, frame)
 	last_frame = frame
 	local list = binds[kind]
@@ -424,7 +639,7 @@ function M.run_binds(kind, frame)
 	end)
 	for _, b in due do
 		if b.conn.Connected then
-			task.spawn(b.fn, b.every / 60)
+			__rs_run_bound(nil, b.ident, 0, b.binder, b.fn, b.every / 60)
 		end
 	end
 end
@@ -468,6 +683,9 @@ local function bind(self, kind, fname, fn, freq, priority)
 	local b = {
 		fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn,
 		every = rs.sim_period(fv), from = last_frame + 1,
+		-- (each call runs on a pooled thread in its binder's memory category:
+		-- Runtime's `BoundThreads`)
+		ident = if __rs_get_identity then __rs_get_identity() else 2, binder = __rs_running(),
 	}
 	local list = binds[kind]
 	table.insert(list, b)
@@ -699,74 +917,178 @@ end
 -- (adapted from `roblox-engine-emulator` `src/lua/services.luau`).
 local col_handles = setmetatable({}, { __mode = "k" })
 local col_list = {}
+local col_order = {}
 local col_next_id = 0
 local col_callbacks = { OnAdded = true, OnRemoved = true, OnChanged = true, OnItemAdded = true, OnItemRemoved = true }
 
-local function col_compute(entry)
+-- (`first`: a new collection's members in tree order, as its first OnAdded
+-- calls come: REE collection_changed "after assigning OnAdded(A) OnAdded(B)")
+local function col_compute(entry, first)
+	local order = rs.query_eval(entry.root, entry.query, first)
 	local members = {}
-	local order = {}
-	local root = entry.root
-	local ctx = { root = root }
-	for _, d in root:GetDescendants() do
-		if q_any(d, entry.sels, root, ctx) then
-			members[d] = true
-			table.insert(order, d)
-		end
+	for _, inst in order do
+		members[inst] = true
 	end
 	return members, order
 end
 
-local function col_refresh_one(entry)
-	if entry.dead then return end
+local function col_refresh_entry(entry)
+	-- A frame refresh must not pull later additions ahead of the queued
+	-- initial snapshot or deliver them twice before its first callback.
+	if entry.dead or entry.initializing then return end
 	if rs.is_destroyed(entry.root) then
 		entry.dead = true
 		entry.members = {}
-		entry.count = 0
+		entry.order = {}
+		col_list[entry.id] = nil
 		return
 	end
 	local next_m, next_order = col_compute(entry)
 	local prev_m = entry.members
+	local prev_order = entry.order
 	local added, removed = {}, {}
-	for _, inst in next_order do
-		if not prev_m[inst] then table.insert(added, inst) end
+	local kept_order = {}
+	for _, inst in prev_order do
+		if next_m[inst] then
+			table.insert(kept_order, inst)
+		else
+			table.insert(removed, inst)
+		end
 	end
-	for inst in prev_m do
-		if not next_m[inst] then table.insert(removed, inst) end
+	for _, inst in next_order do
+		if not prev_m[inst] then
+			table.insert(added, inst)
+			table.insert(kept_order, inst)
+		end
 	end
 	entry.members = next_m
-	entry.count = #next_order
-	if #added > 0 or #removed > 0 then
-		local cbs = entry.cbs
-		if cbs.OnAdded then
-			for _, inst in added do task.spawn(cbs.OnAdded, inst) end
+	entry.order = kept_order
+	local cbs = entry.cbs
+	if cbs.OnRemoved then
+		for _, inst in removed do task.spawn(cbs.OnRemoved, inst) end
+	end
+	if cbs.OnAdded then
+		for _, inst in added do task.spawn(cbs.OnAdded, inst) end
+	end
+end
+
+-- One instance's membership, as an event about it finds it (the rest waits
+-- for col_refresh_entry).
+local function col_refresh_one(entry, inst)
+	if entry.dead or entry.initializing or rs.is_destroyed(entry.root) then return end
+	local now = inst:IsDescendantOf(entry.root) and rs.query_matches(entry.root, entry.query, inst)
+	local was = entry.members[inst] == true
+	if now == was then return end
+	local cbs = entry.cbs
+	if now then
+		entry.members[inst] = true
+		table.insert(entry.order, inst)
+		if cbs.OnAdded then task.spawn(cbs.OnAdded, inst) end
+	else
+		entry.members[inst] = nil
+		local at = table.find(entry.order, inst)
+		if at then table.remove(entry.order, at) end
+		if cbs.OnRemoved then task.spawn(cbs.OnRemoved, inst) end
+	end
+end
+
+function M.collections_hook(kind, id, inst, extra, parent, later_tag)
+	if kind == "first_added" then
+		local entry = col_list[id]
+		if not entry or entry.dead then return end
+		entry.initializing = nil
+		local cb = entry.cbs.OnAdded
+		if cb then
+			for _, m in table.clone(entry.order) do
+				if not entry.dead and entry.members[m] and rs.query_matches(entry.root, entry.query, m) then
+					task.spawn(cb, m)
+				end
+			end
 		end
-		if cbs.OnItemAdded then
-			for _, inst in added do task.spawn(cbs.OnItemAdded, inst) end
+		return
+	elseif kind == "destroyed" then
+		local gone = col_handles[id]
+		col_handles[id] = nil
+		if gone and gone.cb then
+			for _, m in gone.list do
+				task.spawn(gone.cb, m)
+			end
 		end
-		if cbs.OnRemoved then
-			for _, inst in removed do task.spawn(cbs.OnRemoved, inst) end
+		return
+	elseif kind == "destroy" then
+		local alive = 0
+		for _, cid in col_order do
+			local entry = col_list[cid]
+			if entry and not entry.dead then
+				if entry.root == inst or rs.is_destroyed(entry.root) then
+					entry.dead = true
+					entry.members = {}
+					entry.order = {}
+					col_list[cid] = nil
+				else
+					col_refresh_entry(entry)
+					if not entry.dead then alive += 1 end
+				end
+			end
 		end
-		if cbs.OnItemRemoved then
-			for _, inst in removed do task.spawn(cbs.OnItemRemoved, inst) end
-		end
-		if cbs.OnChanged then
-			task.spawn(cbs.OnChanged)
+		if alive == 0 then rs.mark_collections(false) end
+		return
+	end
+	local alive = 0
+	for _, cid in col_order do
+		local entry = col_list[cid]
+		if entry and not entry.dead then
+			-- Ignore changes made outside this collection. An exit can
+			-- remove old members, but never counts as an in-scope write.
+			local inside = parent and (parent == entry.root or parent:IsDescendantOf(entry.root))
+			if not inside and (kind ~= "move" or inst:IsDescendantOf(entry.root)) then
+				alive += 1
+				continue
+			end
+			-- The event's own instance joins or leaves first, its OnChanged
+			-- follows, then whatever else changed (REE collection_changed
+			-- "two added OnAdded(E) OnChanged(E,string:Parent) OnAdded(F)
+			-- OnChanged(F,string:Parent)").
+			-- (a write's hook, heard ahead of the instance's own Changed, leaves
+			-- a move made since to that move's hook: REE collection_moves
+			-- "write then out A1.Changed(Name) OnRemoved(A1)")
+			local moved = (kind == "prop" or kind == "attr") and inst.Parent ~= parent
+			-- (a move with a tag change queued after it leaves the instance to
+			-- that tag's hook: run_collection_hook)
+			if not moved and not later_tag then col_refresh_one(entry, inst) end
+			if not entry.dead then
+				if inside and (kind == "move" or kind == "prop") and entry.cbs.OnChanged and extra ~= nil then
+					if entry.members[inst] and inst:IsDescendantOf(entry.root) and rs.query_matches(entry.root, entry.query, inst) then
+						task.spawn(entry.cbs.OnChanged, inst, extra)
+					end
+				end
+			end
+			-- Then the event's subtree, each node as the event finds it: the
+			-- rest of the collection waits for its own events (REE
+			-- collection_handles "add tag deferred 3": a tag added after a
+			-- task.defer isn't counted in it). A write or tag reaches
+			-- descendants only through a combinator.
+			if kind == "move" or kind == "destroy" or string.find(entry.query, "[%s>]") then
+				for _, d in inst:GetDescendants() do
+					if entry.dead then break end
+					col_refresh_one(entry, d)
+				end
+			end
+			if not entry.dead then
+				alive += 1
+			end
 		end
 	end
+	if alive == 0 then rs.mark_collections(false) end
 end
 
 function M.collections_step()
 	local alive = 0
-	for id, entry in col_list do
-		if entry.dead then
-			col_list[id] = nil
-		else
-			col_refresh_one(entry)
-			if entry.dead then
-				col_list[id] = nil
-			else
-				alive += 1
-			end
+	for _, cid in col_order do
+		local entry = col_list[cid]
+		if entry and not entry.dead then
+			col_refresh_entry(entry)
+			if not entry.dead then alive += 1 end
 		end
 	end
 	if alive == 0 then
@@ -788,15 +1110,28 @@ local col_methods = {
 	GetCount = function(...)
 		local entry = col_self("GetCount", ...)
 		if entry.dead then fail("Collection does not exist") end
-		return entry.count
+		local n = 0
+		for _, inst in entry.order do
+			if entry.members[inst] and rs.query_matches(entry.root, entry.query, inst) then
+				n += 1
+			end
+		end
+		return n
 	end,
 	Destroy = function(...)
 		local entry = col_self("Destroy", ...)
 		if entry.dead then fail("Collection does not exist") end
 		entry.dead = true
+		local gone = entry.order
+		local cb = entry.cbs.OnRemoved
 		entry.members = {}
-		entry.count = 0
+		entry.order = {}
 		col_list[entry.id] = nil
+		if cb and #gone > 0 then
+			local token = entry.id
+			col_handles[token] = { list = gone, cb = cb }
+			rs.col_defer("destroyed", token, nil, nil)
+		end
 	end,
 }
 
@@ -811,19 +1146,15 @@ function M.CreateCollection(self, ...)
 	if nargs < 1 or query == nil then
 		fail("Argument 1 missing or nil")
 	end
-	local qstr
-	if type(query) == "string" then
-		qstr = query
-	elseif type(query) == "number" then
-		qstr = tostring(query)
-	elseif type(query) == "table" then
-		qstr = "*"
-	else
-		qstr = tostring(query)
+	local qstr = rs.cast_str(query, 1)
+	-- (QueryDescendants takes "", a collection doesn't: REE collection_handles
+	-- "selector  error Expected at least one combinator or a filter")
+	if qstr == "" then
+		fail("Expected at least one combinator or a filter")
 	end
-	local ok, sels = pcall(q_parse, qstr)
+	local ok, err = rs.query_validate(qstr)
 	if not ok then
-		fail(sels)
+		fail(err)
 	end
 	col_next_id += 1
 	local id = col_next_id
@@ -831,18 +1162,18 @@ function M.CreateCollection(self, ...)
 		id = id,
 		query = qstr,
 		root = root,
-		sels = sels,
 		members = {},
-		count = 0,
+		order = {},
 		dead = false,
+		initializing = true,
 		cbs = {},
 		handle = nil,
 	}
-	local members, order = col_compute(entry)
+	local members, order = col_compute(entry, true)
 	entry.members = members
-	entry.count = #order
-	local handle = newproxy(true)
-	local mt = getmetatable(handle)
+	entry.order = order
+	local mt = {}
+	local handle = rs.typed_object(mt)
 	mt.__type = "CollectionHandle"
 	mt.__tostring = function() return "Collection" end
 	mt.__metatable = "The metatable is locked"
@@ -881,7 +1212,9 @@ function M.CreateCollection(self, ...)
 	entry.handle = handle
 	col_handles[handle] = entry
 	col_list[id] = entry
+	table.insert(col_order, id)
 	rs.mark_collections(true)
+	rs.col_defer("first_added", id, nil, nil)
 	return handle
 end
 
@@ -891,8 +1224,9 @@ function M.GetCollections(self, ...)
 	if inst == nil then return {} end
 	if typeof(inst) ~= "Instance" then fail("Unable to cast value to Object") end
 	local out = {}
-	for _, entry in col_list do
-		if not entry.dead and entry.members[inst] then
+	for _, cid in col_order do
+		local entry = col_list[cid]
+		if entry and not entry.dead and entry.members[inst] and rs.query_matches(entry.root, entry.query, inst) then
 			table.insert(out, entry.handle)
 		end
 	end

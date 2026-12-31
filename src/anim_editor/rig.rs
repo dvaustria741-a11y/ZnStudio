@@ -158,7 +158,7 @@ fn is_r6_humanoid(doc: &Document, model: Ref) -> bool {
     rig_type == 0
 }
 
-fn detect_rig_type(doc: &Document, model: Ref) -> (RigTypeKind, bool, Option<f32>) {
+fn detect_rig_type(doc: &Document, model: Ref) -> (RigTypeKind, bool, Option<f32>, Option<f32>) {
     if let Some(hum) = find_direct_child_by_class(doc, model, "Humanoid") {
         let rig_type = match doc.prop(hum, "RigType") {
             Some(Variant::Enum(e)) if e.to_u32() == 1 => RigTypeKind::R15,
@@ -171,9 +171,15 @@ fn detect_rig_type(doc: &Document, model: Ref) -> (RigTypeKind, bool, Option<f32
             Some(Variant::Float64(v)) => Some(v as f32),
             _ => Some(16.0),
         };
-        (rig_type, true, walkspeed)
+        let hip_height = match doc.prop(hum, "HipHeight") {
+            Some(Variant::Float32(v)) if v.is_finite() && v > 0.0 => Some(v),
+            Some(Variant::Float64(v)) if v.is_finite() && v > 0.0 => Some(v as f32),
+            _ if rig_type == RigTypeKind::R15 => Some(2.0),
+            _ => None,
+        };
+        (rig_type, true, walkspeed, hip_height)
     } else {
-        (RigTypeKind::Custom, false, None)
+        (RigTypeKind::Custom, false, None, None)
     }
 }
 
@@ -887,10 +893,11 @@ pub fn build_rig_cache(doc: &Document, root_model: Ref) -> RigCache {
     cache.root_ref = Some(root_model);
     cache.root_name = root_inst.name.clone();
 
-    let (rig_type, has_humanoid, walkspeed) = detect_rig_type(doc, root_model);
+    let (rig_type, has_humanoid, walkspeed, hip_height) = detect_rig_type(doc, root_model);
     cache.rig_type = rig_type;
     cache.has_humanoid = has_humanoid;
     cache.humanoid_walkspeed = walkspeed;
+    cache.humanoid_hip_height = hip_height;
 
     let descendants = collect_rig_descendants(doc, root_model);
     let mut motors = Vec::new();

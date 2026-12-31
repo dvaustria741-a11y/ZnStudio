@@ -1,2 +1,6 @@
 # RFC 6455 section 1.3 standard example WebSocket handshake nonce ("the sample nonce") in a local test
 2ae30686b7785ae76895c9767cbe0bb546bb0867:crates/rustudio-net/tests/ws_udp_relay_e2e.rs:generic-api-key:52
+
+# Dummy sequential hex test token ("0123456789abcdef...") in MCP settings unit test (PR #321)
+26fdff6539c6bd698480590973da14895268dee0:src/mcp/settings.rs:generic-api-key:345
+26fdff6539c6bd698480590973da14895268dee0:src/mcp/settings.rs:generic-api-key:353

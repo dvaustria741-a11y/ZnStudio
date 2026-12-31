@@ -362,7 +362,7 @@ local function getStore(name,scope,ordered,options,isGlobal)
    if not options:IsA('DataStoreOptions') then error('510: Options instance not of type DataStoreOptions',0)end
   end
  end
- if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
+ published()
  local all=options and options.AllScopes or false
  local id=(isGlobal and 'global' or ((ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)))
  if not handles[id]then
@@ -791,5 +791,41 @@ return k,v,s,key
         assert_eq!(stored(store, "DataStoreName"), Some(Variant::String("store".into())));
         assert_eq!(stored(store, "UpdatedTime"), Some(Variant::Int64(2)));
         assert_eq!(stored(key, "KeyName"), Some(Variant::String("k".into())));
+    }
+
+    /// Matches Studio's observed behavior (and `data_local.rs`): getting a
+    /// DataStore handle in an unpublished place (`PlaceId == 0`) errors
+    /// immediately rather than waiting for the first network call.
+    #[test]
+    fn unpublished_place_rejects_get_data_store() {
+        let lua = Lua::new();
+        lua.load(
+            r#"
+__rs_lua_methods={}
+game={PlaceId=0,GameId=0}
+function game:GetService(n)
+ if n=='RunService'then return{IsServer=function()return true end}
+ else return{}end
+end
+wire={create=function()error('should not create store for unpublished place')end}
+"#,
+        )
+        .exec()
+        .unwrap();
+        lua.load(SOURCE)
+            .call::<()>((false, lua.globals().get::<Table>("wire").unwrap()))
+            .unwrap();
+        for call in [
+            "__rs_lua_methods.GetDataStore({},'x')",
+            "__rs_lua_methods.GetOrderedDataStore({},'x')",
+            "__rs_lua_methods.GetGlobalDataStore({})",
+        ] {
+            let err = lua.load(format!("return {call}")).eval::<Value>().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("You must publish this place to the web to access DataStore."),
+                "{call}: {err}"
+            );
+        }
     }
 }

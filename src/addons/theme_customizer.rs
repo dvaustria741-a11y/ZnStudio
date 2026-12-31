@@ -134,7 +134,7 @@ impl ThemeCustomizerDialog {
             }
         };
 
-        if is_user {
+        if is_user && super::can_update_theme(&addon_id) {
             self.editing_addon_id = Some(addon_id);
         } else {
             self.editing_addon_id = None;
@@ -567,6 +567,9 @@ impl ThemeCustomizerDialog {
     fn draw_ui_tab_body(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
 
+        ui.collapsing("Surface finishes", |ui| {
+            changed |= edit_finishes(ui, &mut self.draft);
+        });
         if self.draw_quick_palette(ui) {
             changed = true;
         }
@@ -1385,4 +1388,63 @@ fn apply_harmonized_text(draft: &mut UiTheme, text: Rgba) {
     draft.text = text;
     draft.text_dim = mix_rgba(text, draft.panel, 0.44);
     draft.toast_text = text;
+}
+
+/// Edit a solid or gradient without requiring an external TOML editor.
+/// Keep custom stop positions, borders and trails intact when recoloring.
+fn edit_finishes(ui: &mut egui::Ui, theme: &mut UiTheme) -> bool {
+    use rustudio_addons::chrome::{Brush, Ink, Role::*};
+    let mut changed = false;
+    let chrome = &mut theme.chrome;
+    if cfg!(any(windows, target_os = "linux")) {
+        if crate::editor_chrome::system_caption_available() {
+            changed |= ui.checkbox(&mut chrome.native_frame, "Use system title bar").changed();
+        } else {
+            ui.weak("Hyprland uses Rustudio’s built-in title bar.");
+        }
+    }
+    changed |= ui.checkbox(&mut chrome.cover_thumbnails, "Fill template thumbnails").changed();
+    let seed = [Ink(theme.panel_alt), Ink(theme.panel_dark)];
+    for (role, label) in [
+        (Menu, "Menu bar"), (Rail, "Test strip"), (Ribbon, "Ribbon"), (Status, "Status bar"),
+        (Caption, "Active tab"), (Band, "Property group"), (Field, "Search field"),
+        (Control, "Button"), (Selection, "Selected"), (Hover, "Hover"), (Pressed, "Pressed"),
+        (Gutter, "Menu gutter"), (Welcome, "Welcome page"), (Nav, "Navigation"),
+        (Card, "Template"), (CardHover, "Template hover"),
+    ] {
+        ui.push_id(role as u8, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = chrome.surfaces.contains_key(&role);
+                if ui.checkbox(&mut enabled, label).changed() {
+                    changed = true;
+                    if enabled {
+                        chrome.surfaces.insert(role, Brush { colors: seed.to_vec(), ..Default::default() });
+                    } else {
+                        chrome.surfaces.remove(&role);
+                    }
+                }
+                let Some(brush) = chrome.surfaces.get_mut(&role) else { return };
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(64., 18.), Sense::hover());
+                ui.painter().with_clip_rect(rect).add(crate::editor_chrome::finish(rect, brush));
+                for Ink(rgba) in &mut brush.colors {
+                    changed |= ui.color_edit_button_srgba_unmultiplied(&mut rgba.0).changed();
+                }
+                let n = brush.colors.len();
+                if ui.add_enabled(n > 1, egui::Button::new("−")).on_hover_text("Remove last stop and space stops evenly").clicked() {
+                    brush.colors.pop();
+                    brush.stops.clear();
+                    changed = true;
+                }
+                if ui.add_enabled(n < 16, egui::Button::new("+")).on_hover_text("Add a stop and space stops evenly").clicked() {
+                    brush.colors.push(*brush.colors.last().unwrap_or(&seed[0]));
+                    brush.stops.clear();
+                    changed = true;
+                }
+                if brush.colors.len() > 1 {
+                    changed |= ui.checkbox(&mut brush.horizontal, "Horizontal").changed();
+                }
+            });
+        });
+    }
+    changed
 }

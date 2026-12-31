@@ -159,6 +159,24 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         editor_action: false,
     },
     BuiltinPaletteSpec {
+        id: "material_generator",
+        title: "3D: Material Generator",
+        description: "Open the Material Generator panel",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
+        id: "generate_mesh",
+        title: "3D: Generate Mesh",
+        description: "Open the Generate mesh floating popover (Cube 3D)",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
+        id: "generate_texture",
+        title: "3D: Generate Texture",
+        description: "Open the Generate Texture floating popover",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "drafts",
         title: "Panel: Drafts",
         description: "Toggle the Script Drafts panel",
@@ -168,6 +186,12 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         id: "panel_bytecode",
         title: "Panel: Bytecode",
         description: "Toggle the Luau Bytecode inspector panel",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
+        id: "panel_reshade",
+        title: "Panel: ReShade Effects",
+        description: "Toggle the panel for ReShade effects over the 3D view",
         editor_action: false,
     },
     BuiltinPaletteSpec {
@@ -369,6 +393,9 @@ pub fn build_palette_items(
 
     // 3. Curated built-in Studio commands.
     for spec in BUILTIN_PALETTE_SPECS {
+        if crate::studio_ui::is_ai_action(spec.id) && rustudio_core::rustudio_settings::hide_ai_features() {
+            continue;
+        }
         let sc = shortcuts.effective_shortcut(spec.id);
         items.push(PaletteItem {
             title: spec.title.to_string(),

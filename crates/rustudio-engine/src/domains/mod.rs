@@ -92,6 +92,7 @@ use rbx_dom_weak::types::Ref;
 #[path = "world.rs"] pub mod world;
 #[path = "geometry.rs"] pub mod geometry;
 #[path = "gui_input.rs"] pub mod gui_input;
+#[path = "style_wire.rs"] pub mod style_wire;
 #[path = "media.rs"] pub mod media;
 #[path = "services.rs"] pub mod services;
 #[path = "players_chat.rs"] pub mod players_chat;
@@ -340,6 +341,8 @@ const ANY_KEY: &[(&str, &str)] = &[
     ("assets_cloud", "MaterialImportData"),
     ("assets_cloud", "BaseImportData"),
     ("assets_cloud", "RootImportData"),
+    // ProceduralModel.GenerationError
+    ("world", "ProceduralModel"),
 ];
 
 /// Which domains' prop_get can answer `class.key` (a bit per PROP_GETS
@@ -422,6 +425,8 @@ const NEWINDEX_ANY: &[(&str, &str)] = &[
     ("services", "Terrain"),
     // __rs_pc_set
     ("players_chat", "TextChatMessage"),
+    // ProceduralModel Generator / Size regeneration triggers
+    ("world", "ProceduralModel"),
 ];
 
 fn class_listed(list: &[(&str, &str)], domain: &str, class: &str) -> bool {

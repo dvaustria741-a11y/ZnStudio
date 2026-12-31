@@ -119,7 +119,7 @@ static EXTRA_STUBS: &[Stub] = &[
     Stub { class: "Players", member: "PreferredPlayers", kind: Kind::Property, default: "1", read_only: false },
     Stub { class: "Lighting", member: "LightingStyle", kind: Kind::Property, default: "Enum.LightingStyle.Realistic", read_only: false },
     Stub { class: "Lighting", member: "PrioritizeLightingQuality", kind: Kind::Property, default: "true", read_only: false },
-    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: false },
+    Stub { class: "VRService", member: "ThirdPersonFollowCamEnabled", kind: Kind::Property, default: "true", read_only: true },
     Stub { class: "TestService", member: "Enabled", kind: Kind::Property, default: "true", read_only: false },
     Stub { class: "Terrain", member: "ResizeableFaces", kind: Kind::Property, default: "Faces.new()", read_only: true },
     Stub { class: "TriangleMeshPart", member: "CollisionFidelity", kind: Kind::Property, default: "Enum.CollisionFidelity.Box", read_only: false },
@@ -170,6 +170,34 @@ fn store(lua: &Lua) -> mlua::Result<Table> {
 
 fn slot(r: Ref) -> String {
     format!("{r:?}")
+}
+
+/// A clone keeps the stub property values scripts wrote to the instances it
+/// copies (`from`'s tree onto `to`'s, the same shape); callbacks stay behind.
+pub fn copy_written(lua: &Lua, from: Ref, to: Ref) -> mlua::Result<()> {
+    let st = store(lua)?;
+    if st.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(Ref, Ref)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let copies = d.dom.descendants_of(to).map(|i| i.referent());
+        let pairs = d.dom.descendants_of(from).map(|i| i.referent()).zip(copies);
+        std::iter::once((from, to)).chain(pairs).collect()
+    };
+    for (o, c) in pairs {
+        let Some(t) = st.get::<Option<Table>>(slot(o))? else { continue };
+        let copy = lua.create_table()?;
+        for kv in t.pairs::<Value, Value>() {
+            let (k, v) = kv?;
+            if !matches!(v, Value::Function(_)) {
+                copy.set(k, v)?;
+            }
+        }
+        st.set(slot(c), copy)?;
+    }
+    Ok(())
 }
 
 /// The typed empty value of a stub (its generated Luau expression).
@@ -347,11 +375,26 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     else {
         return Ok(false);
     };
+    // (a value of the wrong DataType is refused, writable or not; a bool
+    // takes the value's truth: REE particle_detail_warp "write AlphaErosion
+    // number error ... NumberSequence expected, got number", "write
+    // DetailEnabled number ok boolean true")
+    if let Some(e) = crate::runtime::datatype_mismatch(class, s.member, key, value) {
+        return Err(e);
+    }
     if s.read_only {
         return Err(rt_err(format!(
             "Unable to assign property {key}. Property is read only"
         )));
     }
+    let is_bool = s.kind == Kind::Property && matches!(s.default, "false" | "true");
+    let cast;
+    let value = if is_bool && !matches!(value, Value::Boolean(_)) {
+        cast = Value::Boolean(!value.is_nil());
+        &cast
+    } else {
+        value
+    };
     crate::lua_bridge::gap(lua, "stub-write", s.class, s.member);
     let st = store(lua)?;
     let t: Table = match st.get::<Option<Table>>(slot(r))? {
@@ -364,10 +407,12 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     };
     let old: Value = t.get(key)?;
     t.set(key, value.clone())?;
-    if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
-        let mut w = world(lua)?;
-        w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
-        w.fire(r, &format!("Changed:{key}"), vec![]);
+    if let Ok(mut w) = world(lua) {
+        w.stub_written.insert(r);
+        if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
+            w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
+            w.fire(r, &format!("Changed:{key}"), vec![]);
+        }
     }
     Ok(true)
 }
@@ -410,7 +455,7 @@ fn is_null_cast(lua: &Lua, v: &Value) -> bool {
     }
 }
 
-fn lua_basic_type(v: &Value) -> &'static str {
+pub(crate) fn lua_basic_type(v: &Value) -> &'static str {
     match v {
         Value::Nil => "nil",
         Value::Boolean(_) => "boolean",
@@ -605,7 +650,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("AudioListener", "GetAudibilityFor")
             | ("AudioPlayer", "Cancel" | "GetWaveformAsync" | "Play" | "Stop")
             | ("AudioTextToSpeech", "GetWaveformAsync")
-            | ("AvatarCreationService", "AutoSetupAvatarAsync" | "GenerateAvatar2DPreviewAsync" | "GenerateAvatarAsync" | "GetBatchTokenDetailsAsync" | "LoadAvatar2DPreviewAsync" | "LoadGeneratedAvatarAsync" | "PrepareAvatarForPreviewAsync" | "PromptCreateAvatarAssetAsync" | "PromptCreateAvatarAsync" | "PromptCreateMakeupAsync" | "RequestAvatarGenerationSessionAsync" | "ValidateUGCAccessoryAsync" | "ValidateUGCBodyPartAsync" | "ValidateUGCFullBodyAsync")
+            | ("AvatarCreationService", "AutoSetupAvatarAsync" | "GenerateAvatar2DPreviewAsync" | "GenerateAvatarAsync" | "GetBatchTokenDetailsAsync" | "LoadAvatar2DPreviewAsync" | "LoadGeneratedAvatarAsync" | "PrepareAvatarForPreviewAsync" | "PromptCreateAvatarAssetAsync" | "PromptCreateAvatarAsync" | "PromptCreateMakeupAsync" | "PromptSelectAvatarGenerationImageAsync" | "RequestAvatarGenerationSessionAsync" | "ValidateUGCAccessoryAsync" | "ValidateUGCBodyPartAsync" | "ValidateUGCFullBodyAsync")
             | ("AvatarEditorService", "CheckApplyDefaultClothing" | "CheckApplyDefaultClothingAsync" | "ConformToAvatarRules" | "ConformToAvatarRulesAsync" | "GetAccessoryType" | "GetBatchItemDetails" | "GetBatchItemDetailsAsync" | "GetBundlesByAssetIdAsync" | "GetFavorite" | "GetFavoriteAsync" | "GetItemDetails" | "GetItemDetailsAsync" | "GetOutfitDetails" | "GetOutfitDetailsAsync" | "GetRecommendedAssets" | "GetRecommendedAssetsAsync" | "GetRecommendedBundles" | "GetRecommendedBundlesAsync" | "PromptCreateOutfit" | "PromptDeleteOutfit" | "PromptRenameOutfit" | "PromptSaveAvatar" | "PromptSetFavorite" | "PromptUpdateOutfit" | "SearchCatalog" | "SearchCatalogAsync")
             | ("BadgeService", "AwardBadge" | "AwardBadgeAsync" | "CheckUserBadgesAsync" | "GetBadgeInfoAsync" | "GetUserBadgesAsync" | "IsDisabled" | "IsLegal" | "UserHasBadge" | "UserHasBadgeAsync")
             | ("BasePart", "ApplyAngularImpulse" | "ApplyImpulse" | "ApplyImpulseAtPosition" | "BindToCollisionSummaries" | "CanCollideWith" | "IntersectAsync" | "Resize" | "SubtractAsync" | "UnionAsync")
@@ -615,7 +660,6 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("CollectionService", "GetCollections")
             | ("ConfigService", "GetConfigForPlayerAsync" | "SetTestingValue")
             | ("ContentProvider", "PreloadAsync")
-            | ("ContextActionService", "SetPosition")
             | ("ControlState", "AddBoolField" | "AddCFrameField" | "AddIntField" | "AddNumberField" | "AddUnitVector3Field" | "AddVector2Field" | "AddVector3Field" | "SetField" | "UpdateFields")
             | ("CornerWedgePart", "BindToCollisionSummaries" | "IntersectAsync" | "SubtractAsync")
             | ("DataModel", "BindToClose")
@@ -639,7 +683,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("InsertService", "CreateMeshPartAsync" | "GetCollection" | "GetFreeDecals" | "GetFreeDecalsAsync" | "GetFreeModels" | "GetFreeModelsAsync" | "GetLatestAssetVersionAsync" | "GetUserCategories" | "GetUserSets" | "LoadAsset" | "LoadAssetVersion")
             | ("JointsService", "SetJoinAfterMoveInstance" | "SetJoinAfterMoveTarget")
             | ("Lighting", "SetMinutesAfterMidnight")
-            | ("MarketplaceService", "BindReceiptHandler" | "CanUsersTransferRobuxAsync" | "GetPassOwnershipAsync" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "PromptVIPServerPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
+            | ("MarketplaceService", "BindReceiptHandler" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
             | ("MatchmakingService", "InitializeServerAttributesForStudio" | "SetServerAttribute")
             | ("MicroProfilerService", "GetDataSize")
             | ("ModerationService", "BindReviewableContentEventProcessor" | "BindViolationProcessor" | "CreateReviewableContentKey" | "MockViolationCallbackAsync")
@@ -765,15 +809,35 @@ pub fn prevalidate_method_args(
         return Ok(None);
     };
     if m.params.is_empty() {
+        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+            return Err(rt_err(msg));
+        }
         return Ok(None);
     }
     if should_full_prevalidate(owner_class, member) || should_full_prevalidate(class, member) {
-        return validate_method_args(lua, owner_class, member, args);
+        let res = validate_method_args(lua, owner_class, member, args)?;
+        if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+            return Err(rt_err(msg));
+        }
+        return Ok(res);
     }
     // ContextActionService and CollectionService perform their own exact
     // Roblox argument validation and warnings in their domain handlers.
-    if matches!(owner_class, "ContextActionService" | "CollectionService" | "PhysicsService")
-        || matches!(class, "ContextActionService" | "CollectionService" | "PhysicsService")
+    if matches!(
+        owner_class,
+        "ContextActionService" | "CollectionService" | "PhysicsService" | "AnalyticsService" | "Chat" | "ReflectionService"
+    )
+        || matches!(
+            class,
+            "ContextActionService" | "CollectionService" | "PhysicsService" | "AnalyticsService" | "Chat" | "ReflectionService"
+        )
+        || (matches!(owner_class, "MarketplaceService") && member == "PromptSubscriptionPurchase")
+        || member == "QueryDescendants"
+        // (LogService's log methods count self among their arguments:
+        // services.luau log_call; REE logservice_methods "err error Argument 2
+        // missing or nil" for Error(), Log())
+        || (matches!(owner_class, "LogService" | "Logger")
+            && matches!(member, "GetLogger" | "Info" | "Warn" | "Output" | "Error" | "Log"))
         || (matches!(owner_class, "WorldRoot" | "Workspace" | "WorldModel")
             && matches!(
                 member,
@@ -787,8 +851,10 @@ pub fn prevalidate_method_args(
     {
         return Ok(None);
     }
-    // Lightweight string-parameter coercion for any other reflected method when
-    // a non-string value is passed to a `string` parameter (zero cost on normal calls).
+    // A `string` parameter given something else (or nothing): Roblox's
+    // reflection checks every argument right to left, so a later parameter's
+    // error wins over the string's cast warning (REE encoding_hash,
+    // teleport_calls). Zero cost on normal calls.
     let needs_str = m.params.iter().enumerate().any(|(i, p)| {
         let (ty, opt_suffix) = match p.type_name.strip_suffix('?') {
             Some(t) => (t, true),
@@ -804,40 +870,78 @@ pub fn prevalidate_method_args(
                 Some(_) => true,
             }
     });
-    if !needs_str {
-        return Ok(None);
+    let res = if needs_str { validate_method_args(lua, owner_class, member, args)? } else { None };
+    if let Some(msg) = client_side_refusal(lua, owner_class, member) {
+        return Err(rt_err(msg));
     }
-    let yields = is_yielding_method(owner_class, member) || is_yielding_method(class, member);
-    let mut coerced: Option<Vec<Value>> = None;
-    for (i, param) in m.params.iter().enumerate().rev() {
-        let (ty, opt_suffix) = match param.type_name.strip_suffix('?') {
-            Some(t) => (t, true),
-            None => (param.type_name.as_str(), false),
-        };
-        let optional = param.optional || opt_suffix;
-        if param.category != "Primitive" || ty != "string" {
-            continue;
-        }
-        let pos = i + 1;
-        let v = args.get(pos);
-        let is_nil = v.is_none() || v.is_some_and(Value::is_nil);
-        if is_nil {
-            if optional {
-                continue;
-            }
-            return Err(rt_err(format!("Argument {pos} missing or nil")));
-        }
-        let v = v.unwrap();
-        if !matches!(v, Value::String(_)) {
-            let text = super::string_param(lua, v, pos, !yields, args.len())?;
-            let s = Value::String(lua.create_string(&text)?);
-            let vec = coerced.get_or_insert_with(|| args.iter().cloned().collect());
-            if pos < vec.len() {
-                vec[pos] = s;
-            }
-        }
+    Ok(res)
+}
+
+/// Server-only methods that refuse client calls immediately after argument validation (Studio 0.747).
+fn client_side_refusal(lua: &Lua, class: &str, member: &str) -> Option<&'static str> {
+    if !world(lua).is_ok_and(|w| w.side == Side::Client) {
+        return None;
     }
-    Ok(coerced.map(MultiValue::from_vec))
+    Some(match (class, member) {
+        ("AnalyticsService", "GetPlayerSegmentsAsync") => {
+            "AnalyticsService:GetPlayerSegmentsAsync can only be called on the server"
+        }
+        ("AssetService", "CreatePlaceAsync") => {
+            "CreatePlaceAsync can only be called from a server script, aborting create function"
+        }
+        ("AssetService", "PromptCreatePlatformContentAsync") => {
+            "AssetService::PromptCreatePlatformContentAsync can only be called from a server script."
+        }
+        ("AvatarCreationService", "PromptSelectAvatarGenerationImageAsync") => {
+            "ServerOnly: Method can only be called on the server"
+        }
+        ("GenerationService", "GenerateMeshAsync") => {
+            "Mesh generation should only be called from the server."
+        }
+        ("GenerationService", "GenerateModelAsync") => {
+            "Model generation should only be called from the server."
+        }
+        ("MarketplaceService", "BindReceiptHandler") => {
+            "BindReceiptHandler can only be called from the server"
+        }
+        ("MarketplaceService", "GetRobloxSubscriptionDetailsAsync") => {
+            "Can only call GetRobloxSubscriptionDetailsAsync from Script with RunContext = Server"
+        }
+        ("ModerationService", "BindReviewableContentEventProcessor") => {
+            "BindReviewableContentEventProcessor() may only be called on the server"
+        }
+        ("ModerationService", "CreateReviewableContentAsync") => {
+            "CreateReviewableContentAsync() can only be called on the server"
+        }
+        ("OpenCloudService", "InvokeAsync") => {
+            "InvokeAsync should only be called from the server."
+        }
+        ("PolicyService", "CanViewBrandProjectAsync") => {
+            "PolicyService:CanViewBrandProjectAsync can only be called on the server"
+        }
+        ("RecommendationService", "GetRecommendationItemAsync") => {
+            "GetRecommendationItemAsync must run as Server Script."
+        }
+        ("RecommendationService", "RegisterItemAsync") => {
+            "RegisterItemAsync must run as Server Script."
+        }
+        ("RecommendationService", "UpdateItemAsync") => {
+            "UpdateItemAsync must run as Server Script."
+        }
+        ("SocialService", "GetPartyAsync") => {
+            "SocialService:GetPartyAsync Must be called from a server script."
+        }
+        ("SocialService", "GetPlayersByPartyId") => {
+            "SocialService:GetPlayersByPartyId Must be called from a server script."
+        }
+        ("SocialService", "PromptLinkSharing") => {
+            "SocialService:PromptLinkSharing can only be called from script with Server RunContext"
+        }
+        ("SocialService", "PromptLinkSharingAsync") => {
+            "SocialService:PromptLinkSharing can only be called from script with Server RunContext"
+        }
+        _ => return None,
+    })
 }
 
 /// Validates method arguments against Roblox's API dump signature (right-to-left,
@@ -964,10 +1068,41 @@ pub fn validate_method_args(
             Some(t) => (t, true),
             None => (param.type_name.as_str(), false),
         };
-        let optional = param.optional || opt_suffix;
+        // (AvatarCreationService's validators refuse nil for their enum and
+        // specific-class parameters though the dump gives them defaults: REE
+        // argument_checks_members "ValidateUGCAccessoryAsync: Argument 3",
+        // "ValidateUGCFullBodyAsync: Argument 2")
+        let default_counts = !(owner_class == "AvatarCreationService"
+            && (cat == "Enum" || (cat == "Class" && ty != "Instance")));
+        let optional = (param.optional && default_counts) || opt_suffix;
         if ty == "Variant" {
-            if let Some(v) = v {
-                super::table_copy::validate_table(lua, v, height)?;
+            match v {
+                Some(v) => super::table_copy::validate_table(lua, v, height)?,
+                // A call with no arguments at all reports an absent Variant first or
+                // second parameter (REE argument_checks_members "FireEvent:
+                // Argument 2", "SetTestingValue: Argument 2", teleport_calls
+                // SetTeleportSetting()); a later Variant may be left off, so
+                // the parameter before it is the one reported
+                // (argument_checks_members "FireCustomEvent: Argument 2",
+                // "FireLogEvent: Argument 3", "Teleport: Argument 1").
+                // StarterGui:SetCore(), Translator:FormatByKey() and the
+                // style setters report their first parameter (set_core_args,
+                // localization_lookup "FormatByKey nil key",
+                // argument_checks_members "StyleRule.SetProperty: Argument 1").
+                None if !optional
+                    && pos <= 2
+                    && args.len() <= 1
+                    && !matches!(
+                        (owner_class, member),
+                        ("StarterGui", "SetCore")
+                            | ("Translator", "FormatByKey")
+                            | ("StyleRule", "SetProperty" | "SetPropertyTransition")
+                            | ("StyleQuery", "SetCondition")
+                    ) =>
+                {
+                    return Err(rt_err(format!("Argument {pos} missing or nil")));
+                }
+                None => {}
             }
             continue;
         }

@@ -27,13 +27,23 @@ use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::{theme, ti};
 
 use super::AddonsSnapshot;
-use super::doc_bridge::{DocCommand, DocNode, DocSnapshot, DocValue};
+use super::doc_bridge::{DocCommand, DocMeta, DocNode, DocSnapshot, DocValue};
 use super::permissions::{self, PendingPermissionPrompt, PermissionStatus};
 
 /// Maximum wall-clock budget for initial chunk evaluation, `activate()`, and place rescans.
-pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(120);
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(300);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const ACTIVATE_BUDGET: Duration = Duration::from_millis(150);
+
 /// Maximum wall-clock budget for per-frame `on_render`, command callbacks, and `deactivate()`.
-pub const CALLBACK_BUDGET: Duration = Duration::from_millis(24);
+///
+/// Mobile targets use a wider budget to absorb slower ARM CPUs, app-resume surface rebuilds,
+/// and low-memory trims without falsely tripping on normal addon UI frames.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const CALLBACK_BUDGET: Duration = Duration::from_millis(120);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const CALLBACK_BUDGET: Duration = Duration::from_millis(48);
 /// Consecutive callback timeouts before an addon is automatically paused.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 /// Maximum serialized JSON size for per-addon KV storage (1 MiB).
@@ -53,6 +63,19 @@ const MAX_ADDON_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ADDON_MEMORY_BYTES: usize = 24 * 1024 * 1024;
 /// Minimum interval between automatic `explorer.on_badges` refreshes during streaming edits.
 const BADGE_REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Maximum concurrent in-flight `rustudio.http.request` calls per addon.
+const MAX_CONCURRENT_HTTP: usize = 16;
+/// Maximum HTTP response body size returned to an addon (8 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct AddonHttpResponse {
+    ok: bool,
+    status: u16,
+    body: Vec<u8>,
+    headers: HashMap<String, String>,
+    error: Option<String>,
+}
 
 /// Severity / visual style for `rustudio.notify(message, kind?)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +171,14 @@ pub enum EditorCursorStyle {
 }
 
 impl EditorCursorStyle {
+    fn configured(key: &str) -> Self {
+        match rustudio_core::rustudio_settings::performance_value(key) {
+            "block" => Self::Block,
+            "underline" => Self::Underline,
+            _ => Self::Line,
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "line" | "bar" | "beam" => Some(Self::Line),
@@ -174,7 +205,7 @@ pub struct ScriptTextEdit {
 }
 
 /// Key or text event dispatched to `rustudio.editor.on_key` handlers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ScriptKeyEvent<'a> {
     pub script_id: &'a str,
     pub is_text: bool,
@@ -189,6 +220,7 @@ pub struct ScriptKeyEvent<'a> {
     pub anchor_byte: usize,
     pub line: usize,
     pub col: usize,
+    pub read_clipboard: Option<fn(bool) -> Option<String>>,
 }
 
 /// Outcome returned by dispatching a key/text event to script editor addons.
@@ -200,6 +232,10 @@ pub struct ScriptKeyOutcome {
     pub cursor: Option<(usize, usize)>,
     pub scroll_to_cursor: bool,
     pub open_find: bool,
+    pub(crate) open_vim_command: bool,
+    pub copy_text: Option<String>,
+    /// Negative steps undo, positive steps redo in this script only.
+    pub history: i32,
 }
 
 /// Diagnostic contributed by `rustudio.editor.on_change`.
@@ -641,12 +677,127 @@ struct AddonTextureCache {
     entries: HashMap<String, (usize, usize, bool, egui::TextureHandle)>,
 }
 
+/// Shared lazy document snapshot cell owned by [`AddonHost`] and borrowed by every [`AddonBridge`].
+///
+/// Tracks O(1) [`DocMeta`] on every Edit-mode tick and defers building the expensive full
+/// [`DocSnapshot`] tree until a Luau addon actually calls a tree-reading `rustudio.doc.*` API
+/// or queues document commands.
+struct DocSnapshotCell {
+    meta: DocMeta,
+    snapshot: Rc<DocSnapshot>,
+    snapshot_dirty: bool,
+    /// Non-null ONLY during synchronous [`AddonHost::with_doc`] scopes on this thread.
+    live_doc: Option<*const Document>,
+    /// Monotonic count of full `DocSnapshot::from_document` builds (for diagnostics & tests).
+    full_build_count: u64,
+}
+
+impl Default for DocSnapshotCell {
+    fn default() -> Self {
+        Self {
+            meta: DocMeta::default(),
+            snapshot: Rc::new(DocSnapshot::default()),
+            snapshot_dirty: false,
+            live_doc: None,
+            full_build_count: 0,
+        }
+    }
+}
+
+impl DocSnapshotCell {
+    fn ensure_snapshot(&mut self) -> (Rc<DocSnapshot>, Option<Duration>) {
+        let mut build_elapsed = None;
+        if self.snapshot_dirty {
+            if let Some(ptr) = self.live_doc {
+                // SAFETY: `live_doc` is only populated inside `AddonHost::with_doc(doc, ...)`
+                // while `doc: &Document` is immutably borrowed on this thread, and restored
+                // unconditionally by `LiveDocGuard::drop`.
+                let doc = unsafe { &*ptr };
+                let t0 = Instant::now();
+                let snap = if !self.snapshot.nodes.is_empty()
+                    && self.snapshot.root_ref == Some(doc.dom.root_ref())
+                    && self.snapshot.journal_end == doc.journal_end()
+                {
+                    let mut next = self.snapshot.with_updated_selection(doc);
+                    next.title = doc.title.clone();
+                    next.cloud = super::doc_bridge::snapshot_cloud_info(doc);
+                    Rc::new(next)
+                } else {
+                    self.full_build_count = self.full_build_count.saturating_add(1);
+                    Rc::new(DocSnapshot::from_document(doc))
+                };
+                build_elapsed = Some(t0.elapsed());
+                self.snapshot = snap;
+                self.snapshot_dirty = false;
+            }
+        }
+        (Rc::clone(&self.snapshot), build_elapsed)
+    }
+
+    fn ensure_snapshot_for_lua(&mut self, lua: &Lua) -> Rc<DocSnapshot> {
+        let (snap, elapsed) = self.ensure_snapshot();
+        if let Some(dt) = elapsed {
+            // Host-side DOM snapshot materialization should not eat into the addon's
+            // Lua instruction callback budget on large places.
+            if let Some(cell) = lua.app_data_ref::<RefCell<CallBudget>>() {
+                let mut b = cell.borrow_mut();
+                if b.active {
+                    b.start += dt;
+                }
+            }
+        }
+        snap
+    }
+}
+
+struct LiveDocGuard {
+    cell: Rc<RefCell<DocSnapshotCell>>,
+    prev: Option<*const Document>,
+}
+
+impl LiveDocGuard {
+    fn enter(cell: &Rc<RefCell<DocSnapshotCell>>, doc: &Document) -> Self {
+        let prev = cell.borrow_mut().live_doc.replace(doc as *const Document);
+        Self {
+            cell: Rc::clone(cell),
+            prev,
+        }
+    }
+}
+
+impl Drop for LiveDocGuard {
+    fn drop(&mut self) {
+        self.cell.borrow_mut().live_doc = self.prev;
+    }
+}
+
+/// Host-side snapshot of RusTudio's currently signed-in Roblox account.
+///
+/// Shared between [`AddonHost`] and active [`AddonBridge`] instances so addons
+/// granted `Capability::RobloxAuth` can query sign-in metadata and ask
+/// `rustudio.http.request({ ..., auth = "roblox" })` to attach RusTudio's
+/// session cookie on the Rust side without exposing the raw `.ROBLOSECURITY`
+/// cookie value to Luau.
+#[derive(Clone, Default)]
+pub struct AddonRobloxAuth {
+    pub signed_in: bool,
+    pub user_id: Option<u64>,
+    pub username: String,
+    pub display_name: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub client: Option<rustudio_core::assets::SharedClient>,
+}
+
 struct AddonBridge {
     addon_id: String,
     addon_name: String,
     granted: BTreeSet<Capability>,
+    http_domains: Vec<String>,
+    next_http_id: u64,
+    pending_http: HashMap<u64, std::sync::mpsc::Receiver<AddonHttpResponse>>,
+    roblox_auth: Rc<RefCell<AddonRobloxAuth>>,
     storage: AddonKvStore,
-    doc_snapshot: Rc<RefCell<Rc<DocSnapshot>>>,
+    doc_cell: Rc<RefCell<DocSnapshotCell>>,
     pending_doc_commands: Vec<DocCommand>,
     commands: BTreeMap<String, CommandSlot>,
     panels: BTreeMap<String, PanelSlot>,
@@ -661,6 +812,7 @@ struct AddonBridge {
     on_script_format: Option<RegistryKey>,
     editor_cursor_style: Option<EditorCursorStyle>,
     editor_status: Option<EditorStatusBadge>,
+    editor_selecting: bool,
     on_selection_changed: Option<RegistryKey>,
     on_place_opened: Option<RegistryKey>,
     on_explorer_badges: Option<RegistryKey>,
@@ -690,6 +842,7 @@ impl AddonBridge {
 /// One live sandboxed Luau addon VM.
 struct AddonInstance {
     lua: Lua,
+    builtin_vim: bool,
     bridge: Rc<RefCell<AddonBridge>>,
     deactivate_fn: Option<RegistryKey>,
     source_fingerprint: u64,
@@ -756,6 +909,7 @@ impl AddonInstance {
         }
         br.editor_cursor_style = None;
         br.editor_status = None;
+        br.pending_http.clear();
     }
 }
 
@@ -765,7 +919,8 @@ pub struct AddonHost {
     synced_rev: u64,
     /// Enabled addon load order (top = highest precedence) for deterministic hook dispatch.
     load_order: Vec<String>,
-    doc_snapshot: Rc<RefCell<Rc<DocSnapshot>>>,
+    doc_cell: Rc<RefCell<DocSnapshotCell>>,
+    roblox_auth: Rc<RefCell<AddonRobloxAuth>>,
     pending_doc_commands: Vec<DocCommand>,
     last_badge_refresh: Option<Instant>,
     badges_dirty: bool,
@@ -790,7 +945,7 @@ pub struct AddonHost {
 impl Default for AddonHost {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let persist_storage = std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+        let persist_storage = !rustudio_core::deterministic()
             || std::env::var_os("RUSTUDIO_ADDON_STORAGE_DIR").is_some();
         #[cfg(target_arch = "wasm32")]
         let persist_storage = true;
@@ -807,7 +962,8 @@ impl Default for AddonHost {
         Self {
             synced_rev: u64::MAX,
             load_order: Vec::new(),
-            doc_snapshot: Rc::new(RefCell::new(Rc::new(DocSnapshot::default()))),
+            doc_cell: Rc::new(RefCell::new(DocSnapshotCell::default())),
+            roblox_auth: Rc::new(RefCell::new(AddonRobloxAuth::default())),
             pending_doc_commands: Vec::new(),
             last_badge_refresh: None,
             badges_dirty: false,
@@ -973,7 +1129,7 @@ impl AddonHost {
         }
 
         self.sync_shared_panel_titles();
-        if self.doc_snapshot.borrow().root_ref.is_some() {
+        if self.doc_cell.borrow().meta.root_ref.is_some() && self.has_explorer_badge_hooks() {
             self.refresh_explorer_badges();
         }
     }
@@ -1001,7 +1157,7 @@ impl AddonHost {
                 }
                 self.statuses.insert(id, AddonRuntimeStatus::Running);
                 self.sync_shared_panel_titles();
-                if self.doc_snapshot.borrow().root_ref.is_some() {
+                if self.doc_cell.borrow().meta.root_ref.is_some() && self.has_explorer_badge_hooks() {
                     self.refresh_explorer_badges();
                 }
                 Ok(())
@@ -1026,7 +1182,7 @@ impl AddonHost {
             }
         }
         self.sync_shared_panel_titles();
-        if self.doc_snapshot.borrow().root_ref.is_some() {
+        if self.doc_cell.borrow().meta.root_ref.is_some() && self.has_explorer_badge_hooks() {
             self.refresh_explorer_badges();
         }
     }
@@ -1160,6 +1316,7 @@ impl AddonHost {
             }
         };
 
+        let mut transient_timeout = false;
         if let Some(inst) = self.instances.get_mut(&owner_id) {
             if timed_out {
                 inst.consecutive_timeouts += 1;
@@ -1169,15 +1326,37 @@ impl AddonHost {
             if let Err(ref e) = call_res {
                 let err_str = e.to_string();
                 let mut br = inst.bridge.borrow_mut();
-                br.push_log(true, format!("panel {full_panel_id:?} error: {err_str}"));
-                if let Some(slot) = br.panels.get_mut(full_panel_id) {
-                    slot.last_error = Some(err_str);
+                if timed_out && inst.consecutive_timeouts < MAX_CONSECUTIVE_TIMEOUTS {
+                    transient_timeout = true;
+                    br.push_log(
+                        true,
+                        format!(
+                            "panel {full_panel_id:?} transient timeout ({}/{MAX_CONSECUTIVE_TIMEOUTS}): {err_str}",
+                            inst.consecutive_timeouts
+                        ),
+                    );
+                } else {
+                    br.push_log(true, format!("panel {full_panel_id:?} error: {err_str}"));
+                    if let Some(slot) = br.panels.get_mut(full_panel_id) {
+                        slot.last_error = Some(err_str);
+                    }
                 }
             }
         }
 
         if let Some(br) = self.instances.get(&owner_id).map(|i| Rc::clone(&i.bridge)) {
+            if !br.borrow().pending_http.is_empty() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(80));
+            }
             self.drain_bridge_events(&br);
+        }
+
+        if transient_timeout {
+            // Transient single-frame hiccup (e.g. mobile app resume / memory trim):
+            // retry cleanly on the next frame rather than permanently latching an error banner.
+            ui.ctx().request_repaint();
+            return PanelUiAction::None;
         }
 
         if let Err(e) = call_res {
@@ -1225,10 +1404,9 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_key.is_some())
     }
 
-    /// The browser textarea reports edits after insertion. Key handlers like Vim
-    /// need the egui editor so they can consume input before it changes the text.
+    /// The browser textarea can't consume modal keys before insertion or draw custom cursors.
     pub(crate) fn allows_dom_editor(&self) -> bool {
-        !self.has_script_key_handlers()
+        !self.has_script_key_handlers() && self.editor_cursor_style() == EditorCursorStyle::Line
     }
 
     /// Returns `true` if any active addon has registered an `on_change` analyzer/decorator.
@@ -1259,16 +1437,39 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_format.is_some())
     }
 
-    /// Highest-precedence cursor shape requested by active script editor addons.
+    /// Honor explicit addon cursors; Vim uses block for navigation and line for typing.
     pub fn editor_cursor_style(&self) -> EditorCursorStyle {
         for id in self.ordered_instance_ids() {
             if let Some(inst) = self.instances.get(&id) {
                 if let Some(style) = inst.bridge.borrow().editor_cursor_style {
+                    if id == rustudio_addons::VIM_MODE_ADDON_ID {
+                        return EditorCursorStyle::configured(if style == EditorCursorStyle::Block {
+                            "vim_cursor"
+                        } else {
+                            "vim_insert_cursor"
+                        });
+                    }
                     return style;
                 }
             }
         }
-        EditorCursorStyle::Line
+        EditorCursorStyle::configured("script_cursor")
+    }
+
+    pub(crate) fn vim_active(&self) -> bool {
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.builtin_vim)
+    }
+
+    pub(crate) fn vim_inserting(&self) -> bool {
+        // Read the mode signal before user cursor preferences remap it.
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.builtin_vim && vim.bridge.borrow().editor_cursor_style == Some(EditorCursorStyle::Line))
+    }
+
+    pub(crate) fn vim_selecting(&self) -> bool {
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.bridge.borrow().editor_selecting)
     }
 
     /// Highest-precedence footer status badge requested by active script editor addons.
@@ -1324,7 +1525,11 @@ impl AddonHost {
     /// Dispatches a script editor key or text event across active addons in load order.
     /// Stops at the first addon returning `consumed = true`.
     pub fn dispatch_script_key(&mut self, ev: &ScriptKeyEvent<'_>) -> ScriptKeyOutcome {
-        let ids = self.ordered_instance_ids();
+        let ids = if matches!(ev.key, "MouseSelection" | "HistorySelection") {
+            vec![rustudio_addons::VIM_MODE_ADDON_ID.to_owned()]
+        } else {
+            self.ordered_instance_ids()
+        };
         for addon_id in ids {
             let (call_res, timed_out) = {
                 let Some(inst) = self.instances.get(&addon_id) else {
@@ -1355,6 +1560,16 @@ impl AddonHost {
                     tbl.set("anchor", ev.anchor_byte)?;
                     tbl.set("line", ev.line)?;
                     tbl.set("col", ev.col)?;
+                    if inst.builtin_vim && matches!(ev.text, "p" | "P" | "+") {
+                        if let Some(read) = ev.read_clipboard {
+                            tbl.set(
+                                "read_clipboard",
+                                inst.lua.create_function(move |_, explicit: Option<bool>| {
+                                    Ok(read(explicit.unwrap_or(false)))
+                                })?,
+                            )?;
+                        }
+                    }
                     let ret: Value = func.call(tbl)?;
                     match ret {
                         Value::Nil | Value::Boolean(false) => Ok(None),
@@ -1370,7 +1585,14 @@ impl AddonHost {
                                     let et = pair?;
                                     let start = et.get::<usize>("start")?;
                                     let end = et.get::<usize>("end")?;
-                                    let text = et.get::<String>("text")?;
+                                    let text = if et.get::<Option<bool>>("toggle_comment")?.unwrap_or(false) {
+                                        let block = ev.source.get(start..end).ok_or_else(|| {
+                                            mlua::Error::runtime("invalid comment range")
+                                        })?;
+                                        crate::script_editor::edit_ops::comment_replacement(block).0
+                                    } else {
+                                        et.get::<String>("text")?
+                                    };
                                     edits.push(ScriptTextEdit { start, end, text });
                                 }
                             }
@@ -1397,6 +1619,9 @@ impl AddonHost {
                                 if let Some(style) = EditorCursorStyle::parse(&style_str) {
                                     inst.bridge.borrow_mut().editor_cursor_style = Some(style);
                                 }
+                            }
+                            if let Some(selecting) = res_tbl.get::<Option<bool>>("selecting")? {
+                                inst.bridge.borrow_mut().editor_selecting = selecting;
                             }
                             match res_tbl.get::<Value>("status")? {
                                 Value::Boolean(false) => {
@@ -1441,6 +1666,9 @@ impl AddonHost {
                                 cursor,
                                 scroll_to_cursor,
                                 open_find,
+                                open_vim_command: inst.builtin_vim && res_tbl.get::<bool>("open_vim_command")?,
+                                copy_text: if inst.builtin_vim { res_tbl.get("copy_text")? } else { None },
+                                history: res_tbl.get::<Option<i32>>("history")?.unwrap_or(0).clamp(-500, 500),
                             }))
                         }
                         _ => Ok(None),
@@ -1456,6 +1684,7 @@ impl AddonHost {
                         || !outcome.edits.is_empty()
                         || outcome.cursor.is_some()
                         || outcome.open_find
+                        || outcome.history != 0
                     {
                         return outcome;
                     }
@@ -1788,9 +2017,66 @@ impl AddonHost {
 
     // ------------------------------------------------------------------ Phase 2C: Document, Explorer & Properties Hooks
 
-    /// Lazily refreshes the shared [`DocSnapshot`] when `doc` or its selection changed,
-    /// firing `doc.on_place_opened`, `doc.on_selection_changed`, and `explorer.on_badges`.
-    pub fn sync_document(&mut self, doc: &Document) {
+    /// Synchronizes RusTudio's current signed-in Roblox account state for
+    /// addons granted `Capability::RobloxAuth`.
+    pub fn sync_roblox_auth(
+        &mut self,
+        signed_in: bool,
+        user_id: Option<u64>,
+        username: Option<&str>,
+        display_name: Option<&str>,
+        #[cfg(not(target_arch = "wasm32"))] client: Option<rustudio_core::assets::SharedClient>,
+    ) {
+        let mut auth = self.roblox_auth.borrow_mut();
+        auth.signed_in = signed_in;
+        auth.user_id = if signed_in { user_id } else { None };
+        auth.username = if signed_in {
+            username.unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        auth.display_name = if signed_in {
+            display_name.unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            auth.client = if signed_in { client } else { None };
+        }
+    }
+
+    /// Scopes an immutable reference to `doc` for synchronous addon callbacks so any
+    /// `rustudio.doc.*` tree read can lazily materialize a fresh [`DocSnapshot`] on demand.
+    pub fn with_doc<R>(&mut self, doc: &Document, f: impl FnOnce(&mut Self) -> R) -> R {
+        let _guard = LiveDocGuard::enter(&self.doc_cell, doc);
+        f(self)
+    }
+
+    fn has_on_place_opened_hooks(&self) -> bool {
+        self.instances
+            .values()
+            .any(|i| i.bridge.borrow().on_place_opened.is_some())
+    }
+
+    fn has_on_selection_changed_hooks(&self) -> bool {
+        self.instances
+            .values()
+            .any(|i| i.bridge.borrow().on_selection_changed.is_some())
+    }
+
+    fn has_explorer_badge_hooks(&self) -> bool {
+        self.instances
+            .values()
+            .any(|i| i.bridge.borrow().on_explorer_badges.is_some())
+    }
+
+    /// Lazily tracks `doc` metadata and fires `doc.on_place_opened`, `doc.on_selection_changed`,
+    /// and debounced `explorer.on_badges` hooks without eagerly cloning the full DOM tree.
+    ///
+    /// Full [`DocSnapshot`] materialization is deferred until a Luau hook or interactive
+    /// callback (wrapped in [`Self::with_doc`]) actually reads a tree-level `rustudio.doc.*` API.
+    pub fn sync_document_lazy(&mut self, doc: &Document) {
         if self.instances.is_empty() {
             return;
         }
@@ -1801,56 +2087,87 @@ impl AddonHost {
         if !needs_doc_access {
             return;
         }
-        let prev = Rc::clone(&self.doc_snapshot.borrow());
-        if prev.matches_document(doc) {
+        if self.doc_cell.borrow().meta.matches_document(doc) {
             if self.badges_dirty
+                && self.has_explorer_badge_hooks()
                 && self
                     .last_badge_refresh
                     .is_none_or(|t| t.elapsed() >= BADGE_REFRESH_DEBOUNCE)
             {
                 self.badges_dirty = false;
-                self.refresh_explorer_badges();
+                self.with_doc(doc, |h| h.refresh_explorer_badges());
             }
             return;
         }
 
-        let place_changed =
-            prev.root_ref != Some(doc.dom.root_ref()) || (prev.root_ref.is_some() && prev.title != doc.title);
-        let selection_changed = prev.selection_refs != doc.selection;
-        let tree_changed =
-            place_changed || prev.journal_end != doc.journal_end() || prev.root_ref.is_none();
+        let (place_changed, selection_changed, tree_changed, had_root, next_meta) = {
+            let mut cell = self.doc_cell.borrow_mut();
+            let had_root = cell.meta.root_ref.is_some();
+            let place_changed = cell.meta.root_ref != Some(doc.dom.root_ref())
+                || (had_root && cell.meta.title != doc.title);
+            let selection_changed = cell.meta.selection_refs != doc.selection;
+            let tree_changed =
+                place_changed || cell.meta.journal_end != doc.journal_end() || !had_root;
 
-        let next = if !tree_changed && selection_changed {
-            Rc::new(prev.with_updated_selection(doc))
-        } else {
-            Rc::new(DocSnapshot::from_document(doc))
-        };
-        *self.doc_snapshot.borrow_mut() = Rc::clone(&next);
+            let next_meta = DocMeta::from_document(doc);
+            cell.meta = next_meta.clone();
 
-        if place_changed {
-            self.fire_place_opened(&next);
-        }
-        if selection_changed {
-            self.fire_selection_changed(&next);
-        }
-        if tree_changed {
-            let immediate = place_changed
-                || prev.root_ref.is_none()
-                || self
-                    .last_badge_refresh
-                    .is_none_or(|t| t.elapsed() >= BADGE_REFRESH_DEBOUNCE);
-            if immediate {
-                self.badges_dirty = false;
-                self.refresh_explorer_badges();
-            } else {
-                self.badges_dirty = true;
+            if tree_changed {
+                cell.snapshot_dirty = true;
+            } else if selection_changed && !cell.snapshot_dirty {
+                let updated = cell.snapshot.with_updated_selection(doc);
+                cell.snapshot = Rc::new(updated);
             }
+            (place_changed, selection_changed, tree_changed, had_root, next_meta)
+        };
+
+        let fire_place = place_changed && self.has_on_place_opened_hooks();
+        let fire_sel = selection_changed && self.has_on_selection_changed_hooks();
+        let has_badges = self.has_explorer_badge_hooks();
+        let fire_badges = tree_changed && has_badges;
+
+        if fire_place || fire_sel || fire_badges {
+            self.with_doc(doc, |host| {
+                if fire_place {
+                    host.fire_place_opened(&next_meta);
+                }
+                if fire_sel {
+                    host.fire_selection_changed(&next_meta);
+                }
+                if fire_badges {
+                    let immediate = place_changed
+                        || !had_root
+                        || host
+                            .last_badge_refresh
+                            .is_none_or(|t| t.elapsed() >= BADGE_REFRESH_DEBOUNCE);
+                    if immediate {
+                        host.badges_dirty = false;
+                        host.refresh_explorer_badges();
+                    } else {
+                        host.badges_dirty = true;
+                    }
+                }
+            });
         }
     }
 
-    /// Returns the latest shared [`DocSnapshot`].
+    /// Synchronizes `doc` and eagerly ensures the cached [`DocSnapshot`] is materialized
+    /// (for callers/tests that invoke addon commands later without [`Self::with_doc`]).
+    pub fn sync_document(&mut self, doc: &Document) {
+        self.sync_document_lazy(doc);
+        if self.doc_cell.borrow().snapshot_dirty {
+            let _ = self.doc_snapshot_for(doc);
+        }
+    }
+
+    /// Returns the latest cached [`DocSnapshot`] (materializing it if inside [`Self::with_doc`]).
     pub fn doc_snapshot(&self) -> Rc<DocSnapshot> {
-        Rc::clone(&self.doc_snapshot.borrow())
+        self.doc_cell.borrow_mut().ensure_snapshot().0
+    }
+
+    /// Ensures and returns a fresh [`DocSnapshot`] for `doc`.
+    pub fn doc_snapshot_for(&mut self, doc: &Document) -> Rc<DocSnapshot> {
+        self.with_doc(doc, |h| h.doc_cell.borrow_mut().ensure_snapshot().0)
     }
 
     /// Drains all undoable [`DocCommand`]s queued by active addons since the last drain.
@@ -1867,7 +2184,7 @@ impl AddonHost {
         std::mem::take(&mut self.pending_doc_commands)
     }
 
-    fn fire_place_opened(&mut self, snap: &DocSnapshot) {
+    fn fire_place_opened(&mut self, meta: &DocMeta) {
         let ids = self.ordered_instance_ids();
         for addon_id in ids {
             let (call_res, timed_out) = {
@@ -1886,8 +2203,8 @@ impl AddonHost {
                 let guard = BudgetGuard::enter(&inst.lua, CALLBACK_BUDGET);
                 let res: LuaResult<()> = (|| {
                     let info = inst.lua.create_table()?;
-                    info.set("title", snap.title.as_str())?;
-                    info.set("root_id", snap.root_id.as_str())?;
+                    info.set("title", meta.title.as_str())?;
+                    info.set("root_id", meta.root_id.as_str())?;
                     func.call::<()>(info)
                 })();
                 (res, guard.timed_out())
@@ -1896,7 +2213,7 @@ impl AddonHost {
         }
     }
 
-    fn fire_selection_changed(&mut self, snap: &DocSnapshot) {
+    fn fire_selection_changed(&mut self, meta: &DocMeta) {
         let ids = self.ordered_instance_ids();
         for addon_id in ids {
             let (call_res, timed_out) = {
@@ -1915,7 +2232,7 @@ impl AddonHost {
                 let guard = BudgetGuard::enter(&inst.lua, CALLBACK_BUDGET);
                 let res: LuaResult<()> = (|| {
                     let tbl = inst.lua.create_table()?;
-                    for (idx, id) in snap.selection.iter().enumerate() {
+                    for (idx, id) in meta.selection.iter().enumerate() {
                         tbl.set(idx + 1, id.as_str())?;
                     }
                     func.call::<()>(tbl)
@@ -1985,6 +2302,13 @@ impl AddonHost {
 
     /// Returns up to 3 right-aligned Explorer row badges for `ref_id` across active addons.
     pub fn explorer_badges_for(&self, ref_id: &str) -> Vec<ExplorerBadge> {
+        if !self
+            .instances
+            .values()
+            .any(|i| !i.bridge.borrow().explorer_badges.is_empty())
+        {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for addon_id in self.ordered_instance_ids() {
             let Some(inst) = self.instances.get(&addon_id) else {
@@ -2064,7 +2388,7 @@ impl AddonHost {
             };
             let guard = BudgetGuard::enter(&inst.lua, CALLBACK_BUDGET);
             let target_meta = {
-                let snap = self.doc_snapshot.borrow();
+                let snap = self.doc_cell.borrow_mut().ensure_snapshot_for_lua(&inst.lua);
                 snap.nodes
                     .get(target_id)
                     .map(|n| (n.name.clone(), n.class.clone()))
@@ -2214,19 +2538,34 @@ impl AddonHost {
         for (addon_id, full_id, title, width, height) in open_modals {
             let mut still_open = !esc_pressed;
             let mut hook_result: Option<(Result<(), LuaError>, bool)> = None;
+            let safe = screen.shrink(12.0);
+            let max_size = egui::vec2(
+                (screen.width() - 32.0).max(320.0),
+                (screen.height() - 32.0).max(240.0),
+            );
+            let def_size = egui::vec2(width, height).min(max_size);
+            let def_pos = egui::pos2(
+                (screen.center().x - def_size.x * 0.5).max(safe.min.x),
+                (screen.center().y - def_size.y * 0.5).max(safe.min.y),
+            );
             egui::Window::new(&title)
                 .id(egui::Id::new(("addon_modal", &full_id)))
                 .open(&mut still_open)
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(true)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_size(egui::vec2(width, height))
+                .movable(true)
+                .constrain_to(safe)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .min_size(egui::vec2(260.0, 140.0))
-                .max_size(egui::vec2(
-                    (screen.width() - 32.0).max(320.0),
-                    (screen.height() - 32.0).max(240.0),
-                ))
+                .max_size(max_size)
+                .frame(
+                    egui::Frame::window(&ctx.global_style())
+                        .fill(rustudio_engine::theme::panel())
+                        .stroke(egui::Stroke::new(1.0, rustudio_engine::theme::divider()))
+                        .inner_margin(egui::Margin::same(12)),
+                )
                 .show(ctx, |ui| {
                     let Some(inst) = self.instances.get(&addon_id) else {
                         return;
@@ -2812,8 +3151,12 @@ impl AddonHost {
             addon_id: addon.manifest.id.clone(),
             addon_name: addon.manifest.name.clone(),
             granted: granted.clone(),
+            http_domains: addon.manifest.permissions.http_domains.clone(),
+            next_http_id: 1,
+            pending_http: HashMap::new(),
+            roblox_auth: Rc::clone(&self.roblox_auth),
             storage,
-            doc_snapshot: Rc::clone(&self.doc_snapshot),
+            doc_cell: Rc::clone(&self.doc_cell),
             pending_doc_commands: Vec::new(),
             commands: BTreeMap::new(),
             panels: BTreeMap::new(),
@@ -2828,6 +3171,7 @@ impl AddonHost {
             on_script_format: None,
             editor_cursor_style: None,
             editor_status: None,
+            editor_selecting: false,
             on_selection_changed: None,
             on_place_opened: None,
             on_explorer_badges: None,
@@ -2889,6 +3233,8 @@ impl AddonHost {
         };
 
         Ok(AddonInstance {
+            builtin_vim: matches!(addon.source, AddonSource::BuiltIn)
+                && addon.manifest.id == rustudio_addons::VIM_MODE_ADDON_ID,
             lua,
             bridge,
             deactivate_fn,
@@ -3668,6 +4014,7 @@ fn install_sandboxed_globals(
                 {
                     return require_cap(&b, Capability::ScriptEditorRead);
                 }
+                b.editor_selecting = false;
                 b.editor_status = text.filter(|t| !t.is_empty()).map(|t| EditorStatusBadge {
                     text: t,
                     color: color.as_deref().and_then(parse_hex_color32),
@@ -3753,8 +4100,29 @@ fn install_sandboxed_globals(
             lua.create_function(move |_, ()| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let title = b.doc_snapshot.borrow().title.clone();
+                let title = b.doc_cell.borrow().meta.title.clone();
                 Ok(title)
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        doc_tbl.set(
+            "cloud_info",
+            lua.create_function(move |lua, ()| {
+                let b = br.borrow();
+                require_cap(&b, Capability::DocRead)?;
+                let cell = b.doc_cell.borrow();
+                let Some(ref cloud) = cell.meta.cloud else {
+                    return Ok(Value::Nil);
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("place_id", cloud.place_id)?;
+                tbl.set("universe_id", cloud.universe_id)?;
+                tbl.set("creator_id", cloud.creator_id)?;
+                tbl.set("is_group", cloud.is_group)?;
+                tbl.set("creator_name", cloud.creator_name.as_str())?;
+                Ok(Value::Table(tbl))
             })?,
         )?;
     }
@@ -3765,8 +4133,8 @@ fn install_sandboxed_globals(
             lua.create_function(move |_, ()| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
-                Ok((!snap.root_id.is_empty()).then(|| snap.root_id.clone()))
+                let cell = b.doc_cell.borrow();
+                Ok((!cell.meta.root_id.is_empty()).then(|| cell.meta.root_id.clone()))
             })?,
         )?;
     }
@@ -3777,7 +4145,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, id: String| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 match snap.nodes.get(&id) {
                     Some(node) => doc_node_to_lua(lua, node).map(Value::Table),
                     None => Ok(Value::Nil),
@@ -3789,21 +4157,30 @@ fn install_sandboxed_globals(
         let br = Rc::clone(bridge);
         doc_tbl.set(
             "children",
-            lua.create_function(move |lua, id: Option<String>| {
-                let b = br.borrow();
-                require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
-                let target = id.as_deref().unwrap_or(snap.root_id.as_str());
-                let tbl = lua.create_table()?;
-                if let Some(node) = snap.nodes.get(target) {
-                    for (idx, cid) in node.children_ids.iter().enumerate() {
-                        if let Some(ch) = snap.nodes.get(cid) {
-                            tbl.set(idx + 1, doc_node_to_lua(lua, ch)?)?;
+            lua.create_function(
+                move |lua, (id, offset, limit): (Option<String>, Option<usize>, Option<usize>)| {
+                    let b = br.borrow();
+                    require_cap(&b, Capability::DocRead)?;
+                    let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
+                    let target = id.as_deref().unwrap_or(snap.root_id.as_str());
+                    let tbl = lua.create_table()?;
+                    if let Some(node) = snap.nodes.get(target) {
+                        let start = offset.unwrap_or(0).min(node.children_ids.len());
+                        let end = match limit {
+                            Some(lim) => start.saturating_add(lim).min(node.children_ids.len()),
+                            None => node.children_ids.len(),
+                        };
+                        let mut out_idx = 1usize;
+                        for cid in &node.children_ids[start..end] {
+                            if let Some(ch) = snap.nodes.get(cid) {
+                                tbl.set(out_idx, doc_node_to_lua(lua, ch)?)?;
+                                out_idx += 1;
+                            }
                         }
                     }
-                }
-                Ok(tbl)
-            })?,
+                    Ok(tbl)
+                },
+            )?,
         )?;
     }
     {
@@ -3813,7 +4190,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, id: Option<String>| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 let target = id.as_deref().unwrap_or(snap.root_id.as_str());
                 let tbl = lua.create_table()?;
                 for (idx, node) in snap.descendants_of(target).into_iter().enumerate() {
@@ -3825,39 +4202,88 @@ fn install_sandboxed_globals(
     }
     {
         let br = Rc::clone(bridge);
-        let find_classes_fn = lua.create_function(move |lua, class_arg: Value| {
-            let b = br.borrow();
-            require_cap(&b, Capability::DocRead)?;
-            let mut wanted: Vec<String> = Vec::new();
-            match class_arg {
-                Value::String(s) => wanted.push(s.to_str()?.to_string()),
-                Value::Table(tbl) => {
-                    for s in tbl.sequence_values::<String>() {
-                        wanted.push(s?);
+        let find_classes_fn = lua.create_function(
+            move |lua, (class_arg, offset, limit): (Value, Option<usize>, Option<usize>)| {
+                let b = br.borrow();
+                require_cap(&b, Capability::DocRead)?;
+                let mut wanted: Vec<String> = Vec::new();
+                match class_arg {
+                    Value::String(s) => wanted.push(s.to_str()?.to_string()),
+                    Value::Table(tbl) => {
+                        for s in tbl.sequence_values::<String>() {
+                            wanted.push(s?);
+                        }
+                    }
+                    _ => {
+                        return Err(LuaError::RuntimeError(
+                            "find_by_class expects a class name string or list of class names"
+                                .into(),
+                        ));
                     }
                 }
-                _ => {
-                    return Err(LuaError::RuntimeError(
-                        "find_by_class expects a class name string or list of class names".into(),
-                    ));
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
+                let tbl = lua.create_table()?;
+                let skip = offset.unwrap_or(0);
+                let max_out = limit.unwrap_or(usize::MAX);
+                if max_out == 0 {
+                    return Ok(tbl);
                 }
-            }
-            let snap = b.doc_snapshot.borrow();
-            let tbl = lua.create_table()?;
-            let mut out_idx = 1usize;
-            for id in &snap.order {
-                if let Some(node) = snap.nodes.get(id) {
-                    if wanted
-                        .iter()
-                        .any(|cls| node.class == *cls || rustudio_core::doc::is_a(&node.class, cls))
-                    {
-                        tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
-                        out_idx += 1;
+                // Match against the small set of distinct class names present in the snapshot
+                // instead of scanning every instance in the place with `is_a` reflection checks.
+                let matching_classes: Vec<&str> = snap
+                    .by_class
+                    .keys()
+                    .filter(|cls_key| {
+                        wanted.iter().any(|w| {
+                            cls_key.as_str() == w.as_str()
+                                || rustudio_core::doc::is_a(cls_key, w)
+                        })
+                    })
+                    .map(String::as_str)
+                    .collect();
+
+                if matching_classes.is_empty() {
+                    return Ok(tbl);
+                }
+                if matching_classes.len() == 1 {
+                    // Fast O(limit) path for concrete classes (e.g. Animation, Sound, Script):
+                    // `by_class` entries are already stored in DFS pre-order.
+                    if let Some(ids) = snap.by_class.get(matching_classes[0]) {
+                        let start = skip.min(ids.len());
+                        let end = start.saturating_add(max_out).min(ids.len());
+                        let mut out_idx = 1usize;
+                        for id in &ids[start..end] {
+                            if let Some(node) = snap.nodes.get(id) {
+                                tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
+                                out_idx += 1;
+                            }
+                        }
+                    }
+                    return Ok(tbl);
+                }
+
+                // Multi-class path (e.g. BasePart or an array of classes): preserve DFS order
+                // with O(1) HashSet class membership checks.
+                let class_set: HashSet<&str> = matching_classes.into_iter().collect();
+                let mut matched = 0usize;
+                let mut out_idx = 1usize;
+                for id in snap.order.iter() {
+                    if out_idx - 1 >= max_out {
+                        break;
+                    }
+                    if let Some(node) = snap.nodes.get(id) {
+                        if class_set.contains(node.class.as_str()) {
+                            if matched >= skip {
+                                tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
+                                out_idx += 1;
+                            }
+                            matched += 1;
+                        }
                     }
                 }
-            }
-            Ok(tbl)
-        })?;
+                Ok(tbl)
+            },
+        )?;
         doc_tbl.set("find_by_class", find_classes_fn.clone())?;
         doc_tbl.set("find_by_classes", find_classes_fn)?;
     }
@@ -3868,9 +4294,9 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, ()| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let cell = b.doc_cell.borrow();
                 let tbl = lua.create_table()?;
-                for (idx, id) in snap.selection.iter().enumerate() {
+                for (idx, id) in cell.meta.selection.iter().enumerate() {
                     tbl.set(idx + 1, id.as_str())?;
                 }
                 Ok(tbl)
@@ -3893,10 +4319,10 @@ fn install_sandboxed_globals(
         let br = Rc::clone(bridge);
         doc_tbl.set(
             "full_path",
-            lua.create_function(move |_, id: String| {
+            lua.create_function(move |lua, id: String| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 Ok(snap.nodes.get(&id).map(|n| n.full_path.clone()))
             })?,
         )?;
@@ -3908,7 +4334,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, (id, prop): (String, String)| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 let Some(node) = snap.nodes.get(&id) else {
                     return Ok(Value::Nil);
                 };
@@ -3938,7 +4364,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, id: String| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 let tbl = lua.create_table()?;
                 if let Some(node) = snap.nodes.get(&id) {
                     for (k, v) in &node.props {
@@ -3956,7 +4382,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, (id, attr): (String, String)| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 match snap.nodes.get(&id).and_then(|n| n.attributes.get(&attr)) {
                     Some(v) => doc_value_to_lua(lua, v),
                     None => Ok(Value::Nil),
@@ -3971,7 +4397,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, id: String| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 let tbl = lua.create_table()?;
                 if let Some(node) = snap.nodes.get(&id) {
                     for (k, v) in &node.attributes {
@@ -3989,7 +4415,7 @@ fn install_sandboxed_globals(
             lua.create_function(move |lua, id: String| {
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
-                let snap = b.doc_snapshot.borrow();
+                let snap = b.doc_cell.borrow_mut().ensure_snapshot_for_lua(lua);
                 let tbl = lua.create_table()?;
                 if let Some(node) = snap.nodes.get(&id) {
                     for (i, t) in node.tags.iter().enumerate() {
@@ -4105,6 +4531,34 @@ fn install_sandboxed_globals(
     {
         let br = Rc::clone(bridge);
         doc_tbl.set(
+            "batch_set_props",
+            lua.create_function(move |_, (label, edits_tbl): (String, Table)| {
+                let mut b = br.borrow_mut();
+                require_cap(&b, Capability::DocWrite)?;
+                let mut edits = Vec::new();
+                for entry in edits_tbl.sequence_values::<Table>() {
+                    let row = entry?;
+                    let ref_id: String = row.get("id")?;
+                    let prop: String = row.get("prop")?;
+                    let val: Value = row.get("value")?;
+                    let Some(dv) = lua_to_doc_value(val)? else {
+                        return Err(LuaError::RuntimeError(format!(
+                            "unsupported property value for {prop:?}"
+                        )));
+                    };
+                    edits.push((ref_id, prop, dv));
+                }
+                if !edits.is_empty() {
+                    b.pending_doc_commands
+                        .push(DocCommand::BatchSetProps { label, edits });
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        doc_tbl.set(
             "set_attribute",
             lua.create_function(move |_, (ref_id, name, val): (String, String, Value)| {
                 let mut b = br.borrow_mut();
@@ -4204,6 +4658,241 @@ fn install_sandboxed_globals(
         )?;
     }
     rs_tbl.set("doc", doc_tbl)?;
+
+    // `rustudio.http` (non-blocking outbound HTTP(S) gated by `http` + `permissions.http_domains`)
+    let http_tbl = lua.create_table()?;
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "request",
+            lua.create_function(move |_, opts: Table| {
+                let mut b = br.borrow_mut();
+                require_cap(&b, Capability::Http)?;
+                if b.pending_http.len() >= MAX_CONCURRENT_HTTP {
+                    return Err(LuaError::RuntimeError(format!(
+                        "too many concurrent HTTP requests (limit {MAX_CONCURRENT_HTTP})"
+                    )));
+                }
+                let url: String = opts.get("url")?;
+                let host = extract_http_url_host(&url).ok_or_else(|| {
+                    LuaError::RuntimeError(format!(
+                        "invalid HTTP(S) url {url:?}: expected http:// or https://"
+                    ))
+                })?;
+                if !is_http_host_allowed(&host, &b.http_domains) {
+                    return Err(LuaError::RuntimeError(format!(
+                        "HTTP host {host:?} is not allowlisted in permissions.http_domains"
+                    )));
+                }
+                let method = opts
+                    .get::<Option<String>>("method")?
+                    .unwrap_or_else(|| "GET".to_string())
+                    .trim()
+                    .to_ascii_uppercase();
+                if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                    return Err(LuaError::RuntimeError(format!(
+                        "unsupported HTTP method {method:?}"
+                    )));
+                }
+                let body = opts
+                    .get::<Option<mlua::LuaString>>("body")?
+                    .map(|s| s.as_bytes().to_vec());
+                let mut headers: Vec<(String, String)> = Vec::new();
+                if let Some(hdr_tbl) = opts.get::<Option<Table>>("headers")? {
+                    for pair in hdr_tbl.pairs::<String, String>() {
+                        let (k, v) = pair?;
+                        if !k.trim().is_empty() {
+                            headers.push((k, v));
+                        }
+                    }
+                }
+                let timeout_ms = opts
+                    .get::<Option<u64>>("timeout_ms")?
+                    .unwrap_or(15_000)
+                    .clamp(500, 120_000);
+                let auth_mode = opts
+                    .get::<Option<String>>("auth")?
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let use_roblox_auth = match auth_mode.as_str() {
+                    "" | "none" => false,
+                    "roblox" => {
+                        require_cap(&b, Capability::RobloxAuth)?;
+                        if !is_roblox_https_url_for_addon(&url) {
+                            return Err(LuaError::RuntimeError(format!(
+                                "auth = \"roblox\" is only allowed for https://*.roblox.com URLs (got {url:?})"
+                            )));
+                        }
+                        true
+                    }
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "unsupported HTTP auth mode {other:?} (expected \"roblox\" or nil)"
+                        )));
+                    }
+                };
+                let req_id = b.next_http_id;
+                b.next_http_id = b.next_http_id.wrapping_add(1).max(1);
+                let rx = if use_roblox_auth {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let client = b.roblox_auth.borrow().client.clone();
+                    let allowed_domains = b.http_domains.clone();
+                    spawn_addon_roblox_http_request(
+                        method,
+                        url,
+                        body,
+                        headers,
+                        timeout_ms,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        client,
+                        allowed_domains,
+                    )
+                } else {
+                    spawn_addon_http_request(method, url, body, headers, timeout_ms)
+                };
+                b.pending_http.insert(req_id, rx);
+                Ok(req_id)
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "roblox_auth_status",
+            lua.create_function(move |lua, ()| {
+                let b = br.borrow();
+                require_cap(&b, Capability::RobloxAuth)?;
+                let auth = b.roblox_auth.borrow();
+                let tbl = lua.create_table()?;
+                tbl.set("signed_in", auth.signed_in)?;
+                if auth.signed_in {
+                    if let Some(uid) = auth.user_id {
+                        tbl.set("user_id", uid)?;
+                    }
+                    if !auth.username.is_empty() {
+                        tbl.set("username", auth.username.as_str())?;
+                    }
+                    if !auth.display_name.is_empty() {
+                        tbl.set("display_name", auth.display_name.as_str())?;
+                    }
+                }
+                Ok(tbl)
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "poll",
+            lua.create_function(move |lua, req_id: u64| {
+                let mut b = br.borrow_mut();
+                require_cap(&b, Capability::Http)?;
+                let Some(rx) = b.pending_http.get(&req_id) else {
+                    return Ok(Value::Nil);
+                };
+                match rx.try_recv() {
+                    Ok(resp) => {
+                        b.pending_http.remove(&req_id);
+                        let tbl = lua.create_table()?;
+                        tbl.set("ok", resp.ok)?;
+                        tbl.set("status", resp.status)?;
+                        tbl.set("body", lua.create_string(&resp.body)?)?;
+                        let hdrs = lua.create_table()?;
+                        for (k, v) in resp.headers {
+                            hdrs.set(k, v)?;
+                        }
+                        tbl.set("headers", hdrs)?;
+                        if let Some(err) = resp.error {
+                            tbl.set("error", err)?;
+                        }
+                        Ok(Value::Table(tbl))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Ok(Value::Nil),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        b.pending_http.remove(&req_id);
+                        let tbl = lua.create_table()?;
+                        tbl.set("ok", false)?;
+                        tbl.set("status", 0)?;
+                        tbl.set("body", "")?;
+                        tbl.set("headers", lua.create_table()?)?;
+                        tbl.set("error", "request worker exited unexpectedly")?;
+                        Ok(Value::Table(tbl))
+                    }
+                }
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "cancel",
+            lua.create_function(move |_, req_id: u64| {
+                let mut b = br.borrow_mut();
+                require_cap(&b, Capability::Http)?;
+                Ok(b.pending_http.remove(&req_id).is_some())
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "allowed_domains",
+            lua.create_function(move |lua, ()| {
+                let b = br.borrow();
+                require_cap(&b, Capability::Http)?;
+                let tbl = lua.create_table()?;
+                for (i, d) in b.http_domains.iter().enumerate() {
+                    tbl.set(i + 1, d.as_str())?;
+                }
+                Ok(tbl)
+            })?,
+        )?;
+    }
+    http_tbl.set(
+        "json_encode",
+        lua.create_function(|_, val: Value| {
+            let jv = lua_to_json(val, 0)?;
+            serde_json::to_string(&jv)
+                .map_err(|e| LuaError::RuntimeError(format!("json_encode failed: {e}")))
+        })?,
+    )?;
+    http_tbl.set(
+        "json_decode",
+        lua.create_function(|lua, raw: String| {
+            let jv: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| LuaError::RuntimeError(format!("json_decode failed: {e}")))?;
+            json_to_lua(lua, &jv)
+        })?,
+    )?;
+    http_tbl.set(
+        "base64_encode",
+        lua.create_function(|_, raw: mlua::LuaString| {
+            Ok(encode_base64_bytes(raw.as_bytes().as_ref()))
+        })?,
+    )?;
+    http_tbl.set(
+        "gunzip",
+        lua.create_function(|lua, raw: mlua::LuaString| {
+            let bytes = raw.as_bytes();
+            if bytes.starts_with(&[0x1f, 0x8b]) {
+                use std::io::Read;
+                let mut out = Vec::new();
+                let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+                dec.take((MAX_HTTP_BODY_BYTES as u64) + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| LuaError::RuntimeError(format!("gunzip failed: {e}")))?;
+                if out.len() > MAX_HTTP_BODY_BYTES {
+                    return Err(LuaError::RuntimeError(
+                        "gunzip output exceeded size limit".into(),
+                    ));
+                }
+                lua.create_string(&out)
+            } else {
+                lua.create_string(bytes.as_ref())
+            }
+        })?,
+    )?;
+    rs_tbl.set("http", http_tbl)?;
 
     // `rustudio.explorer` (Explorer row badges & context-menu contributions)
     let explorer_tbl = lua.create_table()?;
@@ -4528,6 +5217,12 @@ fn register_egui_ui_type(lua: &Lua) -> LuaResult<()> {
     lua.register_userdata_type::<egui::Ui>(|reg| {
         reg.add_method("available_width", |_, ui, ()| Ok(ui.available_width()));
         reg.add_method("available_height", |_, ui, ()| Ok(ui.available_height()));
+        reg.add_method_mut("request_repaint", |_, ui, ms: Option<u64>| {
+            let delay = ms.unwrap_or(150).clamp(50, 5000);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(delay));
+            Ok(())
+        });
         reg.add_method_mut("label", |_, ui, text: String| {
             ui.label(text);
             Ok(())
@@ -5920,6 +6615,310 @@ fn parse_explorer_badge_map(tbl: &Table) -> LuaResult<HashMap<String, Vec<Explor
 
 // ------------------------------------------------------------------ JSON <-> Lua conversion
 
+fn extract_http_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        &bracketed[..end]
+    } else {
+        authority.split(':').next()?
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_http_host_allowed(host: &str, allowed_domains: &[String]) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    for raw in allowed_domains {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            if !suffix.is_empty() && host.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if host == pat {
+            return true;
+        }
+    }
+    false
+}
+
+fn encode_base64_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn is_roblox_https_url_for_addon(url: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rustudio_account::is_roblox_https_url(url)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let trimmed = url.trim();
+        let Some(rest) = trimmed.strip_prefix("https://") else {
+            return false;
+        };
+        let Some(authority) = rest.split(['/', '?', '#']).next() else {
+            return false;
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = authority.strip_suffix(":443").unwrap_or(authority);
+        let mut labels = host.rsplit('.');
+        labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+            && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("roblox"))
+            && labels.all(|s| {
+                !s.is_empty()
+                    && !s.starts_with('-')
+                    && !s.ends_with('-')
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_addon_roblox_http_request(
+    method: String,
+    url: String,
+    body: Option<Vec<u8>>,
+    headers: Vec<(String, String)>,
+    timeout_ms: u64,
+    client: Option<rustudio_core::assets::SharedClient>,
+    allowed_domains: Vec<String>,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let session = client.and_then(|shared| {
+        shared
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.session.downloader()))
+    });
+    let Some(session) = session else {
+        let _ = tx.send(AddonHttpResponse {
+            ok: false,
+            status: 401,
+            body: Vec::new(),
+            headers: HashMap::new(),
+            error: Some("RusTudio is not signed in to a Roblox account".to_string()),
+        });
+        return rx;
+    };
+    std::thread::spawn(move || {
+        let resp = match session.send_authenticated_request(
+            &method,
+            &url,
+            body.as_deref(),
+            &headers,
+            std::time::Duration::from_millis(timeout_ms),
+            MAX_HTTP_BODY_BYTES,
+            |next_url| {
+                extract_http_url_host(next_url)
+                    .is_some_and(|h| is_http_host_allowed(&h, &allowed_domains))
+            },
+        ) {
+            Ok(r) => AddonHttpResponse {
+                ok: (200..300).contains(&r.status),
+                status: r.status,
+                body: r.body,
+                headers: r.headers,
+                error: None,
+            },
+            Err(err) => AddonHttpResponse {
+                ok: false,
+                status: 0,
+                body: Vec::new(),
+                headers: HashMap::new(),
+                error: Some(err),
+            },
+        };
+        let _ = tx.send(resp);
+    });
+    rx
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_addon_roblox_http_request(
+    _method: String,
+    _url: String,
+    _body: Option<Vec<u8>>,
+    _headers: Vec<(String, String)>,
+    _timeout_ms: u64,
+    _allowed_domains: Vec<String>,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(AddonHttpResponse {
+        ok: false,
+        status: 0,
+        body: Vec::new(),
+        headers: HashMap::new(),
+        error: Some("rustudio.http is only available on Desktop/Mobile native builds".to_string()),
+    });
+    rx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_addon_http_request(
+    method: String,
+    url: String,
+    body: Option<Vec<u8>>,
+    headers: Vec<(String, String)>,
+    timeout_ms: u64,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(std::time::Duration::from_millis(timeout_ms)))
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+        let result = match method.as_str() {
+            "GET" => {
+                let mut req = agent.get(&url);
+                for (k, v) in &headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
+            "DELETE" => {
+                let mut req = agent.delete(&url);
+                for (k, v) in &headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.call()
+            }
+            "POST" => {
+                let mut req = agent.post(&url);
+                for (k, v) in &headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.send(body.as_deref().unwrap_or(&[]))
+            }
+            "PUT" => {
+                let mut req = agent.put(&url);
+                for (k, v) in &headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.send(body.as_deref().unwrap_or(&[]))
+            }
+            "PATCH" => {
+                let mut req = agent.patch(&url);
+                for (k, v) in &headers {
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                req.send(body.as_deref().unwrap_or(&[]))
+            }
+            other => {
+                let _ = tx.send(AddonHttpResponse {
+                    ok: false,
+                    status: 0,
+                    body: Vec::new(),
+                    headers: HashMap::new(),
+                    error: Some(format!("unsupported HTTP method {other}")),
+                });
+                return;
+            }
+        };
+        let resp = match result {
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                let mut resp_headers = HashMap::new();
+                for (k, v) in r.headers() {
+                    if let Ok(val) = v.to_str() {
+                        resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
+                    }
+                }
+                match r
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_HTTP_BODY_BYTES as u64)
+                    .read_to_vec()
+                {
+                    Ok(bytes) => AddonHttpResponse {
+                        ok: (200..300).contains(&status),
+                        status,
+                        body: bytes,
+                        headers: resp_headers,
+                        error: None,
+                    },
+                    Err(e) => AddonHttpResponse {
+                        ok: false,
+                        status,
+                        body: Vec::new(),
+                        headers: resp_headers,
+                        error: Some(format!("failed to read HTTP body: {e}")),
+                    },
+                }
+            }
+            Err(e) => AddonHttpResponse {
+                ok: false,
+                status: 0,
+                body: Vec::new(),
+                headers: HashMap::new(),
+                error: Some(e.to_string()),
+            },
+        };
+        let _ = tx.send(resp);
+    });
+    rx
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_addon_http_request(
+    _method: String,
+    _url: String,
+    _body: Option<Vec<u8>>,
+    _headers: Vec<(String, String)>,
+    _timeout_ms: u64,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(AddonHttpResponse {
+        ok: false,
+        status: 0,
+        body: Vec::new(),
+        headers: HashMap::new(),
+        error: Some("rustudio.http is only available on Desktop/Mobile native builds".to_string()),
+    });
+    rx
+}
+
 fn lua_to_json(val: Value, depth: usize) -> LuaResult<serde_json::Value> {
     if depth > 16 {
         return Err(LuaError::RuntimeError(
@@ -5930,9 +6929,20 @@ fn lua_to_json(val: Value, depth: usize) -> LuaResult<serde_json::Value> {
         Value::Nil => Ok(serde_json::Value::Null),
         Value::Boolean(b) => Ok(serde_json::Value::Bool(b)),
         Value::Integer(i) => Ok(serde_json::Value::Number(i.into())),
-        Value::Number(n) => serde_json::Number::from_f64(n)
-            .map(serde_json::Value::Number)
-            .ok_or_else(|| LuaError::RuntimeError("cannot store NaN or infinite number".into())),
+        Value::Number(n) => {
+            if n.is_finite()
+                && n.fract() == 0.0
+                && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&n)
+            {
+                Ok(serde_json::Value::Number((n as i64).into()))
+            } else {
+                serde_json::Number::from_f64(n)
+                    .map(serde_json::Value::Number)
+                    .ok_or_else(|| {
+                        LuaError::RuntimeError("cannot store NaN or infinite number".into())
+                    })
+            }
+        }
         Value::String(s) => Ok(serde_json::Value::String(s.to_str()?.to_string())),
         Value::Table(t) => {
             let mut int_entries: Vec<(i64, serde_json::Value)> = Vec::new();
@@ -6403,6 +7413,9 @@ mod tests {
         let ext = make_addon(
             "test.ed_ext",
             r##"
+            rustudio.editor.on_key(function()
+                return { consumed = true, open_vim_command = true }
+            end)
             rustudio.editor.on_change(function(doc)
                 local diags = {}
                 local decor = {}
@@ -6435,6 +7448,7 @@ mod tests {
             cap_set(&[Capability::ScriptEditorRead, Capability::ScriptEditorEdit]),
         )
         .expect("script editor addon should activate");
+        assert!(!host.dispatch_script_key(&ScriptKeyEvent { is_text: true, text: ":", ..Default::default() }).open_vim_command);
 
         let (diags, decor) =
             host.collect_script_analysis("ref:1", "Main", "Script", "-- TODO: clean up\nlocal MagicConst = 7");
@@ -6485,7 +7499,6 @@ mod tests {
             .expect("built-in Vim Mode addon must activate cleanly");
 
         assert!(!host.allows_dom_editor());
-        // Starts in Normal mode with Block cursor & NORMAL badge.
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),
@@ -6518,6 +7531,7 @@ mod tests {
                 anchor_byte: *anchor,
                 line: 1,
                 col: 1,
+                read_clipboard: None,
             };
             let out = host.dispatch_script_key(&ev);
             if !out.edits.is_empty() {
@@ -6556,7 +7570,13 @@ mod tests {
         apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "p");
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
 
-        // `i` switches to Insert mode (line cursor + INSERT badge), where typing passes through!
+        for key in ["a", "A", "I"] {
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", key);
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Line);
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
+        }
+
         let insert = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "i");
         assert!(insert.consumed);
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
@@ -6569,7 +7589,7 @@ mod tests {
         let passthrough = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "z");
         assert!(!passthrough.consumed, "Insert mode must pass normal typing through");
 
-        // `Escape` returns to Normal mode with Block cursor!
+        // Escape restores the navigation cursor.
         let esc = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
         assert!(esc.consumed);
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
@@ -6581,6 +7601,390 @@ mod tests {
         // `/` requests opening RusTudio's Find bar!
         let find = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "/");
         assert!(find.consumed && find.open_find);
+
+        for (before, keys, expected) in [
+            ("one two three", "dw", "two three"),
+            ("one two three", "ldiw", " two three"),
+            ("one two", "cw", " two"),
+            ("one two", "vld", "e two"),
+            ("abc", "vd", "bc"),
+            ("a\nb\nc", "Vjd", "c"),
+            ("a\nb\nc", "Gdd", "a\nb"),
+            ("a\nb\nc\nd\ne", "2d2d", "e"),
+            ("a\nb\nc", "jdG", "a"),
+            ("abc", "dl", "bc"),
+            ("é日x", "lx", "éx"),
+            ("é日x", "2rZ", "ZZx"),
+            ("aBc", "2~", "Abc"),
+            ("one two", "yiwP", "oneone two"),
+            ("a\nb\nc", "Gdgg", ""),
+            ("abc", "x2p", "baac"),
+            ("aé日 b", "de", "日 b"),
+            ("aé日 b", "dE", " b"),
+            ("  local a = 1", "gcc", "  -- local a = 1"),
+            ("\t-- print('é')", "gcc", "\tprint('é')"),
+            ("", "gcc", "-- "),
+            ("a\nb\nc", "2gcc", "-- a\n-- b\nc"),
+            ("a\nb\nc", "gcj", "-- a\n-- b\nc"),
+            ("a\nb\nc", "Ggck", "a\n-- b\n-- c"),
+            ("a\nb\nc", "gcG", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "Ggcgg", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "gcw", "-- a\nb\nc"),
+            ("a\nb\nc", "vjgc", "-- a\n-- b\nc"),
+            ("-- a\n-- b\nc", "jVkgc", "a\nb\nc"),
+            ("one two", "yiwgccP", "one-- one two"),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+            }
+            assert_eq!(text, expected, "{keys} on {before:?}");
+            apply_key(&mut host, &mut text, &mut pos, &mut mark, false, "Escape", "");
+        }
+
+        // Text and zero-based UTF-8 byte offsets from Vim 9.2, with shiftwidth=4.
+        for (before, keys, expected, cursor) in [
+            ("abcde\nx\nabcdef", "3ljj", "abcde\nx\nabcdef", 11),
+            ("abcde\nx\nabcdef", "$jj", "abcde\nx\nabcdef", 13),
+            ("abcde\nx\nabcdef", "2$", "abcde\nx\nabcdef", 6),
+            ("one\n  two\n    three", "99G", "one\n  two\n    three", 14),
+            ("one two\n  next", "wdw", "one \n  next", 3),
+            ("one two\n  next", "2dw", "\n  next", 0),
+            ("one\n\ntwo", "w", "one\n\ntwo", 4),
+            ("one\n\ntwo", "Gb", "one\n\ntwo", 4),
+            ("one\n\ntwo", "d}", "\ntwo", 0),
+            ("one two three", "wge", "one two three", 2),
+            ("one two three", "d2iw", "two three", 0),
+            ("foo.bar qw", "dW", "qw", 0),
+            ("alpha.beta gamma", "WdB", "gamma", 0),
+            ("a.b.c def", "diW", " def", 0),
+            ("ab", "w", "ab", 1),
+            ("foo foobar foo foo", "*n", "foo foobar foo foo", 15),
+            ("foo foobar foo foo", "*N", "foo foobar foo foo", 0),
+            ("foo foobar foo foo", "#", "foo foobar foo foo", 15),
+            ("a,b,c,d", "dt,", ",b,c,d", 0),
+            ("a,b,c,d", "2df,", "c,d", 0),
+            ("a,b,c,d", "t,;;,", "a,b,c,d", 2),
+            ("a,b,c,d", "$dF,", "a,b,cd", 5),
+            ("a,b,c,d", "$d2T,", "a,b,d", 4),
+            ("a,b,c,d", "f,d;", "ac,d", 1),
+            ("a,b,c,d", "v2t,d", ",c,d", 0),
+            ("a,b,c", "dfz", "a,b,c", 0),
+            ("xéyéz", "2fé", "xéyéz", 4),
+            ("call(one, f(two))", "%", "call(one, f(two))", 16),
+            ("a(b)c", "%d%", "ac", 1),
+            ("call(one, f(two))", "ftdi(", "call(one, f())", 12),
+            ("call(one, f(two))", "ftd2ib", "call()", 5),
+            ("f(a, b) zz", "va(d", "f zz", 1),
+            ("local x = {a, b}", "viBd", "local x = {}", 11),
+            ("x = \"a\\\"b\"", "di\"", "x = \"\"", 5),
+            ("a = \"b\" .. c", "da\"", "a = .. c", 4),
+            ("one.foo bar", "viWU", "ONE.FOO bar", 0),
+            ("one two three", "gUiw", "ONE two three", 0),
+            ("a\nb\nc", "GVd", "a\nb", 2),
+            ("a\nb\nc", "GVkd", "a", 0),
+            ("a\nb", "GVyp", "a\nb\nb", 4),
+            ("  foo\n  bar", "yyp", "  foo\n  foo\n  bar", 8),
+            ("abc\ndef", "Vvld", "c\ndef", 0),
+            ("a b c", "vllowd", "a  c", 2),
+            ("abc\nd", "v$d", "d", 0),
+            ("ab\ncd", "Vjrx", "xx\nxx", 0),
+            ("a(é)\nb", "vi(rX", "a(X)\nb", 2),
+            ("a\nb\nc", "Vj>", "\ta\n\tb\nc", 1),
+            ("  a\n   b", "Vj<", "a\nb", 0),
+            ("a\n  b\n  c", "3J", "a b c", 3),
+            ("a\n  b", "gJ", "a  b", 1),
+            ("a \nb", "J", "a b", 2),
+            ("xx abc", "2rZ.", "ZZZabc", 2),
+            ("abc def", "x2.", " def", 0),
+            ("foo bar baz", "dw.", "baz", 0),
+            ("foo bar", "vld.", "bar", 0),
+            ("a\nb\nc\nd", "dd.", "c\nd", 0),
+            ("one two three", "\"ayiww\"Ayiw$\"ap", "one two threeonetwo", 18),
+            ("a\nb\nc", "\"ayyj\"AyyG\"ap", "a\nb\nc\na\nb", 6),
+            ("abc def", "\"ayiwwe\"ap.", "abc defabcabc", 12),
+            ("éx test", "\"aylw\"ap", "éx téest", 5),
+            ("one two three", "yiwwdiw\"0P", "one one three", 6),
+            ("one two", "yiww\"_diw\"\"p", "one one", 6),
+            ("a\nb\nc", "dddd\"2P", "a\nc", 0),
+            ("a\nb\nc", "ddyy\"1P", "a\nb\nc", 0),
+            ("abc", "x\"-p", "bac", 1),
+            ("ab cd", "yiwwvep\"\"P", "ab acdb", 5),
+            ("ab cd", "yiwwveP\"\"P", "ab aabb", 5),
+            ("one two", "yiwwgp", "one tonewo", 8),
+            ("one two", "yiwwgP", "one onetwo", 7),
+            ("a\nb\nc", "yygp", "a\na\nb\nc", 4),
+            ("a\nbc", "Gyygp", "a\nbc\nbc", 5),
+            ("a\nb\nc", "yygP", "a\na\nb\nc", 2),
+            ("foo bar", "viwywgvU", "FOO bar", 0),
+            ("ab cd", "yiwwvepgvU", "ab AB", 3),
+            ("one\ntwo\nthree", "VjyGgvU", "ONE\nTWO\nthree", 0),
+            ("a\nb\nc", "Vj>gv>", "\t\ta\n\t\tb\nc", 2),
+            ("abc def", "viwvwvlgvU", "ABC def", 0),
+            ("foo foobar foo end foo", "*gnU", "foo foobar FOO end foo", 11),
+            ("foo foobar foo end foo", "*2gnU", "foo foobar foo end FOO", 19),
+            ("foo foobar foo end foo", "*wgNd", "foo foobar  end foo", 11),
+            ("foo foobar foo end foo", "*gngnU", "foo foobar FOO END FOO", 11),
+            ("foo foobar foo end foo", "*dgn.", "foo foobar  end ", 15),
+            ("foo foobar", "*dgn.", " foobar", 0),
+            ("ab cd abbb", "g*gnU", "ab cd ABbb", 6),
+            ("ab cd abbb", "g#gnU", "ab cd ABbb", 6),
+            ("one\n\nthree", "dip", "\nthree", 0),
+            ("one\n\nthree", "jdip", "one\nthree", 4),
+            ("one\n\nthree", "Gdap", "one", 0),
+            ("one\n   \nthree", "vapd", "three", 0),
+            ("one\n\nthree", "d4ip", "one\n\nthree", 0),
+            ("one\ntwo\n\n  three\n\nfour", "d2ap", "four", 0),
+            ("a\nb\nc\nd", "50%", "a\nb\nc\nd", 2),
+            ("a\nb\nc\nd", "d50%", "c\nd", 0),
+            ("a\nb\nc", "101%", "a\nb\nc", 0),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                let result = apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+                assert!(result.consumed, "{ch} in {keys} on {before:?}");
+            }
+            assert_eq!((text.as_str(), pos, mark), (expected, cursor, cursor), "{keys} on {before:?}");
+        }
+
+        let key = |text| ScriptKeyEvent {
+            is_text: true, text, source: "abc", cursor_byte: 1, anchor_byte: 1,
+            read_clipboard: Some(|_| Some("外".into())), ..Default::default()
+        };
+        host.dispatch_script_key(&key("y"));
+        assert_eq!(host.dispatch_script_key(&key("y")).copy_text.as_deref(), Some("abc\n"));
+        let paste = host.dispatch_script_key(&key("p"));
+        assert_eq!((paste.edits[0].start, paste.edits[0].text.as_str()), (2, "外"));
+        host.dispatch_script_key(&key("v"));
+        let replace = host.dispatch_script_key(&key("P"));
+        let edit = &replace.edits[0];
+        assert_eq!((edit.start, edit.end, edit.text.as_str()), (1, 2, "外"));
+
+        assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        assert_eq!(host.dispatch_script_key(&key("d")).copy_text.as_deref(), Some("abc\n"));
+        host.dispatch_script_key(&key("d"));
+        assert_eq!(host.dispatch_script_key(&key("l")).copy_text.as_deref(), Some("b"));
+        assert_eq!(host.dispatch_script_key(&key("D")).copy_text.as_deref(), Some("bc"));
+        assert!(host.dispatch_script_key(&key("x")).copy_text.is_none());
+        for name in ["_", "a"] {
+            for ch in ["\"", name, "d"] {
+                host.dispatch_script_key(&key(ch));
+            }
+            assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        }
+        for ch in ["\"", "a"] {
+            host.dispatch_script_key(&key(ch));
+        }
+        assert_eq!(host.dispatch_script_key(&key("p")).edits[0].text, "\nabc");
+        host.dispatch_script_key(&key("V"));
+        let deleted = host.dispatch_script_key(&key("d"));
+        assert_eq!(deleted.copy_text.as_deref(), Some("abc"));
+        assert_eq!((deleted.edits[0].start, deleted.edits[0].end), (0, 3));
+        assert_eq!(host.editor_status_badge().unwrap().text, "NORMAL");
+
+        for (start, end) in [(1, 6), (6, 1)] {
+            let mut text = "aé日b".to_owned();
+            let (mut head, mut anchor) = (start, start);
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "i");
+            anchor = end;
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, false, "MouseSelection", "");
+            assert_eq!(host.editor_status_badge().unwrap().text, "VISUAL");
+            let deleted = apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "d");
+            assert_eq!(deleted.copy_text.as_deref(), Some("é日"));
+            assert_eq!(text, "ab");
+        }
+    }
+
+    #[test]
+    fn vim_local_registers_ignore_stale_clipboard_and_insert_ctrl_r_guards() {
+        let reg = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim_addon = reg
+            .find_addon(rustudio_addons::VIM_MODE_ADDON_ID)
+            .expect("built-in rustudio.vim-mode must exist");
+        let (caps, _) = vim_addon.manifest.permissions.parse_capabilities();
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(vim_addon, caps).unwrap();
+
+        let apply = |host: &mut AddonHost,
+                     src: &mut String,
+                     cursor: &mut usize,
+                     anchor: &mut usize,
+                     is_text: bool,
+                     key: &str,
+                     text: &str,
+                     read_clipboard: Option<fn(bool) -> Option<String>>|
+         -> ScriptKeyOutcome {
+            let ev = ScriptKeyEvent {
+                script_id: "ref:clip",
+                is_text,
+                key,
+                text,
+                source: src.as_str(),
+                cursor_byte: *cursor,
+                anchor_byte: *anchor,
+                read_clipboard,
+                ..Default::default()
+            };
+            let out = host.dispatch_script_key(&ev);
+            if !out.edits.is_empty() {
+                let mut sorted = out.edits.clone();
+                sorted.sort_by(|a, b| b.start.cmp(&a.start));
+                for e in sorted {
+                    src.replace_range(e.start..e.end, &e.text);
+                }
+            }
+            if let Some((pri, sec)) = out.cursor {
+                *cursor = pri;
+                *anchor = sec;
+            }
+            out
+        };
+
+        let stale: Option<fn(bool) -> Option<String>> = Some(|_| Some("STALE".into()));
+
+        // `xp` must transpose deleted char, not paste stale OS clipboard.
+        let mut src = String::from("abc");
+        let (mut cur, mut anc) = (0, 0);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "x", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, "bac");
+
+        // Explicit `"+p` must still read the OS clipboard.
+        for ch in ["\"", "+", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, stale);
+        }
+        assert_eq!(src, "baSTALEc");
+
+        // `ciw<Esc>p` must paste the deleted word, not stale OS clipboard.
+        src = String::from("one two");
+        (cur, anc) = (0, 0);
+        for ch in ["c", "i", "w"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, stale);
+        }
+        apply(&mut host, &mut src, &mut cur, &mut anc, false, "Escape", "", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, " onetwo");
+
+        // `s<Esc>p` must paste the deleted character, not stale OS clipboard.
+        src = String::from("xy");
+        (cur, anc) = (0, 0);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "s", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, false, "Escape", "", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, "yx");
+
+        // Simulated wasm32 clipboard: returns None unless explicit (`"+`).
+        let wasm_clip: Option<fn(bool) -> Option<String>> =
+            Some(|explicit| explicit.then(|| "OS".into()));
+        src = String::from("line1");
+        (cur, anc) = (0, 0);
+        for ch in ["y", "y", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, wasm_clip);
+        }
+        assert_eq!(src, "line1\nline1");
+        for ch in ["\"", "+", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, wasm_clip);
+        }
+        assert_eq!(src, "line1\nlOSine1");
+
+        // Normal-mode Ctrl+Shift+R and Ctrl+Alt+R must not trigger redo.
+        for (shift, alt) in [(true, false), (false, true)] {
+            let out = host.dispatch_script_key(&ScriptKeyEvent {
+                script_id: "ref:clip",
+                key: "R",
+                ctrl: true,
+                shift,
+                alt,
+                source: src.as_str(),
+                cursor_byte: cur,
+                anchor_byte: anc,
+                ..Default::default()
+            });
+            assert_eq!(out.history, 0);
+        }
+
+        // Insert-mode Ctrl+R followed by a non-text key clears the `"` prefix without consuming it.
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "i", None);
+        let ctrl_r = host.dispatch_script_key(&ScriptKeyEvent {
+            script_id: "ref:clip",
+            key: "R",
+            ctrl: true,
+            source: src.as_str(),
+            cursor_byte: cur,
+            anchor_byte: anc,
+            ..Default::default()
+        });
+        assert!(ctrl_r.consumed);
+        assert_eq!(host.editor_status_badge().unwrap().text, "INSERT  \"");
+        let arrow = host.dispatch_script_key(&ScriptKeyEvent {
+            script_id: "ref:clip",
+            key: "ArrowLeft",
+            source: src.as_str(),
+            cursor_byte: cur,
+            anchor_byte: anc,
+            ..Default::default()
+        });
+        assert!(!arrow.consumed);
+        assert_eq!(host.editor_status_badge().unwrap().text, "INSERT");
+        // Subsequent plain text types normally instead of pasting a register.
+        let plain = apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "a", None);
+        assert!(!plain.consumed);
+    }
+
+    #[test]
+    fn vim_end_insert_validates_utf8_boundaries_and_surrounding_text() {
+        let reg = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim_addon = reg
+            .find_addon(rustudio_addons::VIM_MODE_ADDON_ID)
+            .expect("built-in rustudio.vim-mode must exist");
+        let (caps, _) = vim_addon.manifest.permissions.parse_capabilities();
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(vim_addon, caps).unwrap();
+
+        let dispatch = |host: &mut AddonHost, src: &str, cur: usize, is_text: bool, key: &str, text: &str| {
+            host.dispatch_script_key(&ScriptKeyEvent {
+                script_id: "ref:utf8",
+                is_text,
+                key,
+                text,
+                source: src,
+                cursor_byte: cur,
+                anchor_byte: cur,
+                ..Default::default()
+            })
+        };
+
+        // Start counted insert (`3i`) at byte 2 of `"ab"`, then mutate buffer so byte 2
+        // falls inside multibyte char `'日'` in `"a日"` (bytes 1..4).
+        dispatch(&mut host, "ab", 2, true, "", "3");
+        dispatch(&mut host, "ab", 2, true, "", "i");
+        let esc = dispatch(&mut host, "a日", 4, false, "Escape", "");
+        assert!(esc.consumed);
+        assert!(esc.edits.is_empty(), "must not emit counted insert across mid-UTF-8 offset");
+        assert_eq!(esc.cursor, Some((1, 1)));
+        // `.` must not replay invalid bytes.
+        let dot = dispatch(&mut host, "a日", 1, true, "", ".");
+        assert!(dot.edits.is_empty());
+
+        // Start counted insert (`3i`) at byte 0 of `"日"` (tail = 3), then replace tail
+        // with `"abcd"` and place cursor at 1: tail bytes no longer match `"日"`.
+        dispatch(&mut host, "日", 0, true, "", "3");
+        dispatch(&mut host, "日", 0, true, "", "i");
+        let esc2 = dispatch(&mut host, "abcd", 1, false, "Escape", "");
+        assert!(esc2.edits.is_empty(), "must not capture unrelated text when tail changed");
+
+        // Valid multibyte counted insert (`2i` typing `"é日"`) still duplicates cleanly.
+        dispatch(&mut host, "hello", 0, true, "", "2");
+        dispatch(&mut host, "hello", 0, true, "", "i");
+        let esc3 = dispatch(&mut host, "é日hello", 5, false, "Escape", "");
+        assert_eq!(esc3.edits.len(), 1);
+        assert_eq!((esc3.edits[0].start, esc3.edits[0].end, esc3.edits[0].text.as_str()), (5, 5, "é日"));
     }
 
     #[test]
@@ -7104,5 +8508,560 @@ mod tests {
 
         host.disable_active_script_provider();
         assert!(host.active_script_provider().is_none());
+    }
+
+    #[test]
+    fn http_capability_enforces_domain_allowlist_and_round_trips_localhost() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"[{"oldId":1111111,"newId":2222222}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut addon = make_addon(
+            "test.http_addon",
+            &format!(
+                r##"
+                local req_id = nil
+                rustudio.commands.register("check", {{ title = "Check" }}, function()
+                    local blocked_ok = pcall(function()
+                        rustudio.http.request({{ method = "GET", url = "https://evil.example/data" }})
+                    end)
+                    assert(not blocked_ok, "non-allowlisted domain must be rejected")
+
+                    local enc = rustudio.http.json_encode({{ ids = {{ 1111111, 2222222 }} }})
+                    assert(enc == '{{"ids":[1111111,2222222]}}', "integer JSON expected, got: " .. enc)
+
+                    req_id = rustudio.http.request({{
+                        method = "GET",
+                        url = "http://127.0.0.1:{port}/",
+                    }})
+                end)
+                rustudio.commands.register("poll", {{ title = "Poll" }}, function()
+                    if not req_id then return end
+                    local r = rustudio.http.poll(req_id)
+                    if r then
+                        req_id = nil
+                        assert(r.ok == true and r.status == 200)
+                        local parsed = rustudio.http.json_decode(r.body)
+                        assert(parsed[1].oldId == 1111111 and parsed[1].newId == 2222222)
+                        rustudio.log("http_ok")
+                    end
+                end)
+                "##
+            ),
+            &[],
+            &["commands", "http"],
+        );
+        addon.manifest.permissions.http_domains = vec!["127.0.0.1".to_string()];
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &addon,
+            BTreeSet::from([Capability::Commands, Capability::Http]),
+        )
+        .unwrap();
+        host.invoke_command("test.http_addon:check").unwrap();
+
+        let mut got_ok = false;
+        for _ in 0..40 {
+            host.invoke_command("test.http_addon:poll").unwrap();
+            if host
+                .addon_logs("test.http_addon")
+                .iter()
+                .any(|l| l.message == "http_ok")
+            {
+                got_ok = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let _ = server_handle.join();
+        assert!(
+            got_ok,
+            "expected http_ok log, got: {:?}",
+            host.addon_logs("test.http_addon")
+        );
+    }
+
+    #[test]
+    fn doc_batch_set_props_preserves_content_variants_and_cloud_info() {
+        use rbx_dom_weak::types::{Content, ContentId, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_account::cloud::{CloudOrigin, CreatorKind};
+
+        let addon = make_addon(
+            "test.batch_doc",
+            r##"
+            rustudio.commands.register("run", { title = "Run" }, function()
+                local info = rustudio.doc.cloud_info()
+                assert(info ~= nil and info.place_id == 55667788 and info.is_group == true)
+                local anims = rustudio.doc.find_by_class("Animation")
+                local meshes = rustudio.doc.find_by_class("MeshPart")
+                local scripts = rustudio.doc.find_by_class("Script")
+                assert(#anims == 1 and #meshes == 1 and #scripts == 1)
+                assert(rustudio.doc.get_prop(meshes[1].id, "MeshContent") == "rbxassetid://23456789")
+                rustudio.doc.batch_set_props("Test Batch Replace", {
+                    { id = anims[1].id, prop = "AnimationId", value = "rbxassetid://87654321" },
+                    { id = meshes[1].id, prop = "MeshId", value = "rbxassetid://98765432" },
+                    { id = meshes[1].id, prop = "MeshContent", value = "rbxassetid://98765432" },
+                    { id = scripts[1].id, prop = "Source", value = "local a = 'rbxassetid://87654321'\n" },
+                })
+            end)
+            "##,
+            &[],
+            &["commands", "doc.read", "doc.write"],
+        );
+
+        let mut doc = Document::new_place();
+        doc.cloud = Some(CloudOrigin {
+            universe_id: 990011,
+            place_id: 55667788,
+            creator_id: 424242,
+            creator_type: CreatorKind::Group,
+            creator_name: "TestStudio".into(),
+            ..Default::default()
+        });
+        let ws = doc.dom.root_ref();
+        let anim_ref = doc.insert(
+            ws,
+            InstanceBuilder::new("Animation")
+                .with_name("RunAnim")
+                .with_property("AnimationId", Variant::ContentId(ContentId::from("rbxassetid://12345678"))),
+        );
+        let mesh_ref = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("SwordMesh")
+                .with_property("MeshId", Variant::ContentId(ContentId::from("rbxassetid://23456789")))
+                .with_property("MeshContent", Variant::Content(Content::from_uri("rbxassetid://23456789"))),
+        );
+        let script_ref = doc.insert(
+            ws,
+            InstanceBuilder::new("Script")
+                .with_name("Loader")
+                .with_property(
+                    "Source",
+                    Variant::String("local a = 'rbxassetid://12345678'\n".into()),
+                ),
+        );
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &addon,
+            BTreeSet::from([Capability::Commands, Capability::DocRead, Capability::DocWrite]),
+        )
+        .unwrap();
+        host.sync_document(&doc);
+        host.invoke_command("test.batch_doc:run").unwrap();
+
+        let snap = host.doc_snapshot();
+        let effects = crate::addons::doc_bridge::apply_doc_commands(
+            &mut doc,
+            &snap,
+            host.drain_doc_commands(),
+        );
+        assert!(effects.mutated);
+        assert_eq!(
+            doc.prop(anim_ref, "AnimationId"),
+            Some(Variant::ContentId(ContentId::from("rbxassetid://87654321")))
+        );
+        assert_eq!(
+            doc.prop(mesh_ref, "MeshId"),
+            Some(Variant::ContentId(ContentId::from("rbxassetid://98765432")))
+        );
+        assert_eq!(
+            doc.prop(mesh_ref, "MeshContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://98765432")))
+        );
+        assert_eq!(
+            doc.prop(script_ref, "Source"),
+            Some(Variant::String("local a = 'rbxassetid://87654321'\n".into()))
+        );
+
+        // Single Ctrl+Z undo restores all 4 properties at once.
+        assert!(doc.undo().is_some());
+        assert_eq!(
+            doc.prop(anim_ref, "AnimationId"),
+            Some(Variant::ContentId(ContentId::from("rbxassetid://12345678")))
+        );
+        assert_eq!(
+            doc.prop(mesh_ref, "MeshContent"),
+            Some(Variant::Content(Content::from_uri("rbxassetid://23456789")))
+        );
+    }
+
+    #[test]
+    fn lazy_doc_sync_defers_full_snapshot_until_tree_read() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let addon = make_addon(
+            "test.lazy_doc",
+            r##"
+            local opened = 0
+            local scanned = 0
+            rustudio.doc.on_place_opened(function(info)
+                opened += 1
+                assert(info.title == "LazyPlace")
+            end)
+            rustudio.commands.register("meta_only", { title = "Meta Only" }, function()
+                assert(rustudio.doc.place_title() == "LazyPlace")
+                assert(rustudio.doc.root() ~= nil)
+                assert(#rustudio.doc.selection() == 1)
+            end)
+            rustudio.commands.register("scan_tree", { title = "Scan Tree" }, function()
+                local parts = rustudio.doc.find_by_class("Part")
+                local names = {}
+                for _, p in ipairs(parts) do names[p.name] = true end
+                assert(names["P1"] and names["P2b"], "expected P1 and P2b in snapshot")
+            end)
+            "##,
+            &[],
+            &["commands", "doc.read"],
+        );
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        doc.title = "LazyPlace".into();
+        let ws = doc.workspace().unwrap();
+        let p1 = doc.insert(ws, InstanceBuilder::new("Part").with_name("P1"));
+        doc.selection = vec![p1];
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &addon,
+            BTreeSet::from([Capability::Commands, Capability::DocRead]),
+        )
+        .unwrap();
+
+        // Lazy sync + metadata-only reads must NOT build a full DocSnapshot.
+        host.sync_document_lazy(&doc);
+        assert_eq!(host.doc_cell.borrow().full_build_count, 0);
+
+        host.with_doc(&doc, |h| h.invoke_command("test.lazy_doc:meta_only"))
+            .unwrap();
+        assert_eq!(host.doc_cell.borrow().full_build_count, 0);
+
+        // Mutating the document repeatedly (e.g. gizmo drag / rapid edits) must STILL not
+        // build a full DocSnapshot while nothing reads the tree.
+        let p2 = doc.insert(ws, InstanceBuilder::new("Part").with_name("P2"));
+        doc.rename(p2, "P2b");
+        host.sync_document_lazy(&doc);
+        assert_eq!(host.doc_cell.borrow().full_build_count, 0);
+
+        // The exact first tree read materializes the snapshot once and caches it.
+        host.with_doc(&doc, |h| h.invoke_command("test.lazy_doc:scan_tree"))
+            .unwrap();
+        assert_eq!(host.doc_cell.borrow().full_build_count, 1);
+
+        // Subsequent tree reads on the unchanged doc reuse the cached snapshot.
+        host.with_doc(&doc, |h| h.invoke_command("test.lazy_doc:scan_tree"))
+            .unwrap();
+        assert_eq!(host.doc_cell.borrow().full_build_count, 1);
+
+        // Selection-only changes must not trigger a full rebuild either.
+        doc.selection = vec![p2];
+        host.sync_document_lazy(&doc);
+        host.with_doc(&doc, |h| h.invoke_command("test.lazy_doc:scan_tree"))
+            .unwrap();
+        assert_eq!(host.doc_cell.borrow().full_build_count, 1);
+    }
+
+    #[test]
+    fn doc_children_and_find_by_class_support_pagination() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let addon = make_addon(
+            "test.doc_pagination",
+            r##"
+            rustudio.commands.register("check", { title = "Check" }, function()
+                local folders = rustudio.doc.find_by_class("Folder")
+                local box = nil
+                for _, f in ipairs(folders) do
+                    if f.name == "BigBox" then box = f.id end
+                end
+                assert(box ~= nil, "BigBox folder missing")
+
+                -- Paginated children() slices.
+                local c1 = rustudio.doc.children(box, 0, 2)
+                local c2 = rustudio.doc.children(box, 2, 2)
+                local c3 = rustudio.doc.children(box, 4, 2)
+                local c4 = rustudio.doc.children(box, 5, 2)
+                assert(#c1 == 2 and c1[1].name == "Item1" and c1[2].name == "Item2")
+                assert(#c2 == 2 and c2[1].name == "Item3" and c2[2].name == "Item4")
+                assert(#c3 == 1 and c3[1].name == "Item5")
+                assert(#c4 == 0)
+
+                -- Unpaginated children() still returns all 5.
+                local call_all = rustudio.doc.children(box)
+                assert(#call_all == 5)
+
+                -- Paginated find_by_class() slices.
+                local p1 = rustudio.doc.find_by_class("Animation", 0, 2)
+                local p2 = rustudio.doc.find_by_class("Animation", 2, 2)
+                local p3 = rustudio.doc.find_by_class("Animation", 4, 2)
+                local p4 = rustudio.doc.find_by_class("Animation", 10, 2)
+                assert(#p1 == 2 and #p2 == 2 and #p3 == 1 and #p4 == 0)
+                local seen = {}
+                for _, list in ipairs({ p1, p2, p3 }) do
+                    for _, node in ipairs(list) do
+                        seen[node.name] = true
+                    end
+                end
+                for i = 1, 5 do
+                    assert(seen["Item" .. i], "missing paginated Animation Item" .. i)
+                end
+
+                -- Unpaginated find_by_class() still returns all 5.
+                assert(#rustudio.doc.find_by_class("Animation") == 5)
+
+                -- Empty class returns 0 in O(1), and multi-class / base-class queries paginate cleanly.
+                assert(#rustudio.doc.find_by_class("Sound") == 0)
+                local all_bp = rustudio.doc.find_by_class("BasePart")
+                assert(#all_bp >= 2, "expected at least 2 BaseParts")
+                local bp1 = rustudio.doc.find_by_class("BasePart", 0, 1)
+                local bp2 = rustudio.doc.find_by_class("BasePart", 1, #all_bp)
+                assert(#bp1 == 1 and #bp2 == #all_bp - 1 and bp1[1].id ~= bp2[1].id)
+                local multi = rustudio.doc.find_by_classes({ "Animation", "MeshPart" })
+                assert(#multi == 6, "expected 5 Animations + 1 MeshPart")
+            end)
+            "##,
+            &[],
+            &["commands", "doc.read"],
+        );
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let folder = doc.insert(ws, InstanceBuilder::new("Folder").with_name("BigBox"));
+        for i in 1..=5 {
+            doc.insert(
+                folder,
+                InstanceBuilder::new("Animation").with_name(format!("Item{i}")),
+            );
+        }
+        doc.insert(ws, InstanceBuilder::new("Part").with_name("BlockA"));
+        doc.insert(ws, InstanceBuilder::new("MeshPart").with_name("MeshB"));
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &addon,
+            BTreeSet::from([Capability::Commands, Capability::DocRead]),
+        )
+        .unwrap();
+        host.sync_document(&doc);
+        host.invoke_command("test.doc_pagination:check").unwrap();
+    }
+
+    #[test]
+    fn transient_panel_timeout_recovers_while_consecutive_timeouts_pause() {
+        let mut host = AddonHost::in_memory();
+        let addon = make_addon(
+            "test.panel_timeout",
+            r#"
+            local frame = 0
+            rustudio.ui.register_panel("main", { title = "Timeout Test" }, function(ui)
+                frame += 1
+                if frame == 1 then
+                    while true do end
+                end
+                ui:label("recovered:" .. tostring(frame))
+                rustudio.log("recovered:" .. tostring(frame))
+            end)
+            "#,
+            &[],
+            &["ui"],
+        );
+        host.activate_addon_direct(&addon, cap_set(&[Capability::Ui]))
+            .expect("activate");
+
+        let ctx = egui::Context::default();
+        // Frame 1: single transient timeout must NOT permanently brick the panel.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(
+                host.render_panel(ui, "test.panel_timeout:main"),
+                PanelUiAction::None
+            );
+        });
+        out1.textures_delta.clear();
+        assert_eq!(
+            host.runtime_status("test.panel_timeout"),
+            AddonRuntimeStatus::Running
+        );
+        assert_eq!(host.instances["test.panel_timeout"].consecutive_timeouts, 1);
+
+        // Frame 2: panel renders normally and resets `consecutive_timeouts`.
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(
+                host.render_panel(ui, "test.panel_timeout:main"),
+                PanelUiAction::None
+            );
+        });
+        out2.textures_delta.clear();
+        assert_eq!(host.instances["test.panel_timeout"].consecutive_timeouts, 0);
+        assert!(
+            host.addon_logs("test.panel_timeout")
+                .iter()
+                .any(|l| l.message == "recovered:2"),
+            "expected panel to recover after transient timeout: {:?}",
+            host.addon_logs("test.panel_timeout")
+        );
+
+        // Persistent infinite loop still pauses the addon after MAX_CONSECUTIVE_TIMEOUTS frames.
+        let runaway = make_addon(
+            "test.panel_runaway",
+            r#"
+            rustudio.ui.register_panel("main", { title = "Runaway" }, function(_ui)
+                while true do end
+            end)
+            "#,
+            &[],
+            &["ui"],
+        );
+        host.activate_addon_direct(&runaway, cap_set(&[Capability::Ui]))
+            .expect("activate runaway");
+        for _ in 0..MAX_CONSECUTIVE_TIMEOUTS {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = host.render_panel(ui, "test.panel_runaway:main");
+            });
+            out.textures_delta.clear();
+        }
+        assert!(matches!(
+            host.runtime_status("test.panel_runaway"),
+            AddonRuntimeStatus::Error(ref msg) if msg.contains("consecutive timeouts")
+        ));
+    }
+
+    #[test]
+    fn http_roblox_auth_capability_status_and_origin_enforcement() {
+        // 1. Addon WITHOUT `roblox.auth` cannot query status or send `auth = "roblox"`.
+        let mut unprivileged = make_addon(
+            "test.http_no_roblox_auth",
+            r#"
+            rustudio.commands.register("check", { title = "Check" }, function()
+                local ok1, err1 = pcall(function()
+                    return rustudio.http.roblox_auth_status()
+                end)
+                assert(not ok1 and tostring(err1):find("roblox.auth", 1, true))
+                local ok2, err2 = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "https://users.roblox.com/v1/users/authenticated",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok2 and tostring(err2):find("roblox.auth", 1, true))
+                rustudio.log("denied_ok")
+            end)
+            "#,
+            &[],
+            &["commands", "http"],
+        );
+        unprivileged.manifest.permissions.http_domains = vec!["users.roblox.com".to_string()];
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &unprivileged,
+            cap_set(&[Capability::Commands, Capability::Http]),
+        )
+        .expect("activate unprivileged");
+        host.invoke_command("test.http_no_roblox_auth:check").unwrap();
+        assert!(
+            host.addon_logs("test.http_no_roblox_auth")
+                .iter()
+                .any(|l| l.message == "denied_ok")
+        );
+
+        // 2. Addon WITH `roblox.auth` sees signed-out vs signed-in metadata, cannot send
+        //    `auth = "roblox"` to non-`https://*.roblox.com` hosts, and gets a clean 401
+        //    when RusTudio is signed out.
+        let mut authed = make_addon(
+            "test.http_with_roblox_auth",
+            r#"
+            local pending_id = nil
+            rustudio.commands.register("check_signed_out", { title = "Check Out" }, function()
+                local st = rustudio.http.roblox_auth_status()
+                assert(st.signed_in == false and st.user_id == nil)
+                local ok_bad_host, err_bad_host = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "https://evil.example.com/steal",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok_bad_host and tostring(err_bad_host):find("https://*.roblox.com", 1, true))
+                local ok_http, err_http = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "http://users.roblox.com/v1/users/authenticated",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok_http and tostring(err_http):find("https://*.roblox.com", 1, true))
+                pending_id = rustudio.http.request({
+                    method = "GET",
+                    url = "https://users.roblox.com/v1/users/authenticated",
+                    auth = "roblox",
+                })
+                local resp = rustudio.http.poll(pending_id)
+                assert(resp ~= nil and resp.ok == false and resp.status == 401)
+                rustudio.log("signed_out_ok")
+            end)
+            rustudio.commands.register("check_signed_in", { title = "Check In" }, function()
+                local st = rustudio.http.roblox_auth_status()
+                assert(st.signed_in == true)
+                assert(st.user_id == 12345678)
+                assert(st.username == "BuilderBob")
+                assert(st.display_name == "Bob")
+                rustudio.log("signed_in_ok")
+            end)
+            "#,
+            &[],
+            &["commands", "http", "roblox.auth"],
+        );
+        authed.manifest.permissions.http_domains = vec![
+            "users.roblox.com".to_string(),
+            "evil.example.com".to_string(),
+        ];
+
+        host.activate_addon_direct(
+            &authed,
+            cap_set(&[Capability::Commands, Capability::Http, Capability::RobloxAuth]),
+        )
+        .expect("activate authed");
+        host.invoke_command("test.http_with_roblox_auth:check_signed_out")
+            .unwrap();
+        assert!(
+            host.addon_logs("test.http_with_roblox_auth")
+                .iter()
+                .any(|l| l.message == "signed_out_ok")
+        );
+
+        host.sync_roblox_auth(
+            true,
+            Some(12345678),
+            Some("BuilderBob"),
+            Some("Bob"),
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
+        host.invoke_command("test.http_with_roblox_auth:check_signed_in")
+            .unwrap();
+        assert!(
+            host.addon_logs("test.http_with_roblox_auth")
+                .iter()
+                .any(|l| l.message == "signed_in_ok")
+        );
     }
 }

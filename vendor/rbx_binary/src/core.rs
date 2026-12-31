@@ -10,19 +10,16 @@ pub static FILE_MAGIC_HEADER: &[u8] = b"<roblox!";
 pub static FILE_SIGNATURE: &[u8] = b"\x89\xff\x0d\x0a\x1a\x0a";
 pub const FILE_VERSION: u16 = 0;
 
+/// Room made at once for a length read from the file, before its bytes are
+/// seen to be there (rustudio: a damaged length asked for gigabytes).
+pub const READ_AHEAD: usize = 1 << 20;
+
 pub struct ReadInterleavedBufferIter<const N: usize> {
     buffer: Vec<u8>,
     index: usize,
     len: usize,
 }
 
-impl<const N: usize> ReadInterleavedBufferIter<N> {
-    fn new(len: usize) -> Self {
-        let index = 0;
-        let buffer = vec![0; len * N];
-        Self { buffer, index, len }
-    }
-}
 
 impl<const N: usize> Iterator for ReadInterleavedBufferIter<N> {
     type Item = [u8; N];
@@ -102,37 +99,45 @@ pub trait RbxReadExt: Read {
     /// which makes it more strict than Roblox but more likely to be correct.
     fn read_binary_string(&mut self) -> io::Result<Vec<u8>> {
         let length = self.read_le_u32()?;
-
-        let mut value = Vec::with_capacity(length as usize);
-        self.take(length as u64).read_to_end(&mut value)?;
-
-        Ok(value)
+        self.read_bytes(length as usize)
     }
 
     /// Read a UTF-8 encoded string encoded how Roblox model files encode
     /// strings. This function isn't always appropriate because Roblox's formats
     /// generally aren't dilligent about data being valid Unicode.
+    ///
+    /// rustudio: bytes that aren't UTF-8 are read as [`text_from_bytes`] says.
     fn read_string(&mut self) -> io::Result<String> {
-        let length = self.read_le_u32()?;
-        let mut value = String::with_capacity(length as usize);
-        self.take(length as u64).read_to_string(&mut value)?;
-
-        Ok(value)
+        Ok(text_from_bytes(self.read_binary_string()?))
     }
 
     fn read_bool(&mut self) -> io::Result<bool> {
         Ok(self.read_u8()? != 0)
     }
 
+    /// Reads exactly `len` bytes; an error when there are fewer.
+    fn read_bytes(&mut self, len: usize) -> io::Result<Vec<u8>> {
+        let mut value = Vec::with_capacity(len.min(READ_AHEAD));
+        self.take(len as u64).read_to_end(&mut value)?;
+        if value.len() != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+
+        Ok(value)
+    }
+
     /// Create an iterator that reads chunks of N interleaved bytes.
-    /// This function allocates `N * len` bytes before reading.
+    /// This function reads all `N * len` bytes first.
     fn read_interleaved_bytes<const N: usize>(
         &mut self,
         len: usize,
     ) -> io::Result<ReadInterleavedBufferIter<N>> {
-        let mut it = ReadInterleavedBufferIter::new(len);
-        self.read_exact(&mut it.buffer)?;
-        Ok(it)
+        let size = len.checked_mul(N).ok_or(io::ErrorKind::UnexpectedEof)?;
+        Ok(ReadInterleavedBufferIter {
+            buffer: self.read_bytes(size)?,
+            index: 0,
+            len,
+        })
     }
 
     /// Creates an iterator of `len` big-endian i32 values.
@@ -177,11 +182,11 @@ pub trait RbxReadExt: Read {
         &mut self,
         len: usize,
     ) -> io::Result<impl Iterator<Item = i32> + use<Self>> {
-        let mut last = 0;
+        let mut last = 0i32;
         Ok(self
             .read_interleaved_i32_array(len)?
             .map(move |mut referent| {
-                referent += last;
+                referent = last.wrapping_add(referent);
                 last = referent;
                 referent
             }))
@@ -247,7 +252,7 @@ pub trait RbxWriteExt: Write {
     }
 
     fn write_string(&mut self, value: &str) -> io::Result<()> {
-        self.write_binary_string(value.as_bytes())
+        self.write_binary_string(&text_to_bytes(value))
     }
 
     fn write_bool(&mut self, value: bool) -> io::Result<()> {
@@ -431,6 +436,55 @@ impl<'db> PropertyDescriptors<'db> {
             _ => None,
         }
     }
+}
+
+/// The first of 128 private-use characters that stand for the bytes 0x80 to
+/// 0xff where a text isn't UTF-8 (U+10FE80 to U+10FEFF).
+const FIRST_RAW_BYTE: u32 = 0x10_FE80;
+
+fn raw_byte(c: char) -> Option<u8> {
+    let offset = (c as u32).checked_sub(FIRST_RAW_BYTE)?;
+    (offset < 0x80).then_some(0x80 + offset as u8)
+}
+
+/// rustudio: Roblox's strings are bytes, and a `String` is UTF-8. Each byte
+/// that isn't part of a character becomes a character that stands for it, and
+/// [`text_to_bytes`] gives the same bytes back. (The bytes of those characters
+/// themselves are read as if they weren't UTF-8, so nothing is ambiguous.)
+pub fn text_from_bytes(bytes: Vec<u8>) -> String {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(|c| raw_byte(c).is_some()) => return text,
+        Ok(text) => text.into_bytes(),
+        Err(e) => e.into_bytes(),
+    };
+    let mut text = String::with_capacity(bytes.len());
+    let stand_in = |b: u8| char::from_u32(FIRST_RAW_BYTE - 0x80 + b as u32).unwrap();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if raw_byte(c).is_some() {
+                text.extend(c.encode_utf8(&mut [0; 4]).bytes().map(stand_in));
+            } else {
+                text.push(c);
+            }
+        }
+        text.extend(chunk.invalid().iter().copied().map(stand_in));
+    }
+    text
+}
+
+/// The bytes that [`text_from_bytes`] read `text` from.
+pub fn text_to_bytes(text: &str) -> std::borrow::Cow<'_, [u8]> {
+    if !text.chars().any(|c| raw_byte(c).is_some()) {
+        return text.as_bytes().into();
+    }
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match raw_byte(c) {
+            Some(b) => bytes.push(b),
+            None => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    bytes.into()
 }
 
 /// Find the superclass which contains the specified property,

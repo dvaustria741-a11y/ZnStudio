@@ -9,7 +9,7 @@ license.workspace = true
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
 egui-wgpu = "0.36"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 log = "0.4"
 rbx_dom_weak = "4"
 rfd = "0.15"

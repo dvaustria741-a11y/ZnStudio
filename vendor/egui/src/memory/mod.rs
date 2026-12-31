@@ -1280,6 +1280,10 @@ impl Areas {
         self.visible_areas_last_frame.contains(layer_id)
     }
 
+    pub fn visible_this_frame(&self, layer_id: &LayerId) -> bool {
+        self.visible_areas_current_frame.contains(layer_id)
+    }
+
     pub fn is_visible(&self, layer_id: &LayerId) -> bool {
         self.visible_areas_last_frame.contains(layer_id)
             || self.visible_areas_current_frame.contains(layer_id)

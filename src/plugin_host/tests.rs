@@ -459,7 +459,7 @@ fn toolbar_button_and_action_fire_from_the_harness() {
         local m = plugin:GetMouse()
         print("mouse", m.ClassName, m.Name, m.X, m.Y, m == plugin:GetMouse())
         local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 300, 200, 100, 80)
-        print("info", tostring(info), info.FloatingXSize, pcall(function() return info.InitialDockState end))
+        print("info", tostring(info), pcall(function() return info.FloatingXSize end))
         local w = plugin:CreateDockWidgetPluginGui("W", info)
         print("widget", w.ClassName, w.Name, w.Title, w.Enabled, w.Parent and w.Parent.Name)
         "#,
@@ -476,7 +476,7 @@ fn toolbar_button_and_action_fire_from_the_harness() {
     assert!(has(&out, "dup false This plugin cannot create more than one PluginAction with id: \"act\""), "{out:#?}");
     assert!(has(&out, "mouse PluginMouse Instance -1 -1 true"), "{out:#?}");
     assert!(
-        has(&out, "info InitialDockState:Float InitialEnabled:1 InitialEnabledShouldOverrideRestore:0 FloatingXSize:300 FloatingYSize:200 MinWidth:100 MinHeight:80 300 false 'InitialDockState' is not a valid member of DockWidgetPluginGuiInfo"),
+        has(&out, "info InitialDockState:Float InitialEnabled:1 InitialEnabledShouldOverrideRestore:0 FloatingXSize:300 FloatingYSize:200 MinWidth:100 MinHeight:80 false 'FloatingXSize' is not a valid member of DockWidgetPluginGuiInfo"),
         "{out:#?}"
     );
     assert!(has(&out, "widget DockWidgetPluginGui PluginGui  true PluginGuiService"), "{out:#?}");
@@ -912,13 +912,13 @@ fn builtin_plugin_round2_apis_and_security_gates() {
             pbtn:SetDropdownActive(true)
             pbtn:SetDropdownActive(false)
 
-            -- SecurityCapabilities global
+            -- SecurityCapabilities global (Add and Remove answer a new set)
             local caps = SecurityCapabilities.new(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript)
             assert(caps:Contains(Enum.SecurityCapability.Basic))
-            caps:Remove(Enum.SecurityCapability.Basic)
-            assert(not caps:Contains(Enum.SecurityCapability.Basic))
-            caps:Add(Enum.SecurityCapability.Basic)
-            assert(caps:Contains(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript))
+            local less = caps:Remove(Enum.SecurityCapability.Basic)
+            assert(not less:Contains(Enum.SecurityCapability.Basic) and caps:Contains(Enum.SecurityCapability.Basic))
+            local more = less:Add(Enum.SecurityCapability.Basic)
+            assert(more:Contains(Enum.SecurityCapability.Basic, Enum.SecurityCapability.RunClientScript))
 
             -- Plugin callback assignment (Toolbox drag)
             plugin.ProcessAssetInsertionDrag = function() return true end
@@ -2650,4 +2650,262 @@ kfs:Destroy()
     assert_eq!(seq.class.as_str(), "KeyframeSequence");
     assert_eq!(seq.name, "Runni");
     assert_eq!(seq.children().len(), 2, "both keyframes must survive upload snapshot");
+}
+
+#[test]
+fn unload_cancels_wait_for_child_before_create_button_on_stale_toolbar() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let id = h
+        .load(source(
+            "WaitToolbar",
+            r#"
+            local tb = plugin:CreateToolbar("WaitBar")
+            local target = workspace:WaitForChild("LaterPart")
+            tb:CreateButton("Btn", "Tip", "", "Btn")
+            print("created_after_wait", target.Name)
+            "#,
+        ))
+        .unwrap();
+    frames(&mut h, &mut doc, 1);
+    // Add the awaited child and unload the plugin before the legacy queue
+    // resumes WaitForChild: the unloaded plugin's WaitForChild coroutine must
+    // be cancelled so it never calls CreateButton on its unloaded toolbar.
+    let ws = doc.workspace().unwrap();
+    doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("LaterPart"));
+    h.unload(id);
+    frames(&mut h, &mut doc, 4);
+    let out = lines(&mut h);
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "unloaded WaitForChild thread touched stale toolbar: {out:#?}"
+    );
+    assert!(
+        out.iter().all(|l| !l.contains("created_after_wait")),
+        "unloaded plugin resumed after WaitForChild: {out:#?}"
+    );
+}
+
+#[test]
+fn place_switch_with_pending_unload_and_load_never_double_loads_or_errors() {
+    temp_data();
+    let mut doc1 = Document::new_place();
+    let mut h = PluginHost::default();
+    let p_keep = h
+        .load(source(
+            "StepSwitch",
+            r#"
+            print("stepswitch_loaded")
+            local tb = plugin:CreateToolbar("StepBar")
+            local w = plugin:CreateDockWidgetPluginGui("StepW", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 100, 100))
+            tb:CreateButton("StepBtn", "Tip", "", "Step")
+            "#,
+        ))
+        .unwrap();
+    let p_old = h
+        .load(source(
+            "DragifyOld",
+            r#"
+            print("dragify_old_loaded")
+            local tb = plugin:CreateToolbar("DragifyBar")
+            local _ = workspace:WaitForChild("NeverThere", 1)
+            tb:CreateButton("DragBtn", "Tip", "", "Drag")
+            "#,
+        ))
+        .unwrap();
+    frames(&mut h, &mut doc1, 3);
+    let _ = lines(&mut h);
+
+    // Simulate a cloud update/reconcile queuing unload(old) + load(new) right
+    // as Auto-Recovery or Open from Roblox switches to a new Document.
+    h.unload(p_old);
+    let p_new = h
+        .load(source(
+            "DragifyNew",
+            r#"
+            print("dragify_new_loaded")
+            local tb = plugin:CreateToolbar("DragifyBar")
+            local w = plugin:CreateDockWidgetPluginGui("DragW", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 100, 100))
+            tb:CreateButton("DragBtn", "Tip", "", "Drag")
+            print("dragify_ready", w.ClassName)
+            "#,
+        ))
+        .unwrap();
+    // Also queue a duplicate reload of p_keep to ensure commands deduplicate.
+    h.reload(p_keep);
+
+    let mut doc2 = Document::new_place();
+    frames(&mut h, &mut doc2, 4);
+    let out = lines(&mut h);
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "stepswitch_loaded").count(),
+        1,
+        "plugin must load exactly once in new place: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "dragify_old_loaded").count(),
+        0,
+        "unloaded plugin must not load into new place: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "dragify_new_loaded").count(),
+        1,
+        "replacement plugin must load exactly once: {out:#?}"
+    );
+    assert!(has(&out, "dragify_ready DockWidgetPluginGui"), "{out:#?}");
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded") && !l.contains("Cannot create more than one button")),
+        "unexpected toolbar lifecycle error: {out:#?}"
+    );
+    assert!(h.loaded().iter().any(|p| p.id == p_new && p.errors.is_empty()));
+}
+
+#[test]
+fn toolbar_create_button_after_widget_yield_survives_reload_and_place_switch() {
+    temp_data();
+    let mut doc1 = Document::new_place();
+    let mut h = PluginHost::default();
+    let id = h
+        .load(source(
+            "CharacterLoader",
+            r#"
+            print("charloader_start")
+            local tb = plugin:CreateToolbar("Load Character")
+            local w = plugin:CreateDockWidgetPluginGuiAsync("CharLoader", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 200, 200))
+            task.wait(0.1)
+            local btn = tb:CreateButton("LoadChar", "Load", "", "Load")
+            print("charloader_ok", btn.ClassName, w.ClassName)
+            "#,
+        ))
+        .unwrap();
+    // Tick once so the plugin is mid-yield between CreateToolbar and CreateButton,
+    // then reload it before the wait completes.
+    frames(&mut h, &mut doc1, 1);
+    let _ = lines(&mut h);
+    h.reload(id);
+    frames(&mut h, &mut doc1, 12);
+    let out = lines(&mut h);
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "stale yielded toolbar thread errored after reload: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.starts_with("charloader_ok")).count(),
+        1,
+        "reloaded plugin should finish cleanly once: {out:#?}"
+    );
+
+    // Switch places mid-session and ensure it cleanly rebinds without errors.
+    let mut doc2 = Document::new_place();
+    frames(&mut h, &mut doc2, 12);
+    let out2 = lines(&mut h);
+    assert!(
+        out2.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "toolbar error after place switch: {out2:#?}"
+    );
+    assert_eq!(
+        out2.iter().filter(|l| l.starts_with("charloader_ok")).count(),
+        1,
+        "plugin should rebind cleanly once in new place: {out2:#?}"
+    );
+}
+
+/// Issue #194: what a scaling plugin (offset / the parent's box) reads in the
+/// edit DataModel, and that pressing it twice keeps the object where it was.
+#[test]
+fn scale_plugin_converts_offsets_once() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source(
+        "Scale",
+        r#"
+        local function new(class, parent, props)
+            local i = Instance.new(class)
+            for k, v in props or {} do i[k] = v end
+            i.Parent = parent
+            return i
+        end
+        local at, size = UDim2.fromOffset(20, 30), UDim2.fromOffset(100, 60)
+        local screen = new("ScreenGui", game:GetService("StarterGui"))
+        local outer = new("Frame", screen, { Position = UDim2.fromOffset(40, 50), Size = UDim2.fromOffset(400, 300) })
+        local folder = new("Folder", screen)
+        local part = new("Part", workspace, { Size = Vector3.new(8, 4, 1), Anchored = true })
+        local fixed = new("SurfaceGui", part, { CanvasSize = Vector2.new(500, 250) })
+        local studs = new("SurfaceGui", part, { SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud, PixelsPerStud = 50, Face = Enum.NormalId.Front })
+        local board = new("BillboardGui", part, { Size = UDim2.fromOffset(200, 100) })
+        local cases = {}
+        local function case(name, parent, w, hgt)
+            local o = new("Frame", parent, { Name = name, Position = at, Size = size })
+            table.insert(cases, { o = o, w = w, h = hgt })
+        end
+        case("InScreen", screen, 1000, 500)
+        case("InFolder", folder, 1000, 500)
+        case("InFrame", outer, 400, 300)
+        case("InFixedSurface", fixed, 500, 250)
+        case("InStudsSurface", studs, 400, 200)
+        case("InBillboard", board, 200, 100)
+        local S = game:GetService("Selection")
+        local function press(n)
+            for _, o in S:Get() do
+                local holder = o.Parent
+                while not holder:IsA("GuiBase2d") do holder = holder.Parent end
+                local p, was, from = holder.AbsoluteSize, o.AbsoluteSize, o.AbsolutePosition
+                o.Size = UDim2.fromScale(o.Size.X.Scale + o.Size.X.Offset / p.X, o.Size.Y.Scale + o.Size.Y.Offset / p.Y)
+                o.Position = UDim2.fromScale(o.Position.X.Scale + o.Position.X.Offset / p.X, o.Position.Y.Scale + o.Position.Y.Offset / p.Y)
+                -- (read back in the same callback: the new layout)
+                local same = (o.AbsoluteSize - was).Magnitude < 0.01 and (o.AbsolutePosition - from).Magnitude < 0.01
+                -- the other way such plugins size: the drawn box over the holder's
+                local again = o.AbsoluteSize / p
+                print(string.format("%s %d parent %g,%g box %g,%g scale %.3f,%.3f at %.3f,%.3f again %.3f,%.3f same %s", o.Name, n, p.X, p.Y,
+                    was.X, was.Y, o.Size.X.Scale, o.Size.Y.Scale, o.Position.X.Scale, o.Position.Y.Scale, again.X, again.Y, tostring(same)))
+            end
+        end
+        local tb = plugin:CreateToolbar("Tools")
+        local n = 0
+        tb:CreateButton("Scale", "", "", "Scale").Click:Connect(function()
+            if n == 0 then
+                local list = {}
+                for _, c in cases do table.insert(list, c.o) end
+                S:Set(list)
+            end
+            n += 1
+            local v = workspace.CurrentCamera.ViewportSize
+            print(string.format("view %g,%g screen %g,%g", v.X, v.Y, screen.AbsoluteSize.X, screen.AbsoluteSize.Y))
+            press(n)
+        end)
+        "#,
+    ))
+    .unwrap();
+    let view = |rt: &Runtime| {
+        rustudio_engine::runtime::world(&rt.lua).unwrap().input.view_size = [1000.0, 500.0];
+    };
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, view);
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, view);
+    for _ in 0..2 {
+        h.trigger(Trigger::parse("plugin-button:Tools/Scale").unwrap());
+        frames(&mut h, &mut doc, 2);
+    }
+    let out = lines(&mut h);
+    let mut want = Vec::new();
+    for n in 1..=2 {
+        want.push("view 1000,500 screen 1000,500".to_string());
+        for (name, w, hgt) in [
+            ("InScreen", 1000.0, 500.0),
+            ("InFolder", 1000.0, 500.0),
+            ("InFrame", 400.0, 300.0),
+            ("InFixedSurface", 500.0, 250.0),
+            ("InStudsSurface", 400.0, 200.0),
+            ("InBillboard", 200.0, 100.0),
+        ] {
+            let (sx, sy) = (100.0 / w, 60.0 / hgt);
+            want.push(format!(
+                "{name} {n} parent {w},{hgt} box 100,60 scale {sx:.3},{sy:.3} at {:.3},{:.3} again {sx:.3},{sy:.3} same true",
+                20.0 / w,
+                30.0 / hgt
+            ));
+        }
+    }
+    assert_eq!(out, want, "{out:#?}");
 }

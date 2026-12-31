@@ -150,7 +150,7 @@ impl Cat {
     }
 
     /// The category of an engine section named without one (the names the
-    /// bench's `scope` has always used).
+    /// bench's `scope` has always ).
     pub fn from_name(name: &str) -> Cat {
         const RULES: &[(&str, Cat)] = &[
             ("frame", Cat::Frame),

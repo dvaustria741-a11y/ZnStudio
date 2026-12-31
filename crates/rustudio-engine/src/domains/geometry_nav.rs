@@ -65,11 +65,6 @@ fn action_item(v: u32) -> LEnumItem {
     })
 }
 
-fn fmt_f(f: f32) -> String {
-    let s = format!("{f}");
-    if s == "-0" { "0".into() } else { s }
-}
-
 impl UserData for LPathWaypoint {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "PathWaypoint");
@@ -78,12 +73,15 @@ impl UserData for LPathWaypoint {
         f.add_field_method_get("Label", |_, w| Ok(w.label.clone()));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        // `%.9g` of each float, as Roblox prints "{0.333333343, 2, 3}, Jump, label"
+        // (REE tools/parity/expected/tostring.txt `pathwaypoint`).
         m.add_meta_method("__tostring", |_, w, ()| {
+            let g9 = crate::ltypes::g9;
             Ok(format!(
                 "{{{}, {}, {}}}, {}, {}",
-                fmt_f(w.pos.x),
-                fmt_f(w.pos.y),
-                fmt_f(w.pos.z),
+                g9(w.pos.x),
+                g9(w.pos.y),
+                g9(w.pos.z),
                 action_item(w.action).name,
                 w.label
             ))
@@ -1909,6 +1907,53 @@ struct Jobs {
     live: HashMap<u64, Job>,
     /// Each path's newest request: an older one finishing later is dropped.
     latest: HashMap<Ref, u64>,
+    /// The scripts waiting on a request, in the order they asked.
+    parked: Vec<(u64, mlua::Thread)>,
+    /// Frames counted by `due_parked`, for its cadence.
+    frame: u64,
+}
+
+/// How many frames apart the waiting requests resume (REE
+/// pathfinding_compute "in a row": one call after another takes 4 to 8
+/// frames; "at any frame": a call made at any frame 1 to 3 at least, 5 to
+/// 9 at most).
+const RESUME_EVERY: u64 = 6;
+
+/// The threads whose requests resume this frame, in the order they asked:
+/// every `RESUME_EVERY` frames, after Heartbeat and before the frame's
+/// legacy wait() resumptions (REE pathfinding_compute "frame 8 ... before
+/// wait true ... time true"; "together": a frame's calls resume together).
+pub fn due_parked(lua: &Lua) -> Vec<mlua::Thread> {
+    let ids = jobs(lua, |j| {
+        j.frame += 1;
+        if j.parked.is_empty() || j.frame % RESUME_EVERY != 0 {
+            return Vec::new();
+        }
+        std::mem::take(&mut j.parked)
+    });
+    let mut due = Vec::with_capacity(ids.len());
+    for (id, th) in ids {
+        if finish_job(lua, id) {
+            due.push(th);
+        } else {
+            jobs(lua, |j| j.parked.push((id, th)));
+        }
+    }
+    due
+}
+
+/// Drops parked pathfinding waiter threads whose owning script has been stopped.
+pub fn retain_parked(lua: &Lua, mut keep: impl FnMut(&mlua::Thread) -> bool) {
+    let parked = match lua.app_data_mut::<Jobs>() {
+        Some(mut j) if !j.parked.is_empty() => std::mem::take(&mut j.parked),
+        _ => return,
+    };
+    let kept: Vec<_> = parked.into_iter().filter(|(_, th)| keep(th)).collect();
+    if let Some(mut j) = lua.app_data_mut::<Jobs>() {
+        let mut newly_parked = std::mem::take(&mut j.parked);
+        j.parked = kept;
+        j.parked.append(&mut newly_parked);
+    }
 }
 
 fn jobs<R>(lua: &Lua, f: impl FnOnce(&mut Jobs) -> R) -> R {
@@ -2071,7 +2116,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set("PathWaypoint", pw)?;
-    g.set("__geo_nav_done", lua.create_function(|lua, id: f64| Ok(finish_job(lua, id as u64)))?)?;
+    g.set(
+        "__geo_nav_park",
+        lua.create_function(|lua, (id, th): (f64, mlua::Thread)| {
+            jobs(lua, |j| j.parked.push((id as u64, th)));
+            Ok(())
+        })?,
+    )?;
     g.set(
         "__geo_nav",
         lua.create_function(|lua, (name, this, rest): (String, Value, MultiValue)| {
@@ -2091,7 +2142,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         r#"
 local M = __rs_lua_methods
 local nav = __geo_nav
-local done = __geo_nav_done
+local park = __geo_nav_park
 -- (true, request id or false, results…): only the calling script waits
 -- for a request's search on its worker.
 for _, name in {"FindPathAsync", "ComputeRawPathAsync", "ComputeSmoothPathAsync", "ComputeAsync", "CheckOcclusionAsync"} do
@@ -2105,8 +2156,8 @@ for _, name in {"FindPathAsync", "ComputeRawPathAsync", "ComputeSmoothPathAsync"
         if not coroutine.isyieldable() then
             error("thread is not yieldable", 0)
         end
-        task.wait()
-        while not done(job) do task.wait() end
+        park(job, coroutine.running())
+        repeat until coroutine.yield() == true
         return table.unpack(r, 3, r.n)
     end
 end

@@ -19,16 +19,17 @@ use rustudio_account::plugins as rp;
 
 use super::{import, manager, Store};
 
+pub(crate) const COMMANDS: &[&str] = &[
+    "--list-plugins", "--install-plugin", "--uninstall-plugin", "--enable-plugin", "--disable-plugin",
+    "--update-plugin", "--sync-plugins", "--import-studio-plugins", "--search-plugins", "--publish-plugin",
+];
+
 /// Runs a plugin command if `argv` has one. Some(exit code) when it did.
 pub fn run(argv: &[String]) -> Option<i32> {
     let pos = |f: &str| argv.iter().position(|a| a == f);
     let arg = |f: &str| pos(f).and_then(|i| argv.get(i + 1)).cloned();
     let has = |f: &str| pos(f).is_some();
-    let cmds = [
-        "--list-plugins", "--install-plugin", "--uninstall-plugin", "--enable-plugin", "--disable-plugin",
-        "--update-plugin", "--sync-plugins", "--import-studio-plugins", "--search-plugins", "--publish-plugin",
-    ];
-    if !cmds.iter().any(|c| has(c)) {
+    if !COMMANDS.iter().any(|c| has(c)) {
         return None;
     }
     crate::studio_settings::init(false);

@@ -15,7 +15,7 @@
 //! whole-scene sort drew them.
 
 use super::{
-    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, to_raw, total_order_bits, Batch, InstanceRaw, Item,
+    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, shows_for, to_raw, total_order_bits, Batch, InstanceRaw, Item,
     ItemState, Pass, RefSet, Renderer, StaticLayout, CELL, HIDDEN, NO_CELL,
 };
 use crate::occlusion::{OccluderBox, OccluderCell};
@@ -159,7 +159,7 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
             std::sync::Mutex::new(tx)
         });
         if let Ok(tx) = TX.lock() {
-            let _ = tx.send(Box::new(job));
+            let _ = tx.send(Box::new(rustudio_core::loading::counted(job)));
         }
     }
 }
@@ -378,7 +378,8 @@ impl Renderer {
         let members: Vec<Ref> = self.st.cells.list[c as usize].members.iter().copied().collect();
         for r in &members {
             let Some(item) = self.items.get_mut(r) else { continue };
-            if item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
+            let hl_glass = self.highlighted_glass.contains(r);
+            if item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some()) {
                 continue;
             }
             self.st.hide(item);
@@ -393,7 +394,7 @@ impl Renderer {
             let Some(item) = self.items.get(r) else { continue };
             for (i, d) in item.draws.iter().enumerate() {
                 let Some(pass) = pass_of(d).filter(|_| shows(d)) else { continue };
-                let raw = to_raw(d, item.bias);
+                let raw = to_raw(d);
                 let key = super::draw_key(d);
                 let occluder = (pass == Pass::Opaque && raw_is_solid_occluder(&raw))
                     .then(|| self.meshes.get(key.0))
@@ -440,7 +441,7 @@ impl Renderer {
         for (i, &(o, d, radius)) in b.slots.iter().enumerate() {
             let slot = start + i as u32;
             let Some(item) = self.items.get_mut(&b.owners[o as usize]) else { continue };
-            let raw = item.draws.get(d as usize).map_or(HIDDEN, |draw| to_raw(draw, item.bias));
+            let raw = item.draws.get(d as usize).map_or(HIDDEN, to_raw);
             self.st.raw[slot as usize] = raw;
             self.st.radii[slot as usize] = radius;
             if let ItemState::Static(slots) = &mut item.state {
@@ -566,7 +567,6 @@ mod tests {
         let r = Ref::new();
         let mut item = Item {
             draws: Vec::new(),
-            bias: 0.0,
             state: ItemState::Pending,
             moved: Instant::now(),
             cell: NO_CELL,
@@ -680,6 +680,7 @@ mod tests {
                 clouds: None,
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);

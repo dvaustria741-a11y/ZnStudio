@@ -6,8 +6,8 @@
 --   ".Response" (the form Roblox's own MessageBus errors print:
 --   "unsubscribing from a message id not subscribed to:
 --   PermissionsProtocol.HasPermissions.Response", devforum.roblox.com/t/2659679).
---   Nothing outside the DataModel answers: `Call` returns nil and requests
---   without a handler get no response.
+--   Nothing outside the DataModel answers, except what voice chat needs to
+--   know: `Call` returns nil and requests without a handler get no response.
 -- - LocalStorageService / AppStorageService: string items, kept for the Play
 --   session (Roblox keeps them on disk); loaded from the start.
 local rs = ...
@@ -28,12 +28,15 @@ local handlers = {} -- "<protocol>.<method>" -> request handler
 local function deliver(mid, params)
 	local list = subscribers[mid]
 	if not list then return end
-	for conn, sub in pairs(list) do
-		if sub.once then
-			list[conn] = nil
-			owner[conn] = nil
+	-- (a copy: subscribers subscribe and disconnect while they are called)
+	for conn, sub in table.clone(list) do
+		if list[conn] == sub then
+			if sub.once then
+				list[conn] = nil
+				owner[conn] = nil
+			end
+			task.spawn(sub.fn, params)
 		end
-		task.spawn(sub.fn, params)
 	end
 end
 
@@ -82,12 +85,44 @@ M["MessageBusService.Call"] = function(self, key)
 	str_arg(key, 1)
 	return nil
 end
+-- What the CoreScripts ask the app before they offer voice chat, and its
+-- answer in a session with voice (media_voice_chat.rs).
+local function voice_answer(protocol, method, message)
+	if rs.voice_features() == 0 then return nil end
+	-- Is the player in a call with friends? There are none in rustudio.
+	if protocol == "Call" and method == "getCallState" then
+		return { status = "Idle" }
+	end
+	-- May the app use the microphone? rustudio asks the person itself, when
+	-- it is about to be opened. Said once there is something to say into it.
+	local wanted = type(message) == "table" and message.permissions
+	if
+		protocol == "PermissionsProtocol"
+		and (method == "HasPermissions" or method == "PermissionsRequest")
+		and type(wanted) == "table"
+		and #wanted == 1
+		and wanted[1] == "MICROPHONE_ACCESS"
+	then
+		return { status = "AUTHORIZED", missingPermissions = {} }
+	end
+	return nil
+end
 M["MessageBusService.PublishProtocolMethodRequest"] = function(self, protocol, method, message)
 	str_arg(protocol, 1)
 	str_arg(method, 2)
 	local mid = request_id(protocol, method)
 	last[mid] = message
 	deliver(mid, message)
+	local answer = voice_answer(protocol, method, message)
+	if answer then
+		task.defer(function()
+			while protocol == "PermissionsProtocol" and not rs.voice_available() do
+				task.wait(0.5)
+			end
+			M["MessageBusService.PublishProtocolMethodResponse"](self, protocol, method, answer, 0)
+		end)
+		return
+	end
 	local handler = handlers[protocol .. "." .. method]
 	if handler then
 		task.spawn(function()
@@ -730,15 +765,17 @@ end
 
 ------------------------------------------------------------ AvatarChatService / VideoCaptureService / CoreGui / EventIngest / Social / Group / AvatarCreation / Marketplace
 M["AvatarChatService.DebugCounterGet"] = function() return 0 end
-M["AvatarChatService.EnableVoice"] = function() return false end
-M["AvatarChatService.IsEnabled"] = function() return false end
-M["AvatarChatService.IsPlaceEnabled"] = function() return false end
-M["AvatarChatService.IsUniverseEnabled"] = function() return false end
-M["AvatarChatService.PollClientFeatures"] = function() return 0 end
-M["AvatarChatService.PollServerFeatures"] = function() return 0 end
+M["AvatarChatService.EnableVoice"] = function() return rs.voice_features() ~= 0 end
+M["AvatarChatService.IsEnabled"] = function(_, mask, feature)
+	return bit32.band(mask, feature.Value) ~= 0
+end
+M["AvatarChatService.IsPlaceEnabled"] = function() return rs.voice_features() ~= 0 end
+M["AvatarChatService.IsUniverseEnabled"] = function() return rs.voice_features() ~= 0 end
+M["AvatarChatService.PollClientFeatures"] = function() return rs.voice_features() end
+M["AvatarChatService.PollServerFeatures"] = function() return rs.voice_features() end
 M["AvatarChatService.deviceMeetsRequirementsForFeature"] = function() return false end
-M["AvatarChatService.GetClientFeaturesAsync"] = function() return 0 end
-M["AvatarChatService.GetServerFeaturesAsync"] = function() return 0 end
+M["AvatarChatService.GetClientFeaturesAsync"] = function() return rs.voice_features() end
+M["AvatarChatService.GetServerFeaturesAsync"] = function() return rs.voice_features() end
 
 M["VideoCaptureService.GetCameraDevices"] = function() return {} end
 M["CoreGui.SetUserGuiRendering"] = function() end
@@ -760,32 +797,27 @@ M["AvatarCreationService.HandleSelfieConsentResult"] = function() end
 M["AvatarCreationService.HandleSelfieQRResult"] = function() end
 M["AvatarCreationService.CreateCageMeshPartsWithScaleForExportAsync"] = function() return Instance.new("Folder") end
 
-M["MarketplaceService.IsPurchaseSimulated"] = function() return false end
-M["MarketplaceService.PlayerCanMakePurchases"] = function() return false end
 M["MarketplaceService.GetAvailableSubscriptionProductsAsync"] = function() return {} end
 M["MarketplaceService.GetRobuxBalance"] = function() return 0 end
 M["MarketplaceService.GetSubscriptionPurchaseInfoAsync"] = function() return {} end
 M["MarketplaceService.GetUserSubscriptionDetailsInternalAsync"] = function() return {} end
 M["MarketplaceService.PerformBulkPurchase"] = function() return {} end
-M["MarketplaceService.PerformPurchase"] = function() return {} end
-M["MarketplaceService.PerformPurchaseV2"] = function() return {} end
 M["MarketplaceService.PerformSubscriptionPurchase"] = function() return "" end
 for _, n in {
-	"ClearProductInfoCaches", "PrepareCollectiblesPurchase", "PromptCollectiblesPurchase",
+	"PrepareCollectiblesPurchase", "PromptCollectiblesPurchase",
 	"PromptNativePurchase", "PromptNativePurchaseWithLocalPlayer",
 	"PromptNativePurchaseWithLocalPlayerWithPaymentSessionId", "PromptNativePurchaseWithPaymentSessionId",
 	"PromptRobloxPurchase", "PromptThirdPartyPurchase", "RedeemGamePassFreeTrial",
 	"RefreshBulkPurchase", "ReportAssetSale", "ReportRobuxUpsellStarted",
 	"SignalAssetTypePurchased", "SignalCheckPlayerHasRobloxSubscription",
 	"SignalClientPurchaseSuccess", "SignalMockPurchasePremium", "SignalMockPurchaseRobloxSubscription",
-	"SignalPromptBulkPurchaseFinished", "SignalPromptBundlePurchaseFinished",
+	"SignalPromptBundlePurchaseFinished",
 	"SignalPromptGamePassPurchaseFinished", "SignalPromptPremiumPurchaseFinished",
 	"SignalPromptProductPurchaseFinished", "SignalPromptPurchaseFinished",
 	"SignalPromptRobloxSubscriptionPurchaseFinished", "SignalPromptSubscriptionPurchaseFinished",
 	"SignalRobuxTransferCompleted", "SignalServerLuaDialogClosed",
 	"SignalUserSubscriptionStatusChanged", "PerformCancelSubscription",
 	"PerformSubscriptionPurchaseV2", "PerformSubscriptionPurchaseV3Async",
-	"PerformSubscriptionPurchaseWithRobuxAsync",
 } do
 	M["MarketplaceService." .. n] = function() end
 end
@@ -847,7 +879,6 @@ M["SoundService.GetAudioApiByDefault"] = function() return false end
 M["SoundService.SetAudioApiByDefault"] = function() end
 M["SoundService.GetPeakLevel"] = function() return 0 end
 M["SoundService.GetListenerWorldCFrame"] = function() return CFrame.new() end
-M["SoundService.GetAudioInstances"] = function() return {} end
 M["SoundService.GetSoundMemoryData"] = function() return {} end
 
 ------------------------------------------------------------ MaterialService

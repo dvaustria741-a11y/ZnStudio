@@ -16,15 +16,20 @@ unsafe extern "C" {
     fn rustudio_ios_show_keyboard();
     fn rustudio_ios_hide_keyboard();
     fn rustudio_ios_set_keyboard_accessory_hidden(hidden: bool);
+    fn rustudio_ios_set_keyboard_autocorrect(enabled: bool);
     fn rustudio_ios_set_orientation(mode: u8);
     fn rustudio_ios_haptic(kind: u8);
+    fn rustudio_ios_use_microphone(on: bool) -> i32;
 
     fn rustudio_ios_clipboard_set(text: *const c_char);
     fn rustudio_ios_clipboard_get() -> *mut c_char;
     fn rustudio_ios_share_text(title: *const c_char, text: *const c_char) -> bool;
+    fn rustudio_ios_update_browser(frame: *const c_char);
+    fn rustudio_ios_browser_status() -> *mut c_char;
     fn rustudio_ios_open_url(url: *const c_char);
 
     fn rustudio_ios_low_memory() -> bool;
+    fn rustudio_ios_take_memory_warning() -> bool;
     fn rustudio_ios_memory_stats(out_footprint_mb: *mut u64, out_avail_mb: *mut u64);
     fn rustudio_ios_memory_breakdown(
         out_heap_used_mb: *mut u64,
@@ -53,10 +58,17 @@ unsafe extern "C" {
     fn rustudio_ios_has_hardware_keyboard() -> bool;
     fn rustudio_ios_modifier_flags() -> u32;
     fn rustudio_ios_pop_input_event() -> *mut c_char;
+    fn rustudio_ios_set_pointer_capture(capture: bool);
+    fn rustudio_ios_sync_text_selection(json_utf8: *const c_char);
+    fn rustudio_ios_clear_text_selection();
     fn rustudio_ios_set_input_wake_cb(cb: Option<extern "C" fn()>);
     fn rustudio_ios_set_objc_exception_cb(
         cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
     );
+    fn rustudio_ios_set_export_cb(cb: Option<extern "C" fn(*const c_char, i32, *const c_char)>);
+    fn rustudio_ios_set_thermal_cb(cb: Option<extern "C" fn(i32, bool)>);
+    fn rustudio_ios_thermal_state() -> i32;
+    fn rustudio_ios_low_power_mode() -> bool;
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -99,12 +111,22 @@ pub fn set_keyboard_accessory_hidden(hidden: bool) {
     unsafe { rustudio_ios_set_keyboard_accessory_hidden(hidden) };
 }
 
+pub fn set_keyboard_autocorrect(enabled: bool) {
+    unsafe { rustudio_ios_set_keyboard_autocorrect(enabled) };
+}
+
 pub fn set_orientation(mode: u8) {
     unsafe { rustudio_ios_set_orientation(mode) };
 }
 
 pub fn haptic(kind: u8) {
     unsafe { rustudio_ios_haptic(kind) };
+}
+
+/// Sets the audio session up for recording, or back. 0 while the system asks
+/// (this starts it), 1 granted, 2 refused.
+pub fn use_microphone(on: bool) -> i32 {
+    unsafe { rustudio_ios_use_microphone(on) }
 }
 
 pub fn clipboard_set(text: &str) {
@@ -122,6 +144,14 @@ pub fn share_text(title: &str, text: &str) -> bool {
     unsafe { rustudio_ios_share_text(t.as_ptr(), b.as_ptr()) }
 }
 
+pub fn update_browser(frame: &str) {
+    unsafe { rustudio_ios_update_browser(to_cstring(frame).as_ptr()) }
+}
+
+pub fn browser_status() -> Option<String> {
+    take_owned_string(unsafe { rustudio_ios_browser_status() })
+}
+
 pub fn open_url(url: &str) {
     let u = to_cstring(url);
     unsafe { rustudio_ios_open_url(u.as_ptr()) };
@@ -129,6 +159,13 @@ pub fn open_url(url: &str) {
 
 pub fn low_memory() -> bool {
     unsafe { rustudio_ios_low_memory() }
+}
+
+/// Consumes a pending `UIApplicationDidReceiveMemoryWarningNotification` once.
+/// Used exclusively by the frame-level trim handler so passive `low_memory()`
+/// readers (VRAM caps, streaming, CoreScripts) never swallow an OS warning.
+pub fn take_memory_warning() -> bool {
+    unsafe { rustudio_ios_take_memory_warning() }
 }
 
 pub fn memory_stats_mb() -> (u64, u64) {
@@ -204,6 +241,26 @@ pub fn modifier_flags() -> u32 {
     unsafe { rustudio_ios_modifier_flags() }
 }
 
+/// Requests or releases iOS 14+ hardware pointer lock (`prefersPointerLocked`
+/// + `GCMouse` relative motion deltas) for RMB camera orbit, First Person, and
+/// Shift Lock.
+pub fn set_pointer_capture(capture: bool) {
+    unsafe { rustudio_ios_set_pointer_capture(capture) };
+}
+
+/// Syncs the focused `TextEdit`'s visible text window, selection range, and per-row
+/// screen geometry (JSON UTF-8) to `IosBridge.swift` for native UIKit `UITextInput`
+/// + `UITextInteraction` grabber handles, magnifying loupe, and edit callout menu.
+pub fn sync_text_selection(json_utf8: &str) {
+    let c = to_cstring(json_utf8);
+    unsafe { rustudio_ios_sync_text_selection(c.as_ptr()) };
+}
+
+/// Clears the active native UIKit text-selection snapshot when no `TextEdit` is focused.
+pub fn clear_text_selection() {
+    unsafe { rustudio_ios_clear_text_selection() };
+}
+
 /// Drains queued hardware keyboard, `UITextInput` (text/backspace/floating cursor),
 /// and UIKit edit-action events from `IosBridge.swift`.
 pub fn take_input_events() -> Vec<String> {
@@ -238,10 +295,59 @@ pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
     unsafe { rustudio_ios_set_input_wake_cb(Some(ios_input_wake_trampoline)) };
 }
 
+extern "C" fn ios_export_trampoline(id: *const c_char, code: i32, detail: *const c_char) {
+    // SAFETY: Swift passes NUL-terminated strings that live for this call.
+    let text = |p: *const c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+    if let Some(id) = text(id) {
+        crate::export_outcome::report(id, crate::export_outcome::ExportOutcome::from_native(code, text(detail)));
+    }
+}
+
+/// Lets `IosBridge.swift` report how each staged export ended (see
+/// [`crate::export_outcome`]).
+pub fn watch_exports() {
+    unsafe { rustudio_ios_set_export_cb(Some(ios_export_trampoline)) };
+}
+
 /// Registers a callback invoked by `IosBridge.swift`'s `NSSetUncaughtExceptionHandler`
 /// before Objective-C aborts the process.
 pub fn set_objc_exception_callback(
     cb: extern "C" fn(*const c_char, *const c_char, *const c_char),
 ) {
     unsafe { rustudio_ios_set_objc_exception_cb(Some(cb)) };
+}
+
+/// Registers a C callback invoked whenever `ProcessInfo.thermalState` or
+/// `isLowPowerModeEnabled` changes (and immediately once with the current values).
+pub fn set_thermal_callback(cb: Option<extern "C" fn(i32, bool)>) {
+    unsafe { rustudio_ios_set_thermal_cb(cb) };
+}
+
+/// Current `ProcessInfo.processInfo.thermalState.rawValue` (`0`..=`3`).
+pub fn thermal_state() -> i32 {
+    unsafe { rustudio_ios_thermal_state() }
+}
+
+/// Current `ProcessInfo.processInfo.isLowPowerModeEnabled`.
+pub fn low_power_mode() -> bool {
+    unsafe { rustudio_ios_low_power_mode() }
+}
+
+pub fn browse_devices(on: bool) {
+    unsafe extern "C" { fn rustudio_ios_browse_devices(on: bool); }
+    unsafe { rustudio_ios_browse_devices(on) }
+}
+pub fn nearby_devices() -> String {
+    unsafe extern "C" { fn rustudio_ios_nearby_devices() -> *mut c_char; }
+    take_owned_string(unsafe { rustudio_ios_nearby_devices() }).unwrap_or_default()
+}
+
+/// Publish a short-lived Bonjour request for one selected editor.
+pub fn device_request(port: u16, target: &str, invite: &str) {
+    unsafe extern "C" {
+        fn rustudio_ios_device_request(port: u16, target: *const c_char, invite: *const c_char);
+    }
+    if let (Ok(target), Ok(invite)) = (CString::new(target), CString::new(invite)) {
+        unsafe { rustudio_ios_device_request(port, target.as_ptr(), invite.as_ptr()) };
+    }
 }

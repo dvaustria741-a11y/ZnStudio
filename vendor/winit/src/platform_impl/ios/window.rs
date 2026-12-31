@@ -73,6 +73,40 @@ declare_class!(
     }
 );
 
+/// rustudio: Under UIScene lifecycle (mandatory on iOS/iPadOS 27+ when linked
+/// against SDK 27+), UIWindows created with `initWithFrame:` without a
+/// `windowScene` are invisible. Find the connected foreground `UIWindowScene`
+/// when available.
+fn active_window_scene(mtm: MainThreadMarker) -> Option<Retained<AnyObject>> {
+    let app = UIApplication::sharedApplication(mtm);
+    let responds: bool =
+        unsafe { msg_send![&app, respondsToSelector: objc2::sel!(connectedScenes)] };
+    if !responds {
+        return None;
+    }
+    let scenes: Retained<AnyObject> = unsafe { msg_send_id![&app, connectedScenes] };
+    let arr: Retained<AnyObject> = unsafe { msg_send_id![&scenes, allObjects] };
+    let count: usize = unsafe { msg_send![&arr, count] };
+    let window_scene_cls = objc2::runtime::AnyClass::get("UIWindowScene")?;
+    let mut fallback: Option<Retained<AnyObject>> = None;
+    for i in 0..count {
+        let scene: Retained<AnyObject> = unsafe { msg_send_id![&arr, objectAtIndex: i] };
+        let is_ws: bool = unsafe { msg_send![&scene, isKindOfClass: window_scene_cls] };
+        if !is_ws {
+            continue;
+        }
+        // UISceneActivationStateForegroundActive == 0, ForegroundInactive == 1.
+        let state: isize = unsafe { msg_send![&scene, activationState] };
+        if state == 0 {
+            return Some(scene);
+        }
+        if state == 1 || fallback.is_none() {
+            fallback = Some(scene);
+        }
+    }
+    fallback
+}
+
 impl WinitUIWindow {
     pub(crate) fn new(
         mtm: MainThreadMarker,
@@ -80,9 +114,25 @@ impl WinitUIWindow {
         frame: CGRect,
         view_controller: &UIViewController,
     ) -> Retained<Self> {
-        let this: Retained<Self> = unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
+        let scene = active_window_scene(mtm);
+        let this: Retained<Self> = if let Some(ref ws) = scene {
+            unsafe { msg_send_id![mtm.alloc(), initWithWindowScene: &**ws] }
+        } else {
+            unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] }
+        };
 
         this.setRootViewController(Some(view_controller));
+
+        if let Some(ref ws) = scene {
+            let delegate: Option<Retained<AnyObject>> = unsafe { msg_send_id![&**ws, delegate] };
+            if let Some(delegate) = delegate {
+                let has_set_window: bool =
+                    unsafe { msg_send![&delegate, respondsToSelector: objc2::sel!(setWindow:)] };
+                if has_set_window {
+                    let _: () = unsafe { msg_send![&delegate, setWindow: &*this] };
+                }
+            }
+        }
 
         match window_attributes.fullscreen.clone().map(Into::into) {
             Some(Fullscreen::Exclusive(ref video_mode)) => {
@@ -184,13 +234,12 @@ impl Inner {
     }
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
-        let scale_factor = self.scale_factor();
-        let safe_area = self.safe_area_screen_space();
-        let size = LogicalSize {
-            width: safe_area.size.width as f64,
-            height: safe_area.size.height as f64,
-        };
-        size.to_physical(scale_factor)
+        // rustudio: Return the full UIView / CAMetalLayer bounds rather than
+        // `safe_area_screen_space()`. Subtracting `safeAreaInsets` shrinks the
+        // Metal swapchain relative to the full-bleed UIView, stretching squares
+        // (e.g. Start Page thumbnails) and desyncing full-window touch points
+        // from egui coordinates; Rustudio handles safe-area insets explicitly.
+        self.outer_size()
     }
 
     pub fn outer_size(&self) -> PhysicalSize<u32> {
@@ -506,7 +555,13 @@ impl Window {
             Some(Fullscreen::Borderless(None)) | None => &main_screen,
         };
 
-        let screen_bounds = screen.bounds();
+        let screen_bounds = active_window_scene(mtm)
+            .map(|ws| {
+                let cs: Retained<AnyObject> = unsafe { msg_send_id![&ws, coordinateSpace] };
+                let bounds: CGRect = unsafe { msg_send![&cs, bounds] };
+                bounds
+            })
+            .unwrap_or_else(|| screen.bounds());
 
         let frame = match window_attributes.inner_size {
             Some(dim) => {

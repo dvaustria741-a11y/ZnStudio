@@ -140,7 +140,7 @@ Planned new workspace crate/folder structure (additive, preserving desktop build
   - Full `ScreenGui`, `SurfaceGui`, and `BillboardGui` rendering & input hit-testing.
   - Full R15 & R6 Humanoid rigs (bundled mesh & animation assets), procedural & keyframe animations, and built-in default `Health` & `Animate` character scripts.
   - Clean **Stop (Shift+F5)** restoration of the exact edit DataModel.
-- [ ] Web Audio playback (`AudioContext` backend) unlocked cleanly on user Play gesture + Browser Pointer Lock API polish.
+- [x] Web Audio playback (`AudioContext` backend) unlocked cleanly on user Play gesture + Browser Pointer Lock API polish.
 
 **Done when:** Pressing Play in the browser spawns a controllable R15/R6 character in the Castle place (and user-uploaded `.rbxl` places) with working collisions, Luau gameplay scripts, GUIs, and Stop restores the exact edit DataModel.
 

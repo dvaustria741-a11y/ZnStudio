@@ -59,9 +59,7 @@ pub fn show_animation_editor_panel(
         ui.ctx().data_mut(|d| {
             d.remove::<Rect>(egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY));
         });
-        if let Some(name) = show_start_screen(ui, state, &theme) {
-            result.menu_cmd = Some(MenuCommand::CreateNew(name));
-        }
+        result.menu_cmd = show_start_screen(ui, state, &theme);
         result.dialog_outcome = show_active_dialog(ui.ctx(), state, &theme);
         show_toasts(ui.ctx(), panel_rect, state, &theme, dt);
         return result;
@@ -368,6 +366,8 @@ pub fn show_animation_editor_panel(
             egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY),
             no_scroll_rect,
         );
+        d.insert_temp(egui::Id::new("ace_timeline_ruler_rect"), timeline_rect);
+        d.insert_temp(egui::Id::new("ace_timeline_body_rect"), body_rect);
     });
 
     let metrics = TimelineMetrics::from_state(timeline_rect, state);
@@ -535,7 +535,7 @@ pub fn show_animation_editor_panel(
 // Playback Heartbeat
 // ============================================================================
 
-fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
+pub(crate) fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
     let play_state = state.playback.play_state;
     if !matches!(play_state, PlayState::Play | PlayState::Reverse) {
         return false;

@@ -63,10 +63,10 @@ impl Group {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Group::Read => "Explorer tree, properties, script source, Output, screenshots, profiler captures, Team Create status",
+            Group::Read => "Explorer tree, properties, script source, Output, screenshots, profiler captures, Team Create status, Roblox badge info",
             Group::Edit => "Properties, scripts, instances, Luau in the edit DataModel, project folders and models, plugins, undo",
             Group::Play => "Play / Run / Stop, Luau on the Play server or client, keys and clicks, the camera",
-            Group::Places => "Open a place file, a Roblox place or a Team Create session; save copies to files; upload assets to Roblox",
+            Group::Places => "Open a place file, a Roblox place or a Team Create session; save copies to files; upload assets and manage badges on Roblox",
             Group::Live => "Edits while the open place is a live Team Create session reach every collaborator; committing and discarding script drafts",
             Group::Blender => "Lets the AI run Python in a connected Blender, look at its viewport and bring exported models into this place. Turn on only when you want the AI to use Blender",
         }
@@ -188,7 +188,7 @@ impl McpSettings {
     /// web session id) made if there wasn't one.
     pub fn load(file: Option<&std::path::Path>) -> McpSettings {
         #[cfg(not(target_arch = "wasm32"))]
-        let mut s = file
+        let loaded = file
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| match serde_json::from_str::<McpSettings>(&t) {
                 Ok(s) => Some(s),
@@ -196,8 +196,11 @@ impl McpSettings {
                     eprintln!("rustudio: ignoring the MCP settings ({e})");
                     None
                 }
-            })
-            .unwrap_or_default();
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        let migrate = loaded.as_ref().is_some_and(|s| s.token.len() < 16 || s.session_id.len() < 12);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut s = loaded.unwrap_or_default();
 
         #[cfg(target_arch = "wasm32")]
         let mut s = {
@@ -215,23 +218,65 @@ impl McpSettings {
         if s.session_id.len() < 12 {
             s.session_id = new_session_id();
         }
+        // Older native settings predate the relay. Persist a generated session
+        // once so an already-configured remote client still works after restart.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(file) = file.filter(|_| migrate) {
+            if let Err(e) = s.save(file) {
+                eprintln!("rustudio: could not persist MCP settings migration ({e})");
+            }
+        }
         s
+    }
+
+    /// Whether `file` lacks this token or session id (no file yet, or one from
+    /// before session ids). A file that can't be read is left as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn identity_unsaved(&self, file: &std::path::Path) -> bool {
+        match std::fs::read_to_string(file) {
+            Ok(t) => serde_json::from_str::<McpSettings>(&t).is_ok_and(|kept| kept.token != self.token || kept.session_id != self.session_id),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, file: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = file
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("mcp.json"));
+        tmp_name.push(format!(".{}.{seq}.tmp", std::process::id()));
+        let tmp = file.with_file_name(tmp_name);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+        let write_res = opts
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{}: {e}", file.display()));
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -330,6 +375,35 @@ mod tests {
         std::fs::write(&file, r#"{"enabled": true, "future": 1}"#).unwrap();
         let partial = McpSettings::load(Some(&file));
         assert!(partial.enabled && partial.port == DEFAULT_PORT && partial.token.len() == 32);
+        assert_eq!(partial, McpSettings::load(Some(&file)), "migration must keep the same relay URL and token");
+        std::fs::write(&file, "{invalid").unwrap();
+        let _ = McpSettings::load(Some(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{invalid");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Settings from before session ids got a new one, so a new address, at
+    /// every start.
+    #[test]
+    fn an_address_made_for_old_settings_is_the_next_runs_too() {
+        let dir = std::env::temp_dir().join(format!("rustudio-mcp-identity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mcp.json");
+        assert!(McpSettings::load(None).identity_unsaved(&file), "no file yet");
+        std::fs::write(&file, r#"{"enabled": true, "token": "0123456789abcdef0123456789abcdef", "groups": {"live": true}}"#).unwrap();
+        let run = || {
+            let mut mcp = crate::mcp::Mcp::default();
+            mcp.load_settings(Some(file.clone()));
+            mcp.settings.clone()
+        };
+        let (first, second) = (run(), run());
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(second.token, "0123456789abcdef0123456789abcdef");
+        assert!(second.enabled && second.groups.live);
+        // One that doesn't parse is the person's to repair.
+        std::fs::write(&file, "{ broken").unwrap();
+        run();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

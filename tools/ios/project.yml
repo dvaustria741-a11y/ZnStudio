@@ -58,4 +58,5 @@ targets:
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: UIKit.framework
+      - sdk: WebKit.framework
       - sdk: UniformTypeIdentifiers.framework

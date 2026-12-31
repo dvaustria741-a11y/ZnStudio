@@ -235,10 +235,9 @@ fn parse_roblox_error(body: &str, status: u16, what: &str) -> Error {
     if snippet.is_empty() {
         Error::new(format!("{what} failed (HTTP {status})"))
     } else {
-        Error::new(format!(
-            "{what} failed (HTTP {status}): {}",
-            &snippet[..snippet.len().min(200)]
-        ))
+        // (By characters: a byte count can end inside an accented one.)
+        let start: String = snippet.chars().take(200).collect();
+        Error::new(format!("{what} failed (HTTP {status}): {start}"))
     }
 }
 
@@ -1281,6 +1280,14 @@ mod tests {
 
     fn path_only(raw: &str) -> &str {
         raw.split('?').next().unwrap_or(raw)
+    }
+
+    #[test]
+    fn an_error_page_in_any_language_is_cut_between_characters() {
+        // A proxy's or a Wi-Fi sign-in page: byte 200 falls inside a letter.
+        let page = format!("<{}", "é".repeat(300));
+        let error = parse_roblox_error(&page, 403, "Loading collaborators").to_string();
+        assert!(error.ends_with(&format!("(HTTP 403): <{}", "é".repeat(199))), "{error}");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Resolve Roblox Sound/SoundGroup properties without coupling the mixer to the DOM.
-use crate::audio_dsp::{rolloff, Effect, Settings};
+use crate::audio_dsp::{pan_amount, rolloff, Effect, Settings};
 use rustudio_core::{
     doc::{self, Document},
     math::Xform,
@@ -14,6 +14,19 @@ fn number(d: &Document, r: Ref, k: &str, default: f32) -> f32 {
         Some(Variant::Int32(x)) => x as f32,
         _ => default,
     }
+}
+fn number_any(d: &Document, r: Ref, keys: &[&str], default: f32) -> f32 {
+    if let Some(inst) = d.dom.get_by_ref(r) {
+        for &k in keys {
+            match inst.properties.get(&rbx_dom_weak::ustr(k)) {
+                Some(Variant::Float32(x)) => return *x,
+                Some(Variant::Float64(x)) => return *x as f32,
+                Some(Variant::Int32(x)) => return *x as f32,
+                _ => {}
+            }
+        }
+    }
+    keys.first().map_or(default, |&k| number(d, r, k, default))
 }
 fn effects(d: &Document, r: Ref) -> Vec<Effect> {
     let mut out = vec![];
@@ -66,6 +79,10 @@ fn effects(d: &Document, r: Ref) -> Vec<Effect> {
                         .iter()
                         .map(|(k, v)| number(d, *child, k, *v))
                         .collect(),
+                    side: match d.prop(*child, "SideChain") {
+                        Some(Variant::Ref(from)) if from.is_some() && c == "CompressorSoundEffect" => Some(key(from)),
+                        _ => None,
+                    },
                 },
             ));
         }
@@ -204,6 +221,7 @@ pub fn settings(
                 gain: number(d, group, "Volume", 1.).clamp(0., 10.),
                 pan: None,
                 effects: effects(d, group),
+                meter: Some(key(group)),
             },
         ));
         group = d
@@ -227,12 +245,14 @@ pub fn settings(
                     gain: 1.0,
                     pan: None,
                     effects: vec![reverb],
+                    meter: None,
                 },
             ),
         );
     }
     let mut s = Settings {
         effects: effects(d, r),
+        meter: Some(key(r)),
         ..Settings::default()
     };
     let parent = d
@@ -249,11 +269,11 @@ pub fn settings(
             s.gain = rolloff(
                 scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
                 distance,
-                number(d, r, "RollOffMinDistance", 10.),
-                number(d, r, "RollOffMaxDistance", 10000.),
+                number_any(d, r, &["RollOffMinDistance", "EmitterSize", "MinDistance"], 10.),
+                number_any(d, r, &["RollOffMaxDistance", "MaxDistance"], 10000.),
                 scale,
             );
-            s.pan = Some(delta.normalize_or_zero().dot(right));
+            s.pan = Some(pan_amount(delta.dot(right), distance));
         }
     }
     (groups, s)
@@ -272,7 +292,7 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         1 => [1.5, 1.0, 1.0, -8.0, 0.0],    // GenericReverb
         2 => [0.17, 1.0, 1.0, -7.8, 0.0],   // PaddedCell
         3 => [0.17, 1.0, 1.0, -7.8, 0.0],   // Room
-        4 => [1.5, 0.6, 1.0, 0.5, 0.0],     // Bathroom
+        4 => [1.5, 0.6, 1.0, -6.0, 0.0],    // Bathroom
         5 => [0.5, 1.0, 1.0, -19.0, 0.0],   // LivingRoom
         6 => [2.3, 1.0, 1.0, -8.5, 0.0],    // StoneRoom
         7 => [4.3, 1.0, 1.0, -11.7, 0.0],   // Auditorium
@@ -290,14 +310,15 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         19 => [1.5, 1.0, 1.0, -5.0, 0.0],   // Quarry
         20 => [1.5, 1.0, 0.21, -28.0, 0.0], // Plain
         21 => [1.7, 1.0, 1.0, -19.5, 0.0],  // ParkingLot
-        22 => [2.8, 0.6, 0.8, 1.2, 0.0],    // SewerPipe
-        23 => [1.5, 1.0, 1.0, 7.0, 0.0],    // UnderWater
+        22 => [2.8, 0.6, 0.8, -4.0, 0.0],   // SewerPipe
+        23 => [1.5, 1.0, 1.0, -4.0, -3.0],  // UnderWater
         _ => [1.5, 1.0, 1.0, -8.0, 0.0],
     };
     Some(Effect {
         id: AMBIENT_REVERB_FX_ID,
         kind: "ReverbSoundEffect".to_string(),
         p: params.to_vec(),
+        side: None,
     })
 }
 
@@ -324,8 +345,20 @@ pub fn emitter_pos_and_part(d: &Document, r: Ref) -> Option<(Vec3, Ref)> {
 }
 
 /// Computes Roblox's 3D Doppler pitch multiplier for a sound from `SoundService.DopplerScale`
-/// and `SoundService.DistanceFactor` (default `3.33` studs/m, speed of sound `343 m/s`).
+/// and `SoundService.DistanceFactor` (default `3.33` studs/m, speed of sound `340 m/s`).
 pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Vec3) -> f32 {
+    doppler_factor_with_velocity(d, r, listener_pos, listener_vel, None)
+}
+
+/// Computes Roblox's 3D Doppler pitch multiplier using an explicit `emitter_vel` when supplied
+/// (falling back to DOM `AssemblyLinearVelocity` / `Velocity` when `None`).
+pub fn doppler_factor_with_velocity(
+    d: &Document,
+    r: Ref,
+    listener_pos: Vec3,
+    listener_vel: Vec3,
+    emitter_vel: Option<Vec3>,
+) -> f32 {
     let Some((emitter_pos, host_part)) = emitter_pos_and_part(d, r) else {
         return 1.0;
     };
@@ -336,15 +369,21 @@ pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Ve
     if doppler_scale <= 1e-4 {
         return 1.0;
     }
-    let emitter_vel = match d
-        .prop(host_part, "AssemblyLinearVelocity")
-        .or_else(|| d.prop(host_part, "Velocity"))
-    {
-        Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
-            Vec3::new(v.x, v.y, v.z)
-        }
-        _ => Vec3::ZERO,
-    };
+    let emitter_vel = emitter_vel
+        .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+        .unwrap_or_else(|| {
+            match d
+                .prop(host_part, "AssemblyLinearVelocity")
+                .or_else(|| d.prop(host_part, "Velocity"))
+            {
+                Some(Variant::Vector3(v))
+                    if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() =>
+                {
+                    Vec3::new(v.x, v.y, v.z)
+                }
+                _ => Vec3::ZERO,
+            }
+        });
     if listener_vel.length_squared() < 1e-4 && emitter_vel.length_squared() < 1e-4 {
         return 1.0;
     }
@@ -354,8 +393,8 @@ pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Ve
     }
     let dist_factor = number(d, service, "DistanceFactor", 3.33).max(0.1);
     let speed_of_sound = 340.0 * dist_factor;
-    // Positive radial velocity along listener -> emitter means moving away (lower pitch);
-    // negative means approaching (higher pitch).
+    // `dir` points from listener toward emitter:
+    // listener moving along `dir` approaches (higher pitch); emitter moving along `dir` recedes (lower pitch).
     let vl = listener_vel.dot(dir) * doppler_scale;
     let vs = emitter_vel.dot(dir) * doppler_scale;
     let num = (speed_of_sound + vl).max(speed_of_sound * 0.25);
@@ -374,6 +413,7 @@ pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
         id: OCCLUSION_EQ_FX_ID,
         kind: "EqualizerSoundEffect".to_string(),
         p: vec![0.0, -6.0 * occ, -22.0 * occ],
+        side: None,
     });
 }
 
@@ -498,5 +538,89 @@ mod tests {
         apply_occlusion(&mut s, 0.8);
         assert!(s.gain < g0 * 0.7, "occlusion should attenuate gain");
         assert!(s.effects.iter().any(|e| e.kind == "EqualizerSoundEffect"));
+    }
+
+    #[test]
+    fn doppler_with_matching_emitter_and_listener_velocity_is_unity() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        // Character root with no DOM AssemblyLinearVelocity written (as in live physics).
+        let root = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                rbx_dom_weak::types::CFrame::new(
+                    rbx_dom_weak::types::Vector3::new(0.0, 5.0, 20.0),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                ),
+            ),
+        );
+        let sound = d.dom.insert(root, InstanceBuilder::new("Sound"));
+        let cam_pos = Vec3::new(0.0, 8.0, 32.0);
+        let run_vel = Vec3::new(0.0, 0.0, -45.0);
+
+        let factor = doppler_factor_with_velocity(&d, sound, cam_pos, run_vel, Some(run_vel));
+        assert!(
+            (factor - 1.0).abs() < 1e-6,
+            "camera following moving character sound must stay at unity pitch: {factor}"
+        );
+
+        let approach = doppler_factor_with_velocity(
+            &d,
+            sound,
+            cam_pos,
+            Vec3::ZERO,
+            Some(Vec3::new(0.0, 0.0, 120.0)),
+        );
+        assert!(approach > 1.05, "approaching explicit emitter velocity should pitch up: {approach}");
+
+        let recede = doppler_factor_with_velocity(
+            &d,
+            sound,
+            cam_pos,
+            Vec3::ZERO,
+            Some(Vec3::new(0.0, 0.0, -120.0)),
+        );
+        assert!(recede < 0.95, "receding explicit emitter velocity should pitch down: {recede}");
+    }
+
+    #[test]
+    fn audio_rolloff_legacy_aliases_and_near_field_pan() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let far = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                rbx_dom_weak::types::CFrame::new(
+                    rbx_dom_weak::types::Vector3::new(50.0, 0.0, 0.0),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                ),
+            ),
+        );
+        // Serialized with legacy EmitterSize / MaxDistance instead of RollOff*Distance.
+        let s_far = d.dom.insert(
+            far,
+            InstanceBuilder::new("Sound")
+                .with_property("EmitterSize", 5.0f32)
+                .with_property("MaxDistance", 40.0f32),
+        );
+        let (_, cfg_far) = settings(&d, s_far, Vec3::ZERO, Vec3::X, None);
+        assert_eq!(cfg_far.gain, 0.0, "MaxDistance alias should silence beyond 40 studs");
+
+        let near = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                rbx_dom_weak::types::CFrame::new(
+                    rbx_dom_weak::types::Vector3::new(0.25, 0.0, 0.0),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                ),
+            ),
+        );
+        let s_near = d.dom.insert(near, InstanceBuilder::new("Sound"));
+        let (_, cfg_near) = settings(&d, s_near, Vec3::ZERO, Vec3::X, None);
+        let pan = cfg_near.pan.expect("3D sound should pan");
+        assert!(pan > 0.0 && pan < 0.1, "near-field 3D sound should not hard-pan: {pan}");
     }
 }

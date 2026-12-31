@@ -25,6 +25,11 @@ pub trait TabViewer {
     /// rustudio: paint the leading tab icon inside `rect`.
     fn paint_tab_icon(&mut self, _ui: &mut Ui, _tab: &mut Self::Tab, _rect: egui::Rect) {}
 
+    /// rustudio: return true to replace the active tab's solid background.
+    fn paint_active_tab_background(&self, _ui: &Ui, _rect: egui::Rect) -> bool {
+        false
+    }
+
     /// Actual tab content.
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab);
 

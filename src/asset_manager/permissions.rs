@@ -19,6 +19,7 @@ pub(super) struct Review {
     target: Target,
     rows: Vec<(u64, String)>,
     selected: HashSet<u64>,
+    scanning: Option<Receiver<Vec<(u64, String)>>>,
     pending: Option<Receiver<rustudio_account::Result<GrantReport>>>,
 }
 
@@ -91,15 +92,27 @@ impl Editor {
         let Some(target) = self.permission_target() else {
             return;
         };
-        let rows = candidates(&self.game.doc.save_snapshot_async());
-        if rows.is_empty() {
-            self.info("No saved Roblox asset IDs to review.");
-            return;
-        }
+        let snap = self.game.doc.save_snapshot_async();
+        let (tx, rx) = channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.asset_manager.pool.spawn(move |_| {
+            let rows = candidates(&snap);
+            drop(snap);
+            let _ = tx.send(rows);
+            None
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.asset_manager.pool.spawn_web(move |_| async move {
+            let rows = candidates(&snap);
+            drop(snap);
+            let _ = tx.send(rows);
+            None
+        });
         self.asset_manager.permission_review = Some(Review {
             target,
-            rows,
+            rows: Vec::new(),
             selected: HashSet::new(),
+            scanning: Some(rx),
             pending: None,
         });
     }
@@ -152,6 +165,26 @@ impl Editor {
             self.warn("The account or place changed. Review asset permissions again.");
             return;
         }
+        if let Some(rx) = review.scanning.take() {
+            match rx.try_recv() {
+                Ok(rows) => {
+                    if rows.is_empty() {
+                        self.info("No saved Roblox asset IDs to review.");
+                        return;
+                    }
+                    review.rows = rows;
+                }
+                Err(TryRecvError::Empty) => {
+                    review.scanning = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.warn("Asset permission scan was interrupted. Try again.");
+                    return;
+                }
+            }
+        }
+        let is_scanning = review.scanning.is_some();
         let mut submit = false;
         let modal = egui::Modal::new(egui::Id::new("review_asset_permissions")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(230.0, 480.0));
@@ -159,26 +192,35 @@ impl Editor {
             ui.label(format!("Account {} · Experience {}", review.target.account, review.target.universe));
             ui.label("Select assets to share with this experience. The list includes public assets. Only assets you manage can be shared.");
             ui.separator();
-            let height = ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.44)
-                .show_rows(ui, height, review.rows.len(), |ui, range| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    for (id, name) in &review.rows[range] {
-                        let mut checked = review.selected.contains(id);
-                        if ui.checkbox(&mut checked, format!("{id}    {name}")).changed() {
-                            if checked {
-                                review.selected.insert(*id);
-                            } else {
-                                review.selected.remove(id);
+            if is_scanning {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Scanning place for Roblox assets…");
+                });
+            } else {
+                let height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.44)
+                    .show_rows(ui, height, review.rows.len(), |ui, range| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        for (id, name) in &review.rows[range] {
+                            let mut checked = review.selected.contains(id);
+                            if ui.checkbox(&mut checked, format!("{id}    {name}")).changed() {
+                                if checked {
+                                    review.selected.insert(*id);
+                                } else {
+                                    review.selected.remove(id);
+                                }
                             }
                         }
-                    }
-                });
+                    });
+            }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 let count = review.selected.len();
-                submit = ui.add_enabled(count > 0, egui::Button::new(format!("Grant Access ({count})"))).clicked();
+                submit = ui
+                    .add_enabled(!is_scanning && count > 0, egui::Button::new(format!("Grant Access ({count})")))
+                    .clicked();
                 if ui.button("Cancel").clicked() {
                     ui.close();
                 }

@@ -197,6 +197,8 @@ pub fn scrub_secrets(input: &str) -> String {
     let s = redact_header_value_to_eol(&s, "cookie:");
     let s = redact_header_value_to_eol(&s, "x-csrf-token:");
     let s = replace_token_after(&s, "bearer ", true, "[REDACTED]");
+    // Older builds included the complete relay endpoint in registration logs.
+    let s = replace_token_after(&s, "/__mcp/", true, "REDACTED");
     redact_url_userinfo(&s)
 }
 
@@ -516,6 +518,14 @@ pub fn debug_snapshot(sid: &str, note: Option<&str>, extra_sections: &[(&str, &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_relay_urls_in_legacy_reports() {
+        let input = "relay registered (url=https://web.rustudio.org/__mcp/old-session) /__mcp/second?query=secret /__mcp_ws";
+        let safe = scrub_secrets(input);
+        assert_eq!(safe, "relay registered (url=https://web.rustudio.org/__mcp/REDACTED) /__mcp/REDACTED /__mcp_ws");
+        assert_eq!(scrub_secrets(&safe), safe);
+    }
 
     #[test]
     fn scrub_secrets_redacts_cookies_tokens_headers_and_userinfo() {

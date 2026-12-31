@@ -33,6 +33,9 @@ impl Rgba {
     /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (leading `#` optional).
     pub fn parse_hex(raw: &str) -> Result<Self, String> {
         let s = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if !s.is_ascii() {
+            return Err(format!("invalid hex color {raw:?}"));
+        }
         let hex_byte = |pair: &str| -> Result<u8, String> {
             u8::from_str_radix(pair, 16).map_err(|_| format!("invalid hex color {raw:?}"))
         };
@@ -102,6 +105,7 @@ impl Appearance {
 /// Resolved UI theme ready to apply to `rustudio-engine::theme`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiTheme {
+    pub chrome: crate::chrome::Chrome,
     pub id: String,
     pub name: String,
     pub appearance: Appearance,
@@ -194,6 +198,7 @@ impl UiTheme {
             button_padding: [6.0, 2.0],
             tab_bar_height: 24.0,
             dock_separator_width: 2.0,
+            chrome: Default::default(),
             studio_style_guide: HashMap::new(),
         }
     }
@@ -243,6 +248,7 @@ impl UiTheme {
             button_padding: [6.0, 2.0],
             tab_bar_height: 24.0,
             dock_separator_width: 2.0,
+            chrome: Default::default(),
             studio_style_guide: HashMap::new(),
         }
     }
@@ -277,6 +283,9 @@ impl UiTheme {
             .unwrap_or_else(|| fallback_name.to_string());
 
         let mut warnings = Vec::new();
+        if let Some(value) = raw.chrome {
+            theme.chrome = crate::chrome::Chrome::parse(value, &mut warnings);
+        }
         let mut apply_color = |field: &str, raw_val: &Option<String>, dst: &mut Rgba| {
             if let Some(s) = raw_val {
                 match Rgba::parse_hex(s) {
@@ -504,6 +513,13 @@ impl UiTheme {
                 let _ = writeln!(out, "{} = [{}]", toml_key(key), items.join(", "));
             }
         }
+        if self.chrome != Default::default() {
+            #[derive(Serialize)]
+            struct Section<'a> { chrome: &'a crate::chrome::Chrome }
+            let section = toml::to_string(&Section { chrome: &self.chrome })
+                .expect("validated theme chrome is serializable");
+            let _ = writeln!(out, "\n{section}");
+        }
         out
     }
 }
@@ -575,6 +591,7 @@ pub fn slugify_custom_theme_id(name: &str) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawUiThemeFile {
+    chrome: Option<toml::Value>,
     id: Option<String>,
     name: Option<String>,
     appearance: Option<Appearance>,

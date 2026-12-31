@@ -34,6 +34,20 @@ pub const K_UV: u64 = 4;
 pub const K_FACE: u64 = 5;
 pub const K_BONE: u64 = 6;
 
+/// Studio stores each mesh channel in 256 bins. Values above the last bin
+/// saturate, while negative bins wrap to a byte. Readback multiplies by
+/// the single-precision reciprocal rather than dividing by 255.
+#[inline]
+fn color_channel(value: f32) -> f32 {
+    let bin = (value * 256.0).floor();
+    let byte = if (-2_147_483_648.0..2_147_483_648.0).contains(&bin) {
+        (bin as i32).min(255) as u8
+    } else {
+        0
+    };
+    byte as f32 * (1.0 / 255.0)
+}
+
 fn kind_name(k: u64) -> &'static str {
     match k {
         K_VERTEX => "Vertex",
@@ -104,6 +118,27 @@ impl<T> Slab<T> {
         self.order.push(slot as u32);
         mk(self.kind, slot, self.gens[slot])
     }
+    fn reserve_slots(&mut self, n: usize) {
+        let have = self.free.len();
+        if n > have {
+            let add = n - have;
+            let base = self.items.len();
+            self.items.resize_with(base + add, || None);
+            self.gens.resize(base + add, 0);
+            for i in 0..add {
+                self.free.push((base + i) as u32);
+            }
+        }
+    }
+    fn take_slot(&mut self) -> usize {
+        self.free.pop().expect("reserved") as usize
+    }
+    fn put_slot(&mut self, slot: usize, v: T) -> u64 {
+        self.gens[slot] += 1;
+        self.items[slot] = Some(v);
+        self.order.push(slot as u32);
+        mk(self.kind, slot, self.gens[slot])
+    }
     fn slot(&self, id: u64) -> Option<usize> {
         let (k, s, g) = parse(id as f64)?;
         (k == self.kind && self.gens.get(s) == Some(&g) && self.items[s].is_some()).then_some(s)
@@ -117,7 +152,12 @@ impl<T> Slab<T> {
     }
     fn remove(&mut self, id: u64) -> Option<T> {
         let s = self.slot(id)?;
-        self.order.retain(|x| *x as usize != s);
+        // (the last listed takes the removed one's place: REE
+        // editable_mesh_queries "closest-order ... {1:4,1:2,1:3}" after
+        // RemoveUnused took 1:1)
+        if let Some(at) = self.order.iter().position(|x| *x as usize == s) {
+            self.order.swap_remove(at);
+        }
         self.free.push(s as u32);
         self.items[s].take()
     }
@@ -204,6 +244,13 @@ pub struct Mesh {
     /// GetVertexColors per vertex of a 7000-face mesh was 0.3 s). Built on
     /// first use; dropped by every call that can change a face (`call`).
     vert_faces: std::cell::OnceCell<HashMap<u64, Vec<u64>>>,
+    /// (face, vertex) → when that corner was made or last given another
+    /// attribute: a vertex's faces list the latest first, and its next new
+    /// face takes the latest one's values (REE editable_mesh_vertex_batch
+    /// "touch-*": "which edits bring a face's corner to the front of its
+    /// vertex's faces"). A corner of a loaded mesh has none (0).
+    corner_stamps: HashMap<(u64, u64), u64>,
+    corner_clock: u64,
 }
 
 /// sin² of the angle at `p` between `a - p` and `b - p`: a corner's weight
@@ -254,6 +301,8 @@ impl Default for Mesh {
             vert_faces: Default::default(),
             facs: BTreeMap::new(),
             correctives: Vec::new(),
+            corner_stamps: HashMap::new(),
+            corner_clock: 0,
         }
     }
 }
@@ -262,6 +311,14 @@ impl Default for Mesh {
 fn want(id: f64, kind: u64) -> mlua::Error {
     if id == 0.0 {
         return rt_err("Invalid id");
+    }
+    // (NaN is no id at all: REE editable_mesh_vertex_batch
+    // "vertex-attributes-nan ... received value that doesn't appear to be an id")
+    if id.is_nan() {
+        return rt_err(format!(
+            "Unexpected EditableMesh id type. Expected {} id, received value that doesn't appear to be an id",
+            kind_name(kind)
+        ));
     }
     if id < 0.0 || !id.is_finite() {
         return rt_err(format!(
@@ -293,6 +350,23 @@ fn want(id: f64, kind: u64) -> mlua::Error {
             kind_name(kind)
         )),
     }
+}
+
+/// `want` for RemoveFace / BatchRemove, where a zero (or a word, or a hole
+/// in the list) is no id at all (REE editable_mesh_vertex_batch "remove-zero",
+/// "remove-word", "remove-hole", "single-remove-face-zero ... received value
+/// that doesn't appear to be an id").
+fn want_removable(id: f64, kind: u64) -> mlua::Error {
+    if id == 0.0 {
+        return want(f64::NAN, kind);
+    }
+    // (a face id's slot 0 is a face that is not there: REE
+    // editable_mesh_vertex_batch "remove-index-zero ok string:Invalid faceId")
+    let raw = id as u64;
+    if id >= 1.0 && (raw >> 32) % 8 == kind && raw & 0xffff_ffff == 0 {
+        return rt_err("Invalid faceId");
+    }
+    want(id, kind)
 }
 
 // AssetService preserves FixedSize in Edit but sets a separate Edit bypass.
@@ -500,6 +574,74 @@ impl Mesh {
         id
     }
 
+    /// After a face goes, each of its vertices gives its next face the values
+    /// of its newest remaining face, or new ones when none is left, the old
+    /// ones staying until RemoveUnused (REE editable_mesh_batch "removed-face
+    /// ok 6v 6n 6u 6c 1f ... n{2:4,2:5,2:6}"; editable_mesh_vertex_batch
+    /// "reuse-one ... n{2:1,2:3,2:7}").
+    fn forget_unused_defaults(&mut self, fid: u64, vs: &[u64]) {
+        for v in vs {
+            self.corner_stamps.remove(&(fid, *v));
+        }
+        for v in vs {
+            let latest = self.vertex_corners_latest(*v).first().copied();
+            let dflt = match latest.and_then(|(fid, k)| self.faces.get(fid).map(|f| (f, k))) {
+                Some((f, k)) => [Some(f.n[k]), Some(f.uv[k]), Some(f.c[k])],
+                None => [None; 3],
+            };
+            if let Some(x) = self.verts.get_mut(*v) {
+                x.dflt = dflt;
+            }
+        }
+    }
+
+    /// `v`'s corners as (face, corner), the latest made or changed first
+    /// (`corner_stamps`; equal stamps: the newer face first).
+    fn vertex_corners_latest(&self, v: u64) -> Vec<(u64, usize)> {
+        let mut out: Vec<(u64, usize, u64, usize)> = Vec::new();
+        for (rank, (fid, f)) in self.faces.iter().enumerate() {
+            for (k, x) in f.v.iter().enumerate() {
+                if *x == v {
+                    out.push((self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0), rank, fid, k));
+                }
+            }
+        }
+        out.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        out.into_iter().map(|(_, _, fid, k)| (fid, k)).collect()
+    }
+
+    fn stamp_corner(&mut self, fid: u64, v: u64) {
+        self.corner_clock += 1;
+        self.corner_stamps.insert((fid, v), self.corner_clock);
+    }
+
+    fn stamp_face(&mut self, fid: u64) {
+        let vs = self.faces.get(fid).map(|f| f.v.clone()).unwrap_or_default();
+        for v in vs {
+            self.stamp_corner(fid, v);
+        }
+    }
+
+    /// Sets corner `k` of face `fid` (`which`: normal 0, UV 1, colour 2);
+    /// the corner's vertex gives its next new face that value, and a new
+    /// value brings the face to the front of the vertex's faces (REE
+    /// editable_mesh_batch "set-normal ... n{2:4,2:3,2:5}", "newest-face",
+    /// "set-uv-color"; editable_mesh_vertex_batch "set-then-triangle",
+    /// "touch-normals", "touch-normals-same").
+    fn set_corner(&mut self, fid: u64, k: usize, which: usize, id: u64) {
+        let Some(f) = self.faces.get_mut(fid) else { return };
+        let list = corner_list_mut(f, which);
+        let changed = list[k] != id;
+        list[k] = id;
+        let v = f.v[k];
+        if let Some(x) = self.verts.get_mut(v) {
+            x.dflt[which] = Some(id);
+        }
+        if changed {
+            self.stamp_corner(fid, v);
+        }
+    }
+
     pub fn add_face(&mut self, vs: &[u64]) -> mlua::Result<u64> {
         for v in vs {
             if self.verts.get(*v).is_none() {
@@ -509,7 +651,15 @@ impl Mesh {
         let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
         let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
         let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
-        Ok(self.faces.add(Face { v: vs.to_vec(), n, uv, c }))
+        let fid = self.faces.add(Face { v: vs.to_vec(), n, uv, c });
+        self.stamp_face(fid);
+        Ok(fid)
+    }
+    fn build_face_data(&mut self, vs: &[u64]) -> Face {
+        let n = vs.iter().map(|v| self.vertex_default(*v, 0)).collect();
+        let uv = vs.iter().map(|v| self.vertex_default(*v, 1)).collect();
+        let c = vs.iter().map(|v| self.vertex_default(*v, 2)).collect();
+        Face { v: vs.to_vec(), n, uv, c }
     }
 
     pub fn add_vertex(&mut self, p: Vec3) -> u64 {
@@ -525,7 +675,7 @@ impl Mesh {
     }
 
     pub fn add_color(&mut self, c: [f32; 3], a: f32) -> u64 {
-        self.colors.add((c, a))
+        self.colors.add((c.map(color_channel), color_channel(a)))
     }
 
     /// Positions, normals, uvs and colours as triangle corners (for the
@@ -554,7 +704,7 @@ impl Mesh {
             return false;
         }
         let Some(x) = self.colors.get_mut(id as u64) else { return false };
-        x.0 = rgb;
+        x.0 = rgb.map(color_channel);
         if self.live && !self.journal.layout {
             self.journal.colors.push(id as u64);
         }
@@ -766,6 +916,40 @@ impl Mesh {
         Some(rustudio_core::mesh::Facs { bones: bone_names, controls, mats, cols, two, three })
     }
 
+    /// Selection-sort a vertex's up to 4
+    /// `(bone_idx, u8 weight)` pairs descending by weight, drop zero weights,
+    /// and normalize active weights to sum to exact 255 via error diffusion.
+    fn normalize_studio_envelope(pairs: &mut [(usize, u8); 4], len: usize) -> usize {
+        for i in 0..len {
+            let mut max_idx = i;
+            for j in (i + 1)..len {
+                if pairs[j].1 > pairs[max_idx].1 {
+                    max_idx = j;
+                }
+            }
+            if max_idx != i {
+                pairs.swap(i, max_idx);
+            }
+        }
+        let mut active = 0usize;
+        let mut sum = 0u16;
+        while active < len && pairs[active].1 > 0 {
+            sum += u16::from(pairs[active].1);
+            active += 1;
+        }
+        if sum > 0 {
+            let scale = 255.0f32 / (f32::from(sum) + f32::from_bits(0x047f_0000));
+            let mut carry = 0.5f32;
+            for pair in &mut pairs[..active] {
+                let v = f32::from(pair.1) * scale + carry;
+                let int_part = v.trunc();
+                carry = v - int_part;
+                pair.1 = int_part as u8;
+            }
+        }
+        active
+    }
+
     fn to_skinned_bytes(&self, centre: Option<Vec3>) -> (Vec<u8>, Vec3, Vec3) {
         let mut corners = self.corners();
         let mut cv = self.corner_vertices();
@@ -773,40 +957,87 @@ impl Mesh {
             cv.extend([u64::MAX; 3]);
         }
         let order: Vec<u64> = self.bones.iter().map(|(id, _)| id).collect();
-        let index = |id: u64| order.iter().position(|b| *b == id);
-        // Per corner: up to four (bone index, u8 weight), largest first.
-        let infl: Vec<Vec<(usize, u8)>> = cv
+        let order_idx: HashMap<u64, usize> =
+            order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        let bone_pos: Vec<Vec3> = order
             .iter()
-            .map(|v| {
-                let x = self.verts.get(*v);
-                let mut w: Vec<(usize, u8)> = x
-                    .map(|x| x.bones.iter().zip(&x.weights).filter_map(|(b, w)| Some((index(*b)?, *w))).filter(|p| p.1 > 0).collect())
-                    .unwrap_or_default();
-                w.sort_by(|a, b| b.1.cmp(&a.1));
-                w.truncate(4);
-                w
+            .map(|id| self.bones.get(*id).expect("listed").cf.pos)
+            .collect();
+        // Normalize vertex envelopes once per unique EditableMesh vertex
+        // so every weighted vertex sums to exact 255/255.
+        let mut vert_env: HashMap<u64, ([(usize, u8); 4], usize)> =
+            HashMap::with_capacity(self.verts.order.len());
+        let infl: Vec<([(usize, u8); 4], usize)> = cv
+            .iter()
+            .map(|&v| {
+                if v == u64::MAX {
+                    return ([(0, 0); 4], 0);
+                }
+                *vert_env.entry(v).or_insert_with(|| {
+                    let mut pairs = [(0usize, 0u8); 4];
+                    let mut len = 0usize;
+                    if let Some(x) = self.verts.get(v) {
+                        for (&b, &w) in x.bones.iter().zip(&x.weights) {
+                            if let Some(&bi) = order_idx.get(&b) {
+                                if len < 4 {
+                                    pairs[len] = (bi, w);
+                                    len += 1;
+                                }
+                            }
+                        }
+                    }
+                    let n = Self::normalize_studio_envelope(&mut pairs, len);
+                    (pairs, n)
+                })
             })
             .collect();
-        // Subsets: whole triangles, at most 26 bones each.
+        // Subsets: whole triangles, at most 26 bones each, O(1) membership lookup.
         let mut subsets: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // (first corner, corners, bones)
+        let mut bone_to_local = vec![u8::MAX; order.len()];
         for t in 0..corners.len() / 3 {
-            let need: Vec<usize> = (0..3).flat_map(|k| infl[t * 3 + k].iter().map(|p| p.0)).collect();
-            let fits = subsets.last().is_some_and(|s| {
-                let mut u = s.2.clone();
-                u.extend(need.iter().copied());
-                u.sort();
-                u.dedup();
-                u.len() <= 26
-            });
-            if !fits {
-                subsets.push((t * 3, 0, Vec::new()));
+            let mut add = [0usize; 12];
+            let mut add_len = 0usize;
+            let cur_len = subsets.last().map_or(usize::MAX, |s| s.2.len());
+            for k in 0..3 {
+                let (pairs, n) = infl[t * 3 + k];
+                for &(b, _) in &pairs[..n] {
+                    if (cur_len == usize::MAX || bone_to_local[b] == u8::MAX)
+                        && !add[..add_len].contains(&b)
+                    {
+                        add[add_len] = b;
+                        add_len += 1;
+                    }
+                }
             }
-            let s = subsets.last_mut().expect("pushed");
-            s.1 += 3;
-            for b in need {
-                if !s.2.contains(&b) {
+            if cur_len == usize::MAX || cur_len + add_len > 26 {
+                if let Some(prev) = subsets.last() {
+                    for &b in &prev.2 {
+                        bone_to_local[b] = u8::MAX;
+                    }
+                }
+                let mut new_bones = Vec::with_capacity(26);
+                for k in 0..3 {
+                    let (pairs, n) = infl[t * 3 + k];
+                    for &(b, _) in &pairs[..n] {
+                        if bone_to_local[b] == u8::MAX {
+                            bone_to_local[b] = new_bones.len() as u8;
+                            new_bones.push(b);
+                        }
+                    }
+                }
+                subsets.push((t * 3, 3, new_bones));
+            } else {
+                let s = subsets.last_mut().expect("pushed");
+                s.1 += 3;
+                for &b in &add[..add_len] {
+                    bone_to_local[b] = s.2.len() as u8;
                     s.2.push(b);
                 }
+            }
+        }
+        if let Some(last) = subsets.last() {
+            for &b in &last.2 {
+                bone_to_local[b] = u8::MAX;
             }
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
@@ -821,31 +1052,53 @@ impl Mesh {
                 verts.push((x.clamp(0.0, 1.0) * 255.0).round() as u8);
             }
         }
+        // Per-bone culling radius and O(1)
+        // subset-local envelope encoding.
+        let mut max_dist_sq = vec![-1.0f32; order.len()];
         let mut env = Vec::with_capacity(corners.len() * 8);
         for s in &subsets {
+            for (local_i, &b) in s.2.iter().enumerate() {
+                bone_to_local[b] = local_i as u8;
+            }
             for c in s.0..s.0 + s.1 {
                 let mut ids = [0u8; 4];
                 let mut ws = [0u8; 4];
-                for (k, (b, w)) in infl[c].iter().enumerate() {
-                    ids[k] = s.2.iter().position(|x| x == b).unwrap_or(0) as u8;
-                    ws[k] = *w;
+                let (pairs, n) = infl[c];
+                let p = corners[c].0;
+                for (k, &(b, w)) in pairs[..n].iter().enumerate() {
+                    ids[k] = bone_to_local[b];
+                    ws[k] = w;
+                    if w > 0 {
+                        let d2 = (p - bone_pos[b]).length_squared();
+                        if d2 > max_dist_sq[b] {
+                            max_dist_sq[b] = d2;
+                        }
+                    }
                 }
                 env.extend_from_slice(&ids);
                 env.extend_from_slice(&ws);
             }
+            for &b in &s.2 {
+                bone_to_local[b] = u8::MAX;
+            }
         }
         let mut names = Vec::new();
         let mut bones = Vec::new();
-        for id in &order {
+        for (bi, id) in order.iter().enumerate() {
             let b = self.bones.get(*id).expect("listed");
             let off = names.len() as u32;
             names.extend_from_slice(b.name.as_bytes());
             names.push(0);
-            let parent = index(b.parent).map(|p| p as u16).unwrap_or(0xFFFF);
+            let parent = order_idx.get(&b.parent).map(|&p| p as u16).unwrap_or(0xFFFF);
+            let radius = if max_dist_sq[bi] >= 0.0 {
+                max_dist_sq[bi].max(1e-6).sqrt()
+            } else {
+                0.0
+            };
             bones.extend_from_slice(&off.to_le_bytes());
             bones.extend_from_slice(&parent.to_le_bytes());
             bones.extend_from_slice(&parent.to_le_bytes());
-            bones.extend_from_slice(&1.0f32.to_le_bytes()); // culling radius (> 0: Studio needs one)
+            bones.extend_from_slice(&radius.to_le_bytes());
             let r = b.cf.rot;
             for row in 0..3 {
                 for col in 0..3 {
@@ -1037,7 +1290,8 @@ impl Mesh {
             let n = m.normals.add(Normal { v: d.nrm[i], auto: false });
             let u = m.uvs.add(d.uv[i]);
             let c = d.col[i];
-            let c = m.colors.add(([c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0], c[3] as f32 / 255.0));
+            let channel = |b: u8| b as f32 * (1.0 / 255.0);
+            let c = m.colors.add(([channel(c[0]), channel(c[1]), channel(c[2])], channel(c[3])));
             if let Some(x) = m.verts.get_mut(v) {
                 x.dflt = [Some(n), Some(u), Some(c)];
             }
@@ -1122,7 +1376,7 @@ impl Mesh {
                 let uv = d.uvs.get(i).copied().unwrap_or(Vec2::ZERO);
                 f.uv.push(*umap.entry([uv.x.to_bits(), uv.y.to_bits()]).or_insert_with(|| m.uvs.add(uv)));
                 let c = d.colors.get(i).copied().unwrap_or(glam::Vec4::ONE);
-                f.c.push(*cmap.entry(c.to_array().map(f32::to_bits)).or_insert_with(|| m.colors.add(([c.x, c.y, c.z], c.w))));
+                f.c.push(*cmap.entry(c.to_array().map(f32::to_bits)).or_insert_with(|| m.add_color([c.x, c.y, c.z], c.w)));
             }
             for (k, v) in f.v.iter().enumerate() {
                 if let Some(x) = m.verts.get_mut(*v) {
@@ -1143,8 +1397,13 @@ fn arg(args: &MultiValue, i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+/// An id argument as a number: a numeric string casts as an int64 does
+/// (REE editable_mesh_vertex_batch "vertex-face-single-string ok 2:1").
 fn idv(v: &Value) -> f64 {
-    num(v).unwrap_or(-1.0)
+    match v {
+        Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(-1.0),
+        _ => num(v).unwrap_or(-1.0),
+    }
 }
 
 fn ud<T: Clone + 'static>(v: &Value) -> Option<T> {
@@ -1397,6 +1656,23 @@ fn lua_typeof(v: &Value) -> &'static str {
     }
 }
 
+fn batch_kind(ids: &Table, method: &str) -> mlua::Result<u64> {
+    let first = idv(&ids.raw_get::<Value>(1)?);
+    let kind = parse(first).map_or(0, |p| p.0);
+    match kind {
+        K_VERTEX | K_NORMAL | K_UV | K_COLOR => Ok(kind),
+        _ => Err(rt_err(format!("{method}: unsupported ID type {kind}"))),
+    }
+}
+
+fn batch_type_error(index: i32, expected: &str, v: &Value) -> mlua::Error {
+    let got = if ud::<LColor3>(v).is_some() { "Color3" }
+        else if v2(v).is_some() { "Vector2" }
+        else if v3(v).is_some() { "Vector3" }
+        else { lua_typeof(v) };
+    crate::cmeta::located(format!("invalid argument #{index} ({expected} expected, got {got})"))
+}
+
 fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Result<i64> {
     match v {
         Value::Integer(n) => Ok(i64::from(*n)),
@@ -1406,7 +1682,7 @@ fn luau_int64_arg(v: &Value, arg_pos: usize, method: Option<&str>) -> mlua::Resu
                 Some(m) => format!(" to '{m}'"),
                 None => String::new(),
             };
-            Err(rt_err(format!(
+            Err(crate::cmeta::located(format!(
                 "invalid argument #{arg_pos}{to} (int64 expected, got {})",
                 lua_typeof(other)
             )))
@@ -1499,6 +1775,9 @@ impl Mesh {
 
     fn corner(&self, v: f64, f: f64) -> mlua::Result<(u64, usize)> {
         let fid = self.check(f, K_FACE)?;
+        // (a fractional vertex id rounds half up: REE editable_mesh_vertex_batch
+        // "single-round ok 2:3 2:2 2:3" for V2 + 0.5, V2 + 0.25, V3 - 0.5)
+        let v = (v + 0.5).floor();
         let v_id = if parse(v).is_some_and(|(k, _, _)| k == K_VERTEX) { Some(v as u64) } else { None };
         let face = self.faces.get(fid).expect("checked");
         let k = v_id
@@ -1519,21 +1798,26 @@ impl Mesh {
         Ok((fid, k))
     }
 
-    /// Corners using attribute `id` in LIFO face order (adapted from `roblox-engine-emulator`).
+    /// Corners using attribute `id`, the latest made or changed first
+    /// (`corner_stamps`; equal stamps: the newer face, then the later
+    /// corner first) (REE editable_mesh_queries "s3 2:5 ... v{1:3,1:2,1:1}",
+    /// "s4 2:5 f{5:2,5:1,5:1,5:1} ... v{1:2,1:3,1:2,1:1}", "s3 4:2
+    /// F{5:1,5:2}").
     fn attr_corners_lifo(&self, id: u64) -> Vec<(u64, u64)> {
         let Some((kind, _, _)) = parse(id as f64) else { return vec![] };
         let Some(which) = attr_slot(kind) else { return vec![] };
-        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
-        let mut out = Vec::new();
-        for (fid, f) in faces.into_iter().rev() {
+        let mut found: Vec<(u64, usize, usize, u64, u64)> = Vec::new();
+        for (rank, (fid, f)) in self.faces.iter().enumerate() {
             let l = corner_list(f, which);
-            for k in (0..l.len()).rev() {
+            for k in 0..l.len() {
                 if l[k] == id {
-                    out.push((fid, f.v[k]));
+                    let v = f.v[k];
+                    found.push((self.corner_stamps.get(&(fid, v)).copied().unwrap_or(0), rank, k, fid, v));
                 }
             }
         }
-        out
+        found.sort_by(|a, b| (b.0, b.1, b.2).cmp(&(a.0, a.1, a.2)));
+        found.into_iter().map(|(_, _, _, fid, v)| (fid, v)).collect()
     }
 
     fn vertex_corners(&self, v: u64, which: usize) -> Vec<u64> {
@@ -1562,20 +1846,25 @@ impl Mesh {
     }
 
     fn vertex_faces_lifo(&self, v: u64, include_duplicates: bool) -> Vec<u64> {
-        let faces: Vec<(u64, &Face)> = self.faces.iter().collect();
+        // (the latest made or changed corner first: `corner_stamps`)
         let mut out = Vec::new();
-        for (fid, f) in faces.into_iter().rev() {
-            if include_duplicates {
-                for &x in &f.v {
-                    if x == v {
-                        out.push(fid);
-                    }
-                }
-            } else if f.v.contains(&v) {
+        for (fid, _) in self.vertex_corners_latest(v) {
+            if include_duplicates || !out.contains(&fid) {
                 out.push(fid);
             }
         }
         out
+    }
+
+    // Only virtual bones take part in facial poses. Both removal and
+    // switching off Virtual discard that bone's entries .
+    fn clear_bone_poses(&mut self, bone: u64) {
+        let keep = |pose: &mut Vec<(u64, Xform)>| {
+            pose.retain(|(id, _)| *id != bone);
+            !pose.is_empty()
+        };
+        self.facs.retain(|_, pose| keep(pose));
+        self.correctives.retain_mut(|(_, pose)| keep(pose));
     }
 
     fn check_virtual(&self, bone: u64) -> mlua::Result<()> {
@@ -1673,18 +1962,8 @@ pub fn note_edit(m: &mut Mesh, name: &str, args: &MultiValue) {
         "SetNormal" | "ResetNormal" => j.normals.push(id1),
         "SetUV" => j.uvs.push(id1),
         "SetColor" | "SetColorAlpha" => j.colors.push(id1),
-        "BatchSetValues" => {
-            for id in ids_of(&arg(args, 1)) {
-                let id = id as u64;
-                match parse(id as f64).map(|p| p.0) {
-                    Some(K_VERTEX) => j.verts.push(id),
-                    Some(K_NORMAL) => j.normals.push(id),
-                    Some(K_UV) => j.uvs.push(id),
-                    Some(K_COLOR) => j.colors.push(id),
-                    _ => j.layout = true,
-                }
-            }
-        }
+        // The batch loop records its successful prefix as it goes.
+        "BatchSetValues" => {}
         "AddVertex" | "AddNormal" | "AddUV" | "AddColor" => {}
         _ => j.layout = true,
     }
@@ -1701,7 +1980,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         if let (Some(Value::Number(id)), Some(Value::UserData(u))) = (args.get(1), args.get(2)) {
             if let (Ok(c), Some((K_COLOR, _, _))) = (u.borrow::<LColor3>(), parse(*id)) {
                 if let Some(x) = m.colors.get_mut(*id as u64) {
-                    x.0 = c.0;
+                    x.0 = c.0.map(color_channel);
                     return Ok(Some(MultiValue::new()));
                 }
             }
@@ -1779,13 +2058,15 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "RemoveFace" => {
             check_fixed(lua, m)?;
             if !matches!(parse(id1), Some((K_FACE, _, _))) {
-                return Err(want(id1, K_FACE));
+                return Err(want_removable(id1, K_FACE));
             }
             let fid = id1 as u64;
             if m.faces.get(fid).is_none() {
                 return Err(rt_err("Invalid faceId"));
             }
-            m.faces.remove(fid);
+            if let Some(f) = m.faces.remove(fid) {
+                m.forget_unused_defaults(fid, &f.v);
+            }
             none()
         }
         "BatchRemove" => {
@@ -1801,7 +2082,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let raw: Value = t.raw_get(i)?;
                 let id = loose_id(&raw);
                 if !matches!(parse(id), Some((K_FACE, _, _))) {
-                    return Err(want(id, K_FACE));
+                    return Err(want_removable(id, K_FACE));
                 }
                 let fid = id as u64;
                 if m.faces.get(fid).is_none() {
@@ -1810,7 +2091,9 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 ok.push(fid);
             }
             for f in ok {
-                m.faces.remove(f);
+                if let Some(face) = m.faces.remove(f) {
+                    m.forget_unused_defaults(f, &face.v);
+                }
             }
             none()
         }
@@ -1904,14 +2187,21 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "SetColor" => {
             let c = m.check(id1, K_COLOR)?;
-            let v = ud::<LColor3>(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
-            m.colors.get_mut(c).expect("checked").0 = v.0;
+            let v = ud::<LColor3>(&a2).ok_or_else(|| {
+                if a2.is_nil() { rt_err("Argument 2 missing or nil") }
+                else { rt_err(format!("Unable to cast {} to Color3", lua_type_name(&a2))) }
+            })?;
+            m.colors.get_mut(c).expect("checked").0 = v.0.map(color_channel);
             none()
         }
         "SetColorAlpha" => {
             let c = m.check(id1, K_COLOR)?;
-            let a = num(&a2).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
-            m.colors.get_mut(c).expect("checked").1 = a as f32;
+            let a = lua.coerce_number(a2.clone())?.ok_or_else(|| {
+                if a2.is_nil() { rt_err("Argument 2 missing or nil") }
+                else if ud::<LColor3>(&a2).is_some() { rt_err("Unable to cast Color3 to float") }
+                else { rt_err(format!("Unable to cast {} to float", lua_type_name(&a2))) }
+            })?;
+            m.colors.get_mut(c).expect("checked").1 = color_channel(a as f32);
             none()
         }
         "GetFaceVertices" | "GetFaceNormals" | "GetFaceUVs" | "GetFaceColors" => {
@@ -1963,6 +2253,10 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 f.uv.truncate(len);
                 f.c.truncate(len);
             }
+            // (every corner comes to the front of its vertex's faces: REE
+            // editable_mesh_vertex_batch "touch-vertices-same",
+            // "vertex-attributes-moved-face")
+            m.stamp_face(fid);
             none()
         }
         "SetFaceNormals" | "SetFaceUVs" | "SetFaceColors" => {
@@ -1984,8 +2278,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let raw: Value = t.raw_get(i)?;
                 let id = loose_id(&raw);
                 let checked = m.check(id, kind)?;
-                let f = m.faces.get_mut(fid).expect("checked");
-                corner_list_mut(f, which)[i - 1] = checked;
+                m.set_corner(fid, i - 1, which, checked);
             }
             none()
         }
@@ -2001,16 +2294,24 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "GetAdjacentVertices" => {
             let v = m.check(id1, K_VERTEX)?;
+            // (its faces in GetVertexFaces' order, the latest corner first:
+            // REE editable_mesh_quads "quad-lists ... v1=f{5:2,5:1}...
+            // a{1:4,1:2,1:5,1:3}")
+            // Each corner gives its incoming then its outgoing edge's other
+            // end; an edge whose twin (the same edge the other way round) was
+            // given already is skipped, one the same way round is not (REE
+            // editable_mesh_vertex_batch "vertex-singles ... v1 ...
+            // a{1:4,1:3,1:2}; v2 ... a{1:5,1:3,1:1,1:3}").
             let mut out: Vec<u64> = Vec::new();
-            for (_, f) in m.faces.iter() {
+            let mut given: Vec<(u64, u64)> = Vec::new();
+            for (fid, k) in m.vertex_corners_latest(v) {
+                let Some(f) = m.faces.get(fid) else { continue };
                 let n = f.v.len();
-                for k in 0..n {
-                    if f.v[k] == v {
-                        for x in [f.v[(k + n - 1) % n], f.v[(k + 1) % n]] {
-                            if x != v && !out.contains(&x) {
-                                out.push(x);
-                            }
-                        }
+                let (p, q) = (f.v[(k + n - 1) % n], f.v[(k + 1) % n]);
+                for (x, edge) in [(p, (p, v)), (q, (v, q))] {
+                    if x != v && !given.contains(&(edge.1, edge.0)) {
+                        given.push(edge);
+                        out.push(x);
                     }
                 }
             }
@@ -2083,7 +2384,14 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "FindClosestVertex" => {
             let p = v3(&a1).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let best = m.verts.iter().map(|(id, v)| (id, v.p.distance_squared(p))).min_by(|a, b| a.1.total_cmp(&b.1));
+            // (a tie goes to the lowest slot, a reused slot's new vertex
+            // included: REE editable_mesh_queries "closest-order ... 1:2",
+            // "sorted-generations ... 9:1")
+            let best = m
+                .verts
+                .iter()
+                .map(|(id, v)| (id, v.p.distance_squared(p)))
+                .min_by(|a, b| a.1.total_cmp(&b.1).then((a.0 & 0xffff_ffff).cmp(&(b.0 & 0xffff_ffff))));
             one(Value::Number(best.map(|b| b.0).unwrap_or(0) as f64))
         }
         "FindVerticesWithinSphere" => {
@@ -2094,68 +2402,210 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         }
         "BatchAdd" => {
             check_fixed(lua, m)?;
+            if args.len() < 3 {
+                return Err(rt_err("BatchAdd: expects at least 2 arguments (attr, data)"));
+            }
             let kind = mesh_attr_kind(&a1)?;
-            let t = table_arg(&a2, name, 2)?;
-            let vals: Vec<Value> = t.sequence_values::<Value>().filter_map(Result::ok).collect();
-            let mut out = Vec::with_capacity(vals.len());
-            for v in &vals {
-                let id = match kind {
-                    K_VERTEX => m.add_vertex(v3(v).ok_or_else(|| rt_err("BatchAdd: Vector3 expected"))?),
-                    K_NORMAL => m.add_normal(v3(v)),
-                    K_UV => m.add_uv(v2(v).ok_or_else(|| rt_err("BatchAdd: Vector2 expected"))?),
-                    K_COLOR => m.add_color(ud::<LColor3>(v).map(|c| c.0).ok_or_else(|| rt_err("BatchAdd: Color3 expected"))?, 1.0),
-                    _ => {
-                        let vs = ids_of(v);
-                        if vs.len() != 3 && vs.len() != 4 {
+            let (label, expects, wanted) = match kind {
+                K_VERTEX => ("Vertex", "1 argument (positions)", 1usize),
+                K_NORMAL => ("Normal", "1 argument (normals)", 1),
+                K_COLOR => ("Color", "2 arguments (colors, alphas)", 2),
+                K_UV => ("UV", "1 argument (uvs)", 1),
+                _ => ("Face", "1 argument (vertexIds)", 1),
+            };
+            let prefix = format!("BatchAdd(Enum.MeshAttribute.{label}, ...)");
+            if args.len() - 2 != wanted {
+                return Err(rt_err(format!("{prefix}: expects {expects}")));
+            }
+            let get_arr = |at: usize, field: &str| -> mlua::Result<Vec<Value>> {
+                match arg(args, at) {
+                    Value::Table(t) => {
+                        let mut out = Vec::new();
+                        let n = t.raw_len();
+                        for i in 1..=n {
+                            out.push(t.raw_get::<Value>(i)?);
+                        }
+                        Ok(out)
+                    }
+                    _ => Err(rt_err(format!("{prefix}: {field} must be an array"))),
+                }
+            };
+            let wrong = |expected: &str, number: i32, v: &Value| {
+                crate::cmeta::located(format!(
+                    "invalid argument #{number} ({expected} expected, got {})",
+                    lua_typeof(v)
+                ))
+            };
+            let out: Vec<u64> = match kind {
+                K_VERTEX => {
+                    let items = get_arr(2, "positions")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_vertex(Vec3::ZERO)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        let p = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
+                        m.verts.get_mut(id).expect("made").p = p;
+                    }
+                    ids
+                }
+                K_NORMAL => {
+                    let items = get_arr(2, "normals")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_normal(None)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        if !item.is_nil() {
+                            let n = v3(item).ok_or_else(|| wrong("Vector3", -1, item))?;
+                            *m.normals.get_mut(id).expect("made") = Normal { v: n, auto: false };
+                        }
+                    }
+                    ids
+                }
+                K_COLOR => {
+                    let colors = get_arr(2, "colors")?;
+                    let alphas = get_arr(3, "alphas")?;
+                    if colors.len() != alphas.len() {
+                        return Err(rt_err(format!("{prefix}: colors and alphas arrays must be the same length")));
+                    }
+                    let ids: Vec<u64> = colors.iter().map(|_| m.add_color([1.0; 3], 1.0)).collect();
+                    for ((&id, color), opacity) in ids.iter().zip(&colors).zip(&alphas) {
+                        let rgb = ud::<LColor3>(color).map(|c| c.0).ok_or_else(|| wrong("Color3", 5, color))?;
+                        let raw_a = match opacity {
+                            Value::Number(n) => *n,
+                            Value::Integer(n) => *n as f64,
+                            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()).unwrap_or(0.0),
+                            _ => 0.0,
+                        };
+                        *m.colors.get_mut(id).expect("made") = (rgb.map(color_channel), color_channel(raw_a as f32));
+                    }
+                    ids
+                }
+                K_UV => {
+                    let items = get_arr(2, "uvs")?;
+                    let ids: Vec<u64> = items.iter().map(|_| m.add_uv(Vec2::ZERO)).collect();
+                    for (&id, item) in ids.iter().zip(&items) {
+                        let uv = v2(item).ok_or_else(|| wrong("Vector2", 4, item))?;
+                        *m.uvs.get_mut(id).expect("made") = uv;
+                    }
+                    ids
+                }
+                _ => {
+                    let items = match arg(args, 2) {
+                        Value::Table(t) => {
+                            let mut out = Vec::new();
+                            for i in 1..=t.raw_len() {
+                                out.push(t.raw_get::<Value>(i)?);
+                            }
+                            out
+                        }
+                        _ => return Err(rt_err(format!("{prefix}: vertexIds must be a 2D array"))),
+                    };
+                    let mut faces: Vec<Vec<u64>> = Vec::with_capacity(items.len());
+                    for (index, item) in items.iter().enumerate() {
+                        let Value::Table(ft) = item else {
                             return Err(rt_err(format!(
-                                "AddFace called with {} vertices, currently only supports 3 or 4 vertices",
-                                vs.len()
+                                "{prefix}: element {} must be an array of 3 or 4 vertex ids",
+                                index + 1
+                            )));
+                        };
+                        let n = ft.raw_len();
+                        if !(3..=4).contains(&n) {
+                            return Err(rt_err(format!(
+                                "{prefix}: element {} must have 3 or 4 vertex ids, got {n}",
+                                index + 1
                             )));
                         }
-                        let mut ok = Vec::new();
-                        for x in vs {
-                            ok.push(m.check(x, K_VERTEX)?);
+                        let mut vs = Vec::with_capacity(n);
+                        for k in 1..=n {
+                            let v = ft.raw_get::<Value>(k)?;
+                            vs.push(m.check(idv(&v), K_VERTEX)?);
                         }
-                        m.add_face(&ok)?
+                        faces.push(vs);
                     }
-                };
-                out.push(id);
-            }
+                    m.faces.reserve_slots(faces.len());
+                    let slots: Vec<usize> = (0..faces.len()).map(|_| m.faces.take_slot()).collect();
+                    let mut made: Vec<Option<Face>> = vec![None; faces.len()];
+                    for quads in [false, true] {
+                        for (index, vs) in faces.iter().enumerate() {
+                            if (vs.len() == 4) == quads {
+                                made[index] = Some(m.build_face_data(vs));
+                            }
+                        }
+                    }
+                    let mut ids = Vec::with_capacity(faces.len());
+                    for (face, slot) in made.into_iter().zip(slots) {
+                        let id = m.faces.put_slot(slot, face.expect("made"));
+                        m.stamp_face(id);
+                        ids.push(id);
+                    }
+                    ids
+                }
+            };
             one(list(lua, out)?)
         }
         "BatchSetValues" => {
             if args.len() != 3 {
                 return Err(rt_err("BatchSetValues: expects 2 arguments (ids, values)"));
             }
-            if !matches!(a1, Value::Table(_)) {
+            let Value::Table(ids) = &a1 else {
                 return Err(rt_err("BatchSetValues: ids must be an array"));
-            }
-            if !matches!(a2, Value::Table(_)) {
-                return Err(rt_err("BatchSetValues: values must be an array"));
-            }
-            let ids = ids_of(&a1);
-            let vals: Vec<Value> = match &a2 {
-                Value::Table(t) => t.clone().sequence_values::<Value>().filter_map(Result::ok).collect(),
-                _ => Vec::new(),
             };
-            if ids.len() != vals.len() {
-                return Err(rt_err("Number of ids and values must match"));
+            let n = ids.raw_len();
+            let values = match &a2 {
+                Value::Table(t) if t.raw_len() == n => Some(t),
+                Value::Table(_) => return Err(rt_err("BatchSetValues: ids and values arrays must be the same length")),
+                Value::Nil => None,
+                _ => return Err(rt_err("BatchSetValues: values must be an array or nil")),
+            };
+            if n == 0 {
+                return Ok(Some(MultiValue::new()));
             }
-            for (id, v) in ids.iter().zip(&vals) {
-                let kind = parse(*id).map(|p| p.0).unwrap_or(0);
-                let id = m.check(*id, if kind == 0 { K_VERTEX } else { kind })?;
+            let kind = batch_kind(ids, name)?;
+            if values.is_none() && kind != K_NORMAL {
+                return Err(rt_err("BatchSetValues: values may only be nil for normals"));
+            }
+            // The first value selects one color channel mode for the whole
+            // call. Studio retains preceding writes if a later element fails.
+            let mut alpha = false;
+            for i in 1..=n {
+                let id = m.check(idv(&ids.raw_get::<Value>(i)?), kind)?;
+                let value = match values {
+                    Some(t) => t.raw_get::<Value>(i)?,
+                    None => Value::Nil,
+                };
+                let v = &value;
                 match kind {
-                    K_VERTEX => m.verts.get_mut(id).expect("checked").p = v3(v).ok_or_else(|| rt_err("Vector3 expected"))?,
-                    K_NORMAL => *m.normals.get_mut(id).expect("checked") = Normal { v: v3(v).ok_or_else(|| rt_err("Vector3 expected"))?, auto: false },
-                    K_UV => *m.uvs.get_mut(id).expect("checked") = v2(v).ok_or_else(|| rt_err("Vector2 expected"))?,
-                    K_COLOR => m.colors.get_mut(id).expect("checked").0 = ud::<LColor3>(v).ok_or_else(|| rt_err("Color3 expected"))?.0,
-                    _ => {
-                        let vs = ids_of(v);
-                        let mut ok = Vec::new();
-                        for x in vs {
-                            ok.push(m.check(x, K_VERTEX)?);
+                    K_VERTEX => m.verts.get_mut(id).expect("checked").p =
+                        v3(v).ok_or_else(|| batch_type_error(-1, "Vector3", v))?,
+                    K_NORMAL => {
+                        *m.normals.get_mut(id).expect("checked") = if values.is_none() {
+                            Normal { v: Vec3::ZERO, auto: true }
+                        } else {
+                            Normal { v: v3(v).ok_or_else(|| batch_type_error(-1, "Vector3", v))?, auto: false }
+                        };
+                    }
+                    K_UV => *m.uvs.get_mut(id).expect("checked") =
+                        v2(v).ok_or_else(|| batch_type_error(4, "Vector2", v))?,
+                    K_COLOR => {
+                        let slot = m.colors.get_mut(id).expect("checked");
+                        let number = match v {
+                            Value::String(_) => lua.coerce_number(value.clone())?,
+                            _ => num(v),
+                        };
+                        if i == 1 { alpha = number.is_some(); }
+                        if alpha {
+                            let a = number.ok_or_else(|| batch_type_error(-1, "number", v))?;
+                            slot.1 = color_channel(a as f32);
+                        } else {
+                            let rgb = ud::<LColor3>(v).ok_or_else(|| batch_type_error(4, "Color3", v))?;
+                            slot.0 = rgb.0.map(color_channel);
                         }
-                        m.faces.get_mut(id).expect("checked").v = ok;
+                    }
+                    _ => unreachable!(),
+                }
+                if m.live && !m.journal.layout {
+                    match kind {
+                        K_VERTEX => m.journal.verts.push(id),
+                        K_NORMAL => m.journal.normals.push(id),
+                        K_UV => m.journal.uvs.push(id),
+                        K_COLOR => m.journal.colors.push(id),
+                        _ => unreachable!(),
                     }
                 }
             }
@@ -2165,25 +2615,33 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             if args.len() != 2 {
                 return Err(rt_err("BatchGetValues: expects 1 argument (ids)"));
             }
-            if !matches!(a1, Value::Table(_)) {
+            let Value::Table(ids) = &a1 else {
                 return Err(rt_err("BatchGetValues: ids must be an array"));
-            }
-            let ids = ids_of(&a1);
-            let t = lua.create_table()?;
-            for (i, id) in ids.iter().enumerate() {
-                let kind = parse(*id).map(|p| p.0).unwrap_or(0);
-                let id = m.check(*id, if kind == 0 { K_VERTEX } else { kind })?;
+            };
+            let n = ids.raw_len();
+            let kind = if n == 0 { K_COLOR } else { batch_kind(ids, name)? };
+            let t = lua.create_table_with_capacity(n, 0)?;
+            let alphas = if kind == K_COLOR { Some(lua.create_table_with_capacity(n, 0)?) } else { None };
+            for i in 1..=n {
+                let id = m.check(idv(&ids.raw_get::<Value>(i)?), kind)?;
                 let v = match kind {
                     K_VERTEX => v3v(lua, m.pos(id).unwrap_or(Vec3::ZERO))?,
                     K_NORMAL => v3v(lua, m.normal_value(id).unwrap_or(Vec3::ZERO))?,
                     K_UV => v2v(lua, *m.uvs.get(id).expect("checked"))?,
-                    K_COLOR => colv(lua, m.colors.get(id).expect("checked").0)?,
-                    K_FACE => list(lua, m.faces.get(id).expect("checked").v.clone())?,
-                    _ => Value::Nil,
+                    K_COLOR => {
+                        let (rgb, alpha) = *m.colors.get(id).expect("checked");
+                        alphas.as_ref().expect("color batch").raw_set(i, alpha)?;
+                        colv(lua, rgb)?
+                    }
+                    _ => unreachable!(),
                 };
-                t.raw_set(i + 1, v)?;
+                t.raw_set(i, v)?;
             }
-            one(Value::Table(t))
+            if let Some(a) = alphas {
+                Ok(MultiValue::from_iter([Value::Table(t), Value::Table(a)]))
+            } else {
+                one(Value::Table(t))
+            }
         }
         "BatchGetVertexAttributes" => {
             const METHOD: &str = "BatchGetVertexAttributes";
@@ -2327,6 +2785,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                         ok.push(m.check(id, K_VERTEX)?);
                     }
                     m.faces.get_mut(fid).expect("checked").v = ok;
+                    m.stamp_face(fid);
                 } else {
                     let w = attr_slot(kind).unwrap();
                     for c in 1..=corners {
@@ -2334,7 +2793,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                         let id = elem_id_num(&cv, METHOD, "attributeId", c)
                             .map_err(|_| rt_err(format!("{METHOD}: attributeId at face {i} corner {c} is not a number")))?;
                         let checked = m.check(id, kind)?;
-                        corner_list_mut(m.faces.get_mut(fid).expect("checked"), w)[c - 1] = checked;
+                        m.set_corner(fid, c - 1, w, checked);
                     }
                 }
             }
@@ -2380,7 +2839,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 let x = elem_id_num(&xr, METHOD, "attributeId", i)?;
                 let (fid, k) = m.pair_corner(METHOD, i, v, f)?;
                 let checked = m.check(x, kind)?;
-                corner_list_mut(m.faces.get_mut(fid).expect("checked"), which)[k] = checked;
+                m.set_corner(fid, k, which, checked);
             }
             none()
         }
@@ -2401,7 +2860,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 _ => (2, K_COLOR),
             };
             let x = m.check(idv(&a3), kind)?;
-            corner_list_mut(m.faces.get_mut(fid).expect("checked"), w)[k] = x;
+            m.set_corner(fid, k, w, x);
             none()
         }
         "GetVertexNormals" | "GetVertexUVs" | "GetVertexColors" => {
@@ -2447,8 +2906,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             }
             if !matches!(a1, Value::Integer(_) | Value::Number(_)) {
                 let kind_name = match &a1 {
-                    Value::Table(t) if t.raw_len() > 0 => "Array",
-                    Value::Table(_) => "Dictionary",
+                    Value::Table(_) => "Array",
                     Value::Boolean(_) => "bool",
                     Value::String(_) => "string",
                     _ => a1.type_name(),
@@ -2577,6 +3035,14 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 }
             }
             let lookup: HashMap<u64, u64> = targets.iter().copied().collect();
+            // (a merged vertex's corners go ahead of the target's own, its
+            // oldest first: each is restamped in turn from its latest, REE
+            // editable_mesh_queries "merge-pair ... {5:2,5:1}",
+            // "merge-later-first ... {5:1,5:2}", "merge-chain ... {5:2,5:3}")
+            let moved: Vec<(u64, u64, Vec<u64>)> = targets
+                .iter()
+                .map(|&(from, to)| (from, to, m.vertex_corners_latest(from).into_iter().map(|(fid, _)| fid).collect()))
+                .collect();
             for s in m.faces.order.clone() {
                 if let Some(f) = m.faces.items[s as usize].as_mut() {
                     for v in f.v.iter_mut() {
@@ -2584,6 +3050,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                             *v = t;
                         }
                     }
+                }
+            }
+            for (from, to, fids) in moved {
+                for fid in fids {
+                    m.corner_stamps.remove(&(fid, from));
+                    m.stamp_corner(fid, to);
                 }
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
@@ -2599,9 +3071,16 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             one(Value::Table(t))
         }
         "Triangulate" => {
+            // The quads leave first; their triangles then take ids from the
+            // end of the new list back and sit where their quad was (REE
+            // editable_mesh_quads "triangulate ... 5:1 5:5=v{1,2,3}
+            // 5:4=v{3,4,1} 13:2=v{3,6,5} 13:3=v{5,2,3}").
+            let mut layout: Vec<(u64, Option<Face>)> = Vec::new();
+            let mut quads = Vec::new();
             for fid in m.faces.ids() {
                 let f = m.faces.get(fid).expect("listed").clone();
                 if f.v.len() != 4 {
+                    layout.push((fid, None));
                     continue;
                 }
                 let p = |i: usize| m.pos(f.v[i]).unwrap_or(Vec3::ZERO);
@@ -2612,10 +3091,24 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                 };
                 let pick = |l: &Vec<u64>, k: [usize; 3]| k.iter().map(|&i| l[i]).collect::<Vec<_>>();
                 let tri = |k: [usize; 3]| Face { v: pick(&f.v, k), n: pick(&f.n, k), uv: pick(&f.uv, k), c: pick(&f.c, k) };
-                m.faces.remove(fid);
-                m.faces.add(tri(k1));
-                m.faces.add(tri(k2));
+                layout.push((0, Some(tri(k1))));
+                layout.push((0, Some(tri(k2))));
+                quads.push(fid);
             }
+            if quads.is_empty() {
+                return none().map(Some);
+            }
+            for q in quads {
+                m.faces.remove(q);
+            }
+            for item in layout.iter_mut().rev() {
+                if let Some(f) = item.1.take() {
+                    item.0 = m.faces.add(f);
+                    m.stamp_face(item.0);
+                }
+            }
+            let order: Vec<u32> = layout.iter().filter_map(|(id, _)| m.faces.slot(*id).map(|s| s as u32)).collect();
+            m.faces.order = order;
             none()
         }
         // ---------------------------------------------------------- bones
@@ -2693,12 +3186,7 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
                     }
                 }
             }
-            for pose in m.facs.values_mut() {
-                pose.retain(|(x, _)| *x != b);
-            }
-            for (_, pose) in m.correctives.iter_mut() {
-                pose.retain(|(x, _)| *x != b);
-            }
+            m.clear_bone_poses(b);
             none()
         }
         "GetBoneByName" => {
@@ -2722,7 +3210,12 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
         "SetBoneIsVirtual" => {
             let b = m.check(id1, K_BONE)?;
             let v = !matches!(a2, Value::Nil | Value::Boolean(false));
-            m.bones.get_mut(b).expect("checked").virt = v;
+            let bone = m.bones.get_mut(b).expect("checked");
+            let was_virtual = bone.virt;
+            bone.virt = v;
+            if was_virtual && !v {
+                m.clear_bone_poses(b);
+            }
             none()
         }
         "SetBoneName" => {
@@ -2784,22 +3277,37 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             for b in ids_of(&a2) {
                 ok.push(m.check(b, K_BONE)?);
             }
+            if ok.len() > 4 {
+                return Err(rt_err("More skinning elements than allowed"));
+            }
             let x = m.verts.get_mut(v).expect("checked");
             x.weights.resize(ok.len(), 0);
             x.bones = ok;
             none()
         }
         "SetVertexBoneWeights" => {
+            // Match Studio validation: max 4 elements, finite >= 0.0,
+            // quantized via `min(floor(w * 256.0), 255)`.
             let v = m.check(id1, K_VERTEX)?;
             let ws: Vec<f64> = match &a2 {
                 Value::Table(t) => t.clone().sequence_values::<f64>().filter_map(Result::ok).collect(),
                 _ => Vec::new(),
             };
+            if ws.len() > 4 {
+                return Err(rt_err("More skinning elements than allowed"));
+            }
             let x = m.verts.get_mut(v).expect("checked");
             if ws.len() != x.bones.len() {
                 return Err(rt_err("Number of bone weights provided does not match number of bone ids"));
             }
-            x.weights = ws.iter().map(|w| (w.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            let mut quantized = Vec::with_capacity(ws.len());
+            for &w in &ws {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(rt_err(format!("Invalid bone weight: {:.6}", w)));
+                }
+                quantized.push(((w as f32 * 256.0).floor().min(255.0)) as u8);
+            }
+            x.weights = quantized;
             none()
         }
         // ----------------------------------------------------------- FACS
@@ -2993,18 +3501,21 @@ fn pose_in(m: &Mesh, bones: &Value, cframes: &Value) -> mlua::Result<Vec<(u64, X
         let b = m.check(bid, K_BONE)?;
         m.check_virtual(b)?;
         let x = cf(&c).ok_or_else(|| rt_err("Variant cast failed"))?;
-        let is_id = x.pos.length_squared() == 0.0
-            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
-            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
-            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
-        if is_id {
-            out.retain(|(id, _)| *id != b);
-        } else if let Some(entry) = out.iter_mut().find(|(id, _)| *id == b) {
-            entry.1 = x;
+        // Repeated ids compose in input order, not last-write-wins
+        // (Studio measurements in roblox-engine-emulator, meshes.rs).
+        if let Some((_, held)) = out.iter_mut().find(|(id, _)| *id == b) {
+            *held = rustudio_core::math::cf_mul(held, &x);
         } else {
             out.push((b, x));
         }
     }
+    out.retain(|(_, x)| {
+        let is_id = x.pos.length_squared() == 0.0
+            && (x.rot.x_axis - Vec3::X).length_squared() < 1e-12
+            && (x.rot.y_axis - Vec3::Y).length_squared() < 1e-12
+            && (x.rot.z_axis - Vec3::Z).length_squared() < 1e-12;
+        !is_id
+    });
     out.sort_by_key(|(id, _)| *id);
     Ok(out)
 }
@@ -3116,5 +3627,202 @@ mod skinned_file_tests {
         assert!(round.facs.contains_key(&jaw_drop));
         assert_eq!(round.correctives.len(), 1);
         assert_eq!(round.correctives[0].0, corr);
+    }
+
+    #[test]
+    fn studio_envelope_normalization_sums_to_exact_255_across_subsets() {
+        // Exact error-diffusion envelope normalization checks:
+        let mut p4 = [(0, 64), (1, 64), (2, 64), (3, 64)];
+        assert_eq!(Mesh::normalize_studio_envelope(&mut p4, 4), 4);
+        assert_eq!(p4.map(|p| p.1), [64, 64, 63, 64]);
+        assert_eq!(p4.iter().map(|p| u16::from(p.1)).sum::<u16>(), 255);
+
+        let mut p3 = [(0, 84), (1, 85), (2, 85), (0, 0)];
+        assert_eq!(Mesh::normalize_studio_envelope(&mut p3, 3), 3);
+        assert_eq!(p3[..3].iter().map(|p| p.1).collect::<Vec<_>>(), vec![85, 86, 84]);
+        assert_eq!(p3.iter().map(|p| u16::from(p.1)).sum::<u16>(), 255);
+
+        // Multi-subset skinned EditableMesh (40 bones > 26 per subset) with
+        // thousandth weights that previously summed to 254 or 256 in u8.
+        let mut m = Mesh::default();
+        let mut bone_ids = Vec::new();
+        for i in 0..40 {
+            bone_ids.push(m.bones.add(Bone {
+                name: format!("B{i}"),
+                cf: Xform { pos: Vec3::new(i as f32, 0.0, 0.0), rot: glam::Mat3::IDENTITY },
+                parent: 0,
+                virt: false,
+            }));
+        }
+        let triplets = [[85u8, 85, 84], [64, 64, 64], [128, 128, 0], [50, 50, 50]];
+        for t in 0..36usize {
+            let v0 = m.add_vertex(Vec3::new(t as f32, 0.0, 0.0));
+            let v1 = m.add_vertex(Vec3::new(t as f32 + 1.0, 0.0, 0.0));
+            let v2 = m.add_vertex(Vec3::new(t as f32, 1.0, 0.0));
+            m.add_face(&[v0, v1, v2]).unwrap();
+            let ws = triplets[t % triplets.len()];
+            for (k, v) in [v0, v1, v2].into_iter().enumerate() {
+                let x = m.verts.get_mut(v).unwrap();
+                let b0 = (t + k) % 40;
+                let b1 = (t + k + 1) % 40;
+                let b2 = (t + k + 2) % 40;
+                let b3 = (t + k + 3) % 40;
+                if ws == [64, 64, 64] {
+                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2], bone_ids[b3]];
+                    x.weights = vec![64, 64, 64, 64];
+                } else {
+                    x.bones = vec![bone_ids[b0], bone_ids[b1], bone_ids[b2]];
+                    x.weights = ws.to_vec();
+                }
+            }
+        }
+        let (bytes, _, _) = m.to_mesh_bytes();
+        let parsed = rustudio_core::mesh::parse(&bytes).expect("parse skinned v4.00");
+        let skin = parsed.skin.expect("skin present");
+        assert_eq!(skin.bones.len(), 40);
+        for (i, w) in skin.vertex_weights.iter().enumerate() {
+            let sum: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(sum, 255, "vertex {i} weights {w:?} summed to {sum} != 255");
+        }
+    }
+
+    #[test]
+    fn set_vertex_bone_weights_matches_studio_quantization_and_validation() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                _G.__test_done = false
+                _G.__test_err = nil
+                task.spawn(function()
+                    local ok, err = pcall(function()
+                        local as = game:GetService("AssetService")
+                        local em = as:CreateEditableMesh()
+                        local v0 = em:AddVertex(Vector3.new(10, 0, 0))
+                        local v1 = em:AddVertex(Vector3.new(11, 0, 0))
+                        local v2 = em:AddVertex(Vector3.new(10, 1, 0))
+                        em:AddTriangle(v0, v1, v2)
+                        local bs = {}
+                        for i = 1, 5 do
+                            bs[i] = em:AddBone({ Name = "B" .. i, CFrame = CFrame.new(10, 0, 0), Virtual = false })
+                        end
+                        local ok5, err5 = pcall(function() em:SetVertexBones(v0, bs) end)
+                        assert(not ok5 and string.find(tostring(err5), "More skinning elements than allowed", 1, true), tostring(err5))
+
+                        em:SetVertexBones(v0, { bs[1], bs[2], bs[3], bs[4] })
+                        em:SetVertexBoneWeights(v0, { 0.25, 0.25, 0.25, 0.25 })
+                        local got = em:GetVertexBoneWeights(v0)
+                        for i = 1, 4 do
+                            assert(math.abs(got[i] - 64/255) < 1e-6, tostring(got[i]))
+                        end
+                        local okNeg, errNeg = pcall(function() em:SetVertexBoneWeights(v0, { -0.1, 0.5, 0.5, 0.1 }) end)
+                        assert(not okNeg and string.find(tostring(errNeg), "Invalid bone weight", 1, true), tostring(errNeg))
+                        local okNan, errNan = pcall(function() em:SetVertexBoneWeights(v0, { 0/0, 0.5, 0.5, 0 }) end)
+                        assert(not okNan and string.find(tostring(errNan), "Invalid bone weight", 1, true), tostring(errNan))
+
+                        -- Opaque DataModel content from CreateDataModelContentAsync preserves off-center EditableMesh bounds
+                        local res, opaque = as:CreateDataModelContentAsync(Content.fromObject(em))
+                        assert(res == Enum.CreateContentResult.Success)
+                        assert(tostring(opaque) == "Content{SourceType=Opaque}")
+                        local mp = as:CreateMeshPartAsync(opaque, { CollisionFidelity = Enum.CollisionFidelity.Box })
+                        assert(mp.MeshSize.X > 0.99 and mp.MeshSize.Y > 0.99)
+                        em:Destroy()
+                    end)
+                    if not ok then
+                        _G.__test_err = tostring(err)
+                    end
+                    _G.__test_done = true
+                end)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.lua.globals().get::<bool>("__test_done").unwrap_or(false)
+            && std::time::Instant::now() < deadline
+        {
+            rt.step(1.0 / 60.0);
+            std::thread::yield_now();
+        }
+        let err: Option<String> = rt.lua.globals().get("__test_err").unwrap();
+        assert!(err.is_none(), "lua test error: {err:?}");
+        assert!(rt.lua.globals().get::<bool>("__test_done").unwrap(), "lua test timed out");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    #[test]
+    fn mesh_color_setters_share_byte_precision_and_preserve_other_channels() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rustudio_core::doc::Document;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local em = game:GetService("AssetService"):CreateEditableMesh()
+                local red = Color3.new(1, 0, 0)
+                local rgb = Color3.new(0.25, 0.5, 0.75)
+                local c1 = em:AddColor(red, 1)
+                local c2 = em:AddColor(rgb, 0.1)
+                local scalar = em:AddColor(red, 1)
+                local function near(x,y) assert(math.abs(x-y)<1e-7, tostring(x)) end
+                local packed = em:GetColor(c2)
+                near(packed.R, 64/255); near(packed.G, 128/255); near(packed.B, 192/255)
+                near(em:GetColorAlpha(c2), 25/255)
+                for _, pair in {{0,0},{1/256,1},{0.1,25},{0.25,64},{0.5,128},{0.75,192},{1,255},{2,255},{-0.1,230},{-0.25,192}} do
+                    local x, byte = pair[1], pair[2]
+                    em:SetColorAlpha(scalar, x)
+                    em:BatchSetValues({c1,c2}, {x,x})
+                    local colors,alphas=em:BatchGetValues({c2,c1})
+                    assert(colors[1]==packed and colors[2]==red)
+                    assert(alphas[1]==em:GetColorAlpha(scalar) and alphas[2]==alphas[1])
+                    near(alphas[1],byte/255)
+                    em:SetColor(scalar, Color3.new(x,x,x))
+                    assert(em:GetColor(scalar).R==alphas[1])
+                end
+                em:BatchSetValues({c1,c2}, {rgb,red})
+                assert(em:GetColor(c1)==packed and em:GetColor(c2)==red)
+                near(em:GetColorAlpha(c1),192/255)
+                local empty,opacity=em:BatchGetValues({})
+                assert(#empty==0 and #opacity==0)
+                em:Destroy()
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn mesh_batches_reject_mixed_kinds_after_writing_the_valid_prefix() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local m=game:GetService('AssetService'):CreateEditableMesh()
+            local red,blue=Color3.new(1,0,0),Color3.new(0,0,1)
+            local a,b=m:AddColor(red,1),m:AddColor(red,1)
+            local function rejects(ids, values, reason)
+                local ok,err=pcall(function() m:BatchSetValues(ids,values) end)
+                assert(not ok and string.find(tostring(err),reason,1,true),tostring(err))
+            end
+            rejects({a,b},{0.25,blue},'invalid argument #-1 (number expected, got Color3)')
+            assert(math.abs(m:GetColorAlpha(a)-64/255)<1e-7 and m:GetColor(b)==red)
+            rejects({a,b},{blue,0.5},'invalid argument #4 (Color3 expected, got number)')
+            assert(m:GetColor(a)==blue and m:GetColorAlpha(b)==1)
+            local v,u=m:AddVertex(Vector3.zero),m:AddUV(Vector2.zero)
+            rejects({v,u},{Vector3.one,Vector2.one},'Expected Vertex id, received UV id')
+            assert(m:GetPosition(v)==Vector3.one and m:GetUV(u)==Vector2.zero)
+            assert(not pcall(function() m:BatchGetValues({a,u}) end))
+            rejects({a,b},{red},'ids and values arrays must be the same length')
+            assert(m:GetColor(a)==blue)
+            m:Destroy()
+        "#).exec().unwrap();
     }
 }

@@ -31,6 +31,10 @@ local AVATAR = "https://avatar.roblox.com"
 local CATALOG = "https://catalog.roblox.com"
 
 local function request(method, url, body)
+	-- Every web call yields, so a thread that cannot fails before the
+	-- request, however fast its answer would come (REE stand_ins
+	-- "AvatarEditorService.GetOutfitDetails held: raises thread is not yieldable").
+	if not coroutine.isyieldable() then error("thread is not yieldable", 0) end
 	local id = web(method, url, body)
 	while true do
 		local done, status, text = poll(id)
@@ -391,8 +395,10 @@ local function is_server_only()
 	return ok and rs and rs:IsServer() and not rs:IsClient()
 end
 M.GetInventoryAsync = function(self, assetTypes)
-	if is_server_only() then error("This method can only be called on the client", 0) end
+	-- (its argument is checked before the side: REE server
+	-- argument_checks_members "GetInventoryAsync: Argument 1 missing or nil")
 	cast(assetTypes, 1, "Array")
+	if is_server_only() then error("This method can only be called on the client", 0) end
 	local cats = {}
 	for i, t in assetTypes do
 		if not is_item(t, Enum.AvatarAssetType) then

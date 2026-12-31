@@ -370,11 +370,18 @@ pub fn maybe_emit_perf_heartbeat(
 
     let (rss_mb, avail_mb) = crate::platform::memory_stats_mb().unwrap_or((0, 0));
     let low_mem = avail_mb > 0 && avail_mb < 384;
+    let therm = crate::thermal::snapshot();
+    let therm_h = therm
+        .headroom
+        .map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
     let gpu = core_log::boot_meta().gpu;
     let detail = memory_detail();
 
     let line = format!(
-        "mode={mode} vp={viewport_w}x{viewport_h}@{dpr:.2} fps={avg_fps:.1} n={n} dt_ms=({avg_dt:.1}/p50={p50_dt:.1}/p95={p95_dt:.1}/p99={p99_dt:.1}/max={max_dt:.1}) cpu_ms=({avg_cpu:.1}/p95={p95_cpu:.1}/max={max_cpu:.1}) hitch=(>33ms:{h33},>100ms:{h100}) rss={rss_mb}MiB avail={avail_mb}MiB low_mem={low_mem} gpu={gpu} | {detail}"
+        "mode={mode} vp={viewport_w}x{viewport_h}@{dpr:.2} fps={avg_fps:.1} n={n} dt_ms=({avg_dt:.1}/p50={p50_dt:.1}/p95={p95_dt:.1}/p99={p99_dt:.1}/max={max_dt:.1}) cpu_ms=({avg_cpu:.1}/p95={p95_cpu:.1}/max={max_cpu:.1}) hitch=(>33ms:{h33},>100ms:{h100}) rss={rss_mb}MiB avail={avail_mb}MiB low_mem={low_mem} thermal={}/{} headroom={therm_h} low_power={} gpu={gpu} | {detail}",
+        therm.status.as_str(),
+        therm.pressure.as_str(),
+        therm.low_power_mode,
     );
     log::info!(target: "rustudio::perf", "{line}");
 }

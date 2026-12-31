@@ -16,7 +16,7 @@ use rbx_reflection::{ClassDescriptor, PropertyKind, PropertySerialization, Refle
 
 use crate::{
     chunk::Chunk,
-    core::{find_property_descriptors, RbxReadExt},
+    core::{find_property_descriptors, RbxReadExt, READ_AHEAD},
     types::Type,
 };
 
@@ -102,6 +102,10 @@ struct Instance {
 
     /// Document-defined IDs for the children of this instance.
     children: Vec<i32>,
+
+    /// Whether a PRNT chunk has placed this instance: once at most, so
+    /// `finish` meets each instance once.
+    placed: bool,
 }
 
 /// Properties may be serialized under different names or types than
@@ -364,11 +368,14 @@ impl<'db, R: Read> DeserializerState<'db, R> {
 
         let header = FileHeader::decode(&mut input)?;
 
-        let type_infos = HashMap::with_capacity(header.num_types as usize);
-        let instance_key_by_ref = HashMap::with_capacity(1 + header.num_instances as usize);
-        let instances = Vec::with_capacity(1 + header.num_instances as usize);
+        // (The header's counts only size the containers: a damaged one must
+        // not ask for more memory than there is.)
+        let num_instances = (header.num_instances as usize).min(READ_AHEAD);
+        let type_infos = HashMap::with_capacity((header.num_types as usize).min(4096));
+        let instance_key_by_ref = HashMap::with_capacity(1 + num_instances);
+        let instances = Vec::with_capacity(1 + num_instances);
 
-        tree.reserve(header.num_instances as usize);
+        tree.reserve(num_instances);
 
         Ok(DeserializerState {
             deserializer,
@@ -391,7 +398,6 @@ impl<'db, R: Read> DeserializerState<'db, R> {
     #[profiling::function]
     pub(super) fn decode_meta_chunk(&mut self, mut chunk: &[u8]) -> Result<(), InnerError> {
         let len = chunk.read_le_u32()?;
-        self.metadata.reserve(len as usize);
 
         for _ in 0..len {
             let key = chunk.read_string()?;
@@ -478,6 +484,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             self.instances.push(Instance {
                 builder,
                 children: Vec::new(),
+                placed: false,
             });
         }
         let end = self.instances.len();
@@ -560,20 +567,7 @@ impl<'db, R: Read> DeserializerState<'db, R> {
             // default name. This should be rare: effectively never!
 
             for instance in instances {
-                let binary_string = chunk.read_binary_string()?;
-                let value = match std::str::from_utf8(&binary_string) {
-                    Ok(value) => value.to_owned(),
-                    Err(_) => {
-                        log::warn!(
-                            "Performing lossy string conversion on property {}.{} because it did not contain UTF-8.
-This may cause unexpected or broken behavior in your final results if you rely on this property being non UTF-8.",
-                            type_name,
-                            prop_name
-                        );
-
-                        String::from_utf8_lossy(binary_string.as_ref()).into_owned()
-                    }
-                };
+                let value = chunk.read_string()?;
                 instance.builder.set_name(value);
             }
 
@@ -601,20 +595,7 @@ This may cause unexpected or broken behavior in your final results if you rely o
             Type::String => match canonical_type {
                 VariantType::String => {
                     for instance in instances {
-                        let binary_string = chunk.read_binary_string()?;
-                        let value = match std::str::from_utf8(&binary_string) {
-                            Ok(value) => value.to_owned(),
-                            Err(_) => {
-                                log::warn!(
-                            "Performing lossy string conversion on property {}.{} because it did not contain UTF-8.
-This may cause unexpected or broken behavior in your final results if you rely on this property being non UTF-8.",
-                                    type_name,
-                                    property.name
-                                );
-
-                                String::from_utf8_lossy(&binary_string).into_owned()
-                            }
-                        };
+                        let value = chunk.read_string()?;
 
                         add_property(&mut col, instance, value.into());
                     }
@@ -1168,7 +1149,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::NumberSequence => {
                     for instance in instances {
                         let keypoint_count = chunk.read_le_u32()?;
-                        let mut keypoints = Vec::with_capacity(keypoint_count as usize);
+                        let mut keypoints = Vec::with_capacity((keypoint_count as usize).min(64));
 
                         for _ in 0..keypoint_count {
                             keypoints.push(NumberSequenceKeypoint::new(
@@ -1194,7 +1175,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 VariantType::ColorSequence => {
                     for instance in instances {
                         let keypoint_count = chunk.read_le_u32()? as usize;
-                        let mut keypoints = Vec::with_capacity(keypoint_count);
+                        let mut keypoints = Vec::with_capacity(keypoint_count.min(64));
 
                         for _ in 0..keypoint_count {
                             keypoints.push(ColorSequenceKeypoint::new(
@@ -1308,7 +1289,9 @@ rbx-dom may require changes to fully support this property. Please open an issue
                 }
             },
             Type::Color3uint8 => match canonical_type {
-                VariantType::Color3 => {
+                // (rustudio: Color3uint8 is the type of a property that the
+                // reflection database doesn't know.)
+                VariantType::Color3 | VariantType::Color3uint8 => {
                     let len = instances.len();
                     let mut r = vec![0; len];
                     let mut g = vec![0; len];
@@ -1568,7 +1551,7 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     let values = chunk.read_interleaved_i32_array(instances.len())?;
 
                     let uri_count = chunk.read_le_u32()? as usize;
-                    let mut uris = VecDeque::with_capacity(uri_count);
+                    let mut uris = VecDeque::with_capacity(uri_count.min(instances.len()));
                     for _ in 0..uri_count {
                         uris.push_front(chunk.read_string()?);
                     }
@@ -1577,19 +1560,18 @@ rbx-dom may require changes to fully support this property. Please open an issue
                     let mut objects: VecDeque<i32> =
                         chunk.read_referent_array(object_count)?.collect();
 
-                    let external_count = chunk.read_le_u32().unwrap() as usize;
-                    // We are advised by Roblox to just ignore this, as it's
-                    // meant for internal use. If we want to use it in the
-                    // future, it's a referent array.
-                    let mut bytes = vec![0; external_count * 4];
-                    chunk.read_to_end(&mut bytes)?;
+                    // A referent array of external objects follows. We are
+                    // advised by Roblox to just ignore this, as it's meant
+                    // for internal use.
+                    chunk.read_le_u32()?;
 
+                    let missing = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
                     for (ty, instance) in values.zip(instances) {
                         let value = match ty {
                             0 => Content::none(),
-                            1 => Content::from_uri(uris.pop_back().unwrap()),
+                            1 => Content::from_uri(uris.pop_back().ok_or_else(missing)?),
                             2 => {
-                                let read_value = objects.pop_back().unwrap();
+                                let read_value = objects.pop_back().ok_or_else(missing)?;
                                 if let Some(key) = self.instance_key_by_ref.get(&read_value) {
                                     Content::from_referent(key.referent)
                                 } else {
@@ -1637,11 +1619,21 @@ rbx-dom may require changes to fully support this property. Please open an issue
         let parents = chunk.read_referent_array(number_objects as usize)?;
 
         for (id, parent_ref) in subjects.zip(parents) {
+            let key_of = |referent| {
+                self.instance_key_by_ref
+                    .get(&referent)
+                    .map(|k| k.key)
+                    .ok_or(InnerError::UnknownReferent { referent })
+            };
+            let child = key_of(id)?;
             if parent_ref == -1 {
                 self.root_instance_refs.push(id);
             } else {
-                let instance_key = self.instance_key_by_ref[&parent_ref].key;
-                self.instances[instance_key].children.push(id);
+                let parent = key_of(parent_ref)?;
+                self.instances[parent].children.push(id);
+            }
+            if core::mem::replace(&mut self.instances[child].placed, true) {
+                return Err(InnerError::DuplicateReferent { referent: id });
             }
         }
 
@@ -1699,10 +1691,15 @@ rbx-dom may require changes to fully support this property. Please open an issue
             // We need to drain the instances Vec in a random order without
             // disturbing the indices. Replace each instance with an impostor!
             // We guarantee this is done once by removing the key from `instance_key_by_ref`.
-            let instance_key = self.instance_key_by_ref.remove(&referent).unwrap().key;
+            let instance_key = self
+                .instance_key_by_ref
+                .remove(&referent)
+                .expect("decode_prnt_chunk places known instances, each once")
+                .key;
             let impostor = Instance {
                 builder: InstanceBuilder::new(empty_ustr),
                 children: Vec::new(),
+                placed: true,
             };
             let instance = core::mem::replace(&mut self.instances[instance_key], impostor);
             let id = self.tree.insert(parent_ref, instance.builder);

@@ -10,18 +10,20 @@ log = "0.4"
 rustudio-core = { path = "../rustudio-core" }
 # wgpu comes through egui-wgpu (`use egui_wgpu::wgpu`), the same wgpu the
 # editor's eframe surface uses: one wgpu in the graph, not a second copy.
-egui-wgpu = "0.36"
+# Its renderer needs `capture` (which brings egui) to compile. The app's eframe
+# turns it on; asked for here, `cargo test -p rustudio-render` builds too.
+egui-wgpu = { version = "0.36", features = ["capture"] }
 # egui's TextureId / Rect / Pos2 / Context, which the renderer's API already
 # takes (render.rs, world_gui.rs, vf_render.rs, effects.rs, lighting.rs,
 # camera.rs, grass_temporal.rs).
 egui = "0.36"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 # matpack's KTX2 / packed-map decoding, and grass_temporal's frame dumps.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
 zstd = "0.13"
 # hsr's per-mesh content hash (the packed look's cache key).
@@ -32,6 +34,11 @@ blake3 = "1"
 # (agent(), PLACE_CONTEXT), the same way assets does; core already depends on
 # account, so this adds no crate to the build.
 rustudio-account = { path = "../rustudio-account" }
+
+# ReShade effects (src/reshade): desktop only, so not in the browser's or the
+# phones' build.
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
+rustudio-reshade-fx = { path = "../rustudio-reshade-fx" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"

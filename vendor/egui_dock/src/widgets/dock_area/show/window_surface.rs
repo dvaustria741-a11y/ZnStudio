@@ -365,6 +365,9 @@ mod tests {
     struct DummyViewer;
     impl TabViewer for DummyViewer {
         type Tab = String;
+        fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+            egui::Id::new(&*tab)
+        }
         fn title(&mut self, tab: &mut Self::Tab) -> WidgetText {
             tab.as_str().into()
         }

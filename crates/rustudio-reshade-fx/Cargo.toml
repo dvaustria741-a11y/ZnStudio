@@ -1,0 +1,13 @@
+[package]
+name = "rustudio-reshade-fx"
+description = "ReShade FX compiler: .fx effect files to WGSL"
+version.workspace = true
+edition.workspace = true
+# The language front end is derived from ReShade (BSD-3-Clause, LICENSE-RESHADE).
+license = "GPL-3.0-only AND BSD-3-Clause"
+
+[dependencies]
+
+[dev-dependencies]
+# Checks that the generated WGSL is valid: the same version wgpu reads it with.
+naga = { version = "30", features = ["wgsl-in"] }

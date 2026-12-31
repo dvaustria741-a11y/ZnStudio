@@ -1,20 +1,24 @@
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use core_foundation::base::{CFIndex, CFRelease};
 use core_foundation::runloop::{
-    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
-    kCFRunLoopExit, CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
+    kCFRunLoopAfterWaiting, kCFRunLoopBeforeWaiting, kCFRunLoopCommonModes, kCFRunLoopExit,
+    CFRunLoopActivity, CFRunLoopAddObserver, CFRunLoopAddSource, CFRunLoopGetMain,
     CFRunLoopObserverCreate, CFRunLoopObserverRef, CFRunLoopSourceContext, CFRunLoopSourceCreate,
     CFRunLoopSourceInvalidate, CFRunLoopSourceRef, CFRunLoopSourceSignal, CFRunLoopWakeUp,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyClass;
 use objc2::{msg_send_id, ClassType};
-use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSObject, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSNotificationCenter, NSNotificationName, NSObject, NSString,
+};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDidBecomeActiveNotification,
     UIApplicationDidEnterBackgroundNotification, UIApplicationDidFinishLaunchingNotification,
@@ -22,6 +26,13 @@ use objc2_ui_kit::{
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIApplicationWillTerminateNotification, UIDevice, UIScreen, UIUserInterfaceIdiom,
 };
+
+extern "C" {
+    static UISceneDidActivateNotification: &'static NSNotificationName;
+    static UISceneWillDeactivateNotification: &'static NSNotificationName;
+    static UISceneWillEnterForegroundNotification: &'static NSNotificationName;
+    static UISceneDidEnterBackgroundNotification: &'static NSNotificationName;
+}
 
 use crate::error::EventLoopError;
 use crate::event::Event;
@@ -149,6 +160,10 @@ pub struct EventLoop<T: 'static> {
     _will_resign_active_observer: Retained<NSObject>,
     _will_enter_foreground_observer: Retained<NSObject>,
     _did_enter_background_observer: Retained<NSObject>,
+    _scene_did_activate_observer: Retained<NSObject>,
+    _scene_will_deactivate_observer: Retained<NSObject>,
+    _scene_will_enter_foreground_observer: Retained<NSObject>,
+    _scene_did_enter_background_observer: Retained<NSObject>,
     _will_terminate_observer: Retained<NSObject>,
     _did_receive_memory_warning_observer: Retained<NSObject>,
 }
@@ -187,48 +202,114 @@ impl<T: 'static> EventLoop<T> {
                 app_state::did_finish_launching(mtm);
             },
         );
+        // rustudio: Observe both UIApplication and UIScene lifecycle notifications
+        // (deduplicated) so `Event::Resumed` / `Event::Suspended` and occlusion
+        // fire reliably under UIScene lifecycle on iOS/iPadOS 15–27+.
+        let is_active = Rc::new(Cell::new(false));
+        let is_occluded = Rc::new(Cell::new(false));
+
+        let active_app_on = Rc::clone(&is_active);
         let _did_become_active_observer = create_observer(
             &center,
             // `applicationDidBecomeActive:`
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                if !active_app_on.replace(true) {
+                    app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                }
             },
         );
+        let active_scene_on = Rc::clone(&is_active);
+        let _scene_did_activate_observer = create_observer(
+            &center,
+            unsafe { UISceneDidActivateNotification },
+            move |_| {
+                if !active_scene_on.replace(true) {
+                    app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                }
+            },
+        );
+        let active_app_off = Rc::clone(&is_active);
         let _will_resign_active_observer = create_observer(
             &center,
             // `applicationWillResignActive:`
             unsafe { UIApplicationWillResignActiveNotification },
             move |_| {
-                app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Suspended));
+                if active_app_off.replace(false) {
+                    app_state::handle_nonuser_event(
+                        mtm,
+                        EventWrapper::StaticEvent(Event::Suspended),
+                    );
+                }
             },
         );
+        let active_scene_off = Rc::clone(&is_active);
+        let _scene_will_deactivate_observer = create_observer(
+            &center,
+            unsafe { UISceneWillDeactivateNotification },
+            move |_| {
+                if active_scene_off.replace(false) {
+                    app_state::handle_nonuser_event(
+                        mtm,
+                        EventWrapper::StaticEvent(Event::Suspended),
+                    );
+                }
+            },
+        );
+        let occ_app_off = Rc::clone(&is_occluded);
         let _will_enter_foreground_observer = create_observer(
             &center,
             // `applicationWillEnterForeground:`
             unsafe { UIApplicationWillEnterForegroundNotification },
             move |notification| {
-                let app = unsafe { notification.object() }.expect(
-                    "UIApplicationWillEnterForegroundNotification to have application object",
-                );
-                // SAFETY: The `object` in `UIApplicationWillEnterForegroundNotification` is
-                // documented to be `UIApplication`.
-                let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, false);
+                if occ_app_off.replace(false) {
+                    let app = unsafe { notification.object() }.expect(
+                        "UIApplicationWillEnterForegroundNotification to have application object",
+                    );
+                    // SAFETY: The `object` in `UIApplicationWillEnterForegroundNotification` is
+                    // documented to be `UIApplication`.
+                    let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
+                    send_occluded_event_for_all_windows(&app, false);
+                }
             },
         );
+        let occ_scene_off = Rc::clone(&is_occluded);
+        let _scene_will_enter_foreground_observer = create_observer(
+            &center,
+            unsafe { UISceneWillEnterForegroundNotification },
+            move |_| {
+                if occ_scene_off.replace(false) {
+                    let app = UIApplication::sharedApplication(mtm);
+                    send_occluded_event_for_all_windows(&app, false);
+                }
+            },
+        );
+        let occ_app_on = Rc::clone(&is_occluded);
         let _did_enter_background_observer = create_observer(
             &center,
             // `applicationDidEnterBackground:`
             unsafe { UIApplicationDidEnterBackgroundNotification },
             move |notification| {
-                let app = unsafe { notification.object() }.expect(
-                    "UIApplicationDidEnterBackgroundNotification to have application object",
-                );
-                // SAFETY: The `object` in `UIApplicationDidEnterBackgroundNotification` is
-                // documented to be `UIApplication`.
-                let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, true);
+                if !occ_app_on.replace(true) {
+                    let app = unsafe { notification.object() }.expect(
+                        "UIApplicationDidEnterBackgroundNotification to have application object",
+                    );
+                    // SAFETY: The `object` in `UIApplicationDidEnterBackgroundNotification` is
+                    // documented to be `UIApplication`.
+                    let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
+                    send_occluded_event_for_all_windows(&app, true);
+                }
+            },
+        );
+        let occ_scene_on = Rc::clone(&is_occluded);
+        let _scene_did_enter_background_observer = create_observer(
+            &center,
+            unsafe { UISceneDidEnterBackgroundNotification },
+            move |_| {
+                if !occ_scene_on.replace(true) {
+                    let app = UIApplication::sharedApplication(mtm);
+                    send_occluded_event_for_all_windows(&app, true);
+                }
             },
         );
         let _will_terminate_observer = create_observer(
@@ -266,6 +347,10 @@ impl<T: 'static> EventLoop<T> {
             _will_resign_active_observer,
             _will_enter_foreground_observer,
             _did_enter_background_observer,
+            _scene_did_activate_observer,
+            _scene_will_deactivate_observer,
+            _scene_will_enter_foreground_observer,
+            _scene_did_enter_background_observer,
             _will_terminate_observer,
             _did_receive_memory_warning_observer,
         })
@@ -466,6 +551,9 @@ fn setup_control_flow_observers() {
 
         let main_loop = CFRunLoopGetMain();
 
+        // rustudio: Register on `kCFRunLoopCommonModes` (matching `EventLoopProxy`
+        // and `EventLoopWaker`) so UIScene lifecycle notifications and UIKit
+        // tracking/modal runloop modes keep `AppState` synchronized.
         let begin_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
             kCFRunLoopAfterWaiting,
@@ -474,7 +562,7 @@ fn setup_control_flow_observers() {
             control_flow_begin_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, begin_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, begin_observer, kCFRunLoopCommonModes);
 
         let main_end_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
@@ -484,7 +572,7 @@ fn setup_control_flow_observers() {
             control_flow_main_end_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, main_end_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, main_end_observer, kCFRunLoopCommonModes);
 
         let end_observer = CFRunLoopObserverCreate(
             ptr::null_mut(),
@@ -494,6 +582,6 @@ fn setup_control_flow_observers() {
             control_flow_end_handler,
             ptr::null_mut(),
         );
-        CFRunLoopAddObserver(main_loop, end_observer, kCFRunLoopDefaultMode);
+        CFRunLoopAddObserver(main_loop, end_observer, kCFRunLoopCommonModes);
     }
 }

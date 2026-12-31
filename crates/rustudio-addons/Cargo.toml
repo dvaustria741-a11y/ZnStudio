@@ -8,6 +8,6 @@ license.workspace = true
 [dependencies]
 flate2 = "1"
 rustudio-core = { path = "../rustudio-core" }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "0.9"

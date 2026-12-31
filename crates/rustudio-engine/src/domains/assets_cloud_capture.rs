@@ -46,13 +46,16 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
     // editable-object conversion delegated to its existing implementation.
     let content:mlua::Table=lua.globals().get("Content")?;
     let from_object:mlua::Function=content.get("fromObject")?;
-    content.set("fromObject",lua.create_function(move|lua,value:Value|{
-        if let Some(r)=opt_inst(&value){
+    // (the arguments go on as given: no argument at all is its own refusal,
+    // REE datatype_edges_more "content-object-none error Invalid number of
+    // arguments.")
+    content.set("fromObject",lua.create_function(move|lua,args:mlua::MultiValue|{
+        if let Some(r)=args.front().and_then(opt_inst){
             if lua.app_data_ref::<Captures>().unwrap().objects.contains_key(&r){
                 return crate::runtime::editable::content_value(lua,&rbx_dom_weak::types::Content::from_referent(r));
             }
         }
-        from_object.call::<Value>(value)
+        from_object.call::<Value>(args)
     })?)?;
     lua.globals().set("__ac_capture_begin",lua.create_function(|lua,provider:Value| {
         let r=opt_inst(&provider).ok_or_else(||rt_err("Instance expected"))?;

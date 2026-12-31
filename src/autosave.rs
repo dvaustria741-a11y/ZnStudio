@@ -1,6 +1,6 @@
 //! Local Auto-Recovery (autosave) for unsaved places and models.
 //!
-//! Periodically snapshots dirty documents into a dedicated AutoSaves folder
+//! Periodically and before Play, snapshots dirty documents into an AutoSaves folder
 //! (`$XDG_STATE_HOME/rustudio/AutoSaves` on Linux, `Application Support/rustudio/AutoSaves`
 //! on macOS, `%LOCALAPPDATA%\rustudio\AutoSaves` on Windows, or `RUSTUDIO_AUTOSAVE_DIR`)
 //! without ever silently overwriting the user's working `.rbxl` / `.rbxlx` file.
@@ -156,6 +156,8 @@ pub struct AutoSaveState {
     active_entry: Option<RecoveryMeta>,
     #[cfg(not(target_arch = "wasm32"))]
     in_flight: Option<InFlightJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_play_checkpoint: bool,
     cancelled_entries: HashSet<String>,
     pub pending_recoveries: Vec<RecoveryEntry>,
     pub recovery_prompt_open: bool,
@@ -184,6 +186,8 @@ impl AutoSaveState {
             active_entry: None,
             #[cfg(not(target_arch = "wasm32"))]
             in_flight: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_play_checkpoint: false,
             cancelled_entries: HashSet::new(),
             pending_recoveries: Vec::new(),
             recovery_prompt_open: false,
@@ -222,6 +226,7 @@ impl AutoSaveState {
             last_error: None,
             active_entry: None,
             in_flight: None,
+            pending_play_checkpoint: false,
             cancelled_entries: HashSet::new(),
             pending_recoveries: Vec::new(),
             recovery_prompt_open: false,
@@ -292,15 +297,35 @@ impl AutoSaveState {
         if self.tracked_doc_id == Some(doc_id) || self.active_entry.is_some() {
             self.clear_active_files();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_play_checkpoint = false;
+        }
         self.dirty_since = None;
         self.last_autosaved_rev = None;
         self.last_error = None;
+    }
+
+    /// Called when a phone confirms that the document as of `revision` is
+    /// written. The recovery copy goes like after any save, unless it holds
+    /// edits made since then: those are in no other file.
+    pub fn on_export_written(&mut self, doc_id: u64, revision: u64, edited_since: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if edited_since && (self.in_flight.is_some() || self.last_autosaved_rev.is_some_and(|r| r > revision)) {
+            return;
+        }
+        let _ = (revision, edited_since);
+        self.on_manual_save(doc_id);
     }
 
     /// Called when the current document is cleanly replaced or closed
     /// (after saving or explicit user confirmation to discard).
     pub fn on_document_closed(&mut self) {
         self.clear_active_files();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_play_checkpoint = false;
+        }
         self.tracked_doc_id = None;
         self.dirty_since = None;
         self.last_autosaved_rev = None;
@@ -314,14 +339,17 @@ impl AutoSaveState {
     /// and removes the active session's recovery files.
     pub fn on_clean_exit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(mut job) = self.in_flight.take() {
-            self.cancelled_entries.insert(job.entry_id.clone());
-            // Wait for the background writer so we can remove its output cleanly.
-            if let Some(handle) = job.handle.take() {
-                let _ = handle.join();
+        {
+            self.pending_play_checkpoint = false;
+            if let Some(mut job) = self.in_flight.take() {
+                self.cancelled_entries.insert(job.entry_id.clone());
+                // Wait for the background writer so we can remove its output cleanly.
+                if let Some(handle) = job.handle.take() {
+                    let _ = handle.join();
+                }
+                let _ = std::fs::remove_file(&job.data_path);
+                let _ = std::fs::remove_file(&job.meta_path);
             }
-            let _ = std::fs::remove_file(&job.data_path);
-            let _ = std::fs::remove_file(&job.meta_path);
         }
         self.clear_active_files();
     }
@@ -394,7 +422,7 @@ pub fn autosave_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RUSTUDIO_AUTOSAVE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    rustudio_core::paths::state().join("rustudio").join("AutoSaves")
+    rustudio_core::paths::autosaves()
 }
 
 /// Effective autosave interval from Studio Settings (or `RUSTUDIO_AUTOSAVE_INTERVAL_SECS` override).
@@ -433,17 +461,6 @@ impl Editor {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let edit_doc_id = self
-                .game
-                .play_saved_doc()
-                .map(|d| d.id)
-                .unwrap_or(self.game.doc.id);
-            let edit_doc_dirty = self
-                .game
-                .play_saved_doc()
-                .map(|d| d.dirty())
-                .unwrap_or(self.game.doc.dirty());
-
             // 1. Poll any in-flight background write first (even on Start Page or Play).
             let mut finished: Option<JobOutcome> = None;
             let mut disconnected = false;
@@ -460,6 +477,7 @@ impl Editor {
             }
             if disconnected {
                 self.autosave.in_flight = None;
+                self.autosave.pending_play_checkpoint = false;
                 self.autosave.dirty_since = Some(Instant::now());
             }
             if let Some(outcome) = finished {
@@ -468,49 +486,7 @@ impl Editor {
                         let _ = handle.join();
                     }
                 }
-                let cancelled = self.autosave.cancelled_entries.remove(&outcome.meta.id);
-                let still_relevant = !cancelled
-                    && !self.start.visible
-                    && outcome.doc_id == edit_doc_id
-                    && edit_doc_dirty;
-                match outcome.result {
-                    Ok(()) if still_relevant => {
-                        self.autosave.tracked_doc_id = Some(outcome.doc_id);
-                        self.autosave.last_autosaved_rev = Some(outcome.revision);
-                        self.autosave.last_autosave_at = Some(Instant::now());
-                        self.autosave.last_autosave_unix = Some(outcome.meta.saved_at_unix);
-                        self.autosave.last_error = None;
-                        self.autosave.dirty_since = None;
-                        self.autosave.active_entry = Some(outcome.meta.clone());
-                        log::info!(
-                            target: "rustudio::autosave",
-                            "Auto-saved '{}' ({} bytes, {} instances) to {}",
-                            outcome.meta.title,
-                            outcome.meta.byte_size,
-                            outcome.meta.instance_count,
-                            outcome.data_path.display()
-                        );
-                        if self.autosave.browser_open {
-                            self.autosave.refresh_browser();
-                        }
-                    }
-                    Ok(()) => {
-                        // Document was saved, closed, or switched while the worker
-                        // was serializing: immediately remove the stale output.
-                        let _ = std::fs::remove_file(&outcome.data_path);
-                        let _ = std::fs::remove_file(&outcome.meta_path);
-                    }
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&outcome.data_path);
-                        let _ = std::fs::remove_file(&outcome.meta_path);
-                        if still_relevant {
-                            log::warn!(target: "rustudio::autosave", "Auto-save failed: {err}");
-                            self.warn(format!("Auto-Recovery save failed: {err}"));
-                            self.autosave.last_error = Some(err);
-                            self.autosave.dirty_since = Some(Instant::now());
-                        }
-                    }
-                }
+                self.finish_autosave_job(outcome);
             }
 
             if !self.autosave.enabled {
@@ -524,7 +500,6 @@ impl Editor {
             }
 
             let doc_id = self.game.doc.id;
-            let doc_rev = self.game.doc.revision;
             let doc_dirty = self.game.doc.dirty();
 
             // Clean up if document became clean (e.g. saved to Roblox or file).
@@ -538,30 +513,7 @@ impl Editor {
                 return;
             }
 
-            // Live Team Create is autosaved by the server and script drafts are
-            // persisted by DraftStore. Disconnected Team Create or local copies
-            // still get local auto-recovery.
-            if self.live_team_create_ids().is_some() {
-                self.autosave.dirty_since = None;
-                return;
-            }
-
-            // Folder projects sync mapped files immediately; only autosave if the
-            // place itself has unsaved changes outside mapped files.
-            if self.project.as_ref().is_some_and(|st| !st.place_dirty) {
-                self.autosave.dirty_since = None;
-                return;
-            }
-
-            if !crate::studio_settings::auto_recovery_enabled() {
-                self.autosave.dirty_since = None;
-                return;
-            }
-
-            // Already autosaved this exact revision.
-            if self.autosave.tracked_doc_id == Some(doc_id)
-                && self.autosave.last_autosaved_rev == Some(doc_rev)
-            {
+            if !self.needs_auto_recovery() {
                 self.autosave.dirty_since = None;
                 return;
             }
@@ -590,6 +542,110 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_autosave_job(&mut self, outcome: JobOutcome) {
+        let cancelled = self.autosave.cancelled_entries.remove(&outcome.meta.id);
+        let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let still_relevant = !cancelled && outcome.doc_id == edit_doc.id && edit_doc.dirty();
+        match outcome.result {
+            Ok(()) if still_relevant => {
+                self.autosave.tracked_doc_id = Some(outcome.doc_id);
+                self.autosave.last_autosaved_rev = Some(outcome.revision);
+                self.autosave.last_autosave_at = Some(Instant::now());
+                self.autosave.last_autosave_unix = Some(outcome.meta.saved_at_unix);
+                self.autosave.last_error = None;
+                self.autosave.dirty_since = None;
+                self.autosave.active_entry = Some(outcome.meta.clone());
+                log::info!(
+                    target: "rustudio::autosave",
+                    "Auto-saved '{}' ({} bytes, {} instances) to {}",
+                    outcome.meta.title,
+                    outcome.meta.byte_size,
+                    outcome.meta.instance_count,
+                    outcome.data_path.display()
+                );
+                if self.autosave.browser_open {
+                    self.autosave.refresh_browser();
+                }
+            }
+            Ok(()) => {
+                // Document was saved, closed, or switched while the worker
+                // was serializing: immediately remove the stale output.
+                let _ = std::fs::remove_file(&outcome.data_path);
+                let _ = std::fs::remove_file(&outcome.meta_path);
+            }
+            Err(ref err) => {
+                // The worker replaces each file atomically and may be
+                // reusing the only known-good recovery copy. A failed
+                // encode/write must never delete that previous copy.
+                if !still_relevant {
+                    let _ = std::fs::remove_file(&outcome.data_path);
+                    let _ = std::fs::remove_file(&outcome.meta_path);
+                } else {
+                    log::warn!(target: "rustudio::autosave", "Auto-save failed: {err}");
+                    self.warn(format!("Auto-Recovery save failed: {err}"));
+                    self.autosave.last_error = Some(err.clone());
+                    self.autosave.dirty_since = Some(Instant::now());
+                }
+            }
+        }
+        if std::mem::take(&mut self.autosave.pending_play_checkpoint)
+            && !cancelled
+            && outcome.result.is_ok()
+            && self.autosave.enabled
+            && (self.live_team_create_ids().is_none() || self.live_team_create_read_only())
+            && self.project.as_ref().is_none_or(|st| st.place_dirty)
+            && crate::studio_settings::auto_recovery_enabled()
+        {
+            if let Some(doc) = self.game.play_saved_doc() {
+                if doc.dirty() && (doc.id != outcome.doc_id || doc.revision > outcome.revision) {
+                    self.start_play_saved_autosave_job();
+                }
+            }
+        }
+    }
+
+    /// Reuse the same eligibility policy at the timer and lifecycle boundaries.
+    /// Writable Team Create has server autosaves and DraftStore. Folder projects
+    /// already sync mapped files, but may have other unsaved place edits.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_auto_recovery(&self) -> bool {
+        let doc = &self.game.doc;
+        self.autosave.enabled
+            && doc.dirty()
+            && !(self.autosave.tracked_doc_id == Some(doc.id)
+                && self.autosave.last_autosaved_rev == Some(doc.revision))
+            && (self.live_team_create_ids().is_none() || self.live_team_create_read_only())
+            && self.project.as_ref().is_none_or(|st| st.place_dirty)
+            && crate::studio_settings::auto_recovery_enabled()
+    }
+
+    /// Play parks the edit document and both timer and suspend saves stop
+    /// until the test ends. Capture it before the worker takes over, even
+    /// if the first periodic autosave isn't due yet. Never wait on disk here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn autosave_before_play(&mut self) {
+        if self.start.visible || self.game.play.is_some() || self.place_loading() || !self.needs_auto_recovery() {
+            self.autosave.pending_play_checkpoint = false;
+            return;
+        }
+        if self.autosave.in_flight.is_some() {
+            self.autosave.pending_play_checkpoint = true;
+            return;
+        }
+        self.autosave.pending_play_checkpoint = false;
+        self.trigger_autosave_now();
+    }
+
+    /// A phone save waits for the system, and the app can be killed meanwhile:
+    /// have a recovery copy even if the first periodic one isn't due yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn autosave_before_export(&mut self) {
+        if self.needs_auto_recovery() {
+            self.trigger_autosave_now();
+        }
+    }
+
     /// Triggers an immediate background Auto-Recovery snapshot of the open
     /// document (used both by the periodic timer and the "Auto-Save Now" button).
     pub fn trigger_autosave_now(&mut self) {
@@ -605,40 +661,51 @@ impl Editor {
         }
     }
 
-    /// Synchronous flush for mobile OS suspend (`suspended()` on Android/iOS),
-    /// where the OS may terminate the process in the background without calling `on_exit`.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    pub fn autosave_on_suspend(&mut self) {
-        if !self.autosave.enabled
-            || !crate::studio_settings::auto_recovery_enabled()
-            || self.start.visible
-            || self.game.play.is_some()
-            || self.place_loading()
-            || self.live_team_create_ids().is_some()
-        {
-            return;
-        }
-        if !self.game.doc.dirty() {
-            return;
-        }
-        let doc_id = self.game.doc.id;
-        let doc_rev = self.game.doc.revision;
-        if self.autosave.tracked_doc_id == Some(doc_id)
-            && self.autosave.last_autosaved_rev == Some(doc_rev)
-        {
-            return;
-        }
-        if let Some(mut job) = self.autosave.in_flight.take() {
+    /// Collect a completed write before deciding whether to serialize again.
+    /// Suspend is the last chance to persist changes before a background kill.
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn complete_pending_autosave(&mut self) {
+        while let Some(mut job) = self.autosave.in_flight.take() {
             if let Some(handle) = job.handle.take() {
                 let _ = handle.join();
             }
+            if let Ok(outcome) = job.rx.try_recv() {
+                self.finish_autosave_job(outcome);
+            }
         }
+    }
+
+    /// A mobile window can be torn down without a user-confirmed quit. Keep
+    /// dirty edits recoverable even if the OS reuses this process for relaunch.
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) fn autosave_on_mobile_exit(&mut self) {
+        if !self.game.play_saved_doc().unwrap_or(&self.game.doc).dirty() {
+            self.autosave.on_clean_exit();
+            return;
+        }
+        self.autosave_on_suspend();
+        if let Some(meta) = self.autosave.active_entry.as_mut() {
+            meta.pid = 0;
+            let path = meta_path(&self.autosave.root, &meta.id);
+            if let Ok(json) = serde_json::to_vec_pretty(meta) {
+                let _ = atomic_write_file(&path, &json);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub fn autosave_on_suspend(&mut self) {
+        self.complete_pending_autosave();
+        if self.start.visible || self.game.play.is_some() || self.place_loading() || !self.needs_auto_recovery() {
+            return;
+        }
+        let doc_id = self.game.doc.id;
         let Some((snapshot, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
             return;
         };
         if let Ok(updated_meta) = write_autosave_save_snapshot(snapshot, meta, &data_path, &m_path) {
             self.autosave.tracked_doc_id = Some(doc_id);
-            self.autosave.last_autosaved_rev = Some(doc_rev);
+            self.autosave.last_autosaved_rev = Some(updated_meta.revision);
             self.autosave.last_autosave_at = Some(Instant::now());
             self.autosave.last_autosave_unix = Some(updated_meta.saved_at_unix);
             self.autosave.dirty_since = None;
@@ -647,12 +714,11 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn prepare_autosave_snapshot(
-        &mut self,
-    ) -> Option<(rustudio_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf)> {
-        self.game.sync_camera_to_doc();
-        let snapshot = self.with_restored_anim_pose(|ed| ed.game.doc.save_snapshot_async());
-        let doc = &self.game.doc;
+    fn build_autosave_job_inputs(
+        &self,
+        doc: &Document,
+        snapshot: rustudio_core::doc::SaveSnapshot,
+    ) -> (rustudio_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf) {
         let now_unix = now_unix_secs();
         let pid = std::process::id();
         let ext = match doc.kind {
@@ -699,16 +765,48 @@ impl Editor {
         };
         let data_path = self.autosave.root.join(&file_name);
         let m_path = meta_path(&self.autosave.root, &id);
-        Some((snapshot, meta, data_path, m_path))
+        (snapshot, meta, data_path, m_path)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_autosave_snapshot(
+        &mut self,
+    ) -> Option<(rustudio_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf)> {
+        self.game.sync_camera_to_doc();
+        let snapshot = self.with_restored_anim_pose(|ed| ed.game.doc.save_snapshot_async());
+        Some(self.build_autosave_job_inputs(&self.game.doc, snapshot))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_play_saved_autosave_job(&mut self) {
+        let Some(doc) = self.game.play_saved_doc() else {
+            return;
+        };
+        let doc_id = doc.id;
+        let snapshot = doc.save_snapshot_async();
+        let (snapshot, meta, data_path, m_path) = self.build_autosave_job_inputs(doc, snapshot);
+        self.spawn_autosave_job(doc_id, snapshot, meta, data_path, m_path);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_autosave_job(&mut self) {
         let doc_id = self.game.doc.id;
-        let revision = self.game.doc.revision;
         let Some((snapshot, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
             return;
         };
+        self.spawn_autosave_job(doc_id, snapshot, meta, data_path, m_path);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spawn_autosave_job(
+        &mut self,
+        doc_id: u64,
+        snapshot: rustudio_core::doc::SaveSnapshot,
+        meta: RecoveryMeta,
+        data_path: PathBuf,
+        m_path: PathBuf,
+    ) {
+        let revision = meta.revision;
         let entry_id = meta.id.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let dp_clone = data_path.clone();
@@ -1034,7 +1132,7 @@ impl Editor {
             && !self.place_loading()
             && self.game.doc.dirty()
             && !is_saving
-            && self.live_team_create_ids().is_none();
+            && (self.live_team_create_ids().is_none() || self.live_team_create_read_only());
 
         let screen = ctx.content_rect();
         let win_size = egui::vec2(640.0, 440.0).min(screen.size() - egui::Vec2::splat(40.0));
@@ -1843,6 +1941,9 @@ pub fn mark_entry_dismissed(root: &Path, entry: &RecoveryEntry) {
         if let Some(mut meta) = entry.meta.clone() {
             if is_safe_entry_id(&meta.id) {
                 meta.dismissed = true;
+                // Its session is over. This write would make a process that
+                // got its id since look like the owner.
+                meta.pid = 0;
                 if let Ok(json) = serde_json::to_vec_pretty(&meta) {
                     let _ = atomic_write_file(&meta_path(root, &meta.id), &json);
                 }
@@ -1866,17 +1967,15 @@ fn clean_stale_temps(dir: &Path) {
         let Some(rest) = s.strip_prefix(".tmp-") else {
             continue;
         };
+        let Ok(written) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
         let pid_dead = rest
             .split('-')
             .next()
             .and_then(|p| p.parse::<u32>().ok())
-            .is_some_and(|pid| pid != std::process::id() && !rustudio_core::platform::process_alive(pid));
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age.as_secs() > STALE_TMP_SECS);
+            .is_some_and(|pid| pid != std::process::id() && !rustudio_core::platform::session_alive(pid, written));
+        let old = written.elapsed().is_ok_and(|age| age.as_secs() > STALE_TMP_SECS);
         if pid_dead || old {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -1927,7 +2026,11 @@ pub fn scan_and_clean_dir(root: &Path, current_active_id: Option<&str>) -> Vec<R
                 continue;
             }
             let is_current_session = current_active_id == Some(meta.id.as_str());
-            let owner_alive = is_current_session || rustudio_core::platform::process_alive(meta.pid);
+            // The owner was running when it last wrote its metadata file.
+            let owner_alive = is_current_session
+                || std::fs::metadata(&mp)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|written| rustudio_core::platform::session_alive(meta.pid, written));
 
             // Prune expired dismissed entries whose owner is dead.
             if meta.dismissed
@@ -2098,6 +2201,7 @@ fn format_local_timestamp(unix: u64) -> String {
 mod tests {
     use super::*;
     use rbx_dom_weak::types::Variant;
+    use std::time::SystemTime;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2203,6 +2307,64 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0].owner_alive);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The id of a crashed session, given since to another process (#360).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reused_pid_does_not_hide_a_recovery() {
+        let dir = temp_dir("reused_pid");
+        let (dom, roots) = sample_doc_with_part("LostPart").save_snapshot();
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        // Process 1 is another user's, and it was there before any session.
+        for (id, pid) in [("reused", other.id()), ("system", 1)] {
+            let meta = RecoveryMeta {
+                version: META_VERSION,
+                id: id.into(),
+                pid,
+                file_name: format!("{id}_AutoRecovery.rbxl"),
+                title: format!("{id}.rbxl"),
+                kind: "place".into(),
+                original_path: None,
+                cloud: None,
+                project_file: None,
+                saved_at_unix: now_unix_secs(),
+                revision: 1,
+                instance_count: 0,
+                byte_size: 0,
+                dismissed: false,
+            };
+            let (dp, mp) = (dir.join(&meta.file_name), meta_path(&dir, id));
+            write_autosave_snapshot(&dom, &roots, meta, &dp, &mp).unwrap();
+        }
+        let ids = |st: &AutoSaveState| {
+            let mut ids: Vec<String> = st.pending_recoveries.iter().filter_map(|e| Some(e.id()?.to_string())).collect();
+            ids.sort();
+            ids
+        };
+
+        // Written while the other process runs: a sibling session's.
+        // SAFETY: getuid has no preconditions.
+        let system: &[&str] = if unsafe { libc::getuid() } == 0 { &[] } else { &["system"] };
+        assert_eq!(ids(&AutoSaveState::with_dir(dir.clone(), true)), system);
+
+        // Written an hour before that process started: a dead session's.
+        let mp = meta_path(&dir, "reused");
+        let file = std::fs::File::options().write(true).open(&mp).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let st = AutoSaveState::with_dir(dir.clone(), true);
+        assert!(st.recovery_prompt_open);
+        assert!(ids(&st).contains(&"reused".to_string()));
+
+        // Kept for later, it doesn't become the other process's.
+        let entry = st.pending_recoveries.iter().find(|e| e.id() == Some("reused")).unwrap();
+        mark_entry_dismissed(&dir, entry);
+        let all = scan_and_clean_dir(&dir, None);
+        assert!(all.iter().any(|e| e.id() == Some("reused") && e.dismissed && !e.owner_alive));
+
+        let _ = other.kill();
+        let _ = other.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2327,6 +2489,84 @@ mod tests {
         assert!(!mp.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mobile_exit_keeps_dirty_recovery_visible_after_relaunch() {
+        let dir = temp_dir("mobile_exit");
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.autosave = AutoSaveState::with_dir(dir.clone(), true);
+        ed.start.visible = false;
+        ed.game.doc = sample_doc_with_part("UnsavedTower");
+        ed.autosave_before_play();
+        assert!(ed.autosave.is_saving());
+        ed.autosave_on_suspend();
+        assert!(!ed.autosave.is_saving());
+        ed.autosave_on_mobile_exit();
+        let reopened = AutoSaveState::with_dir(dir.clone(), true);
+        assert!(reopened.recovery_prompt_open);
+        assert_eq!(reopened.pending_recoveries.len(), 1);
+        let recovered = Document::open(&reopened.pending_recoveries[0].data_path).unwrap();
+        assert!(recovered.find_named(recovered.workspace().unwrap(), "UnsavedTower").is_some());
+        ed.autosave.on_document_closed();
+        assert!(!AutoSaveState::with_dir(dir.clone(), true).recovery_prompt_open);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_checkpoint_protects_unsaved_edits_and_preserves_last_good_copy_on_error() {
+        let dir = temp_dir("before_play");
+        let ctx = egui::Context::default();
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.autosave = AutoSaveState::with_dir(dir.clone(), true);
+        ed.start.visible = false;
+        ed.game.doc = sample_doc_with_part("BeforePlay");
+        ed.game.doc.mark_dirty();
+        ed.autosave.enabled = false;
+        ed.autosave_before_play();
+        assert!(!ed.autosave.is_saving());
+        ed.autosave.enabled = true;
+        ed.autosave_before_play();
+        let job = ed.autosave.in_flight.as_mut().expect("checkpoint scheduled before timer");
+        job.handle.take().unwrap().join().unwrap();
+        ed.autosave_tick(&ctx);
+        let meta = ed.autosave.active_entry.clone().expect("checkpoint recorded");
+        let data_path = dir.join(&meta.file_name);
+        let mp = meta_path(&dir, &meta.id);
+        let recovered = Document::open(&data_path).unwrap();
+        assert!(recovered.find_named(recovered.workspace().unwrap(), "BeforePlay").is_some());
+        ed.autosave_before_play();
+        assert!(!ed.autosave.is_saving(), "unchanged revision must not be encoded again");
+
+        // A second autosave reuses the same files. Simulate a full disk.
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.autosave.in_flight = Some(InFlightJob {
+            entry_id: meta.id.clone(),
+            data_path: data_path.clone(),
+            meta_path: mp.clone(),
+            rx,
+            handle: None,
+        });
+        tx.send(JobOutcome {
+            doc_id: ed.game.doc.id,
+            revision: ed.game.doc.revision,
+            meta,
+            data_path: data_path.clone(),
+            meta_path: mp.clone(),
+            result: Err("disk full".into()),
+        }).unwrap();
+        ed.autosave_tick(&ctx);
+        assert!(data_path.is_file() && mp.is_file());
+        assert_eq!(ed.autosave.last_error.as_deref(), Some("disk full"));
+        ed.autosave.on_manual_save(ed.game.doc.id);
+        assert!(!data_path.exists() && !mp.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

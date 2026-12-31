@@ -77,6 +77,29 @@ impl DeliveryRefusal {
     }
 }
 
+/// What a refused save, publish or upload means: `HTTP 409: …`, in Roblox's
+/// words when it gave any, else in plain ones. Never the page or the JSON
+/// Roblox's proxies answer with.
+pub(crate) fn refusal(status: u16, body: &str, told: Option<String>) -> String {
+    let told = told.or_else(|| {
+        let text = body.trim();
+        (!text.is_empty() && !text.starts_with(['<', '{', '[', '"'])).then(|| text.to_string())
+    });
+    let plain = match status {
+        401 => "Roblox no longer accepts this sign-in",
+        403 => "this account isn't allowed to do that",
+        404 => "Roblox can't find it; it may have been deleted",
+        409 => "another change is in progress on Roblox; wait a moment, then retry",
+        413 => "the file is too large for Roblox",
+        429 => "too many requests; wait a minute, then retry",
+        500..=599 => "Roblox has a problem right now; try again later",
+        _ => "Roblox didn't say why",
+    };
+    let why = told.as_deref().unwrap_or(plain);
+    let next = if status == 401 { ". Sign in again, then retry." } else { "" };
+    format!("HTTP {status}: {}{next}", if next.is_empty() { why } else { why.trim_end_matches('.') })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +126,20 @@ mod tests {
                 .contains("https://"));
         }
     }
+}
+
+/// Whether a finished upload was refused by moderation. The asset has an ID,
+/// but nobody can load it (`moderationResult` of Roblox's Assets API; an asset
+/// still under review counts as uploaded, as it loads for its creator).
+pub(crate) fn moderation_refused(operation: &Value) -> bool {
+    operation
+        .pointer("/response/moderationResult/moderationState")
+        .and_then(Value::as_str)
+        .is_some_and(|state| state.to_ascii_lowercase().contains("reject"))
+}
+
+pub(crate) fn moderation_refusal(asset_id: u64) -> String {
+    format!("Roblox's moderation refused it, so asset {asset_id} can't be used. Change the file or its name before uploading again.")
 }
 
 /// Both senders assign decimal request indices. Never use array position

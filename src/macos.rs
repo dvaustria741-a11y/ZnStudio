@@ -27,6 +27,21 @@ use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{NSAppleEventDescriptor, NSAppleEventManager, NSNotification, NSNotificationCenter, NSObject, NSString};
 
+thread_local! {
+    /// The app menu's Quit item (main thread only).
+    static QUIT_ITEM: std::cell::OnceCell<Retained<NSMenuItem>> = const { std::cell::OnceCell::new() };
+}
+
+/// Whether ⌘Q quits. Without it the key goes to the window like any other;
+/// the menu item still works with the mouse.
+pub fn set_quit_key(is_on: bool) {
+    QUIT_ITEM.with(|item| {
+        if let Some(item) = item.get() {
+            item.setKeyEquivalent(&NSString::from_str(if is_on { "q" } else { "" }));
+        }
+    });
+}
+
 /// Replaces the menu bar's app menu. Call on the main thread once the app
 /// has finished launching (from the eframe app's constructor).
 pub fn install_menu() {
@@ -57,6 +72,7 @@ pub fn install_menu() {
         unsafe { quit.setTarget(Some(&*(handler as *const AnyObject))) };
     }
     menu.addItem(&quit);
+    QUIT_ITEM.with(|item| _ = item.set(quit));
 
     let app_item = NSMenuItem::new(mtm);
     app_item.setSubmenu(Some(&menu));

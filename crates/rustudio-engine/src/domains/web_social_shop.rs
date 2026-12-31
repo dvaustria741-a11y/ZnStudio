@@ -16,10 +16,19 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
     lua.globals().get::<Table>("__rs_lua_methods")?.set("OpenShop",module.get::<mlua::Function>("open")?)?;
     lua.set_named_registry_value("web_social.shop",module)
 }
+struct ShopBooted(bool);
+
 pub fn step(lua:&Lua)->mlua::Result<()> {
+    if lua.app_data_ref::<ShopBooted>().is_some_and(|b| b.0) {
+        return Ok(());
+    }
     if world(lua)?.side!=Side::Client{return Ok(())}
     let module:Table=lua.named_registry_value("web_social.shop")?;
-    module.get::<mlua::Function>("boot")?.call(())
+    let booted: bool = module.get::<mlua::Function>("boot")?.call(())?;
+    if booted {
+        lua.set_app_data(ShopBooted(true));
+    }
+    Ok(())
 }
 const SOURCE:&str=r#"
 local ctx=...;local module={};local active;local loaded=false;local loading=false;local booted=false
@@ -151,7 +160,8 @@ local function load()
     end)
 end
 function module.boot()
-    if booted or ctx.server()or not player()then return end
+    if booted then return true end
+    if ctx.server()or not player()then return false end
     booted=true
     local function purchased(p,id,was_purchased)
         if p~=player()or not was_purchased then return end
@@ -163,6 +173,7 @@ function module.boot()
     end
     if ctx.connect then ctx.connect(purchased)else game:GetService('MarketplaceService').PromptGamePassPurchaseFinished:Connect(purchased)end
     load() -- measured EnableShopPrefetch=true, delay0, retries0
+    return true
 end
 local function show(p)
     if active then return end
@@ -239,5 +250,36 @@ peer=true;m.open({},p);assert(#sends==1 and sends[1]==p)
 server=false;m.receive({},other,other);assert(presentations==count)
 m.receive({},other,p);assert(presentations>count)
 "#).exec()
+    }
+
+    #[test]
+    fn shop_step_caches_booted_state_in_app_data() -> mlua::Result<()> {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = rustudio_core::doc::Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player")
+                .with_name("Local")
+                .with_property("UserId", Variant::Int64(1)),
+        );
+        d.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rustudio_core::ukey!("LocalPlayer"), Variant::Ref(p));
+        let rt = Runtime::new().map_err(rt_err)?;
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals()?;
+        assert!(rt.lua.app_data_ref::<ShopBooted>().is_none());
+        step(&rt.lua)?;
+        assert!(rt.lua.app_data_ref::<ShopBooted>().is_some_and(|b| b.0));
+        // Overwrite registry entry to prove subsequent steps short-circuit before touching Lua!
+        rt.lua.set_named_registry_value("web_social.shop", Value::Nil)?;
+        step(&rt.lua)?;
+        rt.leave();
+        Ok(())
     }
 }

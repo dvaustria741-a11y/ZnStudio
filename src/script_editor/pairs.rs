@@ -254,8 +254,7 @@ fn matching_closer(open: char, cfg: &Cfg) -> Option<char> {
         '(' if cfg.close_brackets => Some(')'),
         '[' if cfg.close_brackets => Some(']'),
         '{' if cfg.close_brackets => Some('}'),
-        '"' if cfg.close_quotes => Some('"'),
-        '\'' if cfg.close_quotes => Some('\''),
+        '"' | '\'' | '`' if cfg.close_quotes => Some(open),
         _ => None,
     }
 }
@@ -263,7 +262,7 @@ fn matching_closer(open: char, cfg: &Cfg) -> Option<char> {
 fn is_empty_pair(prev: char, next: char) -> bool {
     matches!(
         (prev, next),
-        ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'')
+        ('(', ')') | ('[', ']') | ('{', '}') | ('"', '"') | ('\'', '\'') | ('`', '`')
     )
 }
 
@@ -324,7 +323,7 @@ pub fn on_text(
     if cfg.skip_closing && !is_escaped(text, at) && next == Some(ch) {
         let skip = match ch {
             ')' | ']' | '}' => ctx == CursorContext::Code,
-            '"' | '\'' => matches!(ctx, CursorContext::String { quote: Some(q) } if q == ch),
+            '"' | '\'' | '`' => matches!(ctx, CursorContext::String { quote: Some(q) } if q == ch),
             _ => false,
         };
         if skip {
@@ -338,13 +337,14 @@ pub fn on_text(
 
     // 2b. Auto-close opener.
     let close = matching_closer(ch, cfg)?;
-    if ctx != CursorContext::Code || is_escaped(text, at) {
+    let interpolation = ch == '{' && matches!(ctx, CursorContext::String { quote: Some('`') });
+    if (ctx != CursorContext::Code && !interpolation) || is_escaped(text, at) {
         return None;
     }
-    if !next_allows_autoclose(next) {
+    if !next_allows_autoclose(next) && !(interpolation && next == Some('`')) {
         return None;
     }
-    if matches!(ch, '"' | '\'') {
+    if ch == close {
         if let Some(p) = prev {
             if p.is_alphanumeric() || p == '_' || p == ch {
                 return None;
@@ -450,6 +450,9 @@ mod tests {
         assert_eq!(type_at("arr|", "[", &ALL), "arr[|]");
         assert_eq!(type_at("local s = |", "\"", &ALL), "local s = \"|\"");
         assert_eq!(type_at("local s = |", "'", &ALL), "local s = '|'");
+        assert_eq!(type_at("print(|)", "`", &ALL), "print(`|`)");
+        assert_eq!(type_at("`hi |`", "{", &ALL), "`hi {|}`");
+        assert_eq!(type_at("`hi|`", "`", &ALL), "`hi`|");
         // Inside existing parens / brackets / before punctuation.
         assert_eq!(type_at("print(|)", "\"", &ALL), "print(\"|\")");
         assert_eq!(type_at("t[|]", "'", &ALL), "t['|']");
@@ -537,6 +540,7 @@ mod tests {
         assert_eq!(backspace_at("local t = {|}", &ALL), "local t = |");
         assert_eq!(backspace_at("local s = \"|\"", &ALL), "local s = |");
         assert_eq!(backspace_at("local s = '|'", &ALL), "local s = |");
+        assert_eq!(backspace_at("`|`", &ALL), "|");
 
         // Non-empty pair only deletes one char.
         assert_eq!(backspace_at("print(a|)", &ALL), "print(|)");
@@ -560,6 +564,7 @@ mod tests {
         let no_quotes = Cfg { close_quotes: false, ..ALL };
         assert_eq!(type_at("print|", "(", &no_quotes), "print(|)");
         assert_eq!(type_at("local s = |", "\"", &no_quotes), "local s = \"|");
+        assert_eq!(type_at("print(|)", "`", &no_quotes), "print(`|)");
     }
 
     #[test]

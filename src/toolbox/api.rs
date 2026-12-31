@@ -66,6 +66,17 @@ pub trait Http: Send + Sync {
     }
     fn user_id(&self) -> u64;
     fn signed_in(&self) -> bool;
+    /// Asks Roblox's identity endpoint for a rotated `.ROBLOSECURITY` value.
+    /// Returns true when the session cookie changed and retrying may succeed.
+    fn refresh_cookie(&self) -> bool {
+        false
+    }
+    /// Authenticated GET without the active `Roblox-Place-Id` header and with
+    /// Studio's User-Agent, used as a fallback when `assetdelivery` rejects a
+    /// user-owned library asset under an unrelated open place context.
+    fn get_user_context(&self, _url: &str) -> Option<Result<(u16, Vec<u8>), String>> {
+        None
+    }
     /// Waits between retries (tests make it instant).
     fn sleep(&self, secs: f32) {
         std::thread::sleep(std::time::Duration::from_secs_f32(secs));
@@ -92,6 +103,17 @@ impl Http for SessionHttp {
     }
     fn signed_in(&self) -> bool {
         true
+    }
+    fn refresh_cookie(&self) -> bool {
+        self.0.refresh_cookie().unwrap_or(false)
+    }
+    fn get_user_context(&self, url: &str) -> Option<Result<(u16, Vec<u8>), String>> {
+        Some(
+            self.0
+                .get_with_headers(url, &[("User-Agent", "RobloxStudio/WinInet")])
+                .map(|(st, text)| (st, text.into_bytes()))
+                .map_err(|e| e.0),
+        )
     }
 }
 
@@ -791,6 +813,31 @@ pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     let body = acquire_body(asset.id, kind).ok_or_else(|| Failure::Other("This asset type can't be taken from the Toolbox.".into()))?;
     let (st, t) = h
         .post(rustudio_account::plugins::PURCHASE_URL, "application/json", body.to_string().as_bytes())
+        .map_err(Failure::Offline)?;
+    let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
+    match v.get("purchaseTransactionStatus").and_then(|x| x.as_str()).unwrap_or("") {
+        "PURCHASE_TRANSACTION_STATUS_SUCCESS" => Ok(true),
+        "PURCHASE_TRANSACTION_STATUS_ALREADY_OWNED" => Ok(false),
+        s if !s.is_empty() => Err(Failure::Other(format!("Roblox refused: {s}"))),
+        _ if (200..300).contains(&st) && v.get("purchased").and_then(|p| p.as_bool()) == Some(true) => Ok(true),
+        _ => Err(Failure::from_status(st, &t)),
+    }
+}
+
+/// Browser (`wasm32`) equivalent of [`acquire_free`].
+#[cfg(target_arch = "wasm32")]
+pub async fn acquire_free_async(h: &WebHttp, asset: &Asset) -> Result<bool, Failure> {
+    let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
+    if !asset.price.is_free() {
+        return Err(Failure::Other("This asset isn't free; get it on the Creator Store website.".into()));
+    }
+    if owns_async(h, asset.id).await.unwrap_or(false) {
+        return Ok(false);
+    }
+    let body = acquire_body(asset.id, kind).ok_or_else(|| Failure::Other("This asset type can't be taken from the Toolbox.".into()))?;
+    let (st, t) = h
+        .post(rustudio_account::plugins::PURCHASE_URL, "application/json", body.to_string().as_bytes())
+        .await
         .map_err(Failure::Offline)?;
     let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
     match v.get("purchaseTransactionStatus").and_then(|x| x.as_str()).unwrap_or("") {

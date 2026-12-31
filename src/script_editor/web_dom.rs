@@ -68,6 +68,7 @@ pub struct DomAutocompleteItem {
     pub label: String,
     pub detail: String,
     pub kind: &'static str,
+    pub deprecated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +83,8 @@ pub struct WebDomFrame {
     pub tab_size: usize,
     pub read_only: bool,
     pub theme: ResolvedScriptTheme,
+    pub ac_colors: super::autocomplete::ThemeColors,
+    pub ac_show_doc: bool,
     pub diags: Vec<DomDiag>,
     pub ac_open: bool,
     pub ac_selected: usize,
@@ -712,7 +715,26 @@ mod imp {
         set(&colors, "active-line", JsValue::from_str(&active_line));
         set(&colors, "err", JsValue::from_str(&err_col));
         set(&colors, "warn", JsValue::from_str(&warn_col));
-        let theme_sig = format!("{bg}|{gutter_bg}|{text_col}|{kw}|{st_col}|{com}");
+        let ac = &frame.ac_colors;
+        let ac_bg = css_rgba(ac.menu_bg);
+        let ac_sel_bg = css_rgba(ac.selected_bg);
+        let ac_text = css_rgba(ac.primary_text);
+        let ac_sec_text = css_rgba(ac.secondary_text);
+        let ac_sel_text = css_rgba(ac.selected_text);
+        let ac_border = css_rgba(ac.border);
+        let ac_sb_bg = css_rgba(ac.scrollbar_bg);
+        let ac_sb_handle = css_rgba(ac.scrollbar_handle);
+        set(&colors, "ac-bg", JsValue::from_str(&ac_bg));
+        set(&colors, "ac-sel-bg", JsValue::from_str(&ac_sel_bg));
+        set(&colors, "ac-text", JsValue::from_str(&ac_text));
+        set(&colors, "ac-sec-text", JsValue::from_str(&ac_sec_text));
+        set(&colors, "ac-sel-text", JsValue::from_str(&ac_sel_text));
+        set(&colors, "ac-border", JsValue::from_str(&ac_border));
+        set(&colors, "ac-sb-bg", JsValue::from_str(&ac_sb_bg));
+        set(&colors, "ac-sb-handle", JsValue::from_str(&ac_sb_handle));
+        let theme_sig = format!(
+            "{bg}|{gutter_bg}|{text_col}|{kw}|{st_col}|{com}|{ac_bg}|{ac_sel_bg}|{ac_border}"
+        );
         set(&cfg, "themeSig", JsValue::from_str(&theme_sig));
         set(&cfg, "colors", colors.into());
 
@@ -731,14 +753,18 @@ mod imp {
         set(&cfg, "diags", diags_arr.into());
 
         // Autocomplete
-        let mut ac_sig = format!("{}|{}|", frame.ac_open as u8, frame.ac_selected);
+        let mut ac_sig = format!(
+            "{}|{}|{}|",
+            frame.ac_open as u8, frame.ac_selected, frame.ac_show_doc as u8
+        );
         let ac_arr = js_sys::Array::new();
         if frame.ac_open {
-            for item in frame.ac_items.iter().take(24) {
+            for item in frame.ac_items.iter().take(50) {
                 let aobj = js_sys::Object::new();
                 set(&aobj, "label", JsValue::from_str(&item.label));
                 set(&aobj, "detail", JsValue::from_str(&item.detail));
                 set(&aobj, "kind", JsValue::from_str(item.kind));
+                set(&aobj, "deprecated", JsValue::from_bool(item.deprecated));
                 ac_arr.push(&aobj);
                 ac_sig.push_str(&item.label);
                 ac_sig.push(';');
@@ -746,6 +772,7 @@ mod imp {
         }
         set(&cfg, "acOpen", JsValue::from_bool(frame.ac_open));
         set(&cfg, "acSelected", JsValue::from_f64(frame.ac_selected as f64));
+        set(&cfg, "acShowDoc", JsValue::from_bool(frame.ac_show_doc));
         set(&cfg, "acSig", JsValue::from_str(&ac_sig));
         set(&cfg, "acItems", ac_arr.into());
 
@@ -820,6 +847,14 @@ mod web_edit_tests {
         assert_eq!(left, right);
         text.insert(left, '|');
         text
+    }
+
+    #[test]
+    fn shift_arrows_are_not_intercepted_by_smart_edit() {
+        let mut text = "one two".to_string();
+        assert_eq!(smart_edit(&mut text, 0, 0, "ShiftArrowRight"), None);
+        assert_eq!(smart_edit(&mut text, 7, 7, "ShiftArrowLeft"), None);
+        assert_eq!(press("print(|)", "`"), "print(`|`)");
     }
 
     #[test]

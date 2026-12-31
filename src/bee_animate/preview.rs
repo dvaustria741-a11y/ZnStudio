@@ -79,6 +79,8 @@ impl Editor {
         }
         if open && fx.enabled && fx.pip_preview {
             let mut c = game.cam.clone();
+            // Split view shifts the editor lens, never the 16:9 camera feed.
+            c.ndc_offset = glam::Vec2::ZERO;
             if let Some(view) = evaluate_camera_fx(fx, state.playback.playhead, state.frame_rate) {
                 c.pos = view.pos;
                 c.pitch = view.pitch;

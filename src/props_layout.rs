@@ -185,7 +185,14 @@ pub fn rows(class: &str, can_collide: bool) -> Vec<Category> {
             rows = vec![Row::Frame("PivotOffset", Frame::PivotOffset)];
         }
         if is("Model") && cat == "Transform" {
-            rows = vec![Row::Frame("Origin", Frame::ModelOrigin)];
+            // Preserve subclass Transform properties (e.g. Tool.Grip,
+            // ProceduralModel.Size) alongside Model's composite Origin row.
+            let origin = Row::Frame("Origin", Frame::ModelOrigin);
+            let pos = rows
+                .iter()
+                .position(|r| matches!(r, Row::Prop(n, _) if n.to_lowercase().as_str() > "origin"))
+                .unwrap_or(rows.len());
+            rows.insert(pos, origin);
         }
         if is("Model") && cat == "Pivot" {
             rows.retain(|r| matches!(r, Row::Prop(n, _) if n == "PrimaryPart" || n == "Scale"));
@@ -241,7 +248,8 @@ mod tests {
         spec.iter().map(|(c, r)| (c.to_string(), r.iter().map(|s| s.to_string()).collect())).collect()
     }
 
-    /// The five classes captured from Studio's Properties panel.
+    /// Captured Studio rows plus the newer API dump's browsable
+    /// ExplorerIconContent, InputSinkEnabled and lighting controls.
     #[test]
     fn matches_studio_captures() {
         if crate::studio_panels::member_meta().is_empty() {
@@ -259,7 +267,7 @@ mod tests {
             ("Surface", &["BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface"]),
         ]));
         assert_eq!(names("Model"), want(&[
-            ("Appearance", &["LevelOfDetail"]),
+            ("Appearance", &["ExplorerIconContent", "LevelOfDetail"]),
             ("Data", &["Archivable", "ClassName", "Name", "Parent", "UniqueId"]),
             ("Transform", &["Origin"]),
             ("Pivot", &["PrimaryPart", "Scale", "WorldPivot"]),
@@ -272,13 +280,14 @@ mod tests {
         ]));
         assert_eq!(names("ScreenGui"), want(&[
             ("Appearance", &["ClipToDeviceSafeArea", "SafeAreaCompatibility", "ScreenInsets"]),
-            ("Data", &["Archivable", "AbsolutePosition", "AbsoluteRotation", "AbsoluteSize", "ClassName", "DisplayOrder", "Enabled", "IgnoreGuiInset", "Name", "Parent", "ResetOnSpawn", "UniqueId", "ZIndexBehavior"]),
+            ("Data", &["Archivable", "AbsolutePosition", "AbsoluteRotation", "AbsoluteSize", "ClassName", "DisplayOrder", "Enabled", "IgnoreGuiInset", "InputSinkEnabled", "Name", "Parent", "ResetOnSpawn", "UniqueId", "ZIndexBehavior"]),
             ("Localization", &["AutoLocalize", "RootLocalizationTable"]),
             ("Selection", &["SelectionGroup"]),
         ]));
         assert_eq!(names("Lighting"), want(&[
-            ("Appearance", &["Ambient", "Brightness", "ColorShift_Bottom", "ColorShift_Top", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "GlobalShadows", "LightingStyle", "OutdoorAmbient", "PrioritizeLightingQuality", "ShadowSoftness"]),
+            ("Appearance", &["Ambient", "Brightness", "ColorShift_Bottom", "ColorShift_Top", "EnvironmentDiffuseScale", "EnvironmentSpecularScale", "GlobalShadows", "LightAttenuationMode", "LightingStyle", "OutdoorAmbient", "PrioritizeLightingQuality", "ShadowSoftness"]),
             ("Data", &["Archivable", "ClassName", "ClockTime", "GeographicLatitude", "Name", "Parent", "TimeOfDay", "UniqueId"]),
+            ("Ambient Occlusion", &["AmbientOcclusionIntensity"]),
             ("Exposure", &["ExposureCompensation"]),
             ("Fog", &["FogColor", "FogEnd", "FogStart"]),
         ]));
@@ -302,6 +311,26 @@ mod tests {
         assert!(rows_of("Derived Data").contains(&Row::Prop("SecondaryAxis".into(), false)));
         assert!(rows_of("Derived World Data").contains(&Row::Prop("WorldAxis".into(), false)));
         assert!(rows_of("Derived World Data").contains(&Row::Prop("WorldSecondaryAxis".into(), false)));
+    }
+
+    #[test]
+    fn model_subclass_transform_rows_are_preserved() {
+        let transform_of = |class: &str| {
+            rows(class, true)
+                .into_iter()
+                .find(|c| c.name == "Transform")
+                .map(|c| c.rows)
+                .unwrap_or_default()
+        };
+        assert_eq!(transform_of("Model"), vec![Row::Frame("Origin", Frame::ModelOrigin)]);
+        assert_eq!(
+            transform_of("Tool"),
+            vec![Row::Prop("Grip".into(), false), Row::Frame("Origin", Frame::ModelOrigin)]
+        );
+        assert_eq!(
+            transform_of("ProceduralModel"),
+            vec![Row::Frame("Origin", Frame::ModelOrigin), Row::Prop("Size".into(), false)]
+        );
     }
 
     #[test]

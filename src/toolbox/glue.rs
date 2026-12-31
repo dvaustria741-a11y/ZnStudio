@@ -75,7 +75,7 @@ impl Editor {
         for (err, line) in std::mem::take(&mut self.toolbox.log) {
             if err { self.error(line) } else { self.info(line) }
         }
-        if self.toolbox.thumbs.tick(ctx) || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
+        if self.toolbox.thumbs.tick(ctx) || self.toolbox.player.loading.is_some() || !self.toolbox.inserts.is_empty() || self.toolbox.pool.busy.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if let Some(a) = self.toolbox.player.audio.as_mut() {
@@ -100,7 +100,14 @@ impl Editor {
     pub fn toolbox_insert_point(&self) -> Vec3 {
         let rect = if self.game.viewport_rect.is_positive() { self.game.viewport_rect } else { egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)) };
         let ray = self.game.cam.ray(rect, rect.center());
-        match self.ray_distance(&ray).filter(|t| *t <= 2048.0) {
+        let part_t = self.ray_distance(&ray).filter(|t| *t <= 2048.0);
+        let max_t = part_t.unwrap_or(2048.0);
+        if let Some((t, pos, _)) = self.ray_terrain(&ray, max_t) {
+            if t < max_t {
+                return pos;
+            }
+        }
+        match part_t {
             Some(t) => ray.origin + ray.dir * t,
             None => self.game.cam.pos + ray.dir * 64.0,
         }
@@ -451,6 +458,10 @@ impl Editor {
     /// Insert button / click on a card / deep link.
     /// The insert job started (None: a plugin install or a paid asset's dialog).
     pub fn toolbox_insert(&mut self, id: u64, target: Target) -> Option<u64> {
+        if self.act_view().client {
+            self.warn("The Toolbox inserts on the server: switch to the Server view first");
+            return None;
+        }
         let a = self.toolbox.asset(id).cloned();
         if let Some(a) = &a {
             let kind = Kind::from_asset_type(a.type_id);
@@ -851,13 +862,20 @@ impl Editor {
 
     pub(crate) fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
         let ray = self.game.cam.ray(rect, p);
-        let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
-        let part = self.pick(rect, p, true);
-        let face = part.and_then(|r| {
-            let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
-            let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
-            Some(insert::face_of(&xf, size, hit?))
-        });
+        let part_t = self.ray_distance(&ray).filter(|t| *t <= 2048.0);
+        let max_t = part_t.unwrap_or(2048.0);
+        let (hit, part, face) = if let Some((_, pos, _)) = self.ray_terrain(&ray, max_t).filter(|(t, _, _)| *t < max_t) {
+            (Some(pos), None, None)
+        } else {
+            let hit = part_t.map(|t| ray.origin + ray.dir * t);
+            let part = self.pick(rect, p, true);
+            let face = part.and_then(|r| {
+                let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
+                let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
+                Some(insert::face_of(&xf, size, hit?))
+            });
+            (hit, part, face)
+        };
         Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }
     }
 

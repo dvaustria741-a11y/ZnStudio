@@ -15,6 +15,8 @@ use rustudio_engine::runtime::security::GAME;
 use rustudio_engine::runtime::Side;
 use rustudio_player::game::Game;
 
+rustudio_core::isolate_tests!();
+
 /// Set only in the child process that runs the Play cases, to the scratch
 /// directory its signed-out environment lives in.
 const CHILD: &str = "RUSTUDIO_USERSERVICE_TEST_CHILD";

@@ -102,22 +102,90 @@ pub fn explorer_order(class: &str) -> i32 {
     if let Some(order) = class_meta().get(class).and_then(|m| m.explorer_order) {
         return order;
     }
+    fallback_explorer_order(class)
+}
+
+/// Offline / pre-download fallback matching Studio's ReflectionMetadata.xml
+/// `ExplorerOrder` for services and common Explorer classes.
+fn fallback_explorer_order(class: &str) -> i32 {
     match class {
-        "Workspace" => 1,
-        "Players" => 2,
-        "Lighting" => 3,
-        "MaterialService" => 4,
-        "NetworkClient" => 5,
-        "ReplicatedFirst" => 6,
-        "ReplicatedStorage" => 7,
-        "ServerScriptService" => 8,
-        "ServerStorage" => 9,
-        "StarterGui" => 10,
-        "StarterPack" => 11,
-        "StarterPlayer" => 12,
-        "Teams" => 13,
-        "SoundService" => 14,
-        "TextChatService" => 15,
+        "PackageLink" => 1,
+        "Workspace" | "Camera" | "Terrain" | "Sky" | "Atmosphere" | "Clouds" | "ViewportCamera" => 5,
+        "Folder" | "Actor" | "Sound" | "Wire" => 10,
+        "Players"
+        | "Clothing"
+        | "BackpackItem"
+        | "SoundGroup"
+        | "Highlight"
+        | "BloomEffect"
+        | "BlurEffect"
+        | "ColorCorrectionEffect"
+        | "DepthOfFieldEffect"
+        | "SunRaysEffect" => 20,
+        "Lighting"
+        | "MaterialService"
+        | "NetworkClient"
+        | "ReplicatedFirst"
+        | "ReplicatedStorage"
+        | "ServerScriptService"
+        | "ServerStorage"
+        | "StarterGui"
+        | "StarterPack"
+        | "StarterPlayer"
+        | "Script"
+        | "Accessory"
+        | "Hat"
+        | "Tool"
+        | "Humanoid"
+        | "SpawnLocation"
+        | "Seat"
+        | "VehicleSeat"
+        | "Attachment"
+        | "Bone"
+        | "WeldConstraint"
+        | "Constraint"
+        | "PointLight"
+        | "SpotLight"
+        | "SurfaceLight"
+        | "ParticleEmitter"
+        | "Beam"
+        | "Trail"
+        | "ClickDetector"
+        | "ProximityPrompt"
+        | "ForceField"
+        | "UICorner"
+        | "UIListLayout"
+        | "UIGridLayout"
+        | "UIPadding"
+        | "UIStroke"
+        | "IntValue"
+        | "StringValue"
+        | "BoolValue"
+        | "NumberValue"
+        | "ObjectValue" => 30,
+        "LocalScript" | "RemoteFunction" | "BindableFunction" | "Decal" | "Texture" | "SurfaceAppearance" => 40,
+        "ModuleScript" | "RemoteEvent" | "BindableEvent" | "AuroraScript" => 50,
+        "UnreliableRemoteEvent" => 51,
+        "Model" => 100,
+        "NegateOperation" => 104,
+        "MeshPart" | "UnionOperation" | "FaceControls" => 105,
+        "Part" => 110,
+        "TrussPart" | "WedgePart" | "CornerWedgePart" => 120,
+        "PlayerGui" | "PlayerScripts" | "StarterPlayerScripts" | "StarterCharacterScripts" => 130,
+        "Teams" | "ScreenGui" | "BillboardGui" | "SurfaceGui" => 140,
+        "Frame" | "ScrollingFrame" => 150,
+        "ImageButton" => 160,
+        "TextButton" | "TextBox" => 170,
+        "ImageLabel" => 180,
+        "TextLabel" => 190,
+        "Weld" | "Snap" | "Motor6D" | "CanvasGroup" => 200,
+        "Configuration" | "Animation" | "Animator" | "AnimationController" | "IKControl" => 220,
+        "SoundService" => 500,
+        "Chat" | "ChatService" => 510,
+        "TextChatService" => 511,
+        "VoiceChatService" => 520,
+        "LocalizationService" => 530,
+        "TestService" | "VRService" => 1000,
         _ => i32::MAX,
     }
 }
@@ -141,6 +209,19 @@ fn category_of(class: &str) -> String {
 /// category and name. Only classes the Insert Object list can make are
 /// returned.
 pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
+    // Curated first: the classes Studio's "+" menu puts under these parents
+    // even though Studio's ReflectionMetadata gives them no PreferredParent
+    // at all (measured: Script, ModuleScript, Folder, RemoteEvent, … name
+    // no parent, and no class prefers ServerScriptService or
+    // ReplicatedStorage for them). Based on Creator Hub's script-location
+    // guidance (ServerScriptService: Script/ModuleScript/Folder;
+    // ReplicatedStorage: remotes/modules) — an estimate of Studio's list,
+    // and the only recommendations when ReflectionMetadata.xml is absent.
+    let mut out: Vec<&'static str> = fallback_preferred_children(parent_class)
+        .iter()
+        .copied()
+        .filter(|c| rustudio_core::doc::is_creatable(c))
+        .collect();
     let mut exact = Vec::new();
     let mut inherited = Vec::new();
     for (class, meta) in class_meta() {
@@ -171,8 +252,105 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
     let key = |c: &&'static str| (category_of(c), c.to_string());
     exact.sort_by_key(key);
     inherited.sort_by_key(key);
-    exact.extend(inherited);
-    exact
+    for c in exact.into_iter().chain(inherited) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The classes Studio's "+" menu recommends under well-known parents that
+/// ReflectionMetadata's PreferredParent(s) don't cover (see
+/// `recommended_children`), most-inserted first. Estimate from Creator
+/// Hub's documented patterns — a LocalScript parented to a button scripts
+/// its Activated event (docs/ui/buttons), a Tool takes a Handle part plus
+/// a Script/LocalScript and Sounds, lights/particles/decals/prompts go on
+/// parts (61 classes prefer BasePart in ReflectionMetadata) — and common
+/// Studio use per container.
+fn fallback_preferred_children(parent_class: &str) -> &'static [&'static str] {
+    // Buttons: script the button first (LocalScript), then the sound and
+    // the UI modifiers people add to buttons.
+    if parent_class == "TextButton" {
+        return &[
+            "LocalScript", "Sound", "UITextSizeConstraint", "UICorner", "UIPadding",
+            "UIGradient", "UIStroke",
+        ];
+    }
+    if rustudio_core::doc::is_a(parent_class, "GuiButton") {
+        return &["LocalScript", "Sound", "UICorner", "UIPadding", "UIGradient", "UIStroke"];
+    }
+    match parent_class {
+        "ServerScriptService" => &["Script", "ModuleScript", "Folder"],
+        "ServerStorage" => &["Folder", "ModuleScript", "Model"],
+        "ReplicatedStorage" => &[
+            "RemoteEvent", "RemoteFunction", "ModuleScript", "Folder",
+            "UnreliableRemoteEvent", "BindableEvent", "BindableFunction", "Script",
+        ],
+        "ReplicatedFirst" => &["LocalScript", "Folder", "ModuleScript", "ScreenGui"],
+        "StarterGui" => &["ScreenGui", "BillboardGui", "SurfaceGui", "Folder", "LocalScript"],
+        "StarterPack" => &["Tool", "Folder"],
+        "StarterPlayer" => &["Folder", "LocalScript", "ModuleScript"],
+        "StarterCharacterScripts" | "StarterPlayerScripts" => {
+            &["LocalScript", "Folder", "ModuleScript"]
+        }
+        "Workspace" => &["Part", "MeshPart", "Model", "Folder"],
+        "Lighting" => &[
+            "Atmosphere", "Sky", "Clouds", "SunRaysEffect", "BloomEffect",
+            "BlurEffect", "ColorCorrectionEffect", "DepthOfFieldEffect",
+        ],
+        "Teams" => &["Team", "Folder"],
+        "SoundService" => &["Sound", "SoundGroup", "Folder"],
+        "Model" => &[
+            "Folder", "Script", "ModuleScript", "Part", "MeshPart", "Sound", "Attachment",
+        ],
+        "Folder" => &["Folder", "Script", "ModuleScript", "LocalScript"],
+        "Actor" => &["Script", "LocalScript", "ModuleScript", "Folder"],
+        "TextLabel" | "TextBox" => &[
+            "LocalScript", "UITextSizeConstraint", "UIPadding", "UICorner",
+            "UIGradient", "UIStroke",
+        ],
+        "ScrollingFrame" => &[
+            "LocalScript", "UIListLayout", "UIPadding", "UICorner", "UIGradient", "UIStroke",
+        ],
+        // ScreenGui's own recommendations mostly come from metadata; the
+        // LocalScript that scripts the Gui (Creator Hub button pattern) is
+        // the one class metadata never names here.
+        "ScreenGui" => &["LocalScript"],
+        "BillboardGui" | "SurfaceGui" => &["TextLabel", "Frame", "ImageLabel", "LocalScript"],
+        "PlayerGui" => &["ScreenGui", "BillboardGui", "SurfaceGui", "Folder", "LocalScript"],
+        "Backpack" => &["Tool", "Folder", "LocalScript"],
+        "StarterGear" => &["Tool", "Folder"],
+        "Tool" => &["MeshPart", "Part", "LocalScript", "Script", "Sound", "Folder"],
+        "Humanoid" => &["Script", "LocalScript", "Sound", "Folder"],
+        "Camera" => &["Script", "LocalScript"],
+        "Sound" => &[
+            "EqualizerSoundEffect", "CompressorSoundEffect", "ReverbSoundEffect",
+            "DistortionSoundEffect", "EchoSoundEffect", "ChorusSoundEffect",
+            "PitchShiftSoundEffect", "TremoloSoundEffect", "FlangeSoundEffect",
+        ],
+        "Configuration" => &[
+            "IntValue", "NumberValue", "StringValue", "BoolValue", "ObjectValue",
+            "Folder", "ModuleScript",
+        ],
+        "Attachment" => &[
+            "ProximityPrompt", "ParticleEmitter", "PointLight", "SpotLight", "Sound",
+            "Beam", "Trail",
+        ],
+        _ => {
+            if rustudio_core::doc::is_a(parent_class, "GuiObject") {
+                &["LocalScript", "UICorner", "UIPadding", "UIGradient", "UIStroke", "UIListLayout"]
+            } else if rustudio_core::doc::is_a(parent_class, "BasePart") {
+                &[
+                    "Decal", "Sound", "ParticleEmitter", "PointLight", "Attachment",
+                    "WeldConstraint", "ClickDetector", "ProximityPrompt", "Texture",
+                    "Fire", "Smoke", "Sparkles", "SpotLight", "SurfaceLight", "Beam", "Trail",
+                ]
+            } else {
+                &[]
+            }
+        }
+    }
 }
 
 /// One class row in the Insert Object list: icon, name, hover highlight.
@@ -380,6 +558,7 @@ impl Editor {
     pub fn open_insert_popup(&mut self, parent: Ref, at: egui::Pos2) {
         self.ui.insert_popup = Some(InsertPopup {
             parent,
+            client: self.in_client,
             at,
             query: String::new(),
             opened_frame: self.game.frame_no,
@@ -506,7 +685,11 @@ impl Editor {
             close = true;
         }
         if let Some(c) = chosen {
-            self.insert_class(&c, pop.parent);
+            self.in_view_of(pop.client, |ed| {
+                if ed.game.doc.exists(pop.parent) {
+                    ed.insert_class(&c, pop.parent);
+                }
+            });
         } else if !close {
             self.ui.insert_popup = Some(pop);
         }
@@ -526,7 +709,14 @@ impl Editor {
         if let (Some(image), Some(path)) = (shot, self.pending_user_shot.clone()) {
             self.pending_user_shot = None;
             match crate::app::save_png(&image, &path) {
-                Ok(()) => self.info(format!("Screenshot saved to {}", path.display())),
+                Ok(()) => {
+                    #[cfg(target_os = "android")]
+                    if let Some(gallery_path) = rustudio_core::android_ffi::save_screenshot_to_gallery(&path) {
+                        self.info(format!("Screenshot saved to {gallery_path}"));
+                        return;
+                    }
+                    self.info(format!("Screenshot saved to {}", path.display()));
+                }
                 Err(e) => self.warn(format!("Screenshot failed: {e}")),
             }
         }
@@ -553,7 +743,33 @@ mod tests {
         let o = super::explorer_order;
         assert!(o("Workspace") < o("Players") && o("Players") < o("Lighting"));
         assert!(o("Camera") < o("Part"));
+        assert!(o("Camera") < o("Folder") && o("Folder") < o("Accessory"));
+        assert!(o("Accessory") < o("Model") && o("Model") < o("MeshPart") && o("MeshPart") < o("Part"));
         assert_eq!(super::class_meta()["ClickDetector"].category, "3D Interfaces");
+    }
+
+    #[test]
+    fn fallback_explorer_order_matches_studio_hierarchy() {
+        let f = super::fallback_explorer_order;
+        assert!(f("Workspace") < f("Players") && f("Players") < f("Lighting"));
+        assert!(f("Lighting") < f("Teams") && f("Teams") < f("SoundService"));
+        assert!(f("Camera") == f("Terrain"));
+        assert!(f("Camera") < f("Folder") && f("Folder") < f("Accessory"));
+        assert!(f("Accessory") < f("LocalScript") && f("LocalScript") < f("ModuleScript"));
+        assert!(f("ModuleScript") < f("Model") && f("Model") < f("MeshPart") && f("MeshPart") < f("Part"));
+        if !super::class_meta().is_empty() {
+            for class in [
+                "Workspace", "Players", "Lighting", "Teams", "SoundService", "TextChatService",
+                "Camera", "Terrain", "Folder", "Accessory", "Script", "LocalScript", "ModuleScript",
+                "Model", "MeshPart", "Part", "ScreenGui", "Frame", "TextLabel", "Highlight",
+            ] {
+                assert_eq!(
+                    Some(f(class)),
+                    super::class_meta().get(class).and_then(|m| m.explorer_order),
+                    "fallback_explorer_order({class}) drifted from ReflectionMetadata.xml"
+                );
+            }
+        }
     }
 
     /// Insert Object's Recommended group comes from Studio's own
@@ -585,6 +801,84 @@ mod tests {
 
         // No duplicates, and the list only names classes Insert Object can make.
         for (parent, list) in [("ScreenGui", &gui), ("Workspace", &workspace)] {
+            let mut unique = list.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
+            for class in list {
+                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
+            }
+        }
+    }
+
+    /// Studio's "+" menu also recommends the classes each container is for
+    /// (ServerScriptService: Script/ModuleScript/Folder, ReplicatedStorage:
+    /// remotes), which ReflectionMetadata's PreferredParent doesn't express
+    /// — these come from the curated fallback and must work with no Studio
+    /// metadata present.
+    #[test]
+    fn recommended_children_fallback_for_services() {
+        let at = |list: &[&str], c: &str| list.iter().position(|x| *x == c).unwrap_or(usize::MAX);
+        let sss = super::recommended_children("ServerScriptService");
+        assert!(sss.contains(&"Script"), "ServerScriptService should recommend Script: {sss:?}");
+        assert!(sss.contains(&"ModuleScript"), "ServerScriptService should recommend ModuleScript: {sss:?}");
+        assert!(sss.contains(&"Folder"), "ServerScriptService should recommend Folder: {sss:?}");
+        assert!(
+            at(&sss, "Script") < at(&sss, "ModuleScript") && at(&sss, "ModuleScript") < at(&sss, "Folder"),
+            "ServerScriptService order should be Script, ModuleScript, Folder: {sss:?}"
+        );
+        let rs = super::recommended_children("ReplicatedStorage");
+        assert_eq!(rs.first(), Some(&"RemoteEvent"), "ReplicatedStorage should lead with RemoteEvent: {rs:?}");
+        for class in ["RemoteFunction", "ModuleScript", "Folder"] {
+            assert!(rs.contains(&class), "ReplicatedStorage should recommend {class}: {rs:?}");
+        }
+        let pack = super::recommended_children("StarterPack");
+        assert!(pack.contains(&"Tool"), "StarterPack should recommend Tool: {pack:?}");
+        for (parent, list) in [("ServerScriptService", &sss), ("ReplicatedStorage", &rs)] {
+            let mut unique = list.clone();
+            unique.sort_unstable();
+            unique.dedup();
+            assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
+            for class in list {
+                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
+            }
+        }
+    }
+
+    /// Buttons script with a LocalScript (Creator Hub's button pattern),
+    /// parts take decals/sounds/particles/lights/joints/prompts, a Tool
+    /// takes its Handle and scripts, a Sound takes its effects — none of
+    /// which ReflectionMetadata's PreferredParent expresses for the
+    /// scripting classes.
+    #[test]
+    fn recommended_children_fallback_for_gui_and_parts() {
+        for button in ["TextButton", "ImageButton"] {
+            let list = super::recommended_children(button);
+            assert_eq!(list.first(), Some(&"LocalScript"), "{button} should lead with LocalScript: {list:?}");
+            assert!(list.contains(&"UICorner"), "{button} should recommend UICorner: {list:?}");
+        }
+        let text_button = super::recommended_children("TextButton");
+        assert!(text_button.contains(&"UITextSizeConstraint"), "TextButton should recommend UITextSizeConstraint: {text_button:?}");
+        let frame = super::recommended_children("Frame");
+        assert_eq!(frame.first(), Some(&"LocalScript"), "Frame should lead with LocalScript: {frame:?}");
+        assert!(frame.contains(&"UIListLayout"), "Frame should recommend UIListLayout: {frame:?}");
+        let part = super::recommended_children("Part");
+        for class in ["Decal", "ParticleEmitter", "PointLight", "WeldConstraint", "ProximityPrompt", "Sound"] {
+            assert!(part.contains(&class), "Part should recommend {class}: {part:?}");
+        }
+        assert!(
+            part.iter().position(|x| *x == "Decal").unwrap() < part.iter().position(|x| *x == "ParticleEmitter").unwrap(),
+            "Part order should put Decal before ParticleEmitter: {part:?}"
+        );
+        let tool = super::recommended_children("Tool");
+        for class in ["MeshPart", "LocalScript", "Script", "Sound"] {
+            assert!(tool.contains(&class), "Tool should recommend {class}: {tool:?}");
+        }
+        let sound = super::recommended_children("Sound");
+        for class in ["EqualizerSoundEffect", "CompressorSoundEffect"] {
+            assert!(sound.contains(&class), "Sound should recommend {class}: {sound:?}");
+        }
+        for (parent, list) in [("TextButton", &text_button), ("Part", &part), ("Tool", &tool)] {
             let mut unique = list.clone();
             unique.sort_unstable();
             unique.dedup();

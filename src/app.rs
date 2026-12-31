@@ -2,6 +2,7 @@
 //! the docked layout.
 
 mod new_instances;
+mod dock_strips;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -66,6 +67,8 @@ pub enum Tab {
     Drafts,
     /// Luau Bytecode inspector panel (Window > Script > Bytecode).
     Bytecode,
+    /// ReShade effects over the 3D view (Window > 3D > ReShade Effects).
+    ReShade,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -78,6 +81,8 @@ pub enum Tab {
     FileSync,
     /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
     Assistant,
+    /// Roblox AI Generator (Material / 3D Mesh / Procedural / Texture): src/generator_panel.
+    Generator,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
     /// open, the virtual controller is on.
     ControllerEmulator,
@@ -108,12 +113,14 @@ impl Tab {
             Tab::Output => "Output",
             Tab::Drafts => "Drafts",
             Tab::Bytecode => "Bytecode",
+            Tab::ReShade => "ReShade Effects",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
             Tab::Assistant => "AI Assistant",
+            Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
             Tab::Script(_) => "Script",
@@ -147,6 +154,7 @@ pub struct Harness {
     /// is checked.
     pub open_roblox: Option<(u64, bool)>,
     pub team_create: Option<(u64, u64)>,
+    pub team_create_read_only: bool,
     /// `--roblox-picker TAB`: show File > Open from Roblox on that tab.
     pub roblox_picker: Option<crate::cloud_ui::PickerTab>,
     pub roblox_settings: bool,
@@ -198,6 +206,8 @@ impl Harness {
                 shot_lines: Vec::new(),
                 from_play: false,
                 play_started: None,
+                playtest_only: false,
+                playtest_seen: false,
                 play_game_time: None,
                 frame_ms: Vec::new(),
                 last_frame: None,
@@ -220,6 +230,7 @@ impl Harness {
             ui_shots: None,
             open_roblox: None,
             team_create: None,
+            team_create_read_only: false,
             roblox_picker: None,
             roblox_settings: false,
             ui_due: Vec::new(),
@@ -256,6 +267,15 @@ pub struct PendingAssetRetry {
 
 const ASSET_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 15, 30];
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) struct MobilePlaceOpen {
+    path: PathBuf,
+    dropped_previous: bool,
+    document_id: u64,
+    revision: u64,
+    result: std::sync::mpsc::Receiver<Result<Document, String>>,
+}
+
 pub struct Editor {
     pub game: Game,
     pub tool: Tool,
@@ -263,6 +283,13 @@ pub struct Editor {
     pub(crate) lock_return_tool: Option<Tool>,
     /// Roblox dragger stem active before entering `Tool::Lock`, restored on exit.
     pub(crate) lock_return_dragger: Option<&'static str>,
+    /// The tools Edit had, while a playtest runs (src/play_tools.rs).
+    pub(crate) edit_tools: Option<crate::play_tools::EditTools>,
+    /// Each Play Client window's drag, hover and selection box, by client id.
+    pub(crate) client_tools: Vec<(u64, crate::play_tools::ToolView)>,
+    /// The client whose view is in place of the main one right now
+    /// (`Editor::in_client_view`).
+    pub(crate) in_client: Option<u64>,
     /// Native interactive Weld placement mode (matching Roblox Studio's
     /// `ConstraintTool.rbxm`): `None` = inactive, `Some(None)` = waiting for
     /// `Part0`, `Some(Some(part0))` = waiting for `Part1`.
@@ -328,6 +355,8 @@ pub struct Editor {
     pub output_view: crate::output_panel::OutputState,
     /// Dragging parts with the Select / Move tool (src/part_drag.rs).
     pub part_drag: Option<crate::part_drag::PartDrag>,
+    /// Persistent per-chunk accelerated solid-terrain triangle cache for part dragging.
+    pub(crate) drag_terrain_cache: crate::part_drag::DragTerrainCache,
     pub explorer: ExplorerState,
     pub props: PropertiesState,
     pub(crate) panel_cache: crate::panel_cache::Panels,
@@ -340,11 +369,12 @@ pub struct Editor {
     /// Local Auto-Recovery snapshots and startup crash recovery (src/autosave.rs).
     pub autosave: crate::autosave::AutoSaveState,
     pub(crate) account_destination: Option<crate::account_ui::Picker>,
+    pub(crate) ugc: crate::ugc::ui::Studio,
     /// Explorer > Save / Export > Save to Roblox… dialog (Model / Animation).
     pub save_to_roblox: Option<crate::save_to_roblox::SaveToRobloxDialog>,
     /// Scripts to open (or focus) as editor tabs at the end of the frame.
     pub open_script: Vec<Ref>,
-    /// Script tabs a plugin closed (ScriptDocument:CloseAsync).
+    /// Script tabs to close at the end of the frame.
     pub close_script: Vec<Ref>,
     document_tabs_reset: bool,
     pub scripts: crate::script_editor::ScriptTabs,
@@ -371,6 +401,8 @@ pub struct Editor {
     pub app_suspended_at: Option<Instant>,
     /// Roblox AI Assistant panel and agent loop (src/assistant).
     pub assistant: crate::assistant::Assistant,
+    /// Dockable AI Generator panel (Material / 3D Mesh / Procedural / Texture).
+    pub generator: crate::generator_panel::GeneratorPanel,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -391,6 +423,8 @@ pub struct Editor {
     /// Seconds the fly keys have been held / released (speed ramp).
     pub fly_held: f32,
     pub fly_idle: f32,
+    /// Per-axis tap/hold state for snapped arrow-key camera rotation.
+    pub arrow_cam_snap: crate::viewport::ArrowCameraSnapState,
     /// Last wheel zoom: (cursor ray direction, hit distance) for the self-test.
     pub last_zoom: Option<(Vec3, Option<f32>)>,
     pub hud: HudStats,
@@ -412,10 +446,16 @@ pub struct Editor {
     pub last_frame: Instant,
     pub fps: f32,
     pub fps_counter: FpsCounter,
+    pub sim_rate: f32,
+    pub sim_rate_counter: SimRateCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
     pub confirm_saving: Option<PendingAfterSave>,
+    /// Saves on a phone that the system hasn't confirmed yet (src/phone_export.rs).
+    pub(crate) staged_saves: crate::phone_export::StagedSaves,
+    /// A file that could not be written to the place chosen on the phone, to tell.
+    pub(crate) save_problem: Option<crate::phone_export::SaveProblem>,
     /// Selection as of the last Explorer sync.
     pub last_selection: Vec<Ref>,
     /// CPU time of the last frame's update + draw submission (ms).
@@ -432,6 +472,8 @@ pub struct Editor {
     pub plugin_store: crate::plugin_store::manager::PluginManager,
     /// Open / save file dialogs, run off the UI thread (src/file_dialog.rs).
     pub dialogs: crate::file_dialog::Dialogs,
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    pub(crate) mobile_place_open: Option<MobilePlaceOpen>,
     #[cfg(not(target_arch = "wasm32"))]
     export_jobs: crate::export_progress::ExportJobs,
     /// Background raw asset export (Sound/Image/Mesh/Animation) completion channel.
@@ -441,6 +483,8 @@ pub struct Editor {
     pub ui: crate::studio_ui::UiState,
     /// View > Screenshot waiting for the frame.
     pub pending_user_shot: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) device_play: crate::device_play::DevicePlay,
     /// The Start Page (src/start_page.rs): shown when nothing is open.
     pub start: crate::start_page::StartPage,
     /// File > Experience Settings (src/game_settings_ui.rs).
@@ -455,6 +499,7 @@ pub struct Editor {
     pub part_comments: crate::part_comments::PartCommentsState,
     /// Luau Bytecode inspector panel state (src/bytecode_panel.rs).
     pub bytecode_panel: crate::bytecode_panel::BytecodePanelState,
+    pub reshade_panel: crate::reshade_panel::ReShadePanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -462,7 +507,7 @@ pub struct Editor {
     /// Draggable, resizable on-screen Virtual Mouse touchpad overlay.
     pub virtual_mouse: crate::virtual_mouse::VirtualMousePad,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
-    pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
+    pub(crate) command_evals: Vec<(Option<rustudio_player::luau_eval::CommandTarget>, u64)>,
     pub(crate) command_eval_seq: u64,
     /// Background `.rbxm`/`.rbxmx` decode completions for `insert_model_file`.
     model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
@@ -491,6 +536,14 @@ pub struct PendingAfterSave {
     doc_id: u64,
     action: PendingAction,
     kind: WaitSaveKind,
+}
+
+#[cfg(test)]
+impl PendingAfterSave {
+    /// "Save first" before File > New, once the save dialog is open.
+    pub(crate) fn for_test_save_as(doc_id: u64) -> Self {
+        Self { doc_id, action: PendingAction::New, kind: WaitSaveKind::SaveAsDialog }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -526,10 +579,13 @@ pub struct RustudioApp {
     last_mcp_bg_tick: Instant,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     touch_scroll: crate::touch_scroll::TouchScroll,
+    touch_text_menu: crate::touch_text_menu::TouchTextMenuController,
     /// Last `rustudio_engine::theme::rev()` applied to `egui_ctx`.
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
     applied_font_rev: u64,
+    /// Last `(studio_content::generation(), studio_vfs::generation())` applied to `egui_ctx`.
+    applied_studio_content_gen: (u64, u64),
     pub dock: DockState<Tab>,
     pub ed: Box<Editor>,
     /// Keeps the dock, window and view settings (src/layout_store.rs).
@@ -537,6 +593,9 @@ pub struct RustudioApp {
     /// Panels popped out into their own windows, and where each panel was
     /// last docked (src/panels.rs).
     pub panels: crate::panels::Panels,
+    /// Tracks docked panel edge fractions across frames so each panel retains
+    /// its own size when switching between panels.
+    dock_size_tracker: crate::panels::DockSizeTracker,
     /// Last unsaved-changes state synced to `window.__rswSetUnsavedChanges`
     /// for the browser `beforeunload` prompt on web.
     #[cfg(target_arch = "wasm32")]
@@ -689,6 +748,7 @@ mod saved_dock_tests {
 fn native_tab_enabled(tab: Tab, ed: &Editor) -> bool {
     use crate::plugin_host::builtin_suite;
     match tab {
+        Tab::Assistant | Tab::Generator => !rustudio_core::rustudio_settings::hide_ai_features(),
         Tab::Toolbox => ed.native_tool_loaded(builtin_suite::TOOLBOX_ID),
         Tab::TerrainEditor => ed.native_tool_loaded(builtin_suite::TERRAIN_EDITOR_ID),
         Tab::AssetManager => ed.native_tool_loaded(builtin_suite::ASSET_MANAGER_ID),
@@ -701,7 +761,7 @@ fn strip_disabled_native_tabs(
     panels: &mut crate::panels::Panels,
     ed: &Editor,
 ) {
-    for tab in [Tab::Toolbox, Tab::TerrainEditor, Tab::AssetManager] {
+    for tab in [Tab::Toolbox, Tab::TerrainEditor, Tab::AssetManager, Tab::Assistant, Tab::Generator] {
         if !native_tab_enabled(tab, ed) {
             panels.take(dock, &tab);
         }
@@ -733,7 +793,9 @@ impl RustudioApp {
                 }
             }
             if let Ok(wh) = cc.window_handle() {
-                if !harness.run.no_ui && crate::window_chrome::enabled() {
+                // Resizing also needs to work after switching from a native
+                // title bar to an integrated one. The callback checks the current frame.
+                if !harness.run.no_ui && crate::window_chrome::supports_integrated_frame() {
                     cc.egui_ctx.on_end_pass("window resize", std::sync::Arc::new(crate::window_chrome::resize));
                     #[cfg(windows)]
                     if let RawWindowHandle::Win32(win) = wh.as_raw() {
@@ -781,6 +843,7 @@ impl RustudioApp {
             ui_shots: None,
             open_roblox: None,
             team_create: None,
+            team_create_read_only: false,
             roblox_picker: None,
             roblox_settings: false,
             ui_due: Vec::new(),
@@ -810,9 +873,22 @@ impl RustudioApp {
         harness: Harness,
         demo: bool,
     ) -> Self {
+        // Exercise either touch layout with the native screenshot harness.
+        if harness.run.screenshot.is_some() {
+            let mobile = std::env::var_os("RUSTUDIO_TOUCH_MOBILE").is_some();
+            if mobile || std::env::var_os("RUSTUDIO_TOUCH_DESKTOP").is_some() {
+                rustudio_core::rustudio_settings::set_touch_device(true);
+                rustudio_core::rustudio_settings::set_mobile_ui_session(mobile);
+            }
+        }
         crate::studio_hooks::install();
         crate::addons::apply_fonts(egui_ctx);
         theme::apply(egui_ctx);
+        // `ui.zoom` owns the zoom factor and the Ctrl+=/-/0 shortcuts. egui's
+        // built-in keyboard zoom fired whenever ours didn't take the key, and
+        // the per-frame sync snapped it back a frame later.
+        egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        crate::editor_chrome::configure(egui_ctx);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -833,6 +909,8 @@ impl RustudioApp {
         let mut ed = Box::new(Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
+            #[cfg(any(target_os = "android", target_os = "ios", test))]
+            mobile_place_open: None,
             #[cfg(not(target_arch = "wasm32"))]
             export_jobs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -840,6 +918,9 @@ impl RustudioApp {
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
+            edit_tools: None,
+            client_tools: Vec::new(),
+            in_client: None,
             weld_place: None,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
@@ -869,6 +950,7 @@ impl RustudioApp {
             adorn_picks: Vec::new(),
             output_view: Default::default(),
             part_drag: None,
+            drag_terrain_cache: Default::default(),
             explorer: ExplorerState::default(),
             props: PropertiesState::default(),
             panel_cache: Default::default(),
@@ -877,6 +959,7 @@ impl RustudioApp {
             camera_state: Default::default(),
             autosave: crate::autosave::AutoSaveState::new(&harness),
             account_destination: None,
+            ugc: Default::default(),
             save_to_roblox: None,
             open_script: Vec::new(),
             close_script: Vec::new(),
@@ -892,6 +975,7 @@ impl RustudioApp {
             app_suspended: false,
             app_suspended_at: None,
             assistant: Default::default(),
+            generator: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -901,6 +985,7 @@ impl RustudioApp {
             toolbox_vf: Default::default(),
             fly_held: 0.0,
             fly_idle: 0.0,
+            arrow_cam_snap: Default::default(),
             last_zoom: None,
             hud: HudStats::default(),
             ui_rects: HashMap::new(),
@@ -911,11 +996,15 @@ impl RustudioApp {
             selector_cache: Default::default(),
             selection_info: Default::default(),
             harness,
-            last_frame: Instant::now(),
+            last_frame: rustudio_core::sim_clock::wall(),
             fps: 0.0,
             fps_counter: FpsCounter::default(),
+            sim_rate: 0.0,
+            sim_rate_counter: SimRateCounter::default(),
             confirm_discard: None,
             confirm_saving: None,
+            staged_saves: Default::default(),
+            save_problem: None,
             last_selection: Vec::new(),
             last_work_ms: 0.0,
             project: None,
@@ -928,6 +1017,8 @@ impl RustudioApp {
             ),
             ui: crate::studio_ui::UiState::default(),
             pending_user_shot: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            device_play: Default::default(),
             start: Default::default(),
             game_settings: Default::default(),
             avatar_settings_open: false,
@@ -935,6 +1026,7 @@ impl RustudioApp {
             drafts_panel: Default::default(),
             part_comments: Default::default(),
             bytecode_panel: Default::default(),
+            reshade_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             virtual_mouse: crate::virtual_mouse::VirtualMousePad::new(),
@@ -960,7 +1052,7 @@ impl RustudioApp {
         if !unseen_crashes.is_empty()
             && crate::layout_store::enabled(&ed.harness)
             && !ed.harness.run.no_ui
-            && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none()
+            && !rustudio_core::deterministic()
         {
             ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
         }
@@ -1045,7 +1137,13 @@ impl RustudioApp {
             // RUSTUDIO_NO_SESSION=1 keeps any run signed out.
             ed.game.account.restore();
         }
-        if let Some((u, p)) = ed.harness.team_create { ed.open_team_create(u, p); }
+        if let Some((u, p)) = ed.harness.team_create {
+            if ed.harness.team_create_read_only {
+                ed.open_team_create_read_only(u, p);
+            } else {
+                ed.open_team_create(u, p);
+            }
+        }
         if let Some((p, copy)) = ed.harness.open_roblox {
             ed.cloud.open_when_ready = Some((p, None, copy));
             let mut progress = crate::join_ui::JoinProgress::opening(p, None, copy);
@@ -1145,12 +1243,18 @@ impl RustudioApp {
             last_mcp_bg_tick: Instant::now(),
             #[cfg(any(target_os = "ios", target_os = "android"))]
             touch_scroll: Default::default(),
+            touch_text_menu: Default::default(),
             applied_theme_rev: theme::rev(),
             applied_font_rev: crate::addons::font_config_rev(),
+            applied_studio_content_gen: (
+                rustudio_core::studio_content::generation(),
+                rustudio_core::studio_vfs::generation(),
+            ),
             dock,
             ed,
             layout,
             panels,
+            dock_size_tracker: Default::default(),
             #[cfg(target_arch = "wasm32")]
             last_web_unsaved: None,
         }
@@ -1341,7 +1445,38 @@ impl Editor {
         for cmd in cmds {
             use crate::plugin_store::runtime::{host_source, RtCmd};
             match cmd {
-                RtCmd::Load(src) | RtCmd::Reload(src) => {
+                RtCmd::Load(src) => {
+                    let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
+                    let host_path = |h: &crate::plugin_host::PluginHost, pid| {
+                        h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
+                    };
+                    let r = match known {
+                        // Already loaded from the same path and not pending unload: keep running.
+                        Some(pid)
+                            if self.plugins.has_live_spec(pid)
+                                && host_path(&self.plugins, pid).as_deref() == Some(src.path.as_path()) =>
+                        {
+                            Ok(pid)
+                        }
+                        Some(pid) => {
+                            self.plugins.unload(pid);
+                            host_source(&src).and_then(|h| self.plugins.load(h))
+                        }
+                        None => host_source(&src).and_then(|h| self.plugins.load(h)),
+                    };
+                    let b = self.plugin_store.runtime.bridge().unwrap();
+                    match r {
+                        Ok(pid) => {
+                            b.ids.insert(src.id.clone(), pid);
+                        }
+                        Err(e) => {
+                            b.ids.remove(&src.id);
+                            b.loaded.retain(|l| *l != src.id);
+                            self.push_log(Level::Error, format!("Plugin {} failed to load: {e}", src.id));
+                        }
+                    }
+                }
+                RtCmd::Reload(src) => {
                     let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
                     let host_path = |h: &crate::plugin_host::PluginHost, pid| {
                         h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
@@ -1409,6 +1544,7 @@ impl Editor {
     }
 
     pub fn plugins_ui(&mut self, ctx: &egui::Context) {
+        self.ugc_window(ctx);
         self.plugin_manager_ui(ctx);
         // Plugin menus (ShowAsync), Customize Shortcuts, bound plugin keys.
         self.plugin_popups(ctx);
@@ -1507,6 +1643,7 @@ impl Editor {
         self.flush_camera_state();
         self.autosave.on_document_closed();
         self.confirm_saving = None;
+        self.staged_saves.replace();
         self.reset_cloud_save_dialogs();
         self.game_settings.reset_for_new_place();
         // Another document closes the open project (open_project sets it again).
@@ -1514,10 +1651,12 @@ impl Editor {
         crate::project_config::set_active(None);
         self.document_tabs_reset = true;
         self.switch_to_viewport = true;
+        self.ui.play_inspect_pinned = false;
         self.ui.insert_popup = None;
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.props.clear_pending_decal_replaces();
         self.weld_place = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
@@ -1589,7 +1728,7 @@ impl Editor {
 
     // Treat Files / Open With like a desktop drop. A model belongs in
     // the open place and must not go through the discard-and-replace path.
-    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_os = "macos", test))]
     fn open_mobile_file(&mut self, path: PathBuf) {
         if !self.start.visible && matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
             if !self.refuse_during_play("insert a model") {
@@ -1600,13 +1739,56 @@ impl Editor {
         }
     }
 
+    /// Opens a standalone Roblox model (`.rbxm` / `.rbxmx`) inside a fresh
+    /// Baseplate place's `Workspace` so its instances live in Workspace like
+    /// normal models instead of directly under `DataModel` alongside services.
+    fn open_model_dom_in_new_place(&mut self, display_name: &str, mut model_dom: rbx_dom_weak::WeakDom) {
+        let roots = model_dom.root().children().to_vec();
+        crate::toolbox::insert::pose_rigs(&mut model_dom, &roots);
+        let mut doc = crate::start_page::templates::baseplate();
+        let stem = std::path::Path::new(display_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(stem) = stem {
+            doc.title = stem.to_string();
+        }
+        let ws = doc.workspace().unwrap_or_else(|| doc.dom.root_ref());
+        let refs = doc.try_paste_dom(model_dom, ws, "Insert from file");
+        doc.clear_history();
+        let rev = doc.place_revision;
+        doc.mark_saved_at(rev);
+        rustudio_core::load_trace::mark("document built");
+        self.set_document(doc);
+        if refs.is_empty() {
+            self.warn(format!("{display_name}: file contained no objects"));
+        } else {
+            if let Some(ws) = self.game.doc.workspace() {
+                self.explorer.expanded.insert(ws);
+            }
+            self.select(refs.clone());
+            self.game.scene.sync(&mut self.game.doc);
+            if let Some((mn, mx)) = self.selection_bounds() {
+                self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
+                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            }
+            let n = self.game.doc.dom.descendants().count();
+            rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
+            self.info(format!(
+                "Opened model {display_name} into Workspace ({} object(s))",
+                refs.len()
+            ));
+        }
+    }
+
     pub fn open_path(&mut self, path: PathBuf) {
         // File > Recent remembers what a person opens (not test runs).
-        let harness = self.harness.run.screenshot.is_some()
-            || self.harness.selftest.is_some()
-            || self.harness.run.bench.is_some()
-            || self.harness.ui_shots.is_some();
-        if !harness && path.exists() {
+        if self.harness.plain()
+            && self.harness.run.profile.is_none()
+            && !self.harness.run.playtest_only
+            && path.exists()
+        {
             if let Some(old) = crate::studio_ui::remember_recent(&mut self.ui, &path) {
                 self.start.forget_file_preview(&old);
             }
@@ -1632,21 +1814,122 @@ impl Editor {
             return self.open_project(&path);
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let dropped_prev_for_ram = if Document::kind_for(&path).is_some() && path.is_file() {
-            self.flush_clip_scene();
-            // Free the previous place's DOM and render caches before decoding
-            // the new file so low-RAM mobile devices never hold both in memory.
-            self.game.edit_audio.reset();
-            self.game.reset_place_caches();
-            self.game.doc = Document::placeholder();
-            rustudio_core::heap::trim();
-            true
-        } else {
-            false
+        if matches!(Document::kind_for(&path), Some((DocKind::Place, _))) && path.is_file() {
+            self.start_mobile_place_open(path);
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let dropped_prev_for_ram = Document::kind_for(&path).is_some() && path.is_file() && self.release_clean_place_for_open();
+        if matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
+            let decoded = std::fs::read(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))
+                .and_then(|bytes| {
+                    #[allow(unused_mut)]
+                    let mut dom = Document::decode(&bytes)?;
+                    drop(bytes);
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    {
+                        dom.share_properties();
+                        rustudio_core::heap::trim();
+                    }
+                    Ok(dom)
+                });
+            match decoded {
+                Ok(model_dom) => {
+                    let label = path.display().to_string();
+                    self.open_model_dom_in_new_place(&label, model_dom);
+                }
+                Err(e) => {
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    if dropped_prev_for_ram {
+                        self.set_document(Document::new_place());
+                    }
+                    let msg = format!("Could not open {}: {e}", path.display());
+                    self.start.open_error = Some(msg.clone());
+                    self.error(msg);
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.show_mobile_toast(
+                        "alert-triangle",
+                        format!("Could not open {name}: {e}"),
+                        crate::mobile_ui::ActionToastTone::Warning,
+                    );
+                }
+            }
+            return;
+        }
+        let result = Document::open(&path);
+        self.finish_place_open(path, result, false);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn release_clean_place_for_open(&mut self) -> bool {
+        self.flush_clip_scene();
+        // Avoid holding two full places on memory-constrained devices. Keep
+        // unsaved work until the replacement place has actually decoded.
+        if self.game.doc.dirty() {
+            return false;
+        }
+        self.game.edit_audio.reset();
+        self.game.reset_place_caches();
+        self.game.doc = Document::placeholder();
+        rustudio_core::heap::trim();
+        true
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn start_mobile_place_open(&mut self, path: PathBuf) {
+        if self.mobile_place_open.is_some() {
+            return;
+        }
+        let dropped_previous = self.release_clean_place_for_open();
+        let (tx, result) = std::sync::mpsc::channel();
+        let file = path.clone();
+        let worker = std::thread::Builder::new().name("place-open".into()).spawn(move || {
+            let bytes = file.metadata().map(|meta| meta.len()).unwrap_or_default();
+            rustudio_core::platform::log_memory(&format!("local place decode ({bytes} bytes)"));
+            let doc = Document::open(&file);
+            rustudio_core::platform::log_memory("local place decode finished");
+            let _ = tx.send(doc);
+        });
+        if let Err(err) = worker {
+            self.finish_place_open(path, Err(err.to_string()), dropped_previous);
+            return;
+        }
+        self.mobile_place_open = Some(MobilePlaceOpen {
+            path,
+            dropped_previous,
+            document_id: self.game.doc.id,
+            revision: self.game.doc.place_revision,
+            result,
+        });
+    }
+
+    /// The editor and Play stay paused while the worker owns the incoming place.
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    fn poll_mobile_place_open(&mut self) -> bool {
+        let Some(open) = &self.mobile_place_open else { return false };
+        let result = match open.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("The place decoder stopped unexpectedly".into()),
         };
-        match Document::open(&path) {
+        let open = self.mobile_place_open.take().unwrap();
+        if self.game.doc.id == open.document_id && self.game.doc.place_revision == open.revision {
+            self.finish_place_open(open.path, result, open.dropped_previous);
+        } else {
+            self.warn("Opening cancelled because the current place changed");
+        }
+        false
+    }
+
+    fn finish_place_open(&mut self, path: PathBuf, result: Result<Document, String>, dropped_previous: bool) {
+        match result {
             Ok(d) => {
-                let n = d.dom.descendants().count();
+                self.start.open_error = None;
+                let n = d.dom.len();
                 rustudio_core::load_trace::mark("document built");
                 self.set_document(d);
                 self.queue_file_preview(&path);
@@ -1654,8 +1937,12 @@ impl Editor {
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
-                #[cfg(any(target_os = "android", target_os = "ios"))]
-                if dropped_prev_for_ram {
+                // A playtest run has no editor to show the error in: report it on stderr and exit.
+                if self.harness.run.playtest_only {
+                    eprintln!("--playtest-only: could not open {}: {e}", path.display());
+                    std::process::exit(2);
+                }
+                if dropped_previous {
                     self.set_document(Document::new_place());
                 }
                 let msg = format!("Could not open {}: {e}", path.display());
@@ -1746,6 +2033,7 @@ impl Editor {
             } else if self.game.doc.id == st.doc_id {
                 let n = st.reconcile(&mut self.game.doc);
                 if n > 0 {
+                    self.script_tabs_follow_files();
                     st.sourcemap_dirty = true;
                     let mut names: Vec<String> = changed
                         .iter()
@@ -1760,6 +2048,7 @@ impl Editor {
         if !playing && st.reapply_after_play && self.game.doc.id == st.doc_id {
             st.reapply_after_play = false;
             let n = st.reconcile(&mut self.game.doc);
+            self.script_tabs_follow_files();
             self.info(format!("Project: {n} instance(s) updated from files changed during Play"));
         }
         if !st.log.is_empty() {
@@ -1797,7 +2086,7 @@ impl Editor {
             (true, Some(p)) => {
                 self.save_to(p);
                 if let Some(st) = self.project.as_mut() {
-                    st.place_dirty = false;
+                    st.place_dirty = self.game.doc.dirty();
                 }
             }
             (true, None) => self.save_as(),
@@ -1848,9 +2137,12 @@ impl Editor {
                     Purpose::OpenPlace => self.open_bytes(&name, &bytes),
                     Purpose::InsertModel => {
                         let drop_target = self.pending_web_drop_target.take();
-                        let parent = self.paste_target(false);
+                        let mut parent = self.paste_target(false);
+        if self.game.doc.class_of(parent).as_deref() == Some("Players") {
+            parent = self.game.doc.default_parent();
+        }
                         let target = self.import_target_kind(parent);
-                        match rustudio_core::asset_import::import_local_bytes(&name, &bytes, None, target) {
+                        match crate::ugc::glb::import_bytes(&name, &bytes, None, None, target) {
                             Ok(dom) => self.paste_imported_dom(dom, parent, drop_target, &name),
                             Err(e) => self.error(format!("Failed to insert {name}: {e}")),
                         }
@@ -1866,6 +2158,9 @@ impl Editor {
                     }
                     Purpose::AssistantAttach => {
                         self.assistant_attach_bytes(vec![(name, bytes)]);
+                    }
+                    Purpose::GeneratorImage => {
+                        self.generator_attach_image_bytes(name, bytes);
                     }
                     _ => {}
                 }
@@ -1915,15 +2210,32 @@ impl Editor {
                                     continue;
                                 }
                             };
+                            let ext_lower = std::path::Path::new(&clean)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase);
                             let has_known_ext = matches!(
-                                std::path::Path::new(&clean)
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_ascii_lowercase)
-                                    .as_deref(),
+                                ext_lower.as_deref(),
                                 Some("lua" | "luau" | "rbxm" | "rbxmx")
                             );
                             if !has_known_ext {
+                                // Reject explicit non-plugin extensions (e.g. .obj, .fbx, .glb, .png)
+                                // instead of silently saving UTF-8 .obj/.mtl files as `.lua` plugins.
+                                if let Some(ext) = ext_lower.as_deref() {
+                                    let msg = if rustudio_core::asset_import::is_supported_import_ext(ext) {
+                                        format!(
+                                            "Not a plugin ({name}) — use Import File / Animation… for .{ext} assets"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Import Local Plugin: {name} is not a .lua, .luau, .rbxm, or .rbxmx file"
+                                        )
+                                    };
+                                    self.error(msg.clone());
+                                    last_err = Some(msg);
+                                    continue;
+                                }
+                                // Only sniff extensionless SAF/content files.
                                 let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                                 let trimmed = trimmed
                                     .iter()
@@ -1966,8 +2278,18 @@ impl Editor {
                             } else {
                                 format!("Imported local plugin: {}", imported.join(", "))
                             };
+                            self.show_mobile_toast(
+                                "check",
+                                msg.clone(),
+                                crate::mobile_ui::ActionToastTone::Success,
+                            );
                             self.plugin_store.ui.import_status = Some((msg, false));
                         } else if let Some(err) = last_err {
+                            self.show_mobile_toast(
+                                "alert-triangle",
+                                err.clone(),
+                                crate::mobile_ui::ActionToastTone::Warning,
+                            );
                             self.plugin_store.ui.import_status = Some((err, true));
                         }
                     }
@@ -1979,10 +2301,24 @@ impl Editor {
             return;
         };
         let Some(path) = path else {
+            if purpose == Purpose::SaveAs {
+                self.stop_waiting_for_file();
+                if cfg!(any(target_os = "android", target_os = "ios")) {
+                    self.save_cancelled(&self.game.doc.title.clone());
+                }
+            }
             return;
         };
         match purpose {
-            Purpose::OpenPlace => self.open_path(path),
+            Purpose::OpenPlace => {
+                if !self.start.visible && matches!(Document::kind_for(&path), Some((DocKind::Model, _))) {
+                    if !self.refuse_during_play("insert a model") {
+                        self.insert_model_file(path);
+                    }
+                } else {
+                    self.open_path(path);
+                }
+            }
             Purpose::OpenFolder => self.open_folder(path, true),
             Purpose::SaveAs => {
                 let mut target = path;
@@ -1998,7 +2334,21 @@ impl Editor {
                 }
                 self.save_to(target);
             }
-            Purpose::InsertModel => self.insert_model_file(path),
+            #[cfg(not(target_arch = "wasm32"))]
+            Purpose::SaveScript { document, script } => {
+                if self.game.doc.id == document {
+                    self.export_script_to(script, path);
+                } else {
+                    self.warn("The place changed; script export canceled.");
+                }
+            }
+            Purpose::InsertModel => {
+                if matches!(Document::kind_for(&path), Some((DocKind::Place, _))) {
+                    self.open_path(path);
+                } else {
+                    self.insert_model_file(path);
+                }
+            }
             Purpose::SaveSelection { selection, document } => {
                 if self.game.doc.id != document {
                     self.error("Model export cancelled: document changed");
@@ -2076,6 +2426,8 @@ impl Editor {
                 self.native_plugin_handle_file(&plugin_id, &tag, path)
             }
             Purpose::FileSyncProject => self.file_sync.pick = path.display().to_string(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            Purpose::ReShade(what) => self.reshade_picked(what, path),
             Purpose::ProjectParent => {
                 if let Some(d) = self.project_export.as_mut() {
                     d.parent = path.display().to_string();
@@ -2086,6 +2438,16 @@ impl Editor {
             Purpose::GameSettingsIcon => self.game_settings_picked_image(true, path),
             Purpose::GameSettingsThumbnail => self.game_settings_picked_image(false, path),
             Purpose::AssistantAttach => self.assistant_attach_files(vec![path]),
+            Purpose::GeneratorImage => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image.png")
+                        .to_string();
+                    self.generator_attach_image_bytes(name, bytes);
+                }
+            }
         }
     }
 
@@ -2131,8 +2493,9 @@ impl Editor {
         if self.project.is_some() {
             return self.save_project();
         }
-        // A local copy of a Team Create place saves to a file.
-        if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
+        // A local copy of a Team Create place, or a Read-Only Team Create
+        // session, saves to a local file instead of touching Roblox.
+        if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) || self.live_team_create_read_only() {
             #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             return self.save_as();
             #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
@@ -2175,7 +2538,20 @@ impl Editor {
             return;
         }
         if lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
-            let parent = self.paste_target(false);
+            if self.start.visible {
+                if self.refuse_during_play("open a model") {
+                    return;
+                }
+                match Document::decode(bytes) {
+                    Ok(model_dom) => self.open_model_dom_in_new_place(name, model_dom),
+                    Err(e) => self.error(format!("Could not open {name}: {e}")),
+                }
+                return;
+            }
+            let mut parent = self.paste_target(false);
+        if self.game.doc.class_of(parent).as_deref() == Some("Players") {
+            parent = self.game.doc.default_parent();
+        }
             let refs = self.game.doc.paste(bytes, parent, "Insert from file");
             self.info(format!("Inserted {} object(s) from {name}", refs.len()));
             self.select_created(refs);
@@ -2261,27 +2637,14 @@ impl Editor {
         if self.refuse_during_play("save") {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = crate::phone_export::staged_id(&p) {
+            return self.stage_save(&p, id);
+        }
         self.game.sync_camera_to_doc();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let prev_path = self.game.doc.path.clone();
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
             Ok(()) => {
-                #[cfg(target_os = "android")]
-                if p.to_string_lossy().contains("Exports/saf_") {
-                    // Android SAF exports stage into an ephemeral dir that
-                    // RustudioActivity deletes once flushed; don't leave
-                    // doc.path pointing at the deleted staging folder.
-                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
-                }
-                #[cfg(target_os = "ios")]
-                let ios_staged_export = p.to_string_lossy().contains("rustudio_export_");
-                #[cfg(target_os = "ios")]
-                if ios_staged_export {
-                    // iOS "Save to Files…" stages into an ephemeral temp dir that
-                    // IosBridge deletes once UIDocumentPickerViewController finishes;
-                    // don't leave doc.path pointing at the deleted staging folder.
-                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("rustudio_export_"));
-                }
+                self.staged_saves.replace();
                 self.autosave.on_manual_save(self.game.doc.id);
                 self.queue_file_preview(&p);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2291,16 +2654,6 @@ impl Editor {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
-                #[cfg(target_os = "ios")]
-                if ios_staged_export {
-                    self.system(format!("Prepared '{name}' — choose destination in Files"));
-                    self.show_mobile_toast(
-                        "device-floppy",
-                        format!("Choose folder for {name}"),
-                        crate::mobile_ui::ActionToastTone::Neutral,
-                    );
-                    return;
-                }
                 self.system(format!("Saved to '{}'", p.display()));
                 self.show_mobile_toast(
                     "device-floppy",
@@ -2309,6 +2662,7 @@ impl Editor {
                 );
             }
             Err(e) => {
+                self.stop_waiting_for_file();
                 self.error(format!("Save failed: {e}"));
                 self.show_mobile_toast(
                     "alert-triangle",
@@ -2316,6 +2670,13 @@ impl Editor {
                     crate::mobile_ui::ActionToastTone::Warning,
                 );
             }
+        }
+    }
+
+    /// The save to a file that `save_then` waits for won't happen.
+    pub(crate) fn stop_waiting_for_file(&mut self) {
+        if self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
+            self.confirm_saving = None;
         }
     }
 
@@ -2363,7 +2724,10 @@ impl Editor {
             let rect = self.game.viewport_rect;
             (rect.is_positive() && rect.contains(pos)).then(|| self.toolbox_drop_target(rect, pos))
         });
-        let parent = self.paste_target(false);
+        let mut parent = self.paste_target(false);
+        if self.game.doc.class_of(parent).as_deref() == Some("Players") {
+            parent = self.game.doc.default_parent();
+        }
         let target = if drop_target.is_some() {
             rustudio_core::asset_import::TargetKind::Workspace
         } else {
@@ -2375,7 +2739,7 @@ impl Editor {
         match std::thread::Builder::new()
             .name("model-import".into())
             .spawn(move || {
-                let result = rustudio_core::asset_import::import_local_file(&path, target);
+                let result = crate::ugc::glb::import_file(&path, target);
                 let _ = tx.send(PendingModelImport { path, parent, drop_target, doc_id, result });
             })
         {
@@ -2441,10 +2805,25 @@ impl Editor {
             }
         }
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
+        let short_name = std::path::Path::new(display_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_name.to_string());
         if refs.is_empty() {
             self.warn(format!("{display_name}: file contained no objects"));
+            self.show_mobile_toast(
+                "alert-triangle",
+                format!("{short_name}: file contained no objects"),
+                crate::mobile_ui::ActionToastTone::Warning,
+            );
         } else {
-            self.info(format!("Inserted {} object(s) from {display_name}", refs.len()));
+            let count = refs.len();
+            self.info(format!("Inserted {count} object(s) from {display_name}"));
+            self.show_mobile_toast(
+                "check",
+                format!("Inserted {count} object(s) from {short_name}"),
+                crate::mobile_ui::ActionToastTone::Success,
+            );
             self.select_created(refs);
         }
     }
@@ -2913,6 +3292,15 @@ impl Editor {
     }
 
     pub fn cut(&mut self) {
+        // A pasted package has no PackageLink on the server (live_sync::plan
+        // can't create one), and the original would already be deleted there.
+        if self.live_team_create_ids().is_some()
+            && !self.live_team_create_read_only()
+            && crate::live_sync::has_package_link(&self.game.doc, &self.game.doc.selection)
+        {
+            self.warn("Packages can't be cut in Team Create, because the pasted copy would lose its link. Drag the package in the Explorer to move it.");
+            return;
+        }
         if self.copy() {
             let sel = self.game.doc.selection.clone();
             self.game.doc.remove(&sel);
@@ -2967,8 +3355,14 @@ impl Editor {
             return;
         };
         let parent = self.paste_target(into);
-        match self.game.doc.try_paste(&bytes, parent, "Paste") {
-            Ok(refs) => {
+        match Document::decode(&bytes) {
+            Ok(dom) => {
+                if dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| i.class == "SurfaceAppearance"))
+                    && self.reject_live_surface_parent(parent)
+                {
+                    return;
+                }
+                let refs = self.game.doc.try_paste_dom(dom, parent, "Paste");
                 let n = refs.len();
                 self.select_created(refs);
                 self.show_mobile_toast(
@@ -2989,8 +3383,21 @@ impl Editor {
         let handle = self.drag.clone();
         self.finish_part_drag();
         self.finish_drag();
-        let roots: Vec<_> = self.game.doc.top_level(&sel).into_iter()
-            .filter(|r| self.game.doc.can_edit_structure(*r)).collect();
+        let roots: Vec<_> = self
+            .game
+            .doc
+            .top_level(&sel)
+            .into_iter()
+            .filter(|r| {
+                self.game.doc.can_edit_structure(*r)
+                    && self
+                        .game
+                        .doc
+                        .dom
+                        .get_by_ref(*r)
+                        .is_some_and(|i| self.game.doc.exists(i.parent()))
+            })
+            .collect();
         let refs = self.game.doc.duplicate(&sel);
         self.part_drag = free;
         self.drag = handle;
@@ -3132,6 +3539,37 @@ impl Editor {
         self.select_created(vec![r]);
     }
 
+    /// Raycast solid (non-water) terrain triangles up to `max_t`.
+    pub(crate) fn ray_terrain(
+        &self,
+        ray: &rustudio_core::math::Ray,
+        max_t: f32,
+    ) -> Option<(f32, Vec3, Vec3)> {
+        if let Some((vox, _, _)) = self.game.terrain_brushed.as_ref().filter(|(v, _, _)| v.count() > 0) {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        if let Some((_, _, vox)) = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .filter(|(id, _, v)| *id == self.game.doc.id && v.count() > 0)
+        {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        let has_current_drawn = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == self.game.doc.id);
+        if !has_current_drawn && self.dom_has_terrain() {
+            let vox = self.terrain_voxels();
+            if vox.count() > 0 {
+                return crate::part_drag::ray_terrain_surface(&vox, ray, max_t);
+            }
+        }
+        None
+    }
+
     /// Where a new part lands: the point under the screen centre, snapped.
     pub(crate) fn spawn_point(&mut self, size: Vec3) -> Vec3 {
         self.game.scene.sync(&mut self.game.doc);
@@ -3189,7 +3627,25 @@ impl Editor {
         Vec3::new(snap_v(hit.x), y, snap_v(hit.z))
     }
 
+    pub(crate) fn reject_live_surface_parent(&mut self, parent: Ref) -> bool {
+        if self.live_team_create_ids().is_none()
+            || !crate::live_sync::invalid_surface_parent(&self.game.doc, "SurfaceAppearance", parent)
+        {
+            return false;
+        }
+        self.warn(crate::live_sync::SURFACE_PARENT_WARNING);
+        self.show_mobile_toast(
+            "alert-triangle",
+            "Select a MeshPart for SurfaceAppearance",
+            crate::mobile_ui::ActionToastTone::Warning,
+        );
+        true
+    }
+
     pub fn insert_class(&mut self, class: &str, parent: Ref) {
+        if class == "SurfaceAppearance" && self.reject_live_surface_parent(parent) {
+            return;
+        }
         if !doc::editor_visible(class) { return; }
         if class == "Part" {
             self.insert_part_under(MeshKind::Block, parent);
@@ -3235,35 +3691,13 @@ impl Editor {
     /// The selection info, brought up to date with the document, the scene
     /// and the selection first.
     fn selection_info_mut(&self) -> std::cell::RefMut<'_, SelectionInfo> {
-        let doc = &self.game.doc;
-        let scene = (doc.id, self.game.scene.doc_id, self.game.scene.parts.len());
-        let journal = doc.journal_end();
-        let mut info = self.selection_info.borrow_mut();
-        let same_parts = info.scene == Some(scene) && info.selection == doc.selection;
-        if !same_parts || (info.journal != journal && !self.only_camera_motion_since(info.journal)) {
-            *info = SelectionInfo {
-                scene: Some(scene),
-                selection: doc.selection.clone(),
-                parts: std::rc::Rc::new(self.walk_selected_parts()),
-                ..Default::default()
-            };
-        }
-        info.journal = journal;
-        info
+        SelectionInfo::current(&self.selection_info, &self.game.doc, &self.game.scene)
     }
 
     /// View-only edits leave selection membership, ribbon values and outline
     /// geometry intact. An expired journal falls back to re-reading the scene.
     pub(crate) fn only_camera_motion_since(&self, journal: u64) -> bool {
-        let doc = &self.game.doc;
-        doc.marks_since(journal).is_some_and(|marks| {
-            marks.iter().all(|mark| match mark {
-                doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
-                    doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
-                }
-                _ => false,
-            })
-        })
+        only_camera_motion(&self.game.doc, journal)
     }
 
     /// The selected parts (selected_parts) without copying them: the menu,
@@ -3297,17 +3731,6 @@ impl Editor {
         self.selection_set_shared().contains(&r)
     }
 
-    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
-    pub(crate) fn selected_parts_all(&self, prop: &'static str) -> bool {
-        let mut info = self.selection_info_mut();
-        if let Some(&(_, v)) = info.all_true.iter().find(|(p, _)| *p == prop) {
-            return v;
-        }
-        let v = info.parts.iter().all(|r| matches!(self.game.doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
-        info.all_true.push((prop, v));
-        v
-    }
-
     /// The selection's material when every selected part shares one.
     pub(crate) fn selected_parts_material(&self) -> Option<u32> {
         let mut info = self.selection_info_mut();
@@ -3332,41 +3755,6 @@ impl Editor {
 
     pub fn selected_parts(&self) -> Vec<Ref> {
         (*self.selected_parts_shared()).clone()
-    }
-
-    fn walk_selected_parts(&self) -> Vec<Ref> {
-        let sel = &self.game.doc.selection;
-        if sel.is_empty() {
-            return Vec::new();
-        }
-        if sel.len() == 1 {
-            let r = sel[0];
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                return Vec::new();
-            };
-            if inst.children().is_empty() {
-                return if self.game.scene.get(r).is_some() { vec![r] } else { Vec::new() };
-            }
-        }
-        let mut out = Vec::with_capacity(sel.len());
-        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
-        for &r in sel {
-            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
-                continue;
-            };
-            if self.game.scene.get(r).is_some() && seen.insert(r) {
-                out.push(r);
-            }
-            if !inst.children().is_empty() {
-                for d in self.game.doc.dom.descendants_of(r) {
-                    let dr = d.referent();
-                    if dr != r && self.game.scene.get(dr).is_some() && seen.insert(dr) {
-                        out.push(dr);
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Bounding box (min, max) of the selected parts and Attachments (an
@@ -3442,18 +3830,19 @@ impl Editor {
 
 impl Editor {
     /// Returns true when the clip needs first refusal on the default grid key.
-    fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+    pub(crate) fn shortcuts(&mut self, ctx: &egui::Context) -> bool {
+        self.sync_shortcut_gate(ctx);
         // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
         if self.plugin_bar.shortcuts.open {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
+        let gate = self.ui.shortcuts.gate.clone();
+        if gate.is_playtest && ctx.input(|i| i.modifiers.command) {
+            // (the clip editor's own Ctrl shortcuts)
+            crate::anim_editor::shortcuts::block(ctx);
+        }
         // Test controls work even while typing in a script.
-        // While playing, unbind all Ctrl/Cmd shortcuts so game controls (e.g.
-        // Ctrl+WASD, Ctrl+S, Ctrl+C/V/D) don't trigger Studio actions or spam
-        // playtest warnings.
-        let suppress_ctrl = self.game.is_playing();
-        let uses_ctrl = |ks: &egui::KeyboardShortcut| ks.modifiers.command || ks.modifiers.ctrl;
         let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
         let mut fired_global: Option<&'static str> = None;
         ctx.input_mut(|i| {
@@ -3464,7 +3853,7 @@ impl Editor {
                 if action == "exit_viewport_fullscreen" {
                     continue;
                 }
-                if suppress_ctrl && uses_ctrl(&ks) {
+                if !gate.allows(&ks, action) {
                     continue;
                 }
                 if i.consume_shortcut(&ks) {
@@ -3486,6 +3875,41 @@ impl Editor {
             return false;
         }
         if ctx.egui_wants_keyboard_input() || self.props.enum_popup_open {
+            // UI zoom works even while a normal text field (the Assistant prompt,
+            // a property box) has focus, as in a browser. Keep Script Editor font
+            // zoom (`Ctrl+=/-/0` inside a focused script tab), Play-mode Ctrl
+            // suppression, and unmodified custom bindings intact.
+            let script_focused = (self.uses_script_dom() && crate::script_editor::web_dom::is_focused())
+                || ctx.memory(|m| m.focused()).is_some_and(|fid| {
+                    self.scripts.last_drawn.is_some_and(|(r, _)| fid == egui::Id::new(("script_text", r)))
+                        || self.scripts.bufs.keys().any(|&r| fid == egui::Id::new(("script_text", r)))
+                });
+            if !script_focused && !self.props.enum_popup_open {
+                let zoom_bindings: Vec<_> = self
+                    .ui
+                    .shortcuts
+                    .non_global_bindings()
+                    .iter()
+                    .copied()
+                    .filter(|(ks, a)| {
+                        matches!(*a, "zoom_in" | "zoom_out" | "zoom_reset")
+                            && (ks.modifiers.command || ks.modifiers.ctrl || ks.modifiers.alt)
+                            && gate.allows(ks, a)
+                    })
+                    .collect();
+                let mut fired_zoom: Option<&'static str> = None;
+                ctx.input_mut(|i| {
+                    for &(ks, action) in &zoom_bindings {
+                        if i.consume_shortcut(&ks) {
+                            fired_zoom = Some(action);
+                            break;
+                        }
+                    }
+                });
+                if let Some(action) = fired_zoom {
+                    self.ui_action(ctx, action);
+                }
+            }
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
@@ -3505,17 +3929,32 @@ impl Editor {
         for a in std::mem::take(&mut self.harness.ui_due) {
             self.ui_action(ctx, &a);
         }
-        // When an in-app multi-client window owns keyboard focus, keep all
-        // non-global shortcuts (1/2/3/4 tools, F focus, Del, etc.) for that
-        // Client rather than firing Studio editor shortcuts on the Server.
-        if self.game.is_multi_window() && self.game.focused_play_client().is_some() {
+        // When an in-app multi-client window owns keyboard focus, its keys are
+        // the game's (1/2/3/4, F, …). Delete and Rename act on what is selected
+        // there while a tool is picked or the Explorer was used last.
+        let client = self.game.focused_play_client().filter(|_| self.game.is_multi_window());
+        let client_keys = client.is_some();
+        let typing = client
+            .and_then(|idx| self.game.play.as_ref()?.client_windows.get(idx))
+            .is_some_and(|w| w.gui.focus.is_some());
+        let selects = self.game.studio_tool || self.explorer.focused;
+        if client_keys && typing {
             crate::anim_editor::shortcuts::block(ctx);
             return false;
         }
 
         // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
         // most-modifiers-first so custom multi-modifier bindings always win.
-        let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        let mut non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        if client_keys {
+            non_global.retain(|(_, a)| match *a {
+                "delete" | "rename" => selects,
+                a => matches!(a, "undo" | "redo"),
+            });
+            if !selects {
+                crate::anim_editor::shortcuts::block(ctx);
+            }
+        }
         let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
         let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
@@ -3537,6 +3976,7 @@ impl Editor {
         let viewport_busy = self.drag.is_some()
             || self.pinch_scale.is_some()
             || self.part_drag.is_some()
+            || self.client_tools.iter().any(|(_, v)| v.dragging())
             || ctx.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
         if viewport_busy || block_delete || self.ui.viewport_menu_pos.is_some() {
             crate::anim_editor::shortcuts::block(ctx);
@@ -3566,16 +4006,16 @@ impl Editor {
             let has_key = i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
             if has_key {
                 for (&(ks, action), &(is_editor, enabled)) in non_global.iter().zip(dispatch_info.iter()) {
-                    if !enabled {
-                        continue;
-                    }
-                    if suppress_ctrl && uses_ctrl(&ks) {
+                    if !enabled || !gate.allows(&ks, action) {
                         continue;
                     }
                     // Don't pop up menus or toggle overlays (e.g. Alt+S / Alt+W /
                     // Alt+A / Alt+D) while actively dragging a part/gizmo or flying
-                    // with RMB/MMB; keep Ctrl+D duplicate working mid-drag.
-                    if viewport_busy && action != "duplicate" {
+                    // with RMB/MMB. Free dragging owns rotation until drop, so
+                    // its turn and the move still form a single undo step.
+                    let turn_drag = self.part_drag.is_some()
+                        && matches!(action, "rotate_selection" | "tilt_selection");
+                    if viewport_busy && action != "duplicate" && !turn_drag {
                         continue;
                     }
                     // When copy/cut/paste use their default OS shortcut, let egui's
@@ -3605,7 +4045,7 @@ impl Editor {
             }
             // egui turns default Ctrl+C/X/V into clipboard events.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            if !suppress_ctrl {
+            if !gate.is_playtest {
                 for ev in &i.events {
                     match ev {
                         egui::Event::Copy if os_copy => triggered_editor.push("copy"),
@@ -3645,7 +4085,7 @@ impl Editor {
         }
 
         // Dispatch shortcuts registered by active programmable addons.
-        if !viewport_busy {
+        if !viewport_busy && !client_keys {
             let addon_cmds = self.ui.addon_host.commands();
             if !addon_cmds.is_empty() {
                 let addon_bindings = self.ui.shortcuts.addon_command_bindings(&addon_cmds);
@@ -3655,7 +4095,7 @@ impl Editor {
                         return;
                     }
                     for (ks, cmd_id) in &addon_bindings {
-                        if suppress_ctrl && uses_ctrl(ks) {
+                        if !gate.allows(ks, cmd_id) {
                             continue;
                         }
                         if i.consume_shortcut(ks) {
@@ -3664,7 +4104,7 @@ impl Editor {
                     }
                 });
                 for cmd_id in triggered_addon {
-                    if let Err(err) = self.ui.addon_host.invoke_command(&cmd_id) {
+                    if let Err(err) = self.with_addon_host(|h| h.invoke_command(&cmd_id)) {
                         self.warn(err);
                     }
                 }
@@ -3697,7 +4137,8 @@ impl Editor {
     }
 
     pub fn addon_panel_ui(&mut self, ui: &mut egui::Ui, full_panel_id: &str) {
-        match self.ui.addon_host.render_panel(ui, full_panel_id) {
+        let action = self.with_addon_host(|h| h.render_panel(ui, full_panel_id));
+        match action {
             crate::addons::host::PanelUiAction::None => {}
             crate::addons::host::PanelUiAction::OpenManageAddons => {
                 self.ui.manage_addons.open = true;
@@ -3724,9 +4165,7 @@ impl Editor {
     /// `application/x-roblox-studio` was published to the OS clipboard so we
     /// don't overwrite the binary selection with plain text.
     pub fn note_os_clipboard(&self, ctx: &egui::Context) {
-        if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
-            && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
-        {
+        if self.terrain_region_owns_edit() {
             if self.terrain_ed.clipboard.is_some() && self.harness.selftest.is_none() {
                 ctx.copy_text("rustudio: terrain region copied".to_string());
             }
@@ -3737,10 +4176,21 @@ impl Editor {
         }
     }
 
+    /// Runs an editor action; one about the selection runs on the DataModel in
+    /// front (src/play_tools.rs).
     pub fn run_action(&mut self, a: &str) {
+        if !crate::play_tools::acts_on_selection(a) {
+            return self.run_action_here(a);
+        }
+        if !self.act_view().supports(a) {
+            return self.warn("Not available for a client's instances");
+        }
+        self.in_front_view(|ed| ed.run_action_here(a));
+    }
+
+    fn run_action_here(&mut self, a: &str) {
         // A Terrain Editor Region tool has Copy, Cut, Paste, Duplicate and Delete.
-        if self.native_tool_loaded(crate::plugin_host::builtin_suite::TERRAIN_EDITOR_ID)
-            && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
+        if self.terrain_region_owns_edit()
             && matches!(a, "copy" | "cut" | "paste" | "duplicate" | "delete")
             && self.terrain_region_action(a)
         {
@@ -3781,6 +4231,9 @@ impl Editor {
             "separate" => self.csg_separate(),
             "save" => self.save(),
             "save_as" => self.save_as(),
+            "export_obj" => self.export_obj_selection(),
+            "export_gltf" => self.export_gltf_selection(),
+            "export_bundle" => self.export_bundle(),
             "open" => self.request(PendingAction::Open(None)),
             "new" => self.request(PendingAction::New),
             "insert_object" => {
@@ -3790,8 +4243,14 @@ impl Editor {
             }
             "toggle_space" if self.anim_editor_active() => self.toggle_anim_world_space(),
             "toggle_space" => self.game.local_space = !self.game.local_space,
-            "rotate_selection" => self.rotate_selection(false),
-            "tilt_selection" => self.rotate_selection(true),
+            "rotate_selection" | "tilt_selection" => {
+                let tilt = a == "tilt_selection";
+                if self.part_drag.is_some() {
+                    self.rotate_part_drag(tilt);
+                } else {
+                    self.rotate_selection(tilt);
+                }
+            }
             "tool_select" => self.trigger_dragger_or_native(Tool::Select, "SelectDragger"),
             "tool_move" => self.trigger_dragger_or_native(Tool::Move, "MoveDragger"),
             "tool_scale" => self.trigger_dragger_or_native(Tool::Scale, "ScaleDragger"),
@@ -3832,7 +4291,7 @@ impl Editor {
         self.pinch_scale = None;
             self.part_drag = None;
             self.marquee = None;
-            if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+            if self.roblox_draggers() {
                 self.lock_return_dragger = self.active_roblox_dragger_stem();
                 self.lock_return_tool = (self.tool != Tool::None).then_some(self.tool);
             } else {
@@ -3850,7 +4309,7 @@ impl Editor {
         }
         let prev_dragger = self.lock_return_dragger.take();
         let prev_tool = self.lock_return_tool.take();
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.roblox_draggers() {
             self.tool = prev_tool
                 .filter(|t| !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Lock))
                 .unwrap_or(Tool::None);
@@ -3860,7 +4319,7 @@ impl Editor {
                 }
             }
         } else {
-            let native_draggers = self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID);
+            let native_draggers = self.native_draggers();
             self.tool = match prev_tool {
                 Some(t)
                     if t != Tool::Lock
@@ -3931,6 +4390,8 @@ impl Editor {
                 self.new_place();
                 self.show_start_page();
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingAction::Quit if self.hold_quit_for_upload() => {}
             PendingAction::Quit => {
                 // Cleanly close any live Team Create session (sends QUIC
                 // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
@@ -3939,6 +4400,7 @@ impl Editor {
                 self.flush_camera_state();
                 self.autosave.on_clean_exit();
                 self.disconnect_live_session();
+                self.game.close_effects();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 #[cfg(target_arch = "wasm32")]
@@ -3953,7 +4415,10 @@ impl Editor {
                     self.show_start_page();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                std::process::exit(0)
+                {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
             }
             PendingAction::Restart => self.restart(),
             PendingAction::RecoverAutoSave(entry) => self.recover_autosave(*entry),
@@ -3967,6 +4432,7 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_clip_scene();
         self.flush_camera_state();
+        self.game.close_effects();
         self.autosave.on_clean_exit();
         #[cfg(target_arch = "wasm32")]
         {
@@ -3983,6 +4449,9 @@ impl Editor {
             let mut args: Vec<String> = Vec::new();
             if let Some((universe, place)) = self.live_team_create_ids() {
                 args = vec!["--team-create".into(), universe.to_string(), place.to_string()];
+                if self.live_team_create_read_only() {
+                    args.push("--read-only".into());
+                }
             } else if let Some(path) = &self.game.doc.path {
                 args.push(path.display().to_string());
             } else if let Some(origin) = &self.game.doc.cloud {
@@ -3992,7 +4461,10 @@ impl Editor {
             let exe = crate::update::launch_exe()
                 .unwrap_or_else(|_| PathBuf::from("rustudio"));
             match std::process::Command::new(&exe).args(&args).spawn() {
-                Ok(_) => std::process::exit(0),
+                Ok(_) => {
+                    crate::drain_render_thread();
+                    std::process::exit(0)
+                }
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
             }
         }
@@ -4004,28 +4476,26 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        let compact = rustudio_core::rustudio_settings::touch_device();
-        if compact {
-            let style = ui.style_mut();
-            style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(9.5));
-            style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(9.5));
-            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(9.0));
-            style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(9.5));
-            style.spacing.interact_size.y = 12.0;
-            style.spacing.button_padding = egui::vec2(4.0, 0.0);
-            style.spacing.item_spacing = egui::vec2(4.0, 0.0);
-            ui.set_height(13.0);
-        }
-        ui.horizontal_centered(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            self.status_counters(ui);
+            let remaining = ui.available_rect_before_wrap();
+            if remaining.width() > 0.0 {
+                ui.shrink_clip_rect(remaining);
+                self.status_details(ui);
+            }
+        });
+    }
+
+    fn status_details(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             self.live_status_ui(ui);
-            let sel = self.game.doc.selection.len();
+            let sel = self.inspected_doc().selection.len();
             if let Some(s) = self.game.play_status() {
                 ui.label(RichText::new(format!("● {s}")).color(theme::error()).strong());
                 ui.separator();
             }
-            let tool_label = if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
-                && self.tool == Tool::None
-            {
+            let tool_label = if self.roblox_draggers() && self.tool == Tool::None {
                 self.active_roblox_dragger_label().unwrap_or(self.tool.label())
             } else {
                 self.tool.label()
@@ -4048,40 +4518,54 @@ impl Editor {
             } else {
                 "Snap off".into()
             });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
-                if let Some(badge) = self.autosave.status_badge() {
-                    ui.separator();
-                    let (icon, col) = if self.autosave.is_saving() {
-                        ("device-floppy", theme::accent())
-                    } else {
-                        ("check", theme::success())
-                    };
-                    ui.label(RichText::new(badge).color(col));
-                    let icon_sz = if compact { 10.0 } else { 12.0 };
-                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
-                    rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
-                }
-            });
         });
+    }
+
+    fn status_counters(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+        if self.game.is_playing() {
+            ui.separator();
+            ui.label(RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()))
+                .on_hover_text("Simulation rate (60 Hz = real-time)");
+        }
+        if let Some(badge) = self.autosave.status_badge() {
+            ui.separator();
+            let (icon, col) = if self.autosave.is_saving() {
+                ("device-floppy", theme::accent())
+            } else {
+                ("check", theme::success())
+            };
+            ui.label(RichText::new(badge).color(col));
+            let (ir, _) = ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+            rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+        }
     }
 
     /// Opens requested scripts as tabs next to the viewport (or focuses
     /// them, in a panel window too).
-    fn open_script_tabs(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
+    fn open_script_tabs(&mut self, ctx: &egui::Context, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
         // Open In Editor: File Sync's scripts go to the OS editor instead.
         self.file_sync_open_external();
         if let Some(r) = self.scripts.close_requested.take() {
             self.close_script.push(r);
         }
-        // Tabs plugins closed, then the open script tabs as
+        // Close requested tabs, then sync open script tabs as
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
         for r in std::mem::take(&mut self.close_script) {
             self.live_script_closed(r);
             let tab = Tab::Script(r);
             if let Some(at) = dock.find_tab(&tab) {
+                // The dock's focused leaf can still be Explorer, even while the script owns the keyboard.
+                let transfer_focus = dock[at.surface][at.node].tabs_count() > 1
+                    && ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", r))));
                 dock.remove_tab(at);
+                if transfer_focus {
+                    let leaf = dock[at.surface][at.node].get_leaf_mut().unwrap();
+                    if let Some((_, Tab::Script(next))) = leaf.active_focused() {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", *next))));
+                    }
+                }
             }
             for w in panels.popped.iter_mut() {
                 if let Some(at) = w.dock.find_tab(&tab) {
@@ -4122,6 +4606,7 @@ impl Editor {
         }
         tabs.extend(self.open_script.iter().copied());
         crate::plugin_host::script_docs::sync_tabs(&tabs);
+        self.scripts.sync_analysis(&tabs, rustudio_core::rustudio_settings::luau_analysis());
         if let Some((_, Tab::Script(r))) = dock.find_active_focused() {
             crate::plugin_host::script_docs::set_active(Some(*r));
         }
@@ -4145,12 +4630,55 @@ impl Editor {
         }
     }
 
-    fn confirm_ui(&mut self, ctx: &egui::Context) {
+    fn save_then(&mut self, action: PendingAction) {
+        let doc_id = self.game.doc.id;
+        let was_uploading = self.cloud_upload_pending();
+        let was_save_as = self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs);
+        self.save();
+        let kind = if !was_uploading && self.cloud_upload_pending() {
+            WaitSaveKind::CloudUpload
+        } else if !was_save_as && self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs) {
+            WaitSaveKind::SaveAsDialog
+        } else {
+            if !self.game.doc.dirty() {
+                self.perform(action);
+            }
+            return;
+        };
+        self.confirm_saving = Some(PendingAfterSave { doc_id, action, kind });
+    }
+
+    pub(crate) fn confirm_ui(&mut self, ctx: &egui::Context) {
+        if let Some(what) = &self.game.play_failure {
+            let mut is_read = false;
+            egui::Modal::new(egui::Id::new("play_failure")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new("The playtest crashed").strong());
+                ui.label(what);
+                is_read = ui.button("OK").clicked();
+            });
+            if is_read {
+                self.game.play_failure = None;
+            }
+        }
+        if let Some(problem) = &self.save_problem {
+            let mut is_read = false;
+            egui::Modal::new(egui::Id::new("save_problem")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new(&problem.title).strong());
+                ui.label(&problem.text);
+                is_read = ui.button("OK").clicked();
+            });
+            if is_read {
+                self.save_problem = None;
+            }
+        }
         if let Some(pending) = self.confirm_saving.clone() {
+            let staged = self.staged_saves.waiting_for(pending.doc_id).map(|s| s.name.clone());
             let still_waiting = match pending.kind {
                 WaitSaveKind::CloudUpload => self.cloud_upload_pending(),
                 WaitSaveKind::SaveAsDialog => {
-                    self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs)
+                    self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs) || staged.is_some()
                 }
             };
             if still_waiting {
@@ -4179,6 +4707,19 @@ impl Editor {
                                 cancel = true;
                             }
                         });
+                    });
+                    if cancel {
+                        self.confirm_saving = None;
+                    }
+                } else if let Some(name) = staged {
+                    let mut cancel = false;
+                    egui::Modal::new(egui::Id::new("confirm_saving")).show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Saving {name}…"));
+                        });
+                        // The copy goes on; only what was to follow is dropped.
+                        cancel = ui.button("Stay here").clicked();
                     });
                     if cancel {
                         self.confirm_saving = None;
@@ -4292,26 +4833,7 @@ impl Editor {
             if self.game.play.is_some() {
                 self.stop_play();
             }
-            let doc_id = self.game.doc.id;
-            let was_uploading = self.cloud_upload_pending();
-            let was_save_as = self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs);
-            self.save();
-            if !self.game.doc.dirty() {
-                self.perform(action);
-            } else if !was_uploading && self.cloud_upload_pending() {
-                self.confirm_saving = Some(PendingAfterSave {
-                    doc_id,
-                    action,
-                    kind: WaitSaveKind::CloudUpload,
-                });
-            } else if !was_save_as && self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs)
-            {
-                self.confirm_saving = Some(PendingAfterSave {
-                    doc_id,
-                    action,
-                    kind: WaitSaveKind::SaveAsDialog,
-                });
-            }
+            self.save_then(action);
         } else if let Some(go) = decided {
             self.confirm_discard = None;
             if go {
@@ -4319,6 +4841,13 @@ impl Editor {
             }
         }
     }
+}
+
+/// Draws a client's tab as in a panel window of its own.
+#[cfg(test)]
+pub(crate) fn draw_popped_client(ed: &mut Editor, ui: &mut egui::Ui, client_id: u64) {
+    let mut viewer = Viewer { ed, window: Some("client"), single_leaf: true, windows: &[] };
+    viewer.ui(ui, &mut Tab::PlayClient(client_id));
 }
 
 struct Viewer<'a> {
@@ -4348,12 +4877,18 @@ impl TabViewer for Viewer<'_> {
                 }
             }
             Tab::PlayClient(cid) => {
-                if let Some((name, is_focused, hq)) = self.ed.game.play.as_ref().and_then(|s| {
+                if let Some((tag, is_focused, hq)) = self.ed.game.play.as_ref().and_then(|s| {
                     let idx = s.client_windows.iter().position(|w| w.client_id == *cid)?;
                     let w = &s.client_windows[idx];
-                    Some((w.name.clone(), s.focused_client == Some(idx), w.full_quality))
+                    let tag = if s.client_count == 1 {
+                        "Client".to_string()
+                    } else {
+                        w.name.clone()
+                    };
+                    Some((tag, s.focused_client == Some(idx), w.full_quality))
                 }) {
-                    let label = if hq { format!("{name} [HQ]") } else { name };
+                    let base = format!("{} ({tag})", play_place_title(&self.ed.game.doc.title));
+                    let label = if hq { format!("{base} [HQ]") } else { base };
                     if is_focused {
                         RichText::new(label).color(theme::accent()).into()
                     } else {
@@ -4364,12 +4899,18 @@ impl TabViewer for Viewer<'_> {
                 }
             }
             // Studio's document tab: the place's name.
-            Tab::Viewport => match self.ed.game.play_status() {
-                Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
-                    .color(theme::accent())
-                    .into(),
-                None => self.ed.game.doc.title.clone().into(),
-            },
+            Tab::Viewport => {
+                let status = self.ed.game.play_status();
+                let title = if status.is_some() && self.ed.game.is_multi_window() {
+                    format!("{} (Server)", play_place_title(&self.ed.game.doc.title))
+                } else {
+                    self.ed.game.doc.title.clone()
+                };
+                match status {
+                    Some(s) => RichText::new(format!("{title} — {s}")).color(theme::accent()).into(),
+                    None => title.into(),
+                }
+            }
             Tab::Properties => crate::properties::panel_title(self.ed).into(),
             Tab::Plugin(n) => self.ed.plugin_widget_title(*n).into(),
             Tab::Addon(id) => self.ed.addon_panel_title(id).into(),
@@ -4392,6 +4933,10 @@ impl TabViewer for Viewer<'_> {
             Tab::Script(_) => Some(14.0),
             _ => None,
         }
+    }
+
+    fn paint_active_tab_background(&self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+        crate::editor_chrome::paint(ui.painter(), rect, rustudio_addons::chrome::Role::Caption)
     }
 
     fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
@@ -4432,8 +4977,12 @@ impl TabViewer for Viewer<'_> {
                     if let Some(pos) = pressed {
                         if rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()) {
                             self.ed.ui.play_server_clicked = true;
+                            let pinned = self.ed.ui.play_inspect_pinned;
                             if let Some(s) = self.ed.game.play.as_mut() {
                                 s.focused_client = None;
+                                if !pinned {
+                                    s.inspected_client = None;
+                                }
                             }
                         }
                     }
@@ -4463,6 +5012,12 @@ impl TabViewer for Viewer<'_> {
                     rect.contains(pos)
                         && vctx.layer_id_at(pos).is_none_or(|l| l == ui.layer_id())
                 });
+                if clicked_here {
+                    self.ed.ui.play_inspect_pinned = false;
+                    if let Some(s) = self.ed.game.play.as_mut() {
+                        s.inspected_client = Some(idx);
+                    }
+                }
                 let embedded = self.ed.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
                 let in_popped_os = self.window.is_some() && !embedded;
                 let in_app = !in_popped_os || !self.single_leaf;
@@ -4528,14 +5083,7 @@ impl TabViewer for Viewer<'_> {
                         d.insert_temp(key, zones);
                     });
                 }
-                self.ed.game.render_client_window_opts(
-                    ui,
-                    idx,
-                    self.ed.harness.run.started,
-                    self.ed.ui.play_client_frame_dt,
-                    is_focused,
-                    in_app,
-                );
+                self.ed.play_client_viewport_ui(ui, idx, is_focused, in_app, false);
             }
             Tab::Explorer if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::explorer_ui),
             Tab::Explorer => self.ed.explorer_ui(ui),
@@ -4545,6 +5093,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Output => self.ed.output_ui(ui),
             Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::Bytecode => self.ed.bytecode_panel_ui(ui),
+            Tab::ReShade => self.ed.reshade_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -4553,6 +5102,7 @@ impl TabViewer for Viewer<'_> {
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
+            Tab::Generator => self.ed.generator_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
                 let rect = ui.available_rect_before_wrap();
@@ -4576,6 +5126,45 @@ impl TabViewer for Viewer<'_> {
                     self.ed.script_tab_ui(ui, *r);
                 }
             },
+        }
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if !response.clicked() || !self.ed.game.is_multi_window() {
+            return;
+        }
+        match *tab {
+            Tab::Viewport => {
+                self.ed.ui.play_server_clicked = true;
+                let pinned = self.ed.ui.play_inspect_pinned;
+                if let Some(s) = self.ed.game.play.as_mut() {
+                    s.focused_client = None;
+                    if !pinned {
+                        s.inspected_client = None;
+                    }
+                }
+            }
+            Tab::PlayClient(cid) => {
+                let idx = self
+                    .ed
+                    .game
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.client_windows.iter().position(|w| w.client_id == cid));
+                if let Some(idx) = idx {
+                    self.ed.ui.play_inspect_pinned = false;
+                    if self.window.is_none() {
+                        self.ed.ui.play_client_main_clicked = Some(idx);
+                    } else {
+                        self.ed.ui.play_client_popped_focused = Some(idx);
+                    }
+                    if let Some(s) = self.ed.game.play.as_mut() {
+                        s.focused_client = Some(idx);
+                        s.inspected_client = Some(idx);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -4668,6 +5257,7 @@ impl TabViewer for Viewer<'_> {
                     if let Some(s) = self.ed.game.play.as_mut() {
                         s.inspected_client = if is_inspected { None } else { Some(idx) };
                     }
+                    self.ed.ui.play_inspect_pinned = !is_inspected;
                     ui.close();
                 }
                 if ui
@@ -4762,13 +5352,22 @@ impl TabViewer for Viewer<'_> {
             self.ed.live_script_closed(r);
         }
         if let Tab::PlayClient(cid) = *tab {
+            let mut closed_focused = false;
             if let Some(s) = self.ed.game.play.as_mut() {
                 if let Some(idx) = s.client_windows.iter().position(|w| w.client_id == cid) {
                     s.client_windows[idx].close_window();
                     if s.focused_client == Some(idx) {
                         s.focused_client = None;
+                        closed_focused = true;
+                    }
+                    if s.inspected_client == Some(idx) {
+                        s.inspected_client = None;
+                        self.ed.ui.play_inspect_pinned = false;
                     }
                 }
+            }
+            if closed_focused && self.ed.game.is_multi_window() {
+                self.ed.switch_to_viewport = true;
             }
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
@@ -4885,6 +5484,14 @@ impl RustudioApp {
         let mut closed = Vec::new();
         for (i, w) in self.panels.popped.iter_mut().enumerate() {
             let id = w.viewport_id();
+            // If the OS already requested closing this popped-out panel window,
+            // dock its tabs back immediately and omit `show_viewport_immediate`
+            // so eframe tears down the secondary window cleanly without painting
+            // an extra frame into a closing HWND.
+            if ctx.input(|inp| inp.raw.viewports.get(&id).is_some_and(|v| v.close_requested())) {
+                closed.push(i);
+                continue;
+            }
             if !w.preplaced {
                 w.preplaced = true;
                 crate::hypr::preplace(&w.app_id(), w.wm_restore.as_ref(), w.open_size(), w.open_pos());
@@ -4954,8 +5561,12 @@ impl RustudioApp {
                 closed.push(i);
             }
         }
+        let docked_back = !closed.is_empty();
         for i in closed.into_iter().rev() {
             self.panels.dock_back_window(&mut self.dock, i);
+        }
+        if docked_back {
+            ctx.request_repaint();
         }
         // Tabs dragged out of a panel window's dock: windows of their own.
         let zoom = ctx.zoom_factor();
@@ -5091,27 +5702,32 @@ fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
 /// mirroring running on every frame — including early-return screens like the
 /// Start Page and Setup Screen.
 fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
+    crate::touch_text_menu::show(ctx);
     let custom_accessory = ctx.data(|d| {
         d.get_temp::<u64>(egui::Id::new(
             crate::script_editor::SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY,
         ))
     }) == Some(ctx.cumulative_frame_nr());
     crate::android_bridge::set_native_keyboard_accessory_hidden(custom_accessory);
+    let autocorrect = crate::android_bridge::is_autocorrect_enabled_for_frame(ctx);
+    crate::android_bridge::set_keyboard_autocorrect(autocorrect);
     #[cfg(target_os = "android")]
     crate::android_bridge::sync_android_keyboard(ctx);
-    #[cfg(target_os = "ios")]
-    crate::android_bridge::track_ios_ime_telemetry(ctx);
     #[cfg(any(target_os = "ios", target_os = "android"))]
-    lift_for_keyboard(ctx);
-    #[cfg(target_os = "android")]
-    // Android soft keyboard is owned exclusively by `RustudioActivity`'s
-    // `ImeBridgeView` via `sync_android_keyboard`. Clearing `o.ime` here
-    // prevents `egui-winit` from calling `winit`'s `set_ime_allowed` on
-    // `DecorView` (which uses `SHOW_IMPLICIT`/`HIDE_IMPLICIT_ONLY` with no
-    // debounce and dismisses the keyboard on 1-frame transitions).
+    let lift_delta = lift_for_keyboard(ctx);
+    #[cfg(target_os = "ios")]
+    crate::android_bridge::sync_ios_keyboard_and_selection(ctx, lift_delta);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    // Mobile soft keyboard is owned exclusively by `RustudioActivity`'s
+    // `ImeBridgeView` (Android) and `RustudioIosTextInputView` (iOS) via
+    // `sync_android_keyboard` / `sync_ios_keyboard_and_selection`. Clearing
+    // `o.ime` here prevents `egui-winit` from calling `winit`'s `set_ime_allowed`
+    // with zero debounce or `should_interrupt_composition` hide/show flickers.
     ctx.output_mut(|o| o.ime = None);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     flush_mobile_clipboard_commands(ctx);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    crate::mobile_ui::browser::finish_frame(ctx);
 }
 
 /// Hydrates `Event::Paste` on iOS and Android from the live OS pasteboard when
@@ -5139,6 +5755,9 @@ impl eframe::App for RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.ed.flush_clip_scene();
         self.ed.flush_camera_state();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.ed.autosave_on_mobile_exit();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.ed.autosave.on_clean_exit();
         crate::studio_settings::flush();
         rustudio_core::rustudio_settings::flush();
@@ -5281,7 +5900,7 @@ impl eframe::App for RustudioApp {
         #[cfg(target_os = "android")]
         drain_android_ime_events(raw);
         #[cfg(target_os = "ios")]
-        let ios_paste_hydrated = drain_ios_input_events(raw);
+        let ios_paste_hydrated = drain_ios_input_events(ctx, raw);
         #[cfg(target_os = "android")]
         let ios_paste_hydrated = false;
         // Mobile soft keyboards (iOS UIKit, some Android IMEs, mobile web) often
@@ -5375,6 +5994,11 @@ impl eframe::App for RustudioApp {
         self.ed.virtual_mouse.process_touches(ctx, raw, vm_hide);
         coalesce_pointer_moves(&mut raw.events);
         #[cfg(any(target_os = "ios", target_os = "android"))]
+        self.touch_text_menu
+            .pre_input_hook(ctx, raw, Some(&mut self.touch_scroll));
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.touch_text_menu.pre_input_hook(ctx, raw, None);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
             // `UIWindow.safeAreaInsets`, which shrinks `ctx.content_rect()`.
@@ -5419,7 +6043,9 @@ impl eframe::App for RustudioApp {
                     }
                 )
             });
-            raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            if !crate::virtual_mouse::is_physical_mouse_active() {
+                raw.events.retain(|event| !matches!(event, egui::Event::PointerGone));
+            }
             if let (Some(pos), false) = (cancelled_pos, has_primary_release) {
                 raw.events.push(egui::Event::PointerButton {
                     pos,
@@ -5432,7 +6058,8 @@ impl eframe::App for RustudioApp {
                 options.input_options.max_click_dist = options.input_options.max_click_dist.max(20.0);
                 options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
             });
-            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 3600.0);
+            let tip_delay = if crate::virtual_mouse::is_physical_mouse_active() { 0.5 } else { 3600.0 };
+            ctx.all_styles_mut(|style| style.interaction.tooltip_delay = tip_delay);
             let viewport = self.ed.game.viewport_rect;
             let viewport_layer = self.ed.hud.viewport_layer;
             let ribbon = self.ed.hud.ribbon_rect;
@@ -5457,6 +6084,11 @@ impl eframe::App for RustudioApp {
                     crate::mcp::ui::MCP_NO_SCROLL_RECTS_KEY,
                 ))
             });
+            let reupload_no_scroll_rects = ctx.data(|d| {
+                d.get_temp::<Vec<egui::Rect>>(egui::Id::new(
+                    crate::asset_manager::reupload_animations::REUPLOAD_NO_SCROLL_RECTS_KEY,
+                ))
+            });
             let sel_handle_rects = ctx.data(|d| {
                 let frame = d
                     .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
@@ -5466,6 +6098,12 @@ impl eframe::App for RustudioApp {
                 } else {
                     None
                 }
+            });
+            let client_zones = ctx.data(|d| {
+                d.get_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
+                    crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
+                ))
+                .unwrap_or_default()
             });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
@@ -5491,9 +6129,13 @@ impl eframe::App for RustudioApp {
                     || mcp_no_scroll_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || reupload_no_scroll_rects
+                        .as_ref()
+                        .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
                     || sel_handle_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
+                    || crate::touch_text_menu::menu_rect_contains(ctx, pos)
                     || (desktop_dock
                         && (dock_separator_contains(&self.dock, pos)
                             || dock_tab_bar_contains(&self.dock, pos)))
@@ -5517,9 +6159,7 @@ impl eframe::App for RustudioApp {
                 if on_ribbon {
                     return false;
                 }
-                let on_viewport = viewport.contains(pos)
-                    && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
-                !on_viewport
+                !point_on_game_viewport(pos, layer, viewport, viewport_layer, &client_zones)
             });
             if scrolling {
                 ctx.request_repaint();
@@ -5616,8 +6256,10 @@ impl eframe::App for RustudioApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ed.playtest_close(ctx);
         // eframe can run logic without a UI pass when the root is hidden.
-        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+        if ctx.input(|i| i.viewport().visible() == Some(false)) && !Self::edit_plugins_paused_for_play(&self.ed) {
             Self::tick_plugins(&mut self.ed, &mut self.last_plugin_tick, Instant::now());
             Self::schedule_plugin_repaint(&self.ed, ctx);
         }
@@ -5635,16 +6277,28 @@ impl eframe::App for RustudioApp {
         if self.egui_ctx.is_none() {
             rustudio_core::load_trace::mark("first ui pass");
             let ctx_clone = ui.ctx().clone();
+            let export_ctx = ctx_clone.clone();
+            rustudio_core::export_outcome::set_wake_callback(move || export_ctx.request_repaint());
             #[cfg(target_os = "ios")]
             {
+                rustudio_core::ios_ffi::watch_exports();
                 let wake_ctx = ctx_clone.clone();
                 rustudio_core::ios_ffi::set_input_wake_callback(move || {
                     wake_ctx.request_repaint();
                 });
             }
+            #[cfg(target_os = "android")]
+            {
+                let wake_ctx = ctx_clone.clone();
+                rustudio_core::android_ffi::set_input_wake_callback(move || {
+                    crate::native_loop::wake(&wake_ctx);
+                });
+            }
             self.egui_ctx = Some(ctx_clone);
         }
+        crate::present_trace::mark("ui0");
         self.frame(ui);
+        crate::present_trace::mark("ui1");
     }
 }
 
@@ -5655,6 +6309,56 @@ const HIDDEN_PLAY_INTERVAL: std::time::Duration = std::time::Duration::from_micr
 const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 /// MCP calls still running (yielding Luau, Play, waits) while the window gets no redraws.
 const HIDDEN_MCP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Simulation-rate tracker over the last 0.5 s. Each physics step is 1/240 s of
+/// simulated time, so the reading is simulated seconds per real second scaled
+/// to 60: real-time speed reads 60, and any slowdown reads lower.
+/// Samples of `None` (physics not available yet) are skipped rather than
+/// counted as zero, so a session starting up does not show a false dip.
+#[derive(Default)]
+pub struct SimRateCounter {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+    rate: f32,
+}
+
+impl SimRateCounter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Reading at real-time speed.
+    const REAL_TIME_HZ: f32 = 60.0;
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.rate = 0.0;
+    }
+
+    /// Records the session's cumulative physics step count at `now`. A count
+    /// that moves backwards means a new session began, so the window restarts.
+    pub fn record(&mut self, now: Instant, steps: Option<u64>) -> f32 {
+        let Some(steps) = steps else {
+            return self.rate;
+        };
+        if self.samples.back().is_some_and(|&(_, prev)| steps < prev) {
+            self.reset();
+        }
+        self.samples.push_back((now, steps));
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        if let (Some(&(t0, s0)), Some(&(t1, s1))) = (self.samples.front(), self.samples.back()) {
+            let span = t1.saturating_duration_since(t0).as_secs_f32();
+            if span > 0.0 {
+                let sim_seconds = (s1 - s0) as f32 / mech::PHYSICS_HZ;
+                self.rate = sim_seconds / span * Self::REAL_TIME_HZ;
+            }
+        }
+        self.rate
+    }
+}
 
 /// Sliding-window frame-rate tracker using true wall-time harmonic mean
 /// (`frames / elapsed`) over the last 0.5 s rather than an arithmetic EMA of
@@ -5714,6 +6418,14 @@ impl FpsCounter {
         }
         self.fps
     }
+}
+
+/// Jetsam headroom threshold (MiB) below which iOS proactively trims caches.
+/// 2 GB iOS devices (`ios_is_ultra_low_ram()`) trim earlier (380 MiB) because
+/// a single Play or place-open burst can spike > 260 MiB before the next frame.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn ios_low_headroom_threshold_mb(ultra_low_ram: bool) -> u64 {
+    if ultra_low_ram { 380 } else { 260 }
 }
 
 /// Cooldown & backoff gate for iOS low-memory trims.
@@ -5791,16 +6503,14 @@ impl RustudioApp {
         let now = Instant::now();
         self.ed.app_suspended = false;
         let suspended_for = self.ed.app_suspended_at.take().map(|t| t.elapsed());
-        self.ed.last_frame = now;
+        self.ed.last_frame = rustudio_core::sim_clock::wall();
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
+        self.ed.sim_rate_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
-        self.ed
-            .game
-            .account
-            .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.ed.game.account.window_shown();
         #[cfg(target_os = "android")]
         {
             // Android's `suspended()` evicts loose textures to avoid LMK kills;
@@ -5877,8 +6587,24 @@ impl RustudioApp {
         if ed.game.play.is_some() {
             Some(HIDDEN_PLAY_INTERVAL)
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !ed.device_play.idle() {
+                return Some(HIDDEN_LIVE_INTERVAL);
+            }
             ed.live_session_open().then_some(HIDDEN_LIVE_INTERVAL)
         }
+    }
+
+    /// `--playtest-only`, and Play ended while the window was hidden (closed
+    /// from the taskbar): no frame comes to end the run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hidden_playtest_over(&mut self) -> bool {
+        let ed = &mut self.ed;
+        let over = ed.harness.run.playtest_over(&ed.game);
+        if let Some(ctx) = self.egui_ctx.as_ref().filter(|_| over) {
+            ed.finish_run(ctx, "playtest-end");
+        }
+        over
     }
 
     /// The simulation part of a frame, with nothing drawn: Play steps with no
@@ -5891,11 +6617,17 @@ impl RustudioApp {
             self.watchdog.hidden();
             let ed = &mut self.ed;
             ed.game.frame_no += 1;
-            let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
-            ed.last_frame = now;
+            let wall = rustudio_core::sim_clock::wall();
+            let dt = wall.saturating_duration_since(ed.last_frame).as_secs_f32();
+            ed.last_frame = wall;
             ed.game.poll_assets();
+            ed.poll_pending_decal_replaces();
             ed.flush_output_changes();
-            if ed.game.play.is_some() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let device_tick = self.egui_ctx.as_ref().is_some_and(|ctx| ed.tick_device_play(ctx, dt));
+            #[cfg(target_arch = "wasm32")]
+            let device_tick = false;
+            if !device_tick && ed.game.play.is_some() {
                 let step = ed.game.play_step(dt);
                 ed.play_tick_hidden(step);
             }
@@ -5963,6 +6695,14 @@ impl RustudioApp {
         }
     }
 
+    /// Whether a headless run may start the next frame without waiting for its
+    /// time (offscreen.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn skips_wait(&mut self) -> bool {
+        let opening = self.ed.place_loading();
+        self.ed.harness.run.skips_waits(&mut self.ed.game, opening)
+    }
+
     /// One frame, in eframe's window or offscreen (src/offscreen.rs).
     pub fn frame(&mut self, ui: &mut egui::Ui) {
         // A display frame ends here and the next begins (the profiler gathers
@@ -5973,29 +6713,50 @@ impl RustudioApp {
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
+        #[cfg(not(target_arch = "wasm32"))]
+        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
+            if let Some(sim_dt) = rustudio_core::sim_clock::dt_f64() {
+                rustudio_engine::runtime::advance_sim_clock_frame(sim_dt);
+            }
+        }
         let ctx = ui.ctx().clone();
+        self.ed.sync_shortcut_gate(&ctx);
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
             theme::apply(&ctx);
+            crate::editor_chrome::configure(&ctx);
             self.applied_theme_rev = cur_theme_rev;
         }
         let cur_font_rev = crate::addons::font_config_rev();
-        if rustudio_engine::fallback::poll(&ctx) || cur_font_rev != self.applied_font_rev {
+        let cur_studio_gen = (
+            rustudio_core::studio_content::generation(),
+            rustudio_core::studio_vfs::generation(),
+        );
+        if rustudio_engine::fallback::poll(&ctx)
+            || cur_font_rev != self.applied_font_rev
+            || cur_studio_gen != self.applied_studio_content_gen
+        {
             crate::addons::apply_fonts(&ctx);
             self.applied_font_rev = cur_font_rev;
+            self.applied_studio_content_gen = cur_studio_gen;
+            ctx.request_repaint();
         }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
+        if self.ed.harness.plain() && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.ed.game.account.window_shown();
+        }
         let ed = &mut self.ed;
         // Files opened from Finder (double-click, Open With, the Dock icon).
         #[cfg(target_os = "macos")]
         for p in crate::macos::take_opened() {
-            ed.request(PendingAction::Open(Some(p)));
+            ed.open_mobile_file(p);
         }
         // Files opened from Android intents / Open With + low-memory trimming.
         #[cfg(target_os = "android")]
         {
-            while let Some(p) = rustudio_core::android_ffi::take_pending_open_url() {
-                ed.open_mobile_file(p);
+            while ed.mobile_place_open.is_none() {
+                let Some(path) = rustudio_core::android_ffi::take_pending_open_url() else { break };
+                ed.open_mobile_file(path);
             }
             static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
             if rustudio_core::platform::low_memory() {
@@ -6013,6 +6774,7 @@ impl RustudioApp {
                         ed.game.memory_detail()
                     );
                     ed.game.trim_play_memory();
+                    ed.assistant.trim_memory(true);
                     ed.game.assets.trim_memory();
                     ed.game.textures.evict_all_loose();
                     rustudio_core::assets::clear_mesh_triangles_cache();
@@ -6028,8 +6790,9 @@ impl RustudioApp {
         // Files opened from iOS Files / AirDrop / Share Sheet.
         #[cfg(target_os = "ios")]
         {
-            while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
-                ed.open_mobile_file(p);
+            while ed.mobile_place_open.is_none() {
+                let Some(path) = rustudio_core::ios_ffi::take_pending_open_url() else { break };
+                ed.open_mobile_file(path);
             }
             // Periodic iOS Jetsam footprint tracking (logs whenever footprint shifts >= 32 MiB or every 15s on first samples).
             static LAST_MEM_LOG: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
@@ -6064,8 +6827,9 @@ impl RustudioApp {
                 ineffective_streak: 0,
             });
             let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
-            let os_warning = rustudio_core::platform::low_memory();
-            let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
+            let os_warning = rustudio_core::ios_ffi::take_memory_warning();
+            let low_headroom_threshold = ios_low_headroom_threshold_mb(rustudio_core::platform::ios_is_ultra_low_ram());
+            let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < low_headroom_threshold);
             if !os_warning && avail_mb.is_some_and(|avail| avail >= 650) {
                 rustudio_render::gpu_health::clear_memory_pressure();
             }
@@ -6085,6 +6849,14 @@ impl RustudioApp {
                         ed.game.memory_detail()
                     ));
                     ed.game.trim_play_memory();
+                    let assistant_reclaimed = ed.assistant.trim_memory(tight);
+                    if assistant_reclaimed > 0 {
+                        log::info!(
+                            target: "rustudio::mem",
+                            "[mem] {label}: reclaimed {} KiB from AI Assistant thread cache",
+                            assistant_reclaimed >> 10,
+                        );
+                    }
                     if tight {
                         ed.game.assets.trim_memory();
                         rustudio_engine::bytecode_cache::clear_memory();
@@ -6119,7 +6891,22 @@ impl RustudioApp {
             }
         }
         ed.poll_file_dialogs();
+        ed.poll_export_outcomes();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if ed.poll_mobile_place_open() {
+            ui.centered_and_justified(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Opening place…");
+                });
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            self.finish_ui_watchdog();
+            return;
+        }
         ed.poll_model_imports();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::assistant::gen_tools::poll_edit_procedural_models(ed, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = ed.export_jobs.poll(&ctx) {
             match result {
@@ -6149,7 +6936,8 @@ impl RustudioApp {
                     .dropped_files
                     .iter()
                     .map(|f| f.path().to_path_buf())
-                    .filter(|p| !p.as_os_str().is_empty())
+                    // (a playtest window opens and imports nothing)
+                    .filter(|p| !p.as_os_str().is_empty() && !ed.harness.run.playtest_only)
                     .collect()
             });
             let drop_pos = (!dropped.is_empty()).then(|| crate::wayland_dnd::drop_cursor_pos(&ctx)).flatten();
@@ -6176,28 +6964,44 @@ impl RustudioApp {
         }
         ed.game.frame_no += 1;
         let frame_start = Instant::now();
-        let now = Instant::now();
-        let dt = now.duration_since(ed.last_frame).as_secs_f32();
+        let now = rustudio_core::sim_clock::wall();
+        let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
             ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());
+            if ed.game.is_playing() {
+                ed.sim_rate = ed.sim_rate_counter.record(now, ed.game.play_sim_steps());
+            } else {
+                ed.sim_rate_counter.reset();
+                ed.sim_rate = 0.0;
+            }
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
+        ed.tick_effects(&ctx);
+        ed.poll_pending_decal_replaces();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
         let play_starting = ed.poll_play_start();
         if play_starting {
             ctx.request_repaint();
         }
-        if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+        ed.sync_play_tools();
+        #[cfg(not(target_arch = "wasm32"))]
+        let device_tick = ed.tick_device_play(&ctx, dt);
+        #[cfg(target_arch = "wasm32")]
+        let device_tick = false;
+        if !device_tick && ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+            ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
-                *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
+                ed.harness.run.advance_play_game_time(step, ed.game.fixed_dt);
             }
             let _p = rustudio_core::bench::scope("play_tick");
+            crate::present_trace::mark("sim0");
             ed.play_tick(&ctx, step);
+            crate::present_trace::mark("sim1");
         }
         self.watchdog.stage("Play tick", "plugins");
         if ctx.input(|i| i.viewport().visible() != Some(false)) {
@@ -6230,6 +7034,7 @@ impl RustudioApp {
         if ed.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID) {
             ed.toolbox_harness_tick();
         }
+        crate::speech_prompt::show(&ctx);
         if self.ed.harness.run.no_ui {
             self.no_ui_frame(ui, &ctx, frame_start, dt);
             return;
@@ -6286,7 +7091,7 @@ impl RustudioApp {
                 ed.project_choice = None;
             }
         }
-        ed.sync_explorer_to_selection();
+        ed.in_inspected_view(Editor::sync_explorer_to_selection);
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -6310,12 +7115,13 @@ impl RustudioApp {
             // Reset Layout: panel windows close, their tabs go back too.
             let popped: Vec<Tab> = self.panels.popped_tabs().collect();
             self.panels = crate::panels::Panels::default();
+            self.dock_size_tracker = Default::default();
             self.dock = default_dock_for(self.ed.builtin_tools);
             strip_disabled_native_tabs(&mut self.dock, &mut self.panels, &self.ed);
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator | Tab::Bytecode)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::ReShade)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -6323,6 +7129,13 @@ impl RustudioApp {
         }
 
         self.reset_document_tabs();
+        let hide_ai = rustudio_core::rustudio_settings::hide_ai_features();
+        if hide_ai && !self.ed.ui.ai_hidden {
+            self.panels.take(&mut self.dock, &Tab::Assistant);
+            self.panels.take(&mut self.dock, &Tab::Generator);
+            self.ed.hide_ai_tools();
+        }
+        self.ed.ui.ai_hidden = hide_ai;
         ctx.data_mut(|d| {
             d.remove_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
                 crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
@@ -6344,10 +7157,12 @@ impl RustudioApp {
             ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true);
             ed.account_window(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
-            self.watchdog.complete();
+            self.finish_ui_watchdog();
             return;
         }
         // The Start Page replaces the editor's chrome until something opens.
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.device_play_window(&ctx);
         if ed.start_page_ui(ui) {
             ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true);
             if !ed.harness.ui_due.is_empty() {
@@ -6380,17 +7195,22 @@ impl RustudioApp {
             #[cfg(not(target_arch = "wasm32"))]
             ed.export_jobs.modal(&ctx, true);
             if ed.harness.run.screenshot.is_some() {
-                ed.harness_tick(&ctx);
+                ed.harness_tick(&ctx, &self.watchdog);
+                ctx.request_repaint();
+            }
+            if ed.harness.ui_shots.is_some() {
+                ed.ui_shots_tick(&ctx);
                 ctx.request_repaint();
             }
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
             }
-            crate::christmas::paint_overlay(&ctx);
+            ed.generator_floating_popovers_ui(&ctx);
+        crate::christmas::paint_overlay(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
-            self.watchdog.complete();
+            self.finish_ui_watchdog();
             return;
         }
         self.watchdog.stage("scene synchronization", "dock UI and GPU viewport preparation");
@@ -6422,6 +7242,7 @@ impl RustudioApp {
             ed.command_palette_ui(&ctx);
             ed.addon_toasts_ui(&ctx);
             ed.user_screenshot_tick(&ctx);
+            ed.game.show_microphone(&ctx);
             rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
@@ -6432,9 +7253,7 @@ impl RustudioApp {
             ed.cloud_windows(&ctx);
             ed.mcp_windows(&ctx);
             if let Some(s) = self.layout.as_mut() {
-                if std::mem::take(&mut self.ed.ui.layout_dirty)
-                    || ctx.input(|i| i.pointer.any_released())
-                {
+                if std::mem::take(&mut self.ed.ui.layout_dirty) {
                     s.save(&self.dock, &self.panels, &self.ed);
                 } else {
                     s.tick(&ctx, &self.dock, &self.panels, &self.ed);
@@ -6451,7 +7270,8 @@ impl RustudioApp {
 
         ed.ui.space.update(&ctx);
         let compact = ed.ui.space.compact;
-        let (dock_side_l, dock_side_r, dock_bot_pad) = {
+        let desktop_script_focus = ed.sync_desktop_script_focus(&ctx);
+        let (dock_side_l, dock_side_r, dock_top_pad, dock_bot_pad) = {
             let _p = rustudio_core::bench::scope("editor_chrome");
             let touch_dev = rustudio_core::rustudio_settings::touch_device();
             let screen = ctx.content_rect();
@@ -6477,96 +7297,89 @@ impl RustudioApp {
             let side_l = if touch_dev { insets[0] } else { 0.0 };
             let side_r = if touch_dev { insets[2] } else { 0.0 };
             let bot_pad = if touch_dev { insets[3] } else { 0.0 };
-            let bot_corner = if touch_dev && portrait { 10.0 } else { 0.0 };
 
-            egui::Panel::top("menu")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::menu_bar())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(6.0 + side_l),
-                            right: to_i8(6.0 + side_r),
-                            top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
-                            bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("menu_bar");
-                    let _ = ed.studio_menu_bar(ui);
-                });
-            if ed.start.visible {
-                ctx.request_repaint();
-            }
-            egui::Panel::top("testbar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::panel())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(8.0 + side_l),
-                            right: to_i8(8.0 + side_r),
-                            top: if compact { 2 } else { 4 },
-                            bottom: if compact { 2 } else { 4 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("test_toolbar");
-                    ed.studio_top_row(ui);
-                });
-            if !ed.ui.space.collapsed() {
-                let pad = if ed.ui.space.icons_only() { 2 } else { 4 };
-                egui::Panel::top("toolbar")
+            if desktop_script_focus.is_none() {
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Menu, theme::menu_bar(), |ui, fill| {
+                egui::Panel::top("menu")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::panel())
+                            .fill(fill)
                             .inner_margin(egui::Margin {
                                 left: to_i8(6.0 + side_l),
                                 right: to_i8(6.0 + side_r),
-                                top: pad,
-                                bottom: pad,
+                                top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
+                                bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
                             }),
                     )
                     .show(ui, |ui| {
-                        let _p = rustudio_core::bench::scope("ribbon");
-                        ed.studio_ribbon(ui);
-                    });
+                        let _p = rustudio_core::bench::scope("menu_bar");
+                        let _ = ed.studio_menu_bar(ui);
+                    })
+            });
+            if ed.start.visible {
+                ctx.request_repaint();
+            }
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Rail, theme::panel(), |ui, fill| {
+                egui::Panel::top("testbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin {
+                                left: to_i8(8.0 + side_l),
+                                right: to_i8(8.0 + side_r),
+                                top: if compact { 2 } else { 4 },
+                                bottom: if compact { 2 } else { 4 },
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        let _p = rustudio_core::bench::scope("test_toolbar");
+                        ed.studio_top_row(ui);
+                    })
+            });
+            if !ed.ui.space.collapsed() {
+                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Ribbon, theme::panel(), |ui, fill| {
+                    egui::Panel::top("toolbar")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(fill)
+                                .inner_margin(egui::Margin {
+                                    left: to_i8(6.0 + side_l),
+                                    right: to_i8(6.0 + side_r),
+                                    top: pad,
+                                    bottom: pad,
+                                }),
+                        )
+                        .show(ui, |ui| {
+                            let _p = rustudio_core::bench::scope("ribbon");
+                            ed.studio_ribbon(ui);
+                        })
+                });
             } else {
                 ed.plugins_tab_hidden();
                 ed.hud.ribbon_rect = None;
                 ed.hud.ribbon_layer = None;
             }
-            if ed.ui.show_status_bar {
-                let status_margin = if touch_dev {
-                    // Keep the bottom status strip razor-thin on mobile instead of
-                    // adding the full home-indicator inset (21-34dp) as dead space.
-                    egui::Margin {
-                        left: to_i8(6.0 + side_l.max(bot_corner)),
-                        right: to_i8(6.0 + side_r.max(bot_corner)),
-                        top: 1,
-                        bottom: if portrait { 3 } else { 1 },
-                    }
-                } else {
-                    egui::Margin {
-                        left: to_i8(8.0 + side_l.max(bot_corner)),
-                        right: to_i8(8.0 + side_r.max(bot_corner)),
-                        top: 3,
-                        bottom: to_i8(3.0 + bot_pad),
-                    }
-                };
-                let mut bar = egui::Panel::bottom("status").frame(
-                    egui::Frame::new()
-                        .fill(theme::panel_dark())
-                        .inner_margin(status_margin),
-                );
-                if touch_dev {
-                    bar = bar.min_size(0.0);
-                }
-                bar.show(ui, |ui| ed.status_bar(ui));
+            let status = ed.ui.show_status_bar && !touch_dev;
+            if status {
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Status, theme::panel_dark(), |ui, fill| {
+                    egui::Panel::bottom("status")
+                        .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 3)))
+                        .show(ui, |ui| ed.status_bar(ui))
+                });
             }
             ed.native_plugins_bottom_bars(ui);
+            } else {
+                ed.plugins_tab_hidden();
+                ed.hud.ribbon_rect = None;
+                ed.hud.ribbon_layer = None;
+            }
+            let status = desktop_script_focus.is_none() && ed.ui.show_status_bar && !touch_dev;
             (
                 side_l,
                 side_r,
-                if !ed.ui.show_status_bar { bot_pad } else { 0.0 },
+                if desktop_script_focus.is_some() { top_pad } else { 0.0 },
+                if status { 0.0 } else { bot_pad },
             )
         };
 
@@ -6587,34 +7400,63 @@ impl RustudioApp {
         let _dock_scope = rustudio_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect();
         let mut dock_rect = egui::Rect::NOTHING;
+        let mut dock_sep_w = 1.0_f32;
+        let mut dock_sep_extra = 175.0_f32;
         let mut central_frame = egui::Frame::new().fill(theme::bg());
-        if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_bot_pad > 0.0 {
+        if dock_side_l > 0.0 || dock_side_r > 0.0 || dock_top_pad > 0.0 || dock_bot_pad > 0.0 {
             let to_i8 = |v: f32| v.round().clamp(0.0, 120.0) as i8;
             central_frame = central_frame.inner_margin(egui::Margin {
                 left: to_i8(dock_side_l),
                 right: to_i8(dock_side_r),
-                top: 0,
+                top: to_i8(dock_top_pad),
                 bottom: to_i8(dock_bot_pad),
             });
         }
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ui, |ui| {
-                dock_rect = ui.max_rect();
+                if let Some(script_r) = desktop_script_focus {
+                    dock_rect = ui.max_rect();
+                    self.ed.script_tab_ui(ui, script_r);
+                    return;
+                }
                 self.ed.ui.floating_tabs = self
                     .dock
                     .iter_surfaces_indexed()
                     .filter(|(i, _)| !i.is_main())
                     .flat_map(|(_, s)| s.iter_all_tabs().map(|(_, t)| *t).collect::<Vec<_>>())
                     .collect();
+                let style = theme::dock_style(ui.style());
+                dock_sep_w = style.separator.width;
+                dock_sep_extra = style.separator.extra;
+                let mut inner;
+                let dock_ui = if rustudio_core::rustudio_settings::touch_device() && !self.ed.viewport_fullscreen.active() {
+                    dock_rect = self.reserve_dock_strips(ui.max_rect());
+                    inner = ui.new_child(egui::UiBuilder::new().max_rect(dock_rect));
+                    inner.set_clip_rect(dock_rect);
+                    &mut inner
+                } else {
+                    dock_rect = ui.max_rect();
+                    &mut *ui
+                };
                 DockArea::new(&mut self.dock)
-                    .style(theme::dock_style(ui.style()))
+                    .style(style.clone())
                     .show_add_buttons(false)
                     .show_leaf_collapse_buttons(false)
                     .show_leaf_close_all_buttons(false)
-                    .show_inside(ui, &mut Viewer { ed: &mut self.ed, window: None, single_leaf: false, windows: &windows });
+                    .show_inside(dock_ui, &mut Viewer { ed: &mut self.ed, window: None, single_leaf: false, windows: &windows });
+                if dock_rect != ui.max_rect() {
+                    self.paint_dock_strips(ui, dock_rect, &style);
+                }
             });
         drop(_dock_scope);
+        if self.dock_size_tracker.sync_after_dock_ui(
+            &self.dock,
+            &mut self.panels,
+            egui_dock::is_dragging_separator(&ctx),
+        ) {
+            self.ed.ui.layout_dirty = true;
+        }
         self.reset_document_tabs();
         if self.ed.viewport_fullscreen.take_reopen_panels() {
             for w in &mut self.panels.popped {
@@ -6649,6 +7491,9 @@ impl RustudioApp {
                     }
                     node = parent;
                 }
+                if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, Tab::Toolbox) {
+                    self.panels.set_size(spot, frac);
+                }
             }
         }
         if let Some(on) = rustudio_engine::gui::share().microprofiler_req.take() {
@@ -6661,12 +7506,21 @@ impl RustudioApp {
             }
             let found = self.panels.locate(&self.dock, &tab);
             let open = want.unwrap_or(found.is_none());
+            let touch_desktop = rustudio_core::rustudio_settings::touch_device()
+                && !rustudio_core::rustudio_settings::mobile_ui();
             match (found, open) {
                 (Some(_), false) => {
+                    if let Some((spot, frac)) = crate::panels::measure_panel_edge_size(&self.dock, tab) {
+                        self.panels.seed_size(spot, frac);
+                    }
                     self.panels.take(&mut self.dock, &tab);
                 }
                 (Some(Location::Main(at)), true) => {
-                    let _ = self.dock.set_active_tab(at);
+                    if touch_desktop && self.switch_touch_side_panel(tab) {
+                        ctx.request_repaint();
+                    } else {
+                        let _ = self.dock.set_active_tab(at);
+                    }
                 }
                 (Some(Location::Popped(i, at)), true) => {
                     let w = &mut self.panels.popped[i];
@@ -6713,13 +7567,47 @@ impl RustudioApp {
                         } else {
                             self.panels.pop_out(tab, [420.0, 520.0], None);
                         }
+                    } else if touch_desktop && self.switch_touch_side_panel(tab) {
+                        ctx.request_repaint();
                     } else {
+                        let before_edges = crate::panels::occupied_edges(&self.dock);
                         crate::panels::place(&mut self.dock, tab, &self.panels.homes);
+                        if let Some((node, tab_idx)) = self.dock.find_main_surface_tab(&tab) {
+                            if let Some((spot, _)) =
+                                crate::panels::measure_panel_edge_size(&self.dock, tab)
+                            {
+                                let was_empty = !crate::panels::edge_occupied(before_edges, spot);
+                                let tabbed = self.dock.main_surface()[node]
+                                    .tabs()
+                                    .is_some_and(|ts| ts.len() > 1);
+                                if was_empty || tabbed {
+                                    let _ = self.dock.set_active_tab(egui_dock::TabPath {
+                                        surface: egui_dock::SurfaceIndex::main(),
+                                        node,
+                                        tab: tab_idx,
+                                    });
+                                }
+                                if was_empty {
+                                    let desired = self.panels.desired_size(tab, spot);
+                                    if crate::panels::apply_panel_edge_size(
+                                        &mut self.dock,
+                                        tab,
+                                        desired,
+                                        dock_sep_w,
+                                        dock_sep_extra,
+                                        ctx.pixels_per_point(),
+                                    ) {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 (None, false) => {}
             }
         }
+        self.dock_size_tracker.refresh(&self.dock);
         {
             crate::plugin_host::widgets_ui::set_dock_area(dock_rect);
             let (dock, panels) = (&self.dock, &self.panels);
@@ -6741,12 +7629,14 @@ impl RustudioApp {
             (Tab::Output, "Output"),
             (Tab::Drafts, "Drafts"),
             (Tab::Bytecode, "Bytecode"),
+            (Tab::ReShade, "ReShade Effects"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
             (Tab::Assistant, "AI Assistant"),
+            (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
         ]
@@ -6783,7 +7673,7 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         let ed = &mut self.ed;
-        ed.open_script_tabs(&mut self.dock, &mut self.panels);
+        ed.open_script_tabs(&ctx, &mut self.dock, &mut self.panels);
         crate::panels::record_homes(&self.dock, &mut self.panels.homes);
         self.ed.ui.popped = self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())).collect();
         // A script tab in front of the 3D view (plugin toolbar buttons
@@ -6813,8 +7703,10 @@ impl RustudioApp {
         ed.finish_grid_shortcut(&ctx, deferred_grid);
         ed.draw_edit_fly_pad(&ctx);
         ed.ui.space.settings_ui(&ctx);
-        ed.number_sequence_editor_ui(&ctx);
-        ed.color_sequence_editor_ui(&ctx);
+        ed.in_inspected_view(|ed| {
+            ed.number_sequence_editor_ui(&ctx);
+            ed.color_sequence_editor_ui(&ctx);
+        });
         ed.insert_popup_ui(&ctx);
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
@@ -6828,6 +7720,7 @@ impl RustudioApp {
         ed.command_palette_ui(&ctx);
         ed.addon_toasts_ui(&ctx);
         ed.user_screenshot_tick(&ctx);
+        ed.game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
@@ -6853,23 +7746,46 @@ impl RustudioApp {
     /// - Disconnected or hidden clients are removed cleanly from main and popped docks.
     fn sync_play_client_tabs(&mut self, ctx: &egui::Context) {
         if !self.ed.game.is_multi_window() {
+            self.ed.ui.play_inspect_pinned = false;
             let stale: Vec<Tab> = self
                 .dock
                 .iter_all_tabs()
                 .chain(self.panels.popped.iter().flat_map(|w| w.dock.iter_all_tabs()))
                 .filter_map(|(_, t)| matches!(t, Tab::PlayClient(_)).then_some(*t))
                 .collect();
+            if stale.is_empty() {
+                return;
+            }
+            // A Client tab in front of the 3D view at Stop gives way to the
+            // Viewport, not to whichever tab sat before it in the strip.
+            let client_in_front = self.dock.find_main_surface_tab(&Tab::Viewport).is_some_and(|(n, _)| {
+                matches!(
+                    &self.dock.main_surface()[n],
+                    egui_dock::Node::Leaf(l) if matches!(l.tabs.get(l.active.0), Some(Tab::PlayClient(_)))
+                )
+            });
             for tab in stale {
                 self.panels.take(&mut self.dock, &tab);
             }
+            if client_in_front {
+                if let Some(at) = self.dock.find_tab(&Tab::Viewport) {
+                    let _ = self.dock.set_active_tab(at);
+                }
+            }
             return;
         }
-        let raw_title = self.ed.game.doc.title.clone();
-        let place_title = raw_title
-            .split(" (Play:")
-            .next()
-            .unwrap_or(&raw_title)
-            .to_string();
+        if self.ed.ui.play_inspect_pinned
+            && self
+                .ed
+                .game
+                .play
+                .as_ref()
+                .and_then(|s| s.inspected_client)
+                .is_none()
+        {
+            self.ed.ui.play_inspect_pinned = false;
+        }
+        let place_title = play_place_title(&self.ed.game.doc.title).to_string();
         let live: Vec<(usize, u64, bool, bool, String)> = self
             .ed
             .game
@@ -6902,6 +7818,8 @@ impl RustudioApp {
         }
         let embedded = self.ed.ui.popped_class == Some(egui::ViewportClass::EmbeddedWindow);
         let open_mode = self.ed.ui.play_client_open_mode.effective(embedded);
+        let beside_viewport = self.ed.game.play_client_default_placement()
+            == rustudio_player::play::PlayClientDefaultPlacement::DockedBesideViewport;
         let initial_focus_cid = self
             .ed
             .game
@@ -6914,7 +7832,30 @@ impl RustudioApp {
                 continue;
             }
             let tab = Tab::PlayClient(*cid);
+            let viewport_leaf = beside_viewport
+                .then(|| self.dock.find_main_surface_tab(&Tab::Viewport))
+                .flatten();
             match self.panels.locate(&self.dock, &tab) {
+                // Play Solo: the Client tab sits in the Viewport's tab strip.
+                None if viewport_leaf.is_some() => {
+                    let (node, viewport_at) = viewport_leaf.expect("checked above");
+                    let tree = self.dock.main_surface_mut();
+                    // A delayed first publication can carry the worker's focused client
+                    // without a separate focus request on the new window.
+                    let activate = *focus_req || initial_focus_cid == Some(*cid);
+                    if let egui_dock::Node::Leaf(leaf) = &mut tree[node] {
+                        leaf.append_tab(tab);
+                        if !activate {
+                            leaf.active = viewport_at;
+                        }
+                    }
+                    if activate {
+                        tree.set_focused_node(node);
+                        if let Some(s) = self.ed.game.play.as_mut() {
+                            s.focused_client = Some(*idx);
+                        }
+                    }
+                }
                 None => match open_mode {
                     crate::studio_ui::PlayClientOpenMode::OsWindow => {
                         let pi = self.panels.pop_out(tab, [960.0, 540.0], None);
@@ -6926,7 +7867,7 @@ impl RustudioApp {
                     }
                     crate::studio_ui::PlayClientOpenMode::Docked => {
                         crate::panels::place(&mut self.dock, tab, &self.panels.homes);
-                        if *focus_req {
+                        if *focus_req || initial_focus_cid == Some(*cid) {
                             if let Some(at) = self.dock.find_tab(&tab) {
                                 let _ = self.dock.set_active_tab(at);
                             }
@@ -7027,9 +7968,35 @@ impl RustudioApp {
             }
         }
         if !self.ed.game.is_multi_window() {
+            if self.ed.game.client_main_grab.is_some()
+                || self.ed.game.client_main_cursor_hidden.is_some()
+            {
+                self.ed.game.release_main_client_mouse(ctx);
+            }
             return;
         }
         let main_focused = ctx.input(|i| i.focused);
+        if self.ed.game.client_main_grab.is_some() || self.ed.game.client_main_cursor_hidden.is_some() {
+            let owner_cid = self
+                .ed
+                .game
+                .client_main_grab
+                .as_ref()
+                .map(|(cid, _)| *cid)
+                .or(self.ed.game.client_main_cursor_hidden);
+            let owner_drawn = main_focused
+                && owner_cid.is_some_and(|cid| {
+                    self.ed
+                        .game
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.client_windows.iter().position(|w| w.client_id == cid))
+                        .is_some_and(|idx| self.ed.ui.play_client_main_drawn.contains(&idx))
+                });
+            if !owner_drawn {
+                self.ed.game.release_main_client_mouse(ctx);
+            }
+        }
         let any_pressed = ctx.input(|i| i.pointer.any_pressed());
         let dock_focused_client = any_pressed
             .then(|| self.dock.find_active_focused().map(|(_, t)| *t))
@@ -7076,7 +8043,14 @@ impl RustudioApp {
                     s.focused_client = main_drawn.first().copied();
                 }
             } else {
-                s.focused_client = None;
+                // Keep the active client when OS focus leaves all Rustudio
+                // viewports (e.g. an OS screenshot overlay or another app) so
+                // the active Play viewport stays at full quality and doesn't
+                // flicker to low-res preview. Keyboard/mouse capture and cursor
+                // grab remain gated on OS window focus.
+                s.focused_client = s
+                    .focused_client
+                    .filter(|&i| s.client_windows.get(i).is_some_and(|w| w.open));
             }
         }
     }
@@ -7088,6 +8062,7 @@ impl RustudioApp {
         self.sync_web_unsaved_guard();
         let ctx = ctx.clone();
         let ed = &mut self.ed;
+        ed.render_widget_previews(&ctx);
         let vm_kb_open = crate::android_bridge::is_ime_visible()
             || ed.mobile_ui.customize_mode
             || ed.mobile_ui.desktop_fly_customize;
@@ -7097,19 +8072,44 @@ impl RustudioApp {
             ctx.content_rect()
         };
         ed.virtual_mouse.show_with_pill_bounds(&ctx, ctx.content_rect(), vm_kb_open, pill_bounds);
-        // Handle external OS soft-keyboard dismiss (e.g. iOS Safari Done ✓)
-        // for focused Roblox TextBoxes and Edit-mode inline GUI text edits,
-        // without interfering with egui TextEdits inside panels/drawers.
-        if (ed.game.gui.focus.is_some() || ed.gui_gizmo.inline_text.is_some())
-            && !ctx.egui_wants_keyboard_input()
-        {
-            if ed.game.gui.focus_age_secs(&ctx) <= 0.25 {
+        // Handle external OS soft-keyboard dismiss (e.g. Android back/chevron or
+        // iOS Safari Done ✓) for focused Roblox TextBoxes (both the main viewport
+        // and multi-window Play client viewports) and Edit-mode inline GUI text
+        // edits, without interfering with egui TextEdits inside panels/drawers.
+        let main_tb_focused = ed.game.gui.focus.is_some();
+        let client_tb_focused = ed
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
+        let inline_tb_focused = ed.gui_gizmo.inline_text.is_some();
+        if (main_tb_focused || client_tb_focused || inline_tb_focused) && !ctx.text_edit_focused() {
+            let mut min_age = f64::INFINITY;
+            if main_tb_focused || inline_tb_focused {
+                min_age = min_age.min(ed.game.gui.focus_age_secs(&ctx));
+            }
+            if let Some(s) = ed.game.play.as_ref() {
+                for w in &s.client_windows {
+                    if w.gui.focus.is_some() {
+                        min_age = min_age.min(w.gui.focus_age_secs(&ctx));
+                    }
+                }
+            }
+            if min_age <= 0.25 {
                 let _ = crate::android_bridge::take_input_blurred();
             } else if crate::android_bridge::take_input_blurred() {
-                if ed.gui_gizmo.inline_text.is_some() {
+                if inline_tb_focused {
                     ed.finish_inline_text(true);
-                } else {
+                }
+                if main_tb_focused {
                     ed.game.gui.blur_focus(&ctx);
+                }
+                if let Some(s) = ed.game.play.as_mut() {
+                    for w in &mut s.client_windows {
+                        if w.gui.focus.is_some() {
+                            w.gui.blur_focus(&ctx);
+                        }
+                    }
                 }
             }
         }
@@ -7122,13 +8122,29 @@ impl RustudioApp {
             let inline_target = (!playing)
                 .then(|| ed.gui_gizmo.inline_text.as_ref().map(|e| e.r))
                 .flatten();
-            let (single, double) = ed.game.gui.web_text_hit_rects(
+            let (mut single, mut double) = ed.game.gui.web_text_hit_rects(
                 &ed.game.doc,
                 &ctx,
                 ed.hud.viewport_layer,
                 playing,
                 inline_target,
             );
+            if playing {
+                if let Some(s) = ed.game.play.as_ref().filter(|s| s.multi_window) {
+                    let target_idx = s.focused_client.unwrap_or(0);
+                    if let Some(w) = s.client_windows.get(target_idx) {
+                        let (cs, cd) = w.gui.web_text_hit_rects(
+                            &w.doc,
+                            &ctx,
+                            ed.hud.viewport_layer,
+                            true,
+                            None,
+                        );
+                        single.extend(cs);
+                        double.extend(cd);
+                    }
+                }
+            }
             crate::android_bridge::sync_web_text_rects(&single, &double);
         } else {
             crate::android_bridge::sync_web_text_rects(&[], &[]);
@@ -7136,7 +8152,7 @@ impl RustudioApp {
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
-        if ed.game.is_play_starting() {
+        if ed.game.is_play_starting() && !ed.harness.run.no_ui {
             let screen = ctx.content_rect();
             let mobile = rustudio_core::rustudio_settings::mobile_ui();
             let compact = mobile && screen.height() > screen.width();
@@ -7179,8 +8195,9 @@ impl RustudioApp {
                     });
             });
         }
+        ed.generator_floating_popovers_ui(&ctx);
         crate::christmas::paint_overlay(&ctx);
-        ed.harness_tick(&ctx);
+        ed.harness_tick(&ctx, &self.watchdog);
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
@@ -7190,8 +8207,45 @@ impl RustudioApp {
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
+        ed.game.quality_frame_cpu_ms = Some(work_ms);
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::thermal::tick();
+            let mut target_fps = rustudio_core::android_ffi::display_refresh_hz();
+            if let rustudio_core::rustudio_settings::FpsLimit::Cap(cap) =
+                rustudio_core::rustudio_settings::fps_limit_mode()
+            {
+                if cap > 0.0 {
+                    target_fps = target_fps.min(cap);
+                }
+            }
+            if let Some(t_cap) = rustudio_core::thermal::fps_cap() {
+                target_fps = target_fps.min(t_cap);
+            }
+            let target_frame_ms = 1000.0 / target_fps.clamp(15.0, 240.0);
+            let work_ns = (work_ms * 1_000_000.0) as i64;
+            let frame_start_mono_ns = rustudio_core::thermal::monotonic_clock_ns()
+                .saturating_sub(work_ns.max(0));
+            rustudio_core::thermal::report_frame_work(
+                frame_start_mono_ns,
+                work_ms,
+                rustudio_render::gpu_timing::last_scene_ms(),
+                target_frame_ms,
+            );
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
+            if rustudio_core::thermal::take_memory_trim_request() {
+                rustudio_core::assets::clear_mesh_triangles_cache();
+                rustudio_render::skin::trim_bases();
+                rustudio_engine::gui::clear_measured_cache();
+                rustudio_engine::bytecode_cache::clear_memory();
+                rustudio_core::heap::trim();
+                log::info!(
+                    target: "rustudio::mem",
+                    "trimmed loose CPU caches after thermal escalation"
+                );
+            }
             rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
             let mode = if ed.game.is_playing() {
                 "play"
@@ -7241,7 +8295,9 @@ impl RustudioApp {
         if throttle
             && ed.drag.is_none()
             && !ed.game.assets.busy()
+            && !ed.props.has_pending_decal_replaces()
             && !ed.game.textures.decoding()
+            && !ed.game.materials_busy()
             && ed.harness.run.screenshot.is_none()
             && ed.harness.selftest.is_none()
             && !ed.game.account.busy()
@@ -7252,7 +8308,9 @@ impl RustudioApp {
             || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
+            || ed.props.has_pending_decal_replaces()
             || ed.game.textures.decoding()
+            || ed.game.materials_busy()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
             || ed.virtual_mouse.has_active_touch()
             || ed.harness.run.screenshot.is_some()
@@ -7267,6 +8325,25 @@ impl RustudioApp {
                 ctx.request_repaint_after(delay);
             }
         }
+        self.finish_ui_watchdog();
+    }
+
+    fn finish_ui_watchdog(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::native_loop::NATIVE_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
+            // Keep `in_frame` armed across `egui-wgpu` paint/present so
+            // `frame_watchdog` catches GPU queue/swapchain stalls (especially
+            // Android ANRs); `native_loop.rs` calls `complete_frame_watchdog()`
+            // as soon as `RedrawRequested` returns.
+            self.watchdog
+                .stage("paint", "egui-wgpu paint/present or render_thread wait");
+            return;
+        }
+        self.watchdog.complete();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn complete_frame_watchdog(&self) {
         self.watchdog.complete();
     }
 
@@ -7274,6 +8351,7 @@ impl RustudioApp {
     /// GPU surface. The root window is resized by eframe/winit as usual.
     fn fullscreen_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
+        ed.ui.viewport_hidden = false;
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -7285,14 +8363,40 @@ impl RustudioApp {
         // No editor shortcut pass: all ordinary keys belong to the game.
         ed.game_keys(ctx);
         self.watchdog.stage("scene synchronization", "fullscreen viewport");
+        ed.ui.play_client_frame_dt = dt;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
-                ed.immersive_viewport_ui(ui);
+                // Multi-client Play: the root view is the Server; the focused
+                // Client lives in a dock tab that is not drawn here.
+                match ed.game.focused_play_client().filter(|_| ed.game.is_multi_window()) {
+                    Some(idx) => {
+                        let client_rect = ui.available_rect_before_wrap();
+                        if client_rect.is_positive() {
+                            let layer = ui.layer_id();
+                            ed.game.viewport_rect = client_rect;
+                            ed.hud.viewport_layer = Some(layer);
+                            ui.ctx().data_mut(|d| {
+                                let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                                let mut zones = d
+                                    .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                                    .unwrap_or_default();
+                                zones.push((client_rect, layer));
+                                d.insert_temp(key, zones);
+                            });
+                        }
+                        ed.play_client_viewport_ui(ui, idx, true, true, true);
+                    }
+                    None => ed.immersive_viewport_ui(ui),
+                }
             });
+        ed.draw_edit_fly_pad(ctx);
         ed.fullscreen_hint(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.device_play_window(ctx);
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
@@ -7305,6 +8409,9 @@ impl RustudioApp {
     /// with every key going to it (game_keys).
     fn no_ui_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
+        if ed.game.play.is_some() {
+            ed.game.drain_play_clients_for_render(None);
+        }
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -7344,13 +8451,20 @@ impl RustudioApp {
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let _p = rustudio_core::bench::scope("viewport");
-                ed.viewport_ui(ui);
+                // --playtest-only shows the game alone: a plain frame, not the
+                // edit view, before Play starts and once it has ended.
+                if ed.harness.run.playtest_only && ed.game.play.is_none() {
+                    ed.game.viewport_rect = ui.available_rect_before_wrap();
+                } else {
+                    ed.viewport_ui(ui);
+                }
             });
         // Open plugin widgets as fixed panels over the view (no dock here).
         if ed.game.play.is_none() {
             ed.plugin_noui_widgets(ctx);
         }
         ed.user_screenshot_tick(ctx);
+        ed.game.show_microphone(ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
@@ -7380,26 +8494,35 @@ impl Editor {
 
 impl Editor {
     #[cfg(target_arch = "wasm32")]
-    fn harness_tick(&mut self, _ctx: &egui::Context) {}
+    fn harness_tick(&mut self, _ctx: &egui::Context, _watchdog: &crate::frame_watchdog::Watchdog) {}
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn harness_tick(&mut self, ctx: &egui::Context) {
+    fn harness_tick(&mut self, ctx: &egui::Context, watchdog: &crate::frame_watchdog::Watchdog) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
-            if let Some(n) = self.harness.start_play_multi.take() {
-                self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                self.ui.server_client_count = n.min(8) as u8;
-                self.start_play_multi(n);
-            } else {
-                let clients = rustudio_core::rustudio_settings::clients();
-                if clients > 1 {
-                    self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                    self.ui.server_client_count = clients.min(8) as u8;
-                    self.start_play_multi(clients);
-                } else {
-                    self.start_play(rustudio_engine::runtime::RunMode::Play);
-                }
-            }
+            // Synchronous Play startup in harness / --fixed-dt runs waits on
+            // account/avatar settlement (up to 20 s) plus CoreScripts init.
+            watchdog.with_in_frame_budget(
+                "Play startup",
+                "synchronous account settle and Play initialization",
+                std::time::Duration::from_secs(25),
+                || {
+                    if let Some(n) = self.harness.start_play_multi.take() {
+                        self.ui.run_type = crate::studio_ui::RunType::ServerClients;
+                        self.ui.server_client_count = n.min(8) as u8;
+                        self.start_play_multi(n);
+                    } else {
+                        let clients = if self.harness.run.playtest_only { 1 } else { rustudio_core::rustudio_settings::clients() };
+                        if clients > 1 {
+                            self.ui.run_type = crate::studio_ui::RunType::ServerClients;
+                            self.ui.server_client_count = clients.min(8) as u8;
+                            self.start_play_multi(clients);
+                        } else {
+                            self.start_play(rustudio_engine::runtime::RunMode::Play);
+                        }
+                    }
+                },
+            );
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {
@@ -7446,7 +8569,11 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
         let mut input = std::mem::take(&mut self.harness.run.input);
+        let events_before = raw.events.len();
+        let actions_before = input.actions.len();
+        let mut fired_action = false;
         input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
+            fired_action = true;
             if self.plugin_widget_action(&name, raw) {
                 // plugin-widget:PLUGIN/WIDGET:CMD
             } else if self.harness_pointer(&name, raw) {
@@ -7462,6 +8589,9 @@ impl Editor {
                 self.harness.ui_due.push(name);
             }
         });
+        if fired_action || raw.events.len() != events_before || input.actions.len() != actions_before {
+            rustudio_core::speech::agent_ran();
+        }
         self.harness.run.input = input;
     }
 }
@@ -7501,6 +8631,94 @@ pub struct SelectionInfo {
     material: Option<Option<u32>>,
     /// Cached world AABB of the selection while not playing.
     bounds: Option<Option<(Vec3, Vec3)>>,
+}
+
+impl SelectionInfo {
+    /// `cell` brought up to date with the document, its scene and its
+    /// selection first.
+    pub(crate) fn current<'a>(
+        cell: &'a std::cell::RefCell<Self>,
+        doc: &Document,
+        scene: &rustudio_render::scene::Scene,
+    ) -> std::cell::RefMut<'a, Self> {
+        let key = (doc.id, scene.doc_id, scene.parts.len());
+        let journal = doc.journal_end();
+        let mut info = cell.borrow_mut();
+        let same_parts = info.scene == Some(key) && info.selection == doc.selection;
+        if !same_parts || (info.journal != journal && !only_camera_motion(doc, info.journal)) {
+            *info = Self {
+                scene: Some(key),
+                selection: doc.selection.clone(),
+                parts: std::rc::Rc::new(walk_selected_parts(doc, scene)),
+                ..Default::default()
+            };
+        }
+        info.journal = journal;
+        info
+    }
+
+    pub(crate) fn parts(&self) -> std::rc::Rc<Vec<Ref>> {
+        self.parts.clone()
+    }
+
+    /// Whether every selected part has `prop` true (Lock / Anchor's checks).
+    pub(crate) fn all(&mut self, doc: &Document, prop: &'static str) -> bool {
+        if let Some(&(_, v)) = self.all_true.iter().find(|(p, _)| *p == prop) {
+            return v;
+        }
+        let v = self
+            .parts
+            .iter()
+            .all(|r| matches!(doc.prop(*r, prop), Some(rbx_dom_weak::types::Variant::Bool(true))));
+        self.all_true.push((prop, v));
+        v
+    }
+}
+
+fn only_camera_motion(doc: &Document, journal: u64) -> bool {
+    doc.marks_since(journal).is_some_and(|marks| {
+        marks.iter().all(|mark| match mark {
+            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Focus" | "FieldOfView") => {
+                doc.dom.get_by_ref(*r).is_some_and(|camera| camera.class == "Camera")
+            }
+            _ => false,
+        })
+    })
+}
+
+fn walk_selected_parts(doc: &Document, scene: &rustudio_render::scene::Scene) -> Vec<Ref> {
+    let sel = &doc.selection;
+    if sel.is_empty() {
+        return Vec::new();
+    }
+    if sel.len() == 1 {
+        let r = sel[0];
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            return Vec::new();
+        };
+        if inst.children().is_empty() {
+            return if scene.get(r).is_some() { vec![r] } else { Vec::new() };
+        }
+    }
+    let mut out = Vec::with_capacity(sel.len());
+    let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(sel.len(), Default::default());
+    for &r in sel {
+        let Some(inst) = doc.dom.get_by_ref(r) else {
+            continue;
+        };
+        if scene.get(r).is_some() && seen.insert(r) {
+            out.push(r);
+        }
+        if !inst.children().is_empty() {
+            for d in doc.dom.descendants_of(r) {
+                let dr = d.referent();
+                if dr != r && scene.get(dr).is_some() && seen.insert(dr) {
+                    out.push(dr);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Studio's Insert Object / UI-tab default properties for GUI classes and UI
@@ -7770,6 +8988,52 @@ mod insert_gui_tests {
         assert!(ed.game.doc.dom.get_by_ref(part).is_some(), "unsaved edit must remain intact");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vim_saveas_exports_only_script_text_and_keeps_the_place_dirty() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "Workspace").unwrap();
+        let script = ed.game.doc.insert(ws, InstanceBuilder::new("Script").with_property("Source", "print(42)"));
+        let tmp = std::env::temp_dir().join(format!("rustudio-vim-{}.lua", std::process::id()));
+        let purpose = crate::file_dialog::Purpose::SaveScript { document: ed.game.doc.id, script };
+        for answer in [None, Some(tmp.with_extension("rbxl")), Some(tmp.join("missing/script.lua"))] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            ed.dialogs.inject_pending_for_test(purpose.clone(), rx);
+            tx.send(answer).unwrap();
+            ed.poll_file_dialogs();
+            assert!(ed.close_script.is_empty());
+            assert!(ed.game.doc.dirty());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.dialogs.inject_pending_for_test(purpose, rx);
+        tx.send(Some(tmp.clone())).unwrap();
+        ed.poll_file_dialogs();
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "print(42)");
+        assert!(ed.game.doc.path.is_none() && ed.game.doc.dirty());
+        assert!(ed.close_script.is_empty());
+        std::fs::remove_file(tmp).unwrap();
+    }
+
+    #[test]
+    fn closing_focused_script_transfers_keyboard_focus_to_adjacent_script() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let script = ed.game.doc.insert(ws, InstanceBuilder::new("Script"));
+        let other = ed.game.doc.insert(ws, InstanceBuilder::new("Script").with_name("Other"));
+        ed.close_script.push(script);
+        let mut dock = egui_dock::DockState::new(vec![super::Tab::Script(other), super::Tab::Script(script)]);
+        let at = dock.find_tab(&super::Tab::Script(script)).unwrap();
+        dock.set_active_tab(at).unwrap();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        ed.open_script_tabs(&ctx, &mut dock, &mut app.panels);
+        assert!(dock.find_tab(&super::Tab::Script(script)).is_none());
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", other)))));
+    }
+
     #[test]
     fn confirm_saving_runs_followup_only_when_save_cleans_doc() {
         let ctx = egui::Context::default();
@@ -7812,6 +9076,41 @@ mod insert_gui_tests {
     }
 
     #[test]
+    fn mobile_place_worker_retains_dirty_document_on_failure_then_opens_a_valid_place() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let id = ed.game.doc.id;
+        ed.game.doc.mark_dirty();
+        let file = std::env::temp_dir().join(format!("mobile-open-{}.rbxl", std::process::id()));
+        for valid in [false, true] {
+            let bytes = if valid { Document::new_place().encode_all(false).unwrap() } else { b"invalid".to_vec() };
+            std::fs::write(&file, bytes).unwrap();
+            ed.start_mobile_place_open(file.clone());
+            assert!(ed.place_loading());
+            assert_eq!(id, ed.game.doc.id);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ed.poll_mobile_place_open() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            assert!(!ed.place_loading());
+            if valid {
+                assert_ne!(ed.game.doc.id, id);
+                assert_eq!(ed.game.doc.path.as_ref(), Some(&file));
+            } else {
+                assert_eq!(ed.game.doc.id, id);
+                assert!(ed.game.doc.dirty());
+                assert!(ed.start.open_error.is_some());
+            }
+        }
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
     fn mobile_open_model_inserts_into_the_dirty_place() {
         let ctx = egui::Context::default();
         let mut app = super::RustudioApp::new_in(
@@ -7834,6 +9133,127 @@ mod insert_gui_tests {
         assert_eq!(ed.game.doc.id, id);
         assert!(ed.game.doc.exists(keep));
         assert!(ed.game.doc.find_named(ed.game.doc.dom.root_ref(), "FromFiles").is_some());
+    }
+
+    #[test]
+    fn open_path_model_places_it_in_workspace_not_datamodel_root() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = true;
+        let orig_doc_id = ed.game.doc.id;
+
+        // Build a real binary .rbxm containing a Model named "Map" with a child Part.
+        let mut model_doc = Document::from_weak_dom(rbx_dom_weak::WeakDom::new(
+            InstanceBuilder::new("DataModel"),
+        ));
+        let map_ref = model_doc.insert(
+            model_doc.dom.root_ref(),
+            InstanceBuilder::new("Model")
+                .with_name("Map")
+                .with_child(InstanceBuilder::new("Part").with_name("Floor")),
+        );
+        let rbxm_bytes = model_doc.encode(&[map_ref], false).expect("encode .rbxm");
+        let path = std::env::temp_dir().join(format!("Map-{}.rbxm", std::process::id()));
+        std::fs::write(&path, &rbxm_bytes).unwrap();
+
+        ed.open_path(path.clone());
+        let _ = std::fs::remove_file(&path);
+
+        assert_ne!(ed.game.doc.id, orig_doc_id);
+        assert_eq!(ed.game.doc.kind, rustudio_core::doc::DocKind::Place);
+        assert!(ed.game.doc.path.is_none(), "opening a model must not bind doc.path to the .rbxm file");
+        assert!(!ed.game.doc.dirty(), "freshly opened model place should start clean");
+        let root = ed.game.doc.dom.root_ref();
+        let ws = ed.game.doc.workspace().expect("Workspace exists");
+        assert!(
+            ed.game.doc.find_child(ws, "Terrain").is_some(),
+            "Workspace should have standard place Terrain"
+        );
+        assert!(
+            ed.game.doc.find_child(root, "StarterPlayer").is_some(),
+            "DataModel should have standard place services"
+        );
+        let root_has_map = ed
+            .game
+            .doc
+            .dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(!root_has_map, "imported .rbxm Model must NOT be a direct child of DataModel");
+        let map_in_ws = ed
+            .game
+            .doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&r| ed.game.doc.dom.get_by_ref(r).is_some_and(|i| i.name == "Map"))
+            .expect("Map must be inserted directly into Workspace");
+        assert_eq!(ed.game.doc.selection, vec![map_in_ws]);
+        assert!(ed.explorer.expanded.contains(&ws));
+    }
+
+    #[test]
+    fn open_place_dialog_model_inserts_into_open_place_workspace() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(
+            &ctx, None, None, None, super::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        let orig_doc_id = ed.game.doc.id;
+        let ws = ed.game.doc.workspace().expect("Workspace exists");
+        let keep = ed.game.doc.insert(ws, InstanceBuilder::new("Folder").with_name("Existing"));
+
+        let path = std::env::temp_dir().join(format!("dialog-map-{}.rbxmx", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"<roblox version="4"><Item class="Model" referent="RBX1"><Properties><string name="Name">Map</string></Properties></Item></roblox>"#,
+        )
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(path.clone())).unwrap();
+        ed.dialogs.inject_pending_for_test(crate::file_dialog::Purpose::OpenPlace, rx);
+        ed.poll_file_dialogs();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ed.pending_model_imports > 0 && std::time::Instant::now() < deadline {
+            ed.poll_model_imports();
+            std::thread::yield_now();
+        }
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(ed.game.doc.id, orig_doc_id, "open place must not be replaced");
+        assert!(ed.game.doc.exists(keep), "existing workspace objects must be preserved");
+        let root_has_map = ed
+            .game
+            .doc
+            .dom
+            .root()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(!root_has_map, "Map must NOT be a direct child of DataModel");
+        let ws_has_map = ed
+            .game
+            .doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&r| ed.game.doc.dom.get_by_ref(r))
+            .any(|i| i.name == "Map");
+        assert!(ws_has_map, "Map must be inserted into Workspace");
     }
 
     #[test]
@@ -7935,6 +9355,67 @@ mod insert_gui_tests {
             "server script must still exist in the saved place file"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ctrl_r_rotates_a_selection_and_turns_a_free_drag_in_one_undo() {
+        use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
+        use glam::Vec3;
+
+        let ctx = egui::Context::default();
+        let mut harness = super::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = super::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.start.visible = false;
+        ed.physical_drag = false;
+        ed.join_surfaces = false;
+        ed.tool = super::Tool::Select;
+        ed.game.cam.pos = Vec3::new(0., 20., 30.);
+        ed.game.cam.yaw = 0.;
+        ed.game.cam.pitch = -0.5;
+        let center = Vec3::new(0., 3., 0.);
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, rustudio_core::doc::new_part(
+            "Probe", 1, center, Vec3::new(4., 2., 2.), [160, 160, 160],
+        ));
+        ed.select(vec![part]);
+        ed.game.scene.sync(&mut ed.game.doc);
+        ed.game.doc.clear_history();
+        let original = ed.game.doc.prop(part, "CFrame");
+        let rotate = |ed: &mut super::Editor| {
+            let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+            let key = |pressed| Event::Key {
+                key: Key::R, physical_key: Some(Key::R), pressed, repeat: false, modifiers: ctrl,
+            };
+            let input = egui::RawInput {
+                events: vec![Event::ModifiersChanged(ctrl), key(true), key(false),
+                    Event::ModifiersChanged(Modifiers::NONE)],
+                ..Default::default()
+            };
+            ctx.begin_pass(input);
+            ed.shortcuts(&ctx);
+            ctx.end_pass().textures_delta.clear();
+        };
+        rotate(ed);
+        assert_ne!(ed.game.doc.prop(part, "CFrame"), original);
+        assert_eq!(ed.game.doc.undo().as_deref(), Some("SelectionRotate"));
+
+        ed.game.scene.sync(&mut ed.game.doc);
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 700.));
+        let p = ed.game.cam.project(rect, center).unwrap();
+        assert!(ed.start_part_drag(rect, p, false));
+        let q = p + Vec2::new(100., -30.);
+        ed.update_part_drag(rect, q);
+        let moved = ed.game.doc.prop(part, "CFrame");
+        rotate(ed);
+        ed.update_part_drag(rect, q);
+        ed.finish_part_drag();
+        assert_ne!(ed.game.doc.prop(part, "CFrame"), moved);
+        assert_eq!(ed.game.doc.undo_len(), 1);
+        ed.game.doc.undo();
+        assert_eq!(ed.game.doc.prop(part, "CFrame"), original);
     }
 
     #[test]
@@ -8372,6 +9853,79 @@ fn ios_logical_char_to_egui_key(s: &str) -> Option<egui::Key> {
 /// Returns `Some(shift)` when a paste action was processed.
 #[cfg(any(target_os = "ios", test))]
 fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool> {
+    if ev == "PG" {
+        events.push(egui::Event::PointerGone);
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("PM:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(x), Some(y)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if x.is_finite() && y.is_finite() {
+            events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("PW:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(dx), Some(dy)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if dx.is_finite() && dy.is_finite() {
+            events.push(egui::Event::MouseWheel {
+                phase: egui::TouchPhase::Move,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(dx, dy),
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("MD:") {
+        let mut parts = rest.splitn(2, ':');
+        let (Some(dx), Some(dy)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if dx.is_finite() && dy.is_finite() {
+            events.push(egui::Event::MouseMoved(egui::vec2(dx, dy)));
+        }
+        return None;
+    }
+    if let Some(rest) = ev.strip_prefix("MB:") {
+        let mut parts = rest.splitn(4, ':');
+        let btn = match parts.next() {
+            Some("1") => egui::PointerButton::Primary,
+            Some("2") => egui::PointerButton::Secondary,
+            Some("3") => egui::PointerButton::Middle,
+            _ => return None,
+        };
+        let pressed = parts.next() == Some("1");
+        let (Some(x), Some(y)) = (
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+            parts.next().and_then(|s| s.parse::<f32>().ok()),
+        ) else {
+            return None;
+        };
+        if x.is_finite() && y.is_finite() {
+            events.push(egui::Event::PointerButton {
+                pos: egui::pos2(x, y),
+                button: btn,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        return None;
+    }
     if let Some(rest) = ev.strip_prefix("P:") {
         let mut parts = rest.splitn(2, ':');
         let shift = parts.next() == Some("1");
@@ -8460,21 +10014,127 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
     None
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn parse_ios_native_text_command(
+    ev: &str,
+) -> Option<egui::widgets::text_edit::RustudioNativeTextCommand> {
+    use egui::widgets::text_edit::RustudioNativeTextCommand;
+    if let Some(rest) = ev.strip_prefix("S:") {
+        let mut parts = rest.splitn(3, ':');
+        let widget_id_raw = parts.next()?.parse::<u64>().ok()?;
+        let start_char = parts.next()?.parse::<usize>().ok()?;
+        let end_char = parts.next()?.parse::<usize>().ok()?;
+        return Some(RustudioNativeTextCommand::SetSelection {
+            widget_id_raw,
+            start_char,
+            end_char,
+        });
+    }
+    if let Some(rest) = ev.strip_prefix("R:") {
+        let mut parts = rest.splitn(4, ':');
+        let widget_id_raw = parts.next()?.parse::<u64>().ok()?;
+        let start_char = parts.next()?.parse::<usize>().ok()?;
+        let end_char = parts.next()?.parse::<usize>().ok()?;
+        let text = parts.next()?.to_owned();
+        return Some(RustudioNativeTextCommand::ReplaceRange {
+            widget_id_raw,
+            start_char,
+            end_char,
+            text,
+        });
+    }
+    None
+}
+
+/// Partitions a chronological batch of iOS bridge events into events that can
+/// run in the current frame (`ready`) and any tail that must wait for the next
+/// frame (`deferred`) so `R:`/`S:` native text commands (which `TextEdit`
+/// applies before `raw.events`) never execute ahead of earlier text-mutating
+/// events from the same frame.
+#[cfg(any(target_os = "ios", test))]
+fn partition_ios_input_events(
+    events: impl IntoIterator<Item = String>,
+) -> (Vec<String>, Vec<String>) {
+    let mut ready = Vec::new();
+    let mut deferred = Vec::new();
+    let mut saw_text_mutating_event = false;
+    let mut iter = events.into_iter();
+    while let Some(ev) = iter.next() {
+        let is_native_text_cmd = ev.starts_with("R:") || ev.starts_with("S:");
+        if is_native_text_cmd && saw_text_mutating_event {
+            deferred.push(ev);
+            deferred.extend(iter);
+            break;
+        }
+        if !is_native_text_cmd
+            && (ev.starts_with("T:")
+                || ev.starts_with("B:")
+                || ev.starts_with("K:")
+                || ev.starts_with("A:")
+                || ev.starts_with("P:"))
+        {
+            saw_text_mutating_event = true;
+        }
+        ready.push(ev);
+    }
+    (ready, deferred)
+}
+
 #[cfg(target_os = "ios")]
-fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
+fn drain_ios_input_events(ctx: &egui::Context, raw: &mut egui::RawInput) -> bool {
+    use std::sync::Mutex;
+
     static LAST_MOD_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static DEFERRED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     let mask = rustudio_core::ios_ffi::modifier_flags();
     let prev = LAST_MOD_MASK.swap(mask, std::sync::atomic::Ordering::Relaxed);
     if mask != prev {
         raw.events.push(egui::Event::ModifiersChanged(ios_mods_from_mask(mask)));
     }
 
+    let mut incoming = DEFERRED
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    incoming.extend(rustudio_core::ios_ffi::take_input_events());
+
+    let (ready, deferred) = partition_ios_input_events(incoming);
+    if !deferred.is_empty() {
+        if let Ok(mut q) = DEFERRED.lock() {
+            *q = deferred;
+        }
+        ctx.request_repaint();
+    }
+
     let mut paste_hydrated = false;
-    for ev in rustudio_core::ios_ffi::take_input_events() {
+    let mut saw_mouse = false;
+    let mut native_text_cmds = Vec::new();
+    for ev in ready {
+        if let Some(cmd) = parse_ios_native_text_command(&ev) {
+            native_text_cmds.push(cmd);
+            continue;
+        }
+        if ev.starts_with("PM:") || ev.starts_with("PW:") || ev.starts_with("MB:") || ev.starts_with("MD:") {
+            saw_mouse = true;
+        }
         if let Some(shift) = apply_ios_input_event(&ev, &mut raw.events) {
             crate::os_clipboard::note_paste_key(shift);
             paste_hydrated = true;
         }
+    }
+    if !native_text_cmds.is_empty() {
+        let key = egui::Id::new(egui::widgets::text_edit::RUSTUDIO_NATIVE_TEXT_CMDS_KEY);
+        ctx.data_mut(|d| {
+            let mut existing = d
+                .get_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(key)
+                .unwrap_or_default();
+            existing.extend(native_text_cmds);
+            d.insert_temp(key, existing);
+        });
+    }
+    if saw_mouse && !crate::virtual_mouse::is_physical_mouse_active() {
+        crate::virtual_mouse::on_hardware_mouse_detected(true);
     }
     paste_hydrated
 }
@@ -8569,8 +10229,11 @@ fn dock_tab_bar_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> b
 /// enough to uncover it — without pushing tall editors (like Script Editor) off
 /// the top of the screen.
 #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
-fn lift_for_keyboard(ctx: &egui::Context) {
-    let keyboard = crate::android_bridge::ime_height_for(ctx);
+fn lift_for_keyboard(ctx: &egui::Context) -> f32 {
+    lift_for_keyboard_height(ctx, crate::android_bridge::ime_height_for(ctx))
+}
+
+pub(crate) fn lift_for_keyboard_height(ctx: &egui::Context, keyboard: f32) -> f32 {
     let was_open_id = egui::Id::new("ios_keyboard_was_open");
     let was_open = ctx.data(|d| d.get_temp::<bool>(was_open_id)).unwrap_or(false);
     let is_open = keyboard > 40.0;
@@ -8585,9 +10248,23 @@ fn lift_for_keyboard(ctx: &egui::Context) {
     // instead of double-lifting the drawer off the top of the screen. Also hold
     // `current` steady while a touch/pointer is down or releasing so we never
     // shift a TextEdit out from under a lifting tap.
+    // The Script Editor lays out its own viewport and bottom touch toolbar
+    // flush above `ime_h` and scrolls its caret internally; lifting all egui
+    // layers on top of that pushes its header off-screen and leaves a black gap
+    // above the keyboard.
+    let script_owns_ime_layout = ctx.data(|d| {
+        d.get_temp::<u64>(egui::Id::new(crate::script_editor::SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY))
+            .is_some_and(|f| f == ctx.cumulative_frame_nr())
+    });
     let defer_lift = pointer_down || (is_open && !was_open);
-    let mut target = if defer_lift { current } else { 0.0f32 };
-    if is_open && !defer_lift {
+    let mut target = if script_owns_ime_layout {
+        0.0f32
+    } else if defer_lift {
+        current
+    } else {
+        0.0f32
+    };
+    if is_open && !defer_lift && !script_owns_ime_layout {
         // Prefer the exact caret rectangle (`ime.cursor_rect`) over the full widget
         // rect so tall multi-line editors (Script Editor) never lift the whole
         // screen upward when the cursor is already visible near the top.
@@ -8597,13 +10274,17 @@ fn lift_for_keyboard(ctx: &egui::Context) {
                     .then_some(ime.cursor_rect)
             })
         });
+        // TextEdit reports its caret in screen coordinates. Undo the previous
+        // layer lift before computing an absolute target, or we settle halfway
+        // to the keyboard edge. Response rectangles are already layer-local.
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id));
         let field = ime_cursor
-            .or_else(|| {
-                ctx.memory(|memory| memory.focused())
-                    .and_then(|id| ctx.read_response(id))
-                    .map(|response| response.rect)
-                    .filter(|r| r.height() <= 120.0)
+            .map(|caret| {
+                focused.as_ref()
+                    .and_then(|r| ctx.layer_transform_from_global(r.layer_id))
+                    .map_or(caret, |inverse| inverse * caret)
             })
+            .or_else(|| focused.map(|response| response.rect).filter(|r| r.height() <= 120.0))
             .or_else(|| {
                 ctx.output(|output| output.ime.map(|ime| ime.rect))
                     .filter(|r| r.height() <= 120.0)
@@ -8630,7 +10311,7 @@ fn lift_for_keyboard(ctx: &egui::Context) {
         ctx.request_repaint();
     }
     if next == 0.0 && current == 0.0 {
-        return;
+        return 0.0;
     }
     let transform = if next == 0.0 {
         egui::emath::TSTransform::IDENTITY
@@ -8638,8 +10319,52 @@ fn lift_for_keyboard(ctx: &egui::Context) {
         egui::emath::TSTransform::from_translation(egui::vec2(0.0, -next))
     };
     let layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
+    // The handle Areas are positioned from the already transformed caret.
+    // Their hit rectangles and paint must both stay in screen coordinates.
+    let handles = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::new("rustudio_touch_sel_handles_owner")))
+        .map(|owner| [owner.with("rustudio_sel_handle_start"), owner.with("rustudio_sel_handle_end")]);
     for layer in layers {
-        ctx.set_transform_layer(layer, transform);
+        let handle = layer.order == egui::Order::Foreground
+            && handles.is_some_and(|ids| ids.contains(&layer.id));
+        ctx.set_transform_layer(layer, if handle { egui::emath::TSTransform::IDENTITY } else { transform });
+    }
+    next - current
+}
+
+/// The place's name during Play: the session document's title without its
+/// ` (Play: …)` side suffix, so the Server and Client tabs read the same.
+fn play_place_title(title: &str) -> &str {
+    title.split(" (Play:").next().unwrap_or(title)
+}
+
+#[test]
+fn status_bar_reserves_space_for_counters() {
+    let ctx = egui::Context::default();
+    let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+    app.ed.fps = 56.0;
+    app.ed.game.snap_move = false;
+    for width in [260.0, 1000.0] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 24.0))),
+            ..Default::default()
+        }, |ui| app.ed.status_bar(ui));
+        out.textures_delta.clear();
+        let mut fps_left = None;
+        let mut details_right = 0.0_f32;
+        let mut snap_visible = false;
+        for shape in out.shapes {
+            if let egui::Shape::Text(text) = shape.shape {
+                if text.galley.text() == "56 fps" {
+                    fps_left = Some(text.pos.x);
+                } else {
+                    let right = text.pos.x + text.galley.size().x;
+                    details_right = details_right.max(right.min(shape.clip_rect.right()));
+                    snap_visible |= text.galley.text() == "Snap off" && right <= shape.clip_rect.right();
+                }
+            }
+        }
+        assert!(details_right > 0.0 && details_right < fps_left.unwrap());
+        assert_eq!(snap_visible, width == 1000.0);
     }
 }
 
@@ -8718,6 +10443,447 @@ mod dock_tabs_tests {
             total_w < 500.0,
             "two compact document tabs should not span a 1200px screen (got {total_w})"
         );
+    }
+
+    #[test]
+    fn active_only_buttons_and_overflow_auto_scroll() {
+        struct MeasuringViewer {
+            rects: Vec<(String, egui::Rect)>,
+        }
+        impl TabViewer for MeasuringViewer {
+            type Tab = String;
+            fn id(&mut self, tab: &mut String) -> egui::Id {
+                egui::Id::new(tab.as_str())
+            }
+            fn title(&mut self, tab: &mut String) -> egui::WidgetText {
+                tab.clone().into()
+            }
+            fn ui(&mut self, _ui: &mut egui::Ui, _tab: &mut String) {}
+            fn show_pop_out_button(&self, _tab: &String) -> bool {
+                true
+            }
+            fn fill_tab_bar(&self, _tabs: &[String]) -> Option<bool> {
+                Some(false)
+            }
+            fn on_tab_button(&mut self, tab: &mut String, response: &egui::Response) {
+                self.rects.push((tab.clone(), response.rect));
+            }
+        }
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let style = theme::dock_style(&ctx.global_style());
+        assert!(!style.tab_bar.show_scroll_bar_on_overflow);
+        assert!(style.tab_bar.show_overflow_menu);
+        assert!(style.tab.buttons_on_active_only);
+
+        // Two identically-named tabs: active one should carry pop-out + close buttons,
+        // inactive one should only show its label (meaningfully narrower).
+        let mut dock = DockState::new(vec!["Output".to_owned(), "Output".to_owned()]);
+        let mut viewer = MeasuringViewer { rects: Vec::new() };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                DockArea::new(&mut dock)
+                    .style(theme::dock_style(ui.style()))
+                    .show_add_buttons(false)
+                    .show_leaf_collapse_buttons(false)
+                    .show_leaf_close_all_buttons(false)
+                    .show_inside(ui, &mut viewer);
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(viewer.rects.len(), 2);
+        let active_w = viewer.rects[0].1.width();
+        let inactive_w = viewer.rects[1].1.width();
+        assert!(
+            active_w - inactive_w >= 30.0,
+            "active tab ({active_w}) should be wider than inactive tab ({inactive_w}) due to active-only buttons"
+        );
+
+        // Narrow overflowing leaf: switching active tab to the 3rd tab should
+        // scroll the tab bar left so the newly active tab is brought into view.
+        let mut narrow_dock = DockState::new(vec![
+            "Properties [Client]".to_owned(),
+            "Output".to_owned(),
+            "Avatar Settings".to_owned(),
+        ]);
+        let narrow_input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 300.0))),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut v = MeasuringViewer { rects: Vec::new() };
+            let mut out = ctx.run_ui(narrow_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DockArea::new(&mut narrow_dock)
+                        .style(theme::dock_style(ui.style()))
+                        .show_add_buttons(false)
+                        .show_leaf_collapse_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_inside(ui, &mut v);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let leaf_scroll_initial = narrow_dock
+            .main_surface()
+            .iter()
+            .find_map(|n| n.get_leaf().map(|l| l.scroll))
+            .unwrap();
+        assert_eq!(leaf_scroll_initial, 0.0);
+
+        let _ = narrow_dock.set_active_tab(egui_dock::TabPath {
+            surface: egui_dock::SurfaceIndex::main(),
+            node: egui_dock::NodeIndex::root(),
+            tab: egui_dock::TabIndex(2),
+        });
+        for _ in 0..3 {
+            let mut v = MeasuringViewer { rects: Vec::new() };
+            let mut out = ctx.run_ui(narrow_input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    DockArea::new(&mut narrow_dock)
+                        .style(theme::dock_style(ui.style()))
+                        .show_add_buttons(false)
+                        .show_leaf_collapse_buttons(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_inside(ui, &mut v);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        let leaf_scroll_after = narrow_dock
+            .main_surface()
+            .iter()
+            .find_map(|n| n.get_leaf().map(|l| l.scroll))
+            .unwrap();
+        assert!(
+            leaf_scroll_after < -10.0,
+            "activating off-screen 3rd tab should auto-scroll left, got scroll={leaf_scroll_after}"
+        );
+    }
+
+    #[test]
+    fn document_play_tabs_titles_and_switch_helpers() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.start_play_multi(1);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 1;
+            let mut w0 = ClientWindowState::new(1, "Player1".to_string());
+            w0.doc.title = "DifferentClientTitle".to_string();
+            s.client_windows = vec![w0];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(0);
+        }
+        let windows = Vec::new();
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let vp_title = viewer.title(&mut Tab::Viewport).text().to_string();
+            assert!(
+                vp_title.starts_with("MyPlace (Server) — "),
+                "expected Server suffix on Viewport tab, got {vp_title:?}"
+            );
+            let c_title = viewer.title(&mut Tab::PlayClient(1)).text().to_string();
+            assert_eq!(c_title, "MyPlace (Client)");
+        }
+        // Two clients + HQ badge on second client.
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.client_count = 2;
+            let mut w1 = ClientWindowState::new(2, "Player2".to_string());
+            w1.full_quality = true;
+            s.client_windows.push(w1);
+        }
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            assert_eq!(
+                viewer.title(&mut Tab::PlayClient(1)).text(),
+                "MyPlace (Player1)"
+            );
+            assert_eq!(
+                viewer.title(&mut Tab::PlayClient(2)).text(),
+                "MyPlace (Player2) [HQ]"
+            );
+        }
+        // Pinned inspect cleared by activate_play_client_tab and activate_play_server_viewport.
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.activate_play_client_tab(&ctx, 1);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(1));
+            assert_eq!(s.inspected_client, Some(1));
+            assert!(s.client_windows[1].open);
+            assert!(s.client_windows[1].focus_requested);
+        }
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        app.ed.activate_play_server_viewport(&ctx);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert_eq!(s.inspected_client, None);
+        }
+        app.ed.stop_play();
+    }
+
+    #[test]
+    fn document_play_tabs_close_and_stop_cleanup() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.ui.play_client_open_mode = crate::studio_ui::PlayClientOpenMode::Docked;
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(1);
+        }
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        let windows = Vec::new();
+        // Closing background client 2 (inspected, not focused) must not steal focus,
+        // and must clear inspection + pin.
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let _ = viewer.on_close(&mut Tab::PlayClient(2));
+        }
+        assert!(!app.ed.switch_to_viewport);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, None);
+            assert!(!s.client_windows[1].open);
+        }
+        // Closing focused client 1 must request switch_to_viewport and clear focus.
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            let _ = viewer.on_close(&mut Tab::PlayClient(1));
+        }
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert!(!s.client_windows[0].open);
+        }
+        // Re-open client tab via sync_play_client_tabs, pin inspect, then Stop:
+        // cleanup removes client tabs, resets pin, and restores plain Viewport title.
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.client_windows[0].open = true;
+        }
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_some());
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.stop_play();
+        app.sync_play_client_tabs(&ctx);
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_none());
+        assert!(app.dock.find_tab(&Tab::Viewport).is_some());
+        let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+        assert_eq!(viewer.title(&mut Tab::Viewport).text(), "MyPlace");
+    }
+
+    #[test]
+    fn document_play_solo_client_tab_docks_beside_viewport_and_stop_restores_it() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        // The user's preference must not matter for Play Solo.
+        app.ed.ui.play_client_open_mode = crate::studio_ui::PlayClientOpenMode::OsWindow;
+        app.ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            assert!(!s.multi_client);
+            s.multi_window = true;
+            s.client_count = 1;
+            let mut w = ClientWindowState::new(1, "Client".to_string());
+            w.focus_requested = true;
+            s.client_windows = vec![w];
+            s.focused_client = Some(0);
+            s.inspected_client = Some(0);
+        }
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.panels.popped.is_empty(), "Play Solo client must not pop out");
+        let (vp_node, vp_at) = app.dock.find_main_surface_tab(&Tab::Viewport).expect("viewport");
+        let (pc_node, pc_at) = app.dock.find_main_surface_tab(&Tab::PlayClient(1)).expect("client tab docked");
+        assert_eq!(vp_node, pc_node, "client tab shares the Viewport's leaf");
+        match &app.dock.main_surface()[vp_node] {
+            egui_dock::Node::Leaf(l) => {
+                assert_eq!(l.active, pc_at, "client tab is active on the first frame");
+                assert_ne!(l.active, vp_at);
+            }
+            _ => panic!("viewport node is a leaf"),
+        }
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, Some(0));
+            assert!(!s.client_windows[0].focus_requested);
+        }
+        let windows = Vec::new();
+        {
+            let mut viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
+            assert_eq!(viewer.title(&mut Tab::PlayClient(1)).text(), "MyPlace (Client)");
+        }
+        app.ed.stop_play();
+        app.sync_play_client_tabs(&ctx);
+        assert!(app.dock.find_tab(&Tab::PlayClient(1)).is_none());
+        let (vp_node, vp_at) = app.dock.find_main_surface_tab(&Tab::Viewport).expect("viewport");
+        match &app.dock.main_surface()[vp_node] {
+            egui_dock::Node::Leaf(l) => assert_eq!(l.active, vp_at, "Viewport is in front after Stop"),
+            _ => panic!("viewport node is a leaf"),
+        }
+    }
+
+    #[test]
+    fn play_solo_delayed_client_tab_respects_initial_side() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        for initial_focus in [Some(0), None] {
+            app.ed.start_play(rustudio_engine::runtime::RunMode::Play);
+            let s = app.ed.game.play.as_mut().unwrap();
+            s.multi_window = true;
+            s.client_count = 1;
+            s.client_windows = vec![ClientWindowState::new(1, "Client".to_string())];
+            s.focused_client = initial_focus;
+            app.sync_play_client_tabs(&ctx);
+            let expected = if initial_focus.is_some() { Tab::PlayClient(1) } else { Tab::Viewport };
+            let (node, at) = app.dock.find_main_surface_tab(&expected).unwrap();
+            let egui_dock::Node::Leaf(leaf) = &app.dock.main_surface()[node] else { unreachable!() };
+            assert_eq!(leaf.active, at);
+            app.ed.stop_play();
+            app.sync_play_client_tabs(&ctx);
+        }
+    }
+
+    #[test]
+    fn document_play_tabs_toggle_and_click_pin_semantics() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.game.doc.title = "MyPlace".to_string();
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = None;
+            s.inspected_client = None;
+        }
+        // toggle_client_server cycles Server -> client 0 -> client 1 -> Server.
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(0));
+            assert_eq!(s.inspected_client, Some(0));
+        }
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, Some(1));
+            assert_eq!(s.inspected_client, Some(1));
+        }
+        // Pinning inspection, then cycling back to Server clears pin and inspection.
+        app.ed.ui.play_inspect_pinned = true;
+        app.ed.switch_to_viewport = false;
+        app.ed.ui_action(&ctx, "toggle_client_server");
+        assert!(!app.ed.ui.play_inspect_pinned);
+        assert!(app.ed.switch_to_viewport);
+        {
+            let s = app.ed.game.play.as_ref().expect("play session");
+            assert_eq!(s.focused_client, None);
+            assert_eq!(s.inspected_client, None);
+        }
+        app.ed.stop_play();
+    }
+
+    #[test]
+    fn os_unfocus_preserves_active_play_client_for_screenshots() {
+        use rustudio_player::play::ClientWindowState;
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        app.ed.game.fixed_dt = Some(1.0 / 60.0);
+        app.ed.start_play_multi(2);
+        {
+            let s = app.ed.game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.client_count = 2;
+            s.client_windows = vec![
+                ClientWindowState::new(1, "Player1".to_string()),
+                ClientWindowState::new(2, "Player2".to_string()),
+            ];
+            s.focused_client = Some(0);
+        }
+
+        // Simulate OS focus leaving all Rustudio windows (e.g. OS screenshot overlay).
+        ctx.begin_pass(egui::RawInput { focused: false, ..Default::default() });
+        app.ed.ui.play_client_popped_focused = None;
+        app.ed.ui.play_client_main_drawn = vec![0];
+        app.ed.ui.play_server_drawn = false;
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(
+            app.ed.game.play.as_ref().unwrap().focused_client,
+            Some(0),
+            "losing OS focus must keep the active Play client so quality does not drop during screenshots"
+        );
+
+        // If the active client window was closed while unfocused, clear focus.
+        app.ed.game.play.as_mut().unwrap().client_windows[0].open = false;
+        ctx.begin_pass(egui::RawInput { focused: false, ..Default::default() });
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(app.ed.game.play.as_ref().unwrap().focused_client, None);
+
+        // Clicking Server while main window IS focused still switches focus to Server.
+        app.ed.game.play.as_mut().unwrap().client_windows[0].open = true;
+        app.ed.game.play.as_mut().unwrap().focused_client = Some(0);
+        ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        app.ed.ui.play_client_popped_focused = None;
+        app.ed.ui.play_client_main_drawn.clear();
+        app.ed.ui.play_server_drawn = true;
+        app.ed.ui.play_server_clicked = true;
+        app.reconcile_play_client_focus(&ctx);
+        ctx.end_pass().textures_delta.clear();
+        assert_eq!(app.ed.game.play.as_ref().unwrap().focused_client, None);
+
+        app.ed.stop_play();
     }
 }
 
@@ -8981,6 +11147,54 @@ mod mobile_max_texture_side_tests {
     }
 
     #[test]
+    fn ios_native_mouse_hover_wheel_button_and_delta_events() {
+        use super::apply_ios_input_event;
+        let mut events = Vec::new();
+
+        assert_eq!(apply_ios_input_event("PM:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("PW:4.0:-36.0", &mut events), None);
+        assert_eq!(apply_ios_input_event("MD:12.5:-7.5", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:2:1:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:3:0:120.5:240.25", &mut events), None);
+        assert_eq!(apply_ios_input_event("PG", &mut events), None);
+        // Non-finite or malformed payloads are safely ignored.
+        assert_eq!(apply_ios_input_event("PM:NaN:10.0", &mut events), None);
+        assert_eq!(apply_ios_input_event("MB:9:1:0:0", &mut events), None);
+
+        assert_eq!(events.len(), 6);
+        assert!(matches!(events[0], egui::Event::PointerMoved(p) if p == egui::pos2(120.5, 240.25)));
+        assert!(matches!(
+            events[1],
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase: egui::TouchPhase::Move,
+                ..
+            } if delta == egui::vec2(4.0, -36.0)
+        ));
+        assert!(matches!(events[2], egui::Event::MouseMoved(d) if d == egui::vec2(12.5, -7.5)));
+        assert!(matches!(
+            events[3],
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                ..
+            } if pos == egui::pos2(120.5, 240.25)
+        ));
+        assert!(matches!(
+            events[4],
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Middle,
+                pressed: false,
+                ..
+            } if pos == egui::pos2(120.5, 240.25)
+        ));
+        assert!(matches!(events[5], egui::Event::PointerGone));
+    }
+
+    #[test]
     fn fps_counter_reports_true_wall_fps_under_jitter_and_drops() {
         use super::{FpsCounter, Instant};
         use std::time::Duration;
@@ -8997,7 +11211,7 @@ mod mobile_max_texture_side_tests {
         // Alternating 5 ms / 95 ms hitches -> true average is 20 fps, NOT 105 fps!
         for _ in 0..16 {
             t += Duration::from_millis(5);
-            fps = c.record(t, 5.0, true);
+            let _ = c.record(t, 5.0, true);
             t += Duration::from_millis(95);
             fps = c.record(t, 95.0, true);
         }
@@ -9012,9 +11226,61 @@ mod mobile_max_texture_side_tests {
     }
 
     #[test]
+    fn sim_rate_counter_measures_step_delta_skips_absent_and_restarts_on_new_session() {
+        use super::{Instant, SimRateCounter};
+        use std::time::Duration;
+        let mut c = SimRateCounter::default();
+        let mut t = Instant::now();
+        let mut steps: u64 = 1_000;
+        let mut rate: f32 = 0.0;
+        // Steady 240 steps/s is real-time (one step per 1/240 s), reads 60.
+        for _ in 0..60 {
+            rate = c.record(t, Some(steps));
+            t += Duration::from_micros(4_167);
+            steps += 1;
+        }
+        assert!((rate - 60.0).abs() < 1.0, "expected ~60 at real-time, got {rate}");
+
+        // Absent samples keep the last rate instead of reporting a dip.
+        let held = c.record(t, None);
+        assert_eq!(held, rate, "None must not change the reported rate");
+
+        // A restarted session (step count moves backwards) starts a fresh window.
+        t += Duration::from_millis(16);
+        rate = c.record(t, Some(0));
+        assert_eq!(rate, 0.0, "a single sample after restart has no span yet");
+    }
+
+    #[test]
+    fn sim_rate_counter_reset_on_idle_prevents_rate_across_gap() {
+        use super::{Instant, SimRateCounter};
+        use std::time::Duration;
+        let mut c = SimRateCounter::default();
+        let mut t = Instant::now();
+        let mut steps: u64 = 0;
+        for _ in 0..60 {
+            c.record(t, Some(steps));
+            t += Duration::from_micros(4_167);
+            steps += 1;
+        }
+        // Play stops: the app resets the counter on each non-playing tick.
+        c.reset();
+        // Edit mode idles for 10 s, then Play restarts with a fresh step count.
+        t += Duration::from_secs(10);
+        let first = c.record(t, Some(0));
+        assert_eq!(first, 0.0, "first sample after idle must not span the gap");
+        // The next real-time sample measures only the new session.
+        t += Duration::from_micros(4_167);
+        let second = c.record(t, Some(1));
+        assert!((second - 60.0).abs() < 1.0, "expected ~60 after restart, got {second}");
+    }
+
+    #[test]
     fn ios_trim_gate_backs_off_when_tight_headroom_does_not_recover() {
-        use super::IosTrimGate;
+        use super::{IosTrimGate, ios_low_headroom_threshold_mb};
         use std::time::{Duration, Instant};
+        assert_eq!(ios_low_headroom_threshold_mb(false), 260);
+        assert_eq!(ios_low_headroom_threshold_mb(true), 380);
         let mut gate = IosTrimGate::default();
         let t0 = Instant::now();
         // First tight warning fires immediately.
@@ -9086,6 +11352,25 @@ mod selection_ungroup_tests {
         doc.selection = vec![ws];
         assert!(!selection_should_ungroup_doc(&doc));
     }
+}
+
+/// Returns `true` when `pos` lands inside the main 3D viewport or any live
+/// multi-window Play client viewport (on its matching egui layer), so the
+/// editor-panel `TouchScroll` hook yields touches directly to Play input.
+#[allow(dead_code)]
+pub(crate) fn point_on_game_viewport(
+    pos: egui::Pos2,
+    layer: Option<egui::LayerId>,
+    viewport: egui::Rect,
+    viewport_layer: Option<egui::LayerId>,
+    client_zones: &[(egui::Rect, egui::LayerId)],
+) -> bool {
+    let on_main = viewport.contains(pos)
+        && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
+    let on_client = client_zones
+        .iter()
+        .any(|(r, cl)| r.contains(pos) && (layer.is_none() || layer == Some(*cl)));
+    on_main || on_client
 }
 
 /// Coalesces multiple `TouchPhase::Move` events per `TouchId` within a single
@@ -9239,6 +11524,32 @@ mod input_coalesce_tests {
                 Event::PointerMoved(Pos2::new(4.0, 0.0)),
             ]
         );
+    }
+
+    #[test]
+    fn point_on_game_viewport_covers_multi_window_play_client_zones() {
+        let main_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(390.0, 844.0));
+        let main_layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("central_panel"));
+        // e.g. Desktop-dock PlayClient tab on a tablet or rotated landscape client zone
+        // extending outside the stale pre-rotation main_vp with its own LayerId.
+        let client_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(844.0, 390.0));
+        let client_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("dock_play_client"));
+        let panel_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("explorer_drawer"));
+
+        assert!(super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(client_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
+        assert!(!super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(panel_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
     }
 }
 
@@ -9417,4 +11728,475 @@ fn clip_alt_g_resets_in_viewport_without_toggling_workspace_grid() {
     assert_eq!(reset.rot, xf.rot);
     frame(ed, true, false);
     assert_ne!(ed.show_grid, grid);
+}
+
+#[cfg(test)]
+mod mobile_text_selection_tests {
+    use super::parse_ios_native_text_command;
+    use crate::android_bridge::build_ios_text_selection_payload;
+    use egui::widgets::text_edit::{
+        RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+        RustudioFocusedTextSnapshot, RustudioNativeTextCommand,
+    };
+
+    #[test]
+    fn parses_ios_native_selection_and_replace_commands() {
+        match parse_ios_native_text_command("S:42:3:9") {
+            Some(RustudioNativeTextCommand::SetSelection {
+                widget_id_raw: 42,
+                start_char: 3,
+                end_char: 9,
+            }) => {}
+            other => panic!("unexpected SetSelection parse: {other:?}"),
+        }
+        match parse_ios_native_text_command("R:99:1:4:hello:world\nnext") {
+            Some(RustudioNativeTextCommand::ReplaceRange {
+                widget_id_raw: 99,
+                start_char: 1,
+                end_char: 4,
+                text,
+            }) => assert_eq!(text, "hello:world\nnext"),
+            other => panic!("unexpected ReplaceRange parse: {other:?}"),
+        }
+        assert!(parse_ios_native_text_command("X:1:2:3").is_none());
+    }
+
+    #[test]
+    fn ios_native_caret_replaces_only_the_synced_widgets_blinking_line() {
+        use crate::android_bridge::sync_ios_caret_owner;
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("ios_script_caret");
+        let stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(213, 42, 176));
+        let mut text = "return module".to_owned();
+        let mut frame = |expected_lines| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.visuals_mut().text_cursor.stroke = stroke;
+                ui.visuals_mut().text_cursor.blink = false;
+                ui.add(egui::TextEdit::multiline(&mut text).id(id).code_editor());
+            });
+            out.textures_delta.clear();
+            let lines = out.shapes.iter().filter(|s| matches!(&s.shape,
+                egui::Shape::LineSegment { stroke: drawn, .. } if *drawn == stroke
+            )).count();
+            assert_eq!(lines, expected_lines);
+            assert!(out.platform_output.ime.unwrap().cursor_rect.height() > 0.0);
+            let snapshot = ctx.data(|d| d.get_temp::<RustudioFocusedTextSnapshot>(
+                egui::Id::new(RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY),
+            )).unwrap();
+            assert_eq!(snapshot.widget_id, id);
+            assert!(!snapshot.rows.is_empty());
+            snapshot
+        };
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut snap = frame(1);
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        snap = frame(0);
+        sync_ios_caret_owner(&ctx, Some(&snap), false);
+        snap = frame(1);
+        snap.keep_selection_responder = true;
+        sync_ios_caret_owner(&ctx, Some(&snap), false);
+        frame(0);
+        snap.widget_id = egui::Id::new("another_field");
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        let snap = frame(1);
+        sync_ios_caret_owner(&ctx, Some(&snap), true);
+        sync_ios_caret_owner(&ctx, None, false);
+        frame(1);
+    }
+
+    #[test]
+    fn native_text_snapshot_utf16_and_commands_roundtrip() {
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("ios_native_sel_test_edit");
+        let mut text = "hi 😀 world\nsecond line".to_owned();
+
+        let run_frame = |text: &mut String| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::multiline(text).id(edit_id).show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            (out, cursor_out)
+        };
+
+        // Frame 1: focus the TextEdit and select "😀 world" (chars 3..10).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                }],
+            );
+        });
+        let (_out1, cr1) = run_frame(&mut text);
+        let cr1 = cr1.expect("selection should be active").as_sorted_char_range();
+        assert_eq!(cr1.start.0..cr1.end.0, 3..10);
+
+        let snap = ctx
+            .data(|d| {
+                d.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("focused TextEdit must publish snapshot");
+        assert_eq!(snap.widget_id, edit_id);
+        assert!(snap.editable && snap.multiline);
+        assert_eq!(snap.text, "hi 😀 world\nsecond line");
+        // "hi " = 3 UTF-16 units; "😀" = 2 UTF-16 units; " world" = 6 UTF-16 units -> end = 11.
+        assert_eq!(snap.sel_start_utf16, 3);
+        assert_eq!(snap.sel_end_utf16, 11);
+        assert_eq!(snap.rows.len(), 2);
+        assert_eq!(snap.rows[0].start_utf16, 0);
+        assert_eq!(snap.rows[0].end_utf16, 11);
+        assert_eq!(snap.rows[0].x_offsets.len(), 12);
+        assert!(snap.rows[0].ends_with_newline);
+        assert_eq!(snap.rows[1].start_utf16, 12);
+
+        let (fp_raw, json) = build_ios_text_selection_payload(
+            &snap,
+            true,
+            false,
+            -10.0,
+            1.25,
+            &[egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(50.0, 24.0))],
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed["widgetId"].as_u64(), Some(edit_id.value()));
+        assert_eq!(parsed["wantKeyboard"].as_bool(), Some(true));
+        assert_eq!(parsed["autocorrect"].as_bool(), Some(false));
+        assert_eq!(parsed["selStart"].as_u64(), Some(3));
+        assert_eq!(parsed["selEnd"].as_u64(), Some(11));
+        assert_eq!(parsed["overlays"].as_array().map(|a| a.len()), Some(1));
+
+        let (fp_ac, json_ac) = build_ios_text_selection_payload(
+            &snap,
+            true,
+            true,
+            -10.0,
+            1.25,
+            &[egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(50.0, 24.0))],
+        );
+        assert_ne!(fp_raw, fp_ac, "toggling autocorrect must change payload fingerprint");
+        let parsed_ac: serde_json::Value = serde_json::from_str(&json_ac).expect("valid JSON");
+        assert_eq!(parsed_ac["autocorrect"].as_bool(), Some(true));
+
+        // Frame 2: apply ReplaceRange ("😀 world" -> "rust").
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                    text: "rust".to_owned(),
+                }],
+            );
+        });
+        let (_out2, cr2) = run_frame(&mut text);
+        assert_eq!(text, "hi rust\nsecond line");
+        let cr2 = cr2.expect("caret after replace").as_sorted_char_range();
+        assert_eq!(cr2.start.0..cr2.end.0, 7..7);
+    }
+
+    #[test]
+    fn touch_selection_handle_drag_preserves_ime_focus_and_supports_crossing() {
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("touch_handle_drag_test_edit");
+        let mut text = "alpha beta gamma delta".to_owned();
+
+        let touch_event = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+
+        let run_frame = |text: &mut String, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::singleline(text)
+                        .id(edit_id)
+                        .desired_width(400.0)
+                        .show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            (out, cursor_out)
+        };
+
+        // Prime touch screen detection + focus + select "beta" (6..10).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 6,
+                    end_char: 10,
+                }],
+            );
+        });
+        let (out0, cr0) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Start, egui::pos2(450.0, 150.0)),
+                touch_event(egui::TouchPhase::End, egui::pos2(450.0, 150.0)),
+            ],
+        );
+        assert!(out0.platform_output.ime.is_some(), "focused TextEdit emits IME");
+        assert_eq!(cr0.unwrap().as_sorted_char_range().start.0..cr0.unwrap().as_sorted_char_range().end.0, 6..10);
+
+        // Let the newly created handle Areas finish their initial egui sizing pass
+        // (mirrors the automatic 1-frame repaint requested by `Area::begin`).
+        let (_out_settle, _) = run_frame(&mut text, vec![]);
+
+        let handles = ctx
+            .data(|d| d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_touch_sel_handles")))
+            .expect("custom touch selection handles should be registered");
+        assert_eq!(handles.len(), 2);
+        let start_handle_center = handles[0].center();
+        let end_handle_center = handles[1].center();
+
+        // Press down on the start handle: must NOT drop IME or focus!
+        let (out1, _cr1) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Start, start_handle_center),
+                egui::Event::PointerMoved(start_handle_center),
+                egui::Event::PointerButton {
+                    pos: start_handle_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "pressing touch selection handle must preserve TextEdit focus"
+        );
+        assert!(
+            out1.platform_output.ime.is_some(),
+            "pressing touch selection handle must NOT drop platform_output.ime (causes keyboard flicker)"
+        );
+
+        // Drag the start handle far to the right, crossing past the end handle (anchor stays at 10).
+        let crossed_pos = egui::pos2(end_handle_center.x + 80.0, start_handle_center.y);
+        let (out2, cr2) = run_frame(
+            &mut text,
+            vec![
+                touch_event(egui::TouchPhase::Move, crossed_pos),
+                egui::Event::PointerMoved(crossed_pos),
+            ],
+        );
+        assert!(
+            out2.platform_output.ime.is_some(),
+            "dragging touch selection handle must keep platform_output.ime alive"
+        );
+        let range2 = cr2.expect("selection active after crossing drag").as_sorted_char_range();
+        assert_eq!(
+            range2.start.0, 10,
+            "crossing start handle past end handle must keep the original end (10) as anchor, got {range2:?}"
+        );
+        assert!(
+            range2.end.0 > 10,
+            "crossing start handle past end handle must extend selection past 10, got {range2:?}"
+        );
+    }
+
+    #[test]
+    fn ios_autocorrect_replace_range_plus_same_frame_text_inserts_at_updated_caret() {
+        use egui::widgets::text_edit::{
+            RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+        };
+
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("ios_autocorrect_replace_plus_space");
+        let mut text = "teh".to_owned();
+
+        let run_frame = |text: &mut String, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut cursor_out = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let te = egui::TextEdit::multiline(text).id(edit_id).show(ui);
+                    cursor_out = te.cursor_range;
+                });
+            });
+            out.textures_delta.clear();
+            cursor_out
+        };
+
+        // Prime focus with caret at end of "teh" (char 3).
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let _ = run_frame(&mut text, vec![]);
+
+        // Simulate iOS autocorrect on Space: ReplaceRange ("teh" -> "there", longer
+        // than the original 3 chars) AND same-frame Event::Text(" ").
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: edit_id.value(),
+                    start_char: 0,
+                    end_char: 3,
+                    text: "there".to_owned(),
+                }],
+            );
+        });
+        let cr = run_frame(&mut text, vec![egui::Event::Text(" ".to_owned())])
+            .expect("caret should remain active")
+            .as_sorted_char_range();
+        assert_eq!(text, "there ");
+        assert_eq!(cr.start.0..cr.end.0, 6..6);
+    }
+
+    #[test]
+    fn partition_ios_input_events_preserves_order_across_replace_range() {
+        // Normal autocorrect-on-Space (`R:` then `T: `) runs together in one frame.
+        let (ready, deferred) = super::partition_ios_input_events(vec![
+            "R:42:0:3:the".to_owned(),
+            "T: ".to_owned(),
+        ]);
+        assert_eq!(ready, vec!["R:42:0:3:the", "T: "]);
+        assert!(deferred.is_empty());
+
+        // Fast typing + autocorrect (`T:h`, then `R:`, then `T: `) defers `R:` and tail
+        // so `T:h` is applied to the document before `R:` replaces the completed word.
+        let (ready2, deferred2) = super::partition_ios_input_events(vec![
+            "T:h".to_owned(),
+            "R:42:0:3:the".to_owned(),
+            "T: ".to_owned(),
+        ]);
+        assert_eq!(ready2, vec!["T:h"]);
+        assert_eq!(deferred2, vec!["R:42:0:3:the", "T: "]);
+    }
+}
+
+#[cfg(test)]
+mod zoom_shortcut_tests {
+    use super::*;
+
+    fn press_ctrl(ctx: &egui::Context, ed: &mut Editor, key: egui::Key, focus_text: bool) {
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {
+            if focus_text {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("zoom_test_text_field")));
+            }
+            ed.shortcuts(ctx);
+        });
+        out.textures_delta.clear();
+    }
+
+    fn app(ctx: &egui::Context) -> RustudioApp {
+        let mut harness = Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        RustudioApp::new_in(ctx, None, None, None, harness, false)
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 change the UI zoom, and egui's own keyboard
+    /// zoom must not also act on them (it zoomed for one frame, then the
+    /// per-frame sync snapped back to `ui.zoom`).
+    #[test]
+    fn ctrl_equals_zooms_ui_without_egui_builtin_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        press_ctrl(&ctx, ed, egui::Key::Equals, false);
+        assert!((ed.ui.zoom - (start + 0.1)).abs() < 1e-4, "zoom {} after Ctrl+=", ed.ui.zoom);
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4, "egui zoomed on its own: {}", ctx.zoom_factor());
+        press_ctrl(&ctx, ed, egui::Key::Minus, false);
+        assert!((ed.ui.zoom - start).abs() < 1e-4);
+        press_ctrl(&ctx, ed, egui::Key::Equals, false);
+        press_ctrl(&ctx, ed, egui::Key::Num0, false);
+        assert!((ed.ui.zoom - 1.0).abs() < 1e-4);
+    }
+
+    /// A focused text field (e.g. the Assistant prompt) must not swallow the
+    /// zoom shortcuts.
+    #[test]
+    fn ctrl_equals_zooms_ui_while_text_field_focused() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        press_ctrl(&ctx, ed, egui::Key::Equals, true);
+        assert!((ed.ui.zoom - (start + 0.1)).abs() < 1e-4, "zoom {} after Ctrl+= in text field", ed.ui.zoom);
+        assert!((ctx.zoom_factor() - 1.0).abs() < 1e-4, "egui zoomed on its own: {}", ctx.zoom_factor());
+    }
+
+    /// A focused Script Editor uses Ctrl+=/-/0 to scale script font size, so
+    /// Studio UI zoom must leave the key unconsumed for the editor.
+    #[test]
+    fn ctrl_equals_does_not_steal_script_editor_font_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        let script_ref = Ref::new();
+        ed.scripts.last_drawn = Some((script_ref, ctx.cumulative_frame_nr()));
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key: egui::Key::Equals, physical_key: None, pressed: true, repeat: false, modifiers }],
+            ..Default::default()
+        };
+        let mut key_still_available = false;
+        let mut out = ctx.run_ui(input, |_| {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script_ref))));
+            ed.shortcuts(&ctx);
+            key_still_available = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Equals));
+        });
+        out.textures_delta.clear();
+        assert!((ed.ui.zoom - start).abs() < 1e-4, "UI zoom changed while script editor focused: {}", ed.ui.zoom);
+        assert!(key_still_available, "Ctrl+= was consumed before script editor could handle font zoom");
+    }
+
+    /// Command palette open blocks UI zoom shortcuts.
+    #[test]
+    fn ctrl_equals_ignored_while_command_palette_open() {
+        let ctx = egui::Context::default();
+        let mut app = app(&ctx);
+        let ed = &mut app.ed;
+        let start = ed.ui.zoom;
+        ed.ui.command_palette.open = true;
+        press_ctrl(&ctx, ed, egui::Key::Equals, true);
+        assert!((ed.ui.zoom - start).abs() < 1e-4, "UI zoom changed while command palette open: {}", ed.ui.zoom);
+    }
 }

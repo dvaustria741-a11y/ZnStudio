@@ -583,6 +583,11 @@ static BONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// per-model joint groups and bone lookups without re-walking the whole DOM).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Current rigid/articulated joint topology generation.
+pub fn rig_gen() -> u64 {
+    RIG_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn rig_changed() {
     BONE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -607,9 +612,20 @@ pub fn bone_class(class: &str) -> bool {
     matches!(class, "Bone" | "FaceControls")
 }
 
-/// Whether instances of this class change which Bones skin a part.
+/// Whether instances of this class change which Bones/parts skin a part
+/// (including articulating ragdoll constraints like `BallSocketConstraint`).
 pub fn rig_class(class: &str) -> bool {
-    bone_class(class) || rustudio_core::body::is_rigid_joint(class)
+    bone_class(class)
+        || rustudio_core::body::is_rigid_joint(class)
+        || matches!(
+            class,
+            "BallSocketConstraint"
+                | "HingeConstraint"
+                | "UniversalConstraint"
+                | "CylindricalConstraint"
+                | "PrismaticConstraint"
+                | "RodConstraint"
+        )
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -820,6 +836,15 @@ pub fn clear_slots() {
     if let Ok(mut s) = SLOTS.lock() {
         s.clear();
     }
+    trim_bases();
+}
+
+/// Releases cached parsed skin bases that are no longer referenced by any
+/// active draw recipe, keeping mobile RSS bounded on rig-heavy places.
+pub fn trim_bases() {
+    if let Ok(mut b) = BASES.lock() {
+        b.retain(|_, v| v.as_ref().is_some_and(|arc| Arc::strong_count(arc) > 1));
+    }
 }
 
 /// FACS offsets (bone name → local frame) from the part's FaceControls.
@@ -915,8 +940,11 @@ impl Frames<'_> {
             // Skip only if avatar_face::step() already baked the exact FACS
             // offset into Bone.Transform (avoids double-application in Play).
             if let Some(l) = facs.and_then(|f| f.get(&i.name)).copied() {
-                let already_applied = (bone_tr.pos - l.pos).length_squared() < 1e-6
-                    && bone_tr.rot.abs_diff_eq(l.rot, 1e-4);
+                // Imported facial poses can move a joint only a few ten-thousandths
+                // of a stud. An identity transform has no baked offset.
+                let already_applied = (bone_tr.pos != Vec3::ZERO || bone_tr.rot != Mat3::IDENTITY)
+                    && bone_tr.pos.abs_diff_eq(l.pos, 1e-6)
+                    && bone_tr.rot.abs_diff_eq(l.rot, 1e-6);
                 if !already_applied {
                     local = mul(&local, &l);
                 }
@@ -947,6 +975,19 @@ impl Frames<'_> {
 /// The skinning matrices (current × bind⁻¹, in part space), or None when
 /// every bone is at its bind pose.
 pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<Vec<Xform>> {
+    matrices_with_offset(doc, part, base, scale, Vec3::ZERO)
+}
+
+/// `matrices`, shifted into a draw space whose origin is `part.CFrame * draw_offset`
+/// (off-center EditableMesh MeshParts whose `PartDraw.xf.pos` is shifted by
+/// `base.center * scale` so bones at `b.pos * scale` stay at rest).
+pub fn matrices_with_offset(
+    doc: &Document,
+    part: Ref,
+    base: &Base,
+    scale: Vec3,
+    draw_offset: Vec3,
+) -> Option<Vec<Xform>> {
     let look = lookup(doc, part, base);
     let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
     let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
@@ -974,7 +1015,13 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         .collect();
     let bind_inv: Vec<Xform> = bind.iter().map(inv).collect();
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-    let part_inv = inv(&rustudio_core::doc::xform_of(doc, part).unwrap_or(ident));
+    let part_xf = rustudio_core::doc::xform_of(doc, part).unwrap_or(ident);
+    let draw_xf = if draw_offset == Vec3::ZERO {
+        part_xf
+    } else {
+        Xform { pos: part_xf.pos + part_xf.rot * draw_offset, rot: part_xf.rot }
+    };
+    let part_inv = inv(&draw_xf);
     let mut mats: Vec<Option<Xform>> = vec![None; n];
     // Parents come before children in Roblox meshes; resolve in passes.
     for _ in 0..n.max(1) {
@@ -1030,9 +1077,15 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         }
     }
     let mats: Vec<Xform> = mats.into_iter().map(|m| m.unwrap_or(ident)).collect();
+    // 1e-3 studs / 1e-4 rad absorbs float32 world-to-part round-trip noise on
+    // stationary rigs placed away from the origin so rest-pose rigs share their
+    // pooled static mesh instead of allocating per-part GPU skinning buffers.
+    // Keep fine precision when FaceControls FACS offsets are active (facial
+    // bones can intentionally move by sub-millistud increments).
+    let (pos_sq_eps, rot_eps) = if facs.is_empty() { (1e-6, 1e-4) } else { (1e-10, 1e-5) };
     let rest = mats
         .iter()
-        .all(|m| m.pos.length_squared() < 1e-10 && m.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
+        .all(|m| m.pos.length_squared() < pos_sq_eps && m.rot.abs_diff_eq(Mat3::IDENTITY, rot_eps));
     (!rest || !base.whole).then_some(mats)
 }
 
@@ -1094,9 +1147,19 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
 
 /// The world origin in a part's space (studs).
 pub fn origin_of(doc: &Document, part: Ref) -> Vec3 {
+    origin_of_with_offset(doc, part, Vec3::ZERO)
+}
+
+/// The world origin in a draw-offset part's space (studs).
+pub fn origin_of_with_offset(doc: &Document, part: Ref, draw_offset: Vec3) -> Vec3 {
     let xf = rustudio_core::doc::xform_of(doc, part)
         .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-    inv(&xf).pos
+    let draw_xf = if draw_offset == Vec3::ZERO {
+        xf
+    } else {
+        Xform { pos: xf.pos + xf.rot * draw_offset, rot: xf.rot }
+    };
+    inv(&draw_xf).pos
 }
 
 /// Explicit `InitialSize` or `MeshSize` stored on `part` (ignoring reflection
@@ -1197,10 +1260,14 @@ pub fn cpu_skinning() -> bool {
 /// This frame's pose of a skinned part: the palette (current × bind⁻¹ per
 /// mesh bone, part space) and the part's scale, or None at rest.
 pub fn pose(doc: &Document, part: Ref, base: &Base) -> Option<(Vec<Xform>, Vec3, Vec3)> {
+    pose_with_offset(doc, part, base, Vec3::ZERO)
+}
+
+pub fn pose_with_offset(doc: &Document, part: Ref, base: &Base, draw_offset: Vec3) -> Option<(Vec<Xform>, Vec3, Vec3)> {
     let scale = scale_of(doc, part, base);
     let _sc = rustudio_core::bench::scope("skin_matrices");
-    let mats = matrices(doc, part, base, scale)?;
-    Some((mats, scale, origin_of(doc, part)))
+    let mats = matrices_with_offset(doc, part, base, scale, draw_offset)?;
+    Some((mats, scale, origin_of_with_offset(doc, part, draw_offset)))
 }
 
 /// The part's deformed-copy slot from an earlier frame.
@@ -1811,7 +1878,7 @@ mod tests {
                 .with_property("CFrame", Xform { pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY }.to_cframe())
                 .with_property("Transform", Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
         );
-        let _fc = dom.insert(
+        let fc = dom.insert(
             head,
             InstanceBuilder::new("FaceControls")
                 .with_name("FaceControls")
@@ -1868,6 +1935,13 @@ mod tests {
         doc.revision += 1;
         let mats2 = matrices(&doc, head, &base, Vec3::ONE).expect("baked FACS must produce matrices");
         assert!((mats2[0].pos.y - (-0.25)).abs() < 1e-4, "must not double-apply baked FACS, got {:?}", mats2[0].pos);
+
+        // 3. Small offsets in an Auto Setup expression are visible even at rest.
+        doc.dom.get_by_ref_mut(jaw).unwrap().properties.remove(&rbx_dom_weak::ustr("Transform"));
+        doc.visual_facs.insert((fc, rbx_dom_weak::ustr("JawDrop")), 0.001);
+        doc.revision += 1;
+        let small = matrices(&doc, head, &base, Vec3::ONE).expect("small FACS offset");
+        assert!((small[0].pos.y + 0.00025).abs() < 1e-7);
     }
 
     #[test]
@@ -1968,6 +2042,56 @@ mod tests {
         // Vertex shader divides `v.normal` by `s = to_part` and normalizes.
         let shaded = (nrm[0] / to_part).normalize();
         assert!((shaded - Vec3::Y).length() < 1e-5, "expected +Y normal, got {shaded:?}");
+    }
+
+    #[test]
+    fn imported_fbx_rig_is_at_rest_and_deforms_when_bone_transforms() {
+        let bytes = rustudio_core::fbx::sample_rigged(false);
+        let dom = rustudio_core::asset_import::import_local_bytes(
+            "Hero.fbx",
+            &bytes,
+            None,
+            rustudio_core::asset_import::TargetKind::Workspace,
+        )
+        .expect("import rigged FBX");
+        let mut doc = Document::from_play_dom(dom, "fbx-skin".into());
+        let body_r = doc
+            .dom
+            .descendants()
+            .find(|i| i.class == "MeshPart" && i.name == "Body")
+            .expect("Body MeshPart")
+            .referent();
+        let head_r = doc
+            .dom
+            .descendants()
+            .find(|i| i.class == "Bone" && i.name == "Head")
+            .expect("Head Bone")
+            .referent();
+        let mesh_id = rustudio_core::doc::content_string(doc.prop(body_r, "MeshId")).unwrap();
+        let mesh_bytes = rustudio_core::assets::generated(&mesh_id).expect("generated skinned mesh");
+        let base = super::base(&mesh_id, &mesh_bytes).expect("skin::base parses imported v4.00 mesh");
+        assert!(base.whole);
+        assert_eq!(base.skin.bones.len(), 3);
+
+        // At rest: all bones match their bind poses, so matrices() returns None (no deformation).
+        let scale = scale_of(&doc, body_r, &base);
+        assert!(
+            matrices(&doc, body_r, &base, scale).is_none(),
+            "imported FBX rig should be at exact rest pose"
+        );
+
+        // Rotating Head.Transform produces a non-identity skinning matrix for bone 2 ("Head").
+        let rot = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.5) };
+        doc.dom
+            .get_by_ref_mut(head_r)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Transform"), Variant::CFrame(rot.to_cframe()));
+        doc.revision += 1;
+        let mats = matrices(&doc, body_r, &base, scale).expect("Head.Transform must deform mesh");
+        assert!(mats[0].rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
+        assert!(mats[1].rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
+        assert!(!mats[2].rot.abs_diff_eq(Mat3::IDENTITY, 1e-3));
     }
 }
 

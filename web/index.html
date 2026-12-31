@@ -12,6 +12,8 @@
   <link data-trunk rel="icon" href="../assets/icons/rustudio-256.png" />
   <link data-trunk rel="copy-file" href="apple-touch-icon.png" />
   <link data-trunk rel="copy-file" href="manifest.webmanifest" />
+  <link data-trunk rel="copy-file" href="offline-worker.js" />
+  <link data-trunk rel="inline" type="js" href="offline.js" />
   <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
   <link data-trunk rel="copy-file" href="android-og.png" />
   <link data-trunk rel="inline" type="js" href="script-editor.js" />
@@ -27,7 +29,7 @@
     // #19191b dark bar exposed at the bottom.
     window.__rswCanvasCss = [0, 0];
     window.addEventListener("DOMContentLoaded", () => {
-      const cv = document.getElementById("rustudio_canvas");
+      let cv = document.getElementById("rustudio_canvas");
       if (!cv) return;
       // Harden eframe's hidden text_agent <input> on mobile browsers so iOS/Android
       // keyboards do not auto-correct Luau identifiers or mangle punctuation, and
@@ -363,8 +365,9 @@
         setTimeout(sync, 600);
       };
       sync();
+      let ro = null;
       if (typeof ResizeObserver !== "undefined") {
-        new ResizeObserver((entries) => {
+        ro = new ResizeObserver((entries) => {
           for (const e of entries) {
             const box = e.contentRect;
             if (box && box.width > 0 && box.height > 0) {
@@ -373,8 +376,20 @@
               sync();
             }
           }
-        }).observe(cv);
+        });
+        ro.observe(cv);
       }
+      window.__rswRebindCanvas = (nextCv) => {
+        if (!nextCv) return;
+        if (ro) {
+          try { ro.unobserve(cv); } catch {}
+        }
+        cv = nextCv;
+        if (ro) {
+          try { ro.observe(cv); } catch {}
+        }
+        sync();
+      };
       window.addEventListener("resize", syncStaggered, { passive: true });
       window.addEventListener("orientationchange", syncStaggered, { passive: true });
       window.addEventListener("focusout", syncStaggered, { passive: true });
@@ -509,9 +524,11 @@
       window.addEventListener("keydown", retryOnGesture, { capture: true, passive: true });
     })();
 
-    // Web Audio API backend for Roblox Sound playback (OGG/MP3/WAV/FLAC decoded
-    // natively by the browser off the main thread, with 3D spatial gain/pan,
-    // looping/regions, pause/resume/seek, and SoundGroup mixing).
+    // Web Audio API backend (crates/rustudio-engine/src/audio_web.rs): Roblox
+    // Sounds without effects (OGG/MP3/WAV/FLAC decoded natively by the browser
+    // off the main thread, with 3D spatial gain/pan, looping/regions,
+    // pause/resume/seek, and SoundGroup mixing), and streams of samples made in
+    // WASM (Sounds with effects, the Audio* graph).
     (() => {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       let ctx = null;
@@ -520,7 +537,7 @@
       let studioMain = 1.0;
       let muted = false;
 
-      // Decoded AudioBuffer cache by content hash -> { buf, promise, duration, bytes }
+      // Decoded AudioBuffer cache by content hash -> { buf, promise, bytes }
       const bufferCache = new Map();
       let bufferCacheBytes = 0;
       const maxAudioCacheBytes = () =>
@@ -542,6 +559,8 @@
       // Pre-configured spatial/group settings by String(key) -> { gain, pan }
       const configs = new Map();
       const finishedKeys = [];
+      // Voices whose file the browser can't decode; WASM plays them instead.
+      const failedKeys = [];
       const loopCounts = new Map();
 
       const updateMaster = () => {
@@ -554,7 +573,12 @@
         if (!AudioCtx) return null;
         if (!ctx) {
           try {
-            ctx = new AudioCtx();
+            // The rate Roblox mixes at; the browser fits it to the device's.
+            try {
+              ctx = new AudioCtx({ sampleRate: 48000 });
+            } catch {
+              ctx = new AudioCtx();
+            }
             masterGain = ctx.createGain();
             masterGain.connect(ctx.destination);
             updateMaster();
@@ -562,20 +586,71 @@
             return null;
           }
         }
-        if (ctx.state === "suspended") {
-          ctx.resume().catch(() => {});
-        }
+        unlock();
         return ctx;
       };
 
-      const unlockOnGesture = () => {
-        if (ctx && ctx.state === "suspended") {
+      // Browsers start a context suspended until the user clicks or types, and
+      // iOS interrupts it for a call or a locked screen.
+      const unlock = () => {
+        if (ctx && ctx.state !== "running" && !document.hidden) {
           ctx.resume().catch(() => {});
         }
       };
-      window.addEventListener("pointerdown", unlockOnGesture, { capture: true, passive: true });
-      window.addEventListener("keydown", unlockOnGesture, { capture: true, passive: true });
-      window.addEventListener("touchstart", unlockOnGesture, { capture: true, passive: true });
+      // (A touch counts as a gesture when it ends, a mouse press when it starts.)
+      for (const type of ["pointerdown", "pointerup", "touchend", "keydown"]) {
+        window.addEventListener(type, unlock, { capture: true, passive: true });
+      }
+      // The game stands still in a hidden tab, and its sound with it.
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) ctx?.suspend().catch(() => {});
+        else unlock();
+      }, { passive: true });
+
+      // Plays blocks of interleaved stereo at the frames they are placed at.
+      const STREAM_WORKLET = `registerProcessor("rsw-stream", class extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.blocks = [];
+          this.open = true;
+          this.port.onmessage = (e) => {
+            if (e.data) this.blocks.push(e.data);
+            else this.open = false;
+          };
+        }
+        process(inputs, outputs) {
+          const [left, right] = outputs[0];
+          const end = currentFrame + left.length;
+          while (this.blocks.length) {
+            const { at, data } = this.blocks[0];
+            const blockEnd = at + data.length / 2;
+            for (let f = Math.max(at, currentFrame); f < Math.min(blockEnd, end); f++) {
+              left[f - currentFrame] = data[(f - at) * 2];
+              right[f - currentFrame] = data[(f - at) * 2 + 1];
+            }
+            if (blockEnd > end) break;
+            this.blocks.shift();
+          }
+          return this.open;
+        }
+      });`;
+      let worklet = null; // "loading", "ready" or "none"
+      const streams = new Map(); // id -> its AudioWorkletNode, or null without worklets
+      let lastStream = 0;
+      let clock = { t: 0, moved: -Infinity }; // the audio clock, and when it last moved
+      const loadWorklet = (c) => {
+        // (Only pages on https or localhost have worklets.)
+        if (!c.audioWorklet || typeof AudioWorkletNode === "undefined") {
+          worklet = "none";
+          return;
+        }
+        worklet = "loading";
+        const url = URL.createObjectURL(new Blob([STREAM_WORKLET], { type: "text/javascript" }));
+        c.audioWorklet.addModule(url).then(
+          () => { worklet = "ready"; },
+          () => { worklet = "none"; }
+        ).finally(() => URL.revokeObjectURL(url));
+      };
 
       const getBuffer = (c, bytesU8, hashStr) => {
         const hit = bufferCache.get(hashStr);
@@ -583,12 +658,11 @@
         if (hit && hit.promise) return hit.promise;
         // Slice to an independent ArrayBuffer because decodeAudioData detaches it.
         const ab = bytesU8.buffer.slice(bytesU8.byteOffset, bytesU8.byteOffset + bytesU8.byteLength);
-        const entry = { buf: null, duration: hit ? hit.duration : -1, bytes: 0, promise: null };
+        const entry = { buf: null, bytes: 0, promise: null };
         entry.promise = c.decodeAudioData(ab).then(
           (buf) => {
             entry.promise = null;
             const pcmBytes = (buf.length || 0) * (buf.numberOfChannels || 1) * 4;
-            entry.duration = buf.duration || 0;
             const limit = maxAudioCacheBytes();
             if (pcmBytes <= limit) {
               entry.buf = buf;
@@ -596,10 +670,9 @@
               bufferCacheBytes += pcmBytes;
               evictAudioCache(hashStr);
             } else {
-              // Too large to pin in cache (e.g. long RPG BGM on mobile): keep duration only,
-              // let the active voice hold `buf` and GC it as soon as playback stops.
-              entry.buf = null;
-              entry.bytes = 0;
+              // Too large to pin in cache (e.g. long RPG BGM on mobile): let the
+              // active voice hold `buf` and GC it as soon as playback stops.
+              bufferCache.delete(hashStr);
             }
             return buf;
           },
@@ -731,10 +804,6 @@
         setMaster(v) { masterVol = Math.max(0, Number(v) || 0); updateMaster(); },
         setStudioMain(v) { studioMain = Math.max(0, Number(v) || 0); updateMaster(); },
         setMuted(on) { muted = !!on; updateMaster(); },
-        durationForHash(hashStr) {
-          const hit = bufferCache.get(hashStr);
-          return hit && hit.duration > 0 ? hit.duration : -1;
-        },
         configure(keyStr, gain, pan) {
           configs.set(keyStr, { gain: Number.isFinite(gain) ? gain : 1.0, pan: Number.isFinite(pan) ? pan : 0.0 });
           const v = voices.get(keyStr);
@@ -771,8 +840,8 @@
             const cur = voices.get(keyStr);
             if (!cur || cur.gen !== gen) return;
             if (!buf) {
-              voices.delete(keyStr);
-              finishedKeys.push(keyStr);
+              // Kept where it is until WASM takes it over.
+              failedKeys.push(keyStr);
               return;
             }
             cur.buf = buf;
@@ -806,14 +875,31 @@
           v.playing = true;
           if (v.buf) startSource(v, v.offset);
         },
-        stop(keyStr) {
+        // Stops at once, or with `after` that many seconds from now.
+        stop(keyStr, after) {
           const v = voices.get(keyStr);
           if (v) {
             v.gen += 1;
             v.playing = false;
-            stopNode(v);
-            if (v.gainNode) { try { v.gainNode.disconnect(); } catch {} }
-            if (v.panNode) { try { v.panNode.disconnect(); } catch {} }
+            const src = v.src;
+            const nodes = [v.gainNode, v.panNode].filter(Boolean);
+            const disconnect = () => {
+              if (src) { try { src.disconnect(); } catch {} }
+              for (const n of nodes) { try { n.disconnect(); } catch {} }
+            };
+            if (after > 0 && src) {
+              src.onended = disconnect;
+              v.src = null;
+              try {
+                src.stop(ctx.currentTime + after);
+              } catch {
+                try { src.stop(); } catch {}
+                disconnect();
+              }
+            } else {
+              stopNode(v);
+              disconnect();
+            }
             voices.delete(keyStr);
           }
           configs.delete(keyStr);
@@ -824,6 +910,7 @@
           }
           configs.clear();
           finishedKeys.length = 0;
+          failedKeys.length = 0;
           loopCounts.clear();
           if (typeof window.__rswIsMobile === "function" && window.__rswIsMobile()) {
             bufferCache.clear();
@@ -872,6 +959,9 @@
           if (finishedKeys.length === 0) return [];
           return finishedKeys.splice(0);
         },
+        pollFailed() {
+          return failedKeys.splice(0);
+        },
         pollLooped() {
           // Advance loop tracking for all active looped voices.
           for (const v of voices.values()) {
@@ -882,6 +972,67 @@
           for (const [k, c] of loopCounts.entries()) out.push([k, c]);
           loopCounts.clear();
           return out;
+        },
+        // A stream's number, or 0 while the page can't open one (yet).
+        streamOpen() {
+          const c = ensureCtx();
+          if (!c) return 0;
+          if (!worklet) loadWorklet(c);
+          if (worklet === "loading") return 0;
+          let node = null;
+          if (worklet === "ready") {
+            try {
+              node = new AudioWorkletNode(c, "rsw-stream", { numberOfInputs: 0, outputChannelCount: [2] });
+              node.connect(c.destination);
+            } catch {
+              worklet = "none";
+              node = null;
+            }
+          }
+          streams.set(++lastStream, node);
+          return lastStream;
+        },
+        streamRate() {
+          return ctx?.sampleRate;
+        },
+        // The audio clock in seconds; nothing while it stands still, which it
+        // can do for a second after the context says it is running. (It moves
+        // in steps of some 10 ms.)
+        streamTime() {
+          const t = ctx.currentTime;
+          if (ctx.state !== "running") {
+            clock = { t, moved: -Infinity };
+          } else if (t !== clock.t) {
+            clock = { t, moved: performance.now() };
+          }
+          return performance.now() - clock.moved < 100 ? t : undefined;
+        },
+        // Interleaved stereo to play from frame `at` of the audio clock.
+        streamPush(id, at, data) {
+          if (!data || data.length < 2) return;
+          const node = streams.get(id);
+          if (node) {
+            node.port.postMessage({ at, data }, [data.buffer]);
+            return;
+          }
+          const frames = data.length / 2;
+          const buf = ctx.createBuffer(2, frames, ctx.sampleRate);
+          for (let ch = 0; ch < 2; ch++) {
+            const out = buf.getChannelData(ch);
+            for (let f = 0; f < frames; f++) out[f] = data[f * 2 + ch];
+          }
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.connect(ctx.destination);
+          src.start(at / ctx.sampleRate);
+        },
+        streamClose(id) {
+          const node = streams.get(id);
+          if (node) {
+            node.port.postMessage(null);
+            node.disconnect();
+          }
+          streams.delete(id);
         },
       };
     })();
@@ -1144,6 +1295,72 @@
         }
         return false;
       };
+    })();
+
+    // Unconditional WebGPU init timeout guard: on iOS WebKit (especially
+    // WKWebView / third-party iOS browsers and Safari WebGPU) or stalled GPU
+    // processes, navigator.gpu.requestAdapter() or adapter.requestDevice() can
+    // hang indefinitely without resolving or rejecting, trapping wgpu's
+    // WebGPU-detection probe forever on "Initializing WebGPU / WebGL2...".
+    // Resolve requestAdapter() to null on timeout/error so wgpu falls back to
+    // WebGL2 immediately, and reject requestDevice() on timeout so rustudio-web
+    // retries with WebGL2 on a fresh canvas.
+    (() => {
+      try {
+        if (window.GPU && GPU.prototype && typeof GPU.prototype.requestAdapter === "function") {
+          const origRequestAdapter = GPU.prototype.requestAdapter;
+          GPU.prototype.requestAdapter = function (...args) {
+            const ms = Number(window.__rswWebGpuAdapterTimeoutMs) || 6000;
+            let timer = 0;
+            const timeoutPromise = new Promise((resolve) => {
+              timer = setTimeout(() => {
+                window.__rswWebGpuTimedOut = "requestAdapter";
+                console.warn(`WebGPU requestAdapter() timed out after ${ms}ms; falling back to WebGL2`);
+                resolve(null);
+              }, ms);
+            });
+            let reqPromise;
+            try {
+              reqPromise = Promise.resolve(origRequestAdapter.apply(this, args)).catch((err) => {
+                window.__rswWebGpuTimedOut = `requestAdapter:${(err && err.message) || err}`;
+                console.warn("WebGPU requestAdapter() failed; falling back to WebGL2:", err);
+                return null;
+              });
+            } catch (err) {
+              if (timer) clearTimeout(timer);
+              window.__rswWebGpuTimedOut = `requestAdapter:${(err && err.message) || err}`;
+              return Promise.resolve(null);
+            }
+            return Promise.race([reqPromise, timeoutPromise]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          };
+        }
+        if (window.GPUAdapter && GPUAdapter.prototype && typeof GPUAdapter.prototype.requestDevice === "function") {
+          const origRequestDevice = GPUAdapter.prototype.requestDevice;
+          GPUAdapter.prototype.requestDevice = function (...args) {
+            const ms = Number(window.__rswWebGpuDeviceTimeoutMs) || 8000;
+            let timer = 0;
+            const timeoutPromise = new Promise((_, reject) => {
+              timer = setTimeout(() => {
+                window.__rswWebGpuTimedOut = "requestDevice";
+                console.warn(`WebGPU requestDevice() timed out after ${ms}ms`);
+                reject(new Error(`WebGPU requestDevice() timed out after ${ms}ms`));
+              }, ms);
+            });
+            let reqPromise;
+            try {
+              reqPromise = Promise.resolve(origRequestDevice.apply(this, args));
+            } catch (err) {
+              if (timer) clearTimeout(timer);
+              return Promise.reject(err);
+            }
+            return Promise.race([reqPromise, timeoutPromise]).finally(() => {
+              if (timer) clearTimeout(timer);
+            });
+          };
+        }
+      } catch {}
     })();
 
     // Opt-in remote debug logger (UI-activated & persisted in localStorage `rsw.debug`,
@@ -2198,22 +2415,62 @@
       const classify = (url) => {
         if (!url) return null;
         if (/rustudio-web-[a-f0-9]+_bg\.wasm(?:$|\?)/i.test(url)) {
-          return { phase: "boot", label: "Downloading WebAssembly engine…" };
+          return { phase: "boot", label: "Downloading WebAssembly engine…", cacheKind: "wasm" };
         }
         if (/studio-boot\.pack\.gz(?:$|\?)/i.test(url)) {
-          return { phase: "boot", label: "Downloading Studio assets…" };
+          return { phase: "boot", label: "Downloading Studio assets…", cacheKind: "pack" };
         }
         if (/(studio-extra|studio-coreui)\.pack\.gz(?:$|\?)/i.test(url) || /DataModelPatch\.rbxm(?:$|\?)/i.test(url)) {
-          return { phase: "bg", label: "Downloading Studio assets" };
+          return { phase: "bg", label: "Downloading Studio assets", cacheKind: "pack" };
         }
         if (/setup\.rbxcdn\.com\/.*\.zip(?:$|\?)/i.test(url)) {
           const overlay = document.getElementById("loading_overlay");
           return {
             phase: overlay ? "boot" : "bg",
             label: overlay ? "Downloading Studio assets…" : "Downloading Studio assets",
+            cacheKind: null,
           };
         }
         return null;
+      };
+
+      // Persistent Cache API store for the content-hashed WASM engine and Studio
+      // asset packs so repeat visits skip re-downloading ~73+ MB even when the
+      // browser's HTTP disk cache evicts large files. Old WASM hashes are pruned
+      // automatically on update; packs revalidate via ETag after 12 hours.
+      const APP_CACHE_NAME = "rustudio-app-v1";
+      const PACK_REVALIDATE_MS = 12 * 3600 * 1000;
+      const bypassAppCache = location.search.includes("nocache=1");
+      let appCachePromise = null;
+      const getAppCache = () => {
+        if (bypassAppCache || typeof caches === "undefined") return Promise.resolve(null);
+        if (!appCachePromise) {
+          appCachePromise = caches.open(APP_CACHE_NAME).catch(() => null);
+        }
+        return appCachePromise;
+      };
+      const canonicalCacheUrl = (rawUrl) => {
+        try {
+          const u = new URL(rawUrl, location.href);
+          if (u.origin !== location.origin) return null;
+          return `${u.origin}${u.pathname}`;
+        } catch {
+          return null;
+        }
+      };
+      const pruneOldWasmCaches = async (cache, keepKey) => {
+        try {
+          const keys = await cache.keys();
+          await Promise.all(
+            keys
+              .filter((req) => /rustudio-web-[a-f0-9]+_bg\.wasm$/i.test(req.url) && req.url !== keepKey)
+              .map((req) => cache.delete(req).catch(() => {}))
+          );
+        } catch {}
+      };
+      const setBootSubtitle = (text) => {
+        const sub = document.querySelector("#loading_overlay .subtitle");
+        if (sub && text) sub.textContent = text;
       };
 
       const render = () => {
@@ -2315,7 +2572,64 @@
           showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
           throw new Error(window.__rswUnsupportedWasm.detail);
         }
-        const resp = await origFetch(input, init);
+
+        const cacheKey = info && info.cacheKind ? canonicalCacheUrl(url) : null;
+        let appCache = null;
+        let cachedResp = null;
+        let fetchInit = init;
+
+        if (cacheKey) {
+          appCache = await getAppCache();
+          if (appCache) {
+            cachedResp = await appCache.match(cacheKey).catch(() => null);
+            if (cachedResp && cachedResp.ok) {
+              if (info.cacheKind === "wasm") {
+                setBootSubtitle("Loading cached engine…");
+                try { cachedResp.__rswUrl = url; } catch {}
+                return cachedResp;
+              }
+              if (info.cacheKind === "pack") {
+                const cachedAt = Number(cachedResp.headers.get("x-rsw-cached-at") || 0);
+                if (cachedAt > 0 && Date.now() - cachedAt < PACK_REVALIDATE_MS) {
+                  try { cachedResp.__rswUrl = url; } catch {}
+                  return cachedResp;
+                }
+                const etag = cachedResp.headers.get("etag");
+                if (etag) {
+                  const reqHdrs = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
+                  if (!reqHdrs.has("if-none-match")) reqHdrs.set("if-none-match", etag);
+                  fetchInit = Object.assign({}, init || {}, { headers: reqHdrs });
+                }
+              }
+            }
+          }
+        }
+
+        let resp;
+        try {
+          resp = await origFetch(input, fetchInit);
+        } catch (err) {
+          if (cachedResp && cachedResp.ok) {
+            try { cachedResp.__rswUrl = url; } catch {}
+            return cachedResp;
+          }
+          throw err;
+        }
+
+        if (resp.status === 304 && cachedResp && cachedResp.ok) {
+          if (appCache && cacheKey) {
+            const refreshedHdrs = new Headers(cachedResp.headers);
+            refreshedHdrs.set("x-rsw-cached-at", String(Date.now()));
+            const refreshed = new Response(cachedResp.clone().body, {
+              status: cachedResp.status,
+              statusText: cachedResp.statusText,
+              headers: refreshedHdrs,
+            });
+            appCache.put(cacheKey, refreshed).catch(() => {});
+          }
+          try { cachedResp.__rswUrl = url; } catch {}
+          return cachedResp;
+        }
         if (!info || !resp.ok || !resp.body) return resp;
 
         const uncompressedHdr = Number(resp.headers.get("x-uncompressed-length") || 0);
@@ -2369,7 +2683,31 @@
         const headers = new Headers(resp.headers);
         headers.delete("content-encoding");
         headers.delete("content-length");
-        const wrapped = new Response(stream, {
+
+        let outStream = stream;
+        if (appCache && cacheKey && resp.status === 200) {
+          try {
+            const [clientStream, cacheStream] = stream.tee();
+            outStream = clientStream;
+            const cacheHdrs = new Headers(headers);
+            cacheHdrs.set("x-rsw-cached-at", String(Date.now()));
+            if (info.cacheKind === "wasm" && !cacheHdrs.get("content-type")) {
+              cacheHdrs.set("content-type", "application/wasm");
+            }
+            const toStore = new Response(cacheStream, {
+              status: 200,
+              statusText: "OK",
+              headers: cacheHdrs,
+            });
+            appCache.put(cacheKey, toStore).then(() => {
+              if (info.cacheKind === "wasm") {
+                return pruneOldWasmCaches(appCache, cacheKey);
+              }
+            }).catch(() => {});
+          } catch {}
+        }
+
+        const wrapped = new Response(outStream, {
           status: resp.status,
           statusText: resp.statusText,
           headers,
@@ -2421,6 +2759,103 @@
         return link ? link.getAttribute("href") : null;
       };
 
+      const buildWebGlReloadUrl = () => {
+        try {
+          const url = new URL(location.href);
+          url.searchParams.delete("webgpu");
+          if (url.searchParams.get("backend") === "webgpu") {
+            url.searchParams.delete("backend");
+          }
+          url.searchParams.set("webgl", "1");
+          return url.toString();
+        } catch {
+          return "?webgl=1";
+        }
+      };
+
+      const showBootInitError = (errOrDetail, opts = {}) => {
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          return;
+        }
+        if (isWasmCompileError(errOrDetail)) {
+          showUnsupportedWasmError(errOrDetail);
+          return;
+        }
+        const overlay = document.getElementById("loading_overlay");
+        if (!overlay || overlay.querySelector(".error-box")) return;
+        const { isIos, iosVer } = detectPlatformForWasmError();
+        const sub = overlay.querySelector(".subtitle");
+        const stage = (sub && sub.textContent) || "Initializing graphics";
+        const glRenderer = typeof window.__rswWebGlRenderer === "function" ? window.__rswWebGlRenderer() : "unknown";
+        const detail =
+          typeof errOrDetail === "string"
+            ? errOrDetail
+            : (errOrDetail && (errOrDetail.message || String(errOrDetail))) || "Graphics initialization failed.";
+        const diagLines = [
+          detail,
+          `Stage: ${stage}`,
+          `Diagnostics: secureContext=${Boolean(window.isSecureContext)}, navigator.gpu=${Boolean(navigator && navigator.gpu)}, webgl2=${glRenderer}` +
+            (window.__rswWebGpuTimedOut ? `, webgpuTimeout=${window.__rswWebGpuTimedOut}` : "") +
+            (isIos && iosVer ? `, iOS=${iosVer}` : ""),
+        ];
+        const heading = opts.timedOut
+          ? "Graphics initialization timed out"
+          : "Failed to initialize Rustudio Web";
+        const bodyHtml = opts.timedOut
+          ? "<p>Rustudio Web finished downloading, but the browser did not finish initializing WebGPU / WebGL2.</p>" +
+            (isIos
+              ? "<p>On iOS / iPadOS, try <strong>Reload with WebGL2</strong> or use the native Rustudio iOS app.</p>"
+              : "<p>Try <strong>Reload with WebGL2</strong>, or check your browser's hardware acceleration settings.</p>")
+          : "<p>Rustudio Web encountered an error while initializing graphics.</p>";
+        const webglUrl = buildWebGlReloadUrl();
+        const actionsHtml =
+          `<a class="error-btn" href="${webglUrl}">Reload with WebGL2</a>` +
+          '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>' +
+          (isIos ? '<a class="error-btn secondary" href="/mobile">Native iOS App</a>' : "");
+        overlay.innerHTML =
+          '<div class="error-box">' +
+            `<h2>${heading}</h2>` +
+            bodyHtml +
+            "<pre></pre>" +
+            `<div class="error-actions">${actionsHtml}</div>` +
+          "</div>";
+        const pre = overlay.querySelector("pre");
+        if (pre) pre.textContent = diagLines.join("\n");
+        const btn = overlay.querySelector("#rsw_reload_btn");
+        if (btn) {
+          btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            location.reload();
+          });
+        }
+      };
+
+      let bootWatchdogTimer = 0;
+      const clearBootWatchdog = () => {
+        if (bootWatchdogTimer) {
+          clearTimeout(bootWatchdogTimer);
+          bootWatchdogTimer = 0;
+        }
+      };
+      const markWasmReady = () => {
+        window.__rswWasmReady = true;
+        clearBootWatchdog();
+        const ms = Number(window.__rswBootWatchdogMs) || 25000;
+        bootWatchdogTimer = setTimeout(() => {
+          bootWatchdogTimer = 0;
+          const overlay = document.getElementById("loading_overlay");
+          if (overlay && !overlay.querySelector(".error-box")) {
+            console.error(`Rustudio Web init watchdog fired after ${ms}ms`);
+            showBootInitError(
+              `Timed out after ${Math.round(ms / 1000)}s waiting for graphics startup.`,
+              { timedOut: true }
+            );
+          }
+        }, ms);
+      };
+      window.__rswClearBootWatchdog = clearBootWatchdog;
+
       if (typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiateStreaming === "function") {
         const prevInstStream = WebAssembly.instantiateStreaming;
         WebAssembly.instantiateStreaming = async function (source, imports) {
@@ -2430,7 +2865,7 @@
           }
           try {
             const res = await prevInstStream.call(this, source, imports);
-            window.__rswWasmReady = true;
+            markWasmReady();
             return res;
           } catch (err) {
             if (isWasmCompileError(err)) {
@@ -2454,7 +2889,7 @@
                 throw new Error(`HTTP ${retryResp.status} fetching ${wasmUrl}`);
               }
               const res = await prevInstStream.call(this, retryResp, imports);
-              window.__rswWasmReady = true;
+              markWasmReady();
               return res;
             } catch (retryErr) {
               console.error("WASM retry failed:", retryErr);
@@ -2469,10 +2904,25 @@
         const prevInst = WebAssembly.instantiate;
         WebAssembly.instantiate = async function (...args) {
           const res = await prevInst.apply(this, args);
-          window.__rswWasmReady = true;
+          markWasmReady();
           return res;
         };
       }
+
+      window.addEventListener("error", (e) => {
+        if (!document.getElementById("loading_overlay")) return;
+        if (window.__rswUnsupportedWasm) {
+          showUnsupportedWasmError(window.__rswUnsupportedWasm.detail);
+          return;
+        }
+        const err = (e && e.error) || (e && e.message);
+        if (!err) return;
+        if (window.__rswWasmReady) {
+          showBootInitError(err);
+        } else if (isWasmCompileError(err)) {
+          showUnsupportedWasmError(err);
+        }
+      });
 
       window.addEventListener("unhandledrejection", (e) => {
         if (window.__rswUnsupportedWasm) {
@@ -2480,14 +2930,20 @@
           e.preventDefault();
           return;
         }
-        if (!window.__rswWasmReady && document.getElementById("loading_overlay")) {
+        if (document.getElementById("loading_overlay")) {
           if (isWasmCompileError(e && e.reason)) {
             showUnsupportedWasmError(e.reason);
             return;
           }
-          const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
-          if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|Load failed|module/i.test(msg)) {
-            showBootLoadError(e.reason);
+          if (!window.__rswWasmReady) {
+            const msg = String((e && e.reason && (e.reason.message || e.reason)) || "");
+            if (/WebAssembly|ReadableStream|Failed to fetch|NetworkError|Load failed|module/i.test(msg)) {
+              showBootLoadError(e.reason);
+            }
+          } else if (e && e.reason) {
+            // Surface uncaught async errors (e.g. WebGPU/WebGL2/WASM RuntimeError)
+            // during startup instead of leaving #loading_overlay stuck at 100%.
+            showBootInitError(e.reason);
           }
         }
       });
@@ -2495,6 +2951,7 @@
       // Re-render once #loading_overlay is removed so any background pill appears cleanly.
       const mo = new MutationObserver(() => {
         if (!document.getElementById("loading_overlay")) {
+          clearBootWatchdog();
           mo.disconnect();
           render();
         }

@@ -13,12 +13,19 @@
 //!   the 3D view only (as `--screenshot`'s `.view.png`): a PNG, or for a PATH
 //!   ending in `.ppm` the raw pixels (binary PPM, no compression: much faster
 //!   for a caller that re-encodes anyway). After 30 s without settling it is
-//!   taken anyway and the reply says `ok PATH WxH unsettled`.
+//!   taken anyway and the reply says `ok PATH WxH unsettled`, or `error …`
+//!   when the view isn't drawn (another tab in front of it). In Play it is
+//!   the view in front, the client's or the server's.
 //! - `viewport W,H` → `ok WxH window AxB` once the 3D view is W × H pixels
 //!   (the window is resized around it, so a capture can match another
 //!   program's view without rescaling either picture; A × B is the window's
 //!   inner size in points, for `--window` next time); `error …` if the window
 //!   manager won't let it get there.
+//! - `play`, `play run` or `play N` (Server & Clients with N clients) → `ok`
+//!   once Play is asked for, as its button does; `stop` → `ok`, as the Stop
+//!   button. With RUSTUDIO_LOAD_TRACE the steps of both go to stderr, to time
+//!   them the way a person sees them (a `--play` run starts Play in one
+//!   blocking step instead).
 //! - `quit` → `ok`, then rustudio closes.
 
 use std::io::{BufRead, BufReader, Write};
@@ -110,6 +117,8 @@ impl crate::app::Editor {
     /// Commands from the control socket, and a pending shot. Runs every frame.
     pub fn control_tick(&mut self, ctx: &egui::Context) {
         let Some(mut c) = self.control.take() else { return };
+        // (asked every frame, so it is this frame's)
+        let drawn = self.mcp_new_view(0);
         // Stay under the person's windows (sent twice: once the window is
         // mapped, and again a little later in case the first was early).
         if c.lower_in > 0 && self.game.frame_no >= 1 {
@@ -166,6 +175,31 @@ impl crate::app::Editor {
                         }
                     }
                 }
+                "play" => {
+                    use crate::studio_ui::RunType;
+                    let run = match (arg.trim(), arg.trim().parse::<u8>()) {
+                        ("", _) => Some(RunType::Test),
+                        ("run", _) => Some(RunType::Run),
+                        (_, Ok(n)) if n <= 8 => {
+                            self.ui.server_client_count = n;
+                            Some(RunType::ServerClients)
+                        }
+                        _ => None,
+                    };
+                    let _ = reply.send(match run {
+                        Some(_) if self.game.is_playing() || self.game.is_play_starting() => "error already playing".into(),
+                        Some(run) => {
+                            rustudio_core::speech::agent_ran();
+                            self.start_session(run);
+                            "ok".into()
+                        }
+                        None => "error play wants nothing, run or 0 to 8 clients".to_string(),
+                    });
+                }
+                "stop" => {
+                    self.request_stop();
+                    let _ = reply.send("ok".into());
+                }
                 "quit" => {
                     let _ = reply.send("ok".into());
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -205,13 +239,16 @@ impl crate::app::Editor {
         }
         if let Some(s) = c.shot.as_mut() {
             if !s.requested {
-                let settled = self.game.frame_no >= c.moved_at + SETTLE_FRAMES
+                let settled = drawn
+                    && self.game.frame_no >= c.moved_at + SETTLE_FRAMES
                     && self.game.viewport_rect.is_positive()
                     && !self.place_loading()
                     && self.game.draw_cache.waiting.is_empty()
+                    && !self.game.draw_cache.has_deferred()
                     && rustudio_core::assets::content_queue_size() == 0
                     && !self.game.assets.busy()
-                    && !self.game.textures.decoding();
+                    && !self.game.textures.decoding()
+                    && !self.game.materials_busy();
                 if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
                     eprintln!(
                         "[control] {:.2}s frame {} moved {} view {} loading {} waiting {} queue {} assets {} decoding {}",
@@ -226,18 +263,17 @@ impl crate::app::Editor {
                         self.game.textures.decoding()
                     );
                 }
-                if settled || s.asked.elapsed() > SHOT_TIMEOUT {
+                if !drawn && s.asked.elapsed() > SHOT_TIMEOUT {
+                    let s = c.shot.take().expect("pending shot");
+                    let _ = s.reply.send(format!("error {}", crate::mcp::NOT_DRAWN));
+                } else if settled || s.asked.elapsed() > SHOT_TIMEOUT {
                     s.requested = true;
                     s.settled = settled;
                     // The 3D view as last drawn, read straight from the
                     // renderer (this tick runs after the view is drawn): no
                     // window screenshot, which took two or three more frames.
                     let t_read = Instant::now();
-                    let direct = self.game
-                        .renderer
-                        .as_ref()
-                        .zip(self.game.render_state.as_ref())
-                        .and_then(|(r, rs)| r.read_frame(rs));
+                    let direct = self.mcp_read_view(|r, rs| r.read_frame(rs));
                     if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
                         eprintln!(
                             "[control] read the frame in {:.0} ms ({})",

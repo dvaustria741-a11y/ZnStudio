@@ -155,6 +155,9 @@ enum Owner {
 pub struct GroupState {
     last_root: Option<Ref>,
     shared: Option<Registry>,
+    /// The session table's `version` `shared` was read at (a client's
+    /// follows the server's registrations, renames and removals).
+    shared_version: u64,
     models: HashMap<Ref, Registry>,
     default_reg: Registry,
     warned_deprecated: u8,
@@ -166,6 +169,7 @@ impl Default for GroupState {
         Self {
             last_root: None,
             shared: None,
+            shared_version: 0,
             models: HashMap::new(),
             default_reg: Registry::new(),
             warned_deprecated: 0,
@@ -233,55 +237,258 @@ fn warn_unused_world_groups(lua: &Lua, owner: Owner) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Compute a `BasePart`'s `CollisionGroupId` from its enclosing `WorldModel`
-/// (when `UseWorkspaceCollisionGroups` is false) or `Workspace` (when inside
-/// the `DataModel`). Detached parts return their stored `CollisionGroupId` or 0.
+/// The world of what is under `node` (a part's parent): the nearest
+/// WorldRoot at or above it, the Workspace, or a WorldModel while it is in
+/// the DataModel. None elsewhere (REE services/physics.rs `world_at`).
+fn world_at(d: &rustudio_core::doc::Document, node: Ref) -> Option<Owner> {
+    let ws = d.workspace();
+    let mut at = node;
+    while at.is_some() {
+        if Some(at) == ws {
+            return Some(Owner::Shared);
+        }
+        let i = d.dom.get_by_ref(at)?;
+        if i.class == "WorldModel" {
+            return d.is_ancestor(d.dom.root_ref(), at).then_some(Owner::Model(at));
+        }
+        if doc::is_a(&i.class, "WorldRoot") {
+            return None;
+        }
+        at = i.parent();
+    }
+    None
+}
+
+/// The registry a world's parts take their ids from: a WorldModel with
+/// UseWorkspaceCollisionGroups true uses the DataModel's.
+fn used(d: &rustudio_core::doc::Document, world: Owner) -> Owner {
+    match world {
+        Owner::Model(m) if matches!(d.prop(m, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(true))) => Owner::Shared,
+        world => world,
+    }
+}
+
+/// The id `part`'s group name has in `registry`'s groups, -1 for one not
+/// registered there.
+fn id_in(lua: &Lua, registry: Owner, part: Ref) -> mlua::Result<i32> {
+    let group = match world(lua)?.d().prop(part, "CollisionGroup") {
+        Some(Variant::String(s)) => s.into_bytes(),
+        Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(&b).to_vec(),
+        _ => DEFAULT.as_bytes().to_vec(),
+    };
+    read_reg(lua, registry, |r| r.id(&group).map_or(-1, |id| id as i32))
+}
+
+/// `part` takes the id its name has in `registry`: as a write does (Changed
+/// fires when it differs), or `quiet`ly.
+fn resolve(lua: &Lua, registry: Owner, part: Ref, quiet: bool) -> mlua::Result<()> {
+    let id = id_in(lua, registry, part)?;
+    let mut w = world(lua)?;
+    if matches!(w.d().prop(part, "CollisionGroupId"), Some(Variant::Int32(n)) if n == id) {
+        return Ok(());
+    }
+    if quiet {
+        // (no mark: the marks are what fire Changed)
+        if let Some(inst) = w.dm().dom.get_by_ref_mut(part) {
+            inst.properties.insert(ustr("CollisionGroupId"), Variant::Int32(id));
+        }
+        if w.side == Side::Server && w.has_peer {
+            w.record(RepOp::Prop(part, "CollisionGroupId".into()));
+        }
+        return Ok(());
+    }
+    drop(w);
+    store_prop(lua, part, "CollisionGroupId", Variant::Int32(id))
+}
+
+/// A `BasePart`'s `CollisionGroupId`: the id it holds. Roblox works it out
+/// as the part comes into a world, as its name changes there and as its
+/// world's registry changes; a write sets it as written; out of every world
+/// it keeps what it had (REE services/physics.rs, collision_group_args
+/// "placed-set-id-1 ok ArgB 1", "left ok 2"). A part that holds none yet
+/// (loaded without one) reads what its name gives it where it is.
 pub fn part_collision_group_id(lua: &Lua, part: Ref) -> mlua::Result<i32> {
-    let (owner_opt, group_bytes, stored_id) = {
+    let (stored, registry) = {
         let w = world(lua)?;
         let d = w.d();
-        let root = d.dom.root_ref();
-        let mut cur = d.dom.get_by_ref(part).map(|i| i.parent()).unwrap_or_else(Ref::none);
-        let mut nearest_wm: Option<Ref> = None;
-        let mut in_dm = false;
-        while cur.is_some() {
-            if cur == root {
-                in_dm = true;
-                break;
-            }
-            if nearest_wm.is_none() && d.class_of(cur).is_some_and(|c| c == "WorldModel") {
-                nearest_wm = Some(cur);
-            }
-            cur = d.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or_else(Ref::none);
-        }
         let stored = match d.prop(part, "CollisionGroupId") {
-            Some(Variant::Int32(n)) => n,
-            _ => 0,
+            Some(Variant::Int32(n)) => Some(n),
+            _ => None,
         };
-        if !in_dm {
-            (None, Vec::new(), stored)
-        } else {
-            let owner = match nearest_wm {
-                Some(wm) if !matches!(d.prop(wm, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(true))) => {
-                    Owner::Model(wm)
-                }
-                _ => Owner::Shared,
-            };
-            let group = match d.prop(part, "CollisionGroup") {
-                Some(Variant::String(s)) => s.as_bytes().to_vec(),
-                _ => DEFAULT.as_bytes().to_vec(),
-            };
-            (Some(owner), group, stored)
-        }
+        let parent = d.dom.get_by_ref(part).map_or_else(Ref::none, |i| i.parent());
+        (stored, world_at(d, parent).map(|wd| used(d, wd)))
     };
-    let Some(owner) = owner_opt else {
-        return Ok(stored_id);
-    };
-    read_reg(lua, owner, |r| match r.id(&group_bytes) {
-        Some(id) => id as i32,
-        None => -1,
-    })
+    match (stored, registry) {
+        (Some(n), _) => Ok(n),
+        (None, Some(registry)) => id_in(lua, registry, part),
+        (None, None) => Ok(0),
+    }
 }
+
+/// `part`'s name changed: in a world, it takes that name's id there.
+pub fn name_written(lua: &Lua, part: Ref) -> mlua::Result<()> {
+    let registry = {
+        let w = world(lua)?;
+        let d = w.d();
+        let parent = d.dom.get_by_ref(part).map_or_else(Ref::none, |i| i.parent());
+        world_at(d, parent).map(|wd| used(d, wd))
+    };
+    match registry {
+        Some(registry) => resolve(lua, registry, part, false),
+        None => Ok(()),
+    }
+}
+
+/// The parts whose nearest world is the WorldModel `model`'s: its
+/// descendants but those in a WorldModel below it, in GetDescendants' order.
+fn parts_of(d: &rustudio_core::doc::Document, model: Ref) -> Vec<Ref> {
+    let mut parts = Vec::new();
+    let mut stack: Vec<Ref> = d.dom.get_by_ref(model).map(|i| i.children().iter().rev().copied().collect()).unwrap_or_default();
+    while let Some(node) = stack.pop() {
+        let Some(i) = d.dom.get_by_ref(node) else { continue };
+        if doc::is_a(&i.class, "BasePart") {
+            parts.push(node);
+        } else if i.class == "WorldModel" {
+            continue;
+        }
+        stack.extend(i.children().iter().rev().copied());
+    }
+    parts
+}
+
+/// `r`, with the subtree `moved` under it, went from `old` to `new_parent`:
+/// each part that came into a world (with its model, or with its WorldModel
+/// entering the DataModel) takes its id from that world's own groups, firing
+/// Changed, then, under a WorldModel using the Workspace's groups, from those
+/// quietly; one moved within its world keeps its id (REE services/physics.rs
+/// hierarchy hook, world_model_group_corners "p-world-in-true").
+/// Fast check: a part with default `CollisionGroup` (absent or `"Default"`)
+/// whose stored `CollisionGroupId` is already `0` needs no `resolve` call
+/// because `"Default"` is always group id `0` in every registry.
+#[inline]
+fn is_already_default_group(d: &rustudio_core::doc::Document, part: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(part) else { return false };
+    let cg_key = rustudio_core::ukey!("CollisionGroup");
+    let cgid_key = rustudio_core::ukey!("CollisionGroupId");
+    let is_default_name = match inst.properties.get(&cg_key) {
+        None => true,
+        Some(Variant::String(s)) => s == DEFAULT,
+        Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b) == DEFAULT.as_bytes(),
+        _ => false,
+    };
+    if !is_default_name {
+        return false;
+    }
+    matches!(inst.properties.get(&cgid_key), Some(Variant::Int32(0)))
+}
+
+pub fn parts_moved(lua: &Lua, r: Ref, old: Ref, new_parent: Ref, moved: &[Ref]) -> mlua::Result<()> {
+    let todo: Vec<(Ref, Owner, bool)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let has_part = std::iter::once(r).chain(moved.iter().copied()).any(|p| d.class_of(p).is_some_and(|c| doc::is_a(&c, "BasePart")));
+        if !has_part {
+            return Ok(());
+        }
+        let root = d.dom.root_ref();
+        let inside = |n: Ref| n.is_some() && (n == root || d.is_ancestor(root, n));
+        let after = world_at(d, new_parent);
+        let before = world_at(d, old);
+        if after.is_some() && before == after {
+            return Ok(());
+        }
+        let inside_after = after.is_some() || inside(new_parent);
+        if !inside_after {
+            return Ok(());
+        }
+        let inside_before = before.is_some() || inside(old);
+        if after.is_none() && before.is_none() && inside_before {
+            return Ok(());
+        }
+        // Fast path for a single BasePart (e.g. MeshPart + SurfaceAppearance)
+        // moving into a world when it already has default group id 0.
+        if moved.len() <= 4
+            && d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "BasePart"))
+            && moved.iter().all(|&x| {
+                x == r
+                    || d.dom
+                        .get_by_ref(x)
+                        .is_some_and(|i| i.class != "WorldModel" && !doc::is_a(&i.class, "BasePart"))
+            })
+        {
+            if let Some(is) = after.filter(|&is| before != Some(is)) {
+                if is_already_default_group(d, r) {
+                    return Ok(());
+                }
+                let shared_too = used(d, is) == Owner::Shared && is != Owner::Shared;
+                drop(w);
+                resolve(lua, is, r, false)?;
+                if shared_too {
+                    resolve(lua, Owner::Shared, r, true)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut todo = Vec::new();
+        let mut stack: Vec<(Ref, Option<Ref>)> = vec![(r, None)];
+        while let Some((node, inner)) = stack.pop() {
+            let Some(i) = d.dom.get_by_ref(node) else { continue };
+            if doc::is_a(&i.class, "BasePart") {
+                let (was, is) = match inner {
+                    Some(m) => (inside_before.then_some(Owner::Model(m)), Some(Owner::Model(m))),
+                    None => (before, after),
+                };
+                if let Some(is) = is.filter(|&is| was != Some(is)) {
+                    if !is_already_default_group(d, node) {
+                        todo.push((node, is, used(d, is) == Owner::Shared && is != Owner::Shared));
+                    }
+                }
+            }
+            let inner = if i.class == "WorldModel" { Some(node) } else { inner };
+            stack.extend(i.children().iter().rev().map(|&c| (c, inner)));
+        }
+        todo
+    };
+    for (part, world_of, shared_too) in todo {
+        resolve(lua, world_of, part, false)?;
+        if shared_too {
+            resolve(lua, Owner::Shared, part, true)?;
+        }
+    }
+    Ok(())
+}
+
+/// A WorldModel's UseWorkspaceCollisionGroups changed: while it is in the
+/// DataModel its parts take their ids from the other registry, with no
+/// Changed, over an id a script wrote (REE world_model_group_corners
+/// "p-toggle-true", "p-false-toggle-over-script-id").
+pub fn use_workspace_changed(lua: &Lua, model: Ref) -> mlua::Result<()> {
+    let (registry, parts) = {
+        let w = world(lua)?;
+        let d = w.d();
+        if d.class_of(model).is_none_or(|c| c != "WorldModel") || !d.is_ancestor(d.dom.root_ref(), model) {
+            return Ok(());
+        }
+        (used(d, Owner::Model(model)), parts_of(d, model))
+    };
+    for p in parts {
+        resolve(lua, registry, p, true)?;
+    }
+    Ok(())
+}
+
+/// A group name a part holds: its first 100 bytes, a cut inside a UTF-8
+/// sequence too (REE collision_group_args "part-long-name ok 100",
+/// "part-unicode-cut ok 100"), kept byte for byte as a BinaryString when
+/// they are no UTF-8, as a string property keeps such text.
+pub fn name_value(bytes: &[u8]) -> Variant {
+    let b = &bytes[..bytes.len().min(MAX_NAME_LEN)];
+    match std::str::from_utf8(b) {
+        Ok(t) => Variant::String(t.to_owned()),
+        Err(_) => Variant::BinaryString(b.to_vec().into()),
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(GroupState::default());
     Ok(())
@@ -302,77 +509,62 @@ pub fn on_enter(lua: &Lua) {
     }
 }
 
-/// Notify `BasePart.CollisionGroupId` Changed signals for parts in `owner` whose
-/// `CollisionGroup` name is in `affected_names`.
-fn notify_parts_for_names(lua: &Lua, owner: Owner, affected_names: &[&[u8]]) -> mlua::Result<()> {
-    if affected_names.is_empty() {
-        return Ok(());
-    }
+/// The registry of `owner` changed (registered, unregistered, renamed): the
+/// parts of the world that uses it take their ids again, firing Changed. The
+/// DataModel's reaches the Workspace's own parts (not a WorldModel's, one
+/// using the Workspace's groups included); a WorldModel's its parts while it
+/// is in the DataModel and uses its own groups (REE services/physics.rs
+/// `resolve_world`; server/collision_group_args "placed-id-after-register ok
+/// ArgLate 3": a written id too).
+fn renumber_parts(lua: &Lua, owner: Owner) -> mlua::Result<()> {
     let parts: Vec<Ref> = {
         let w = world(lua)?;
         let d = w.d();
-        let root = d.dom.root_ref();
-        let search_root = match owner {
-            Owner::Model(id) => {
-                if !d.is_ancestor(root, id)
-                    || matches!(d.prop(id, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(true)))
-                {
+        match owner {
+            Owner::Shared => {
+                let Some(ws) = d.workspace() else { return Ok(()) };
+                let mut parts = Vec::new();
+                let mut stack: Vec<Ref> = d.dom.get_by_ref(ws).map(|i| i.children().iter().rev().copied().collect()).unwrap_or_default();
+                while let Some(node) = stack.pop() {
+                    let Some(i) = d.dom.get_by_ref(node) else { continue };
+                    if doc::is_a(&i.class, "BasePart") {
+                        parts.push(node);
+                    } else if doc::is_a(&i.class, "WorldRoot") {
+                        continue;
+                    }
+                    stack.extend(i.children().iter().rev().copied());
+                }
+                parts
+            }
+            Owner::Model(m) => {
+                if used(d, owner) != owner || !d.is_ancestor(d.dom.root_ref(), m) {
                     return Ok(());
                 }
-                id
-            }
-            Owner::Shared => root,
-        };
-        let mut out = Vec::new();
-        for inst in d.dom.descendants_of(search_root) {
-            if !doc::is_a(&inst.class, "BasePart") {
-                continue;
-            }
-            let r = inst.referent();
-            let mut cur = inst.parent();
-            let mut nearest_wm = None;
-            while cur.is_some() && cur != root {
-                if d.class_of(cur).is_some_and(|c| c == "WorldModel") {
-                    nearest_wm = Some(cur);
-                    break;
-                }
-                cur = d.dom.get_by_ref(cur).map(|i| i.parent()).unwrap_or_else(Ref::none);
-            }
-            let effective = match nearest_wm {
-                Some(wm) if !matches!(d.prop(wm, "UseWorkspaceCollisionGroups"), Some(Variant::Bool(true))) => {
-                    Owner::Model(wm)
-                }
-                _ => Owner::Shared,
-            };
-            if effective != owner {
-                continue;
-            }
-            let matches = match d.prop(r, "CollisionGroup") {
-                Some(Variant::String(s)) => affected_names.iter().any(|&n| n == s.as_bytes()),
-                _ => affected_names.iter().any(|&n| n == DEFAULT.as_bytes()),
-            };
-            if matches {
-                out.push(r);
+                parts_of(d, m)
             }
         }
-        out
     };
-    if !parts.is_empty() {
-        let mut w = world(lua)?;
-        for p in parts {
-            w.fire(p, "Changed", vec![Value::String(lua.create_string("CollisionGroupId")?)]);
-            w.fire(p, "Changed:CollisionGroupId", vec![]);
-        }
+    for p in parts {
+        resolve(lua, owner, p, false)?;
     }
     Ok(())
 }
 
 fn ensure_shared(lua: &Lua) -> mlua::Result<()> {
-    let need = lua.app_data_ref::<GroupState>().is_some_and(|s| s.shared.is_none());
+    // (a client reads what its server registered since: REE
+    // tools/parity/expected/loopback/collision_groups.txt "client: late 3")
+    let (client, version) = {
+        let w = world(lua)?;
+        (w.side == Side::Client, w.groups.lock().map_or(0, |g| g.version))
+    };
+    let need = lua
+        .app_data_ref::<GroupState>()
+        .is_some_and(|s| s.shared.is_none() || (client && s.shared_version != version));
     if need {
         let reg = Registry::from_core(lua)?;
         if let Some(mut st) = lua.app_data_mut::<GroupState>() {
             st.shared = Some(reg);
+            st.shared_version = version;
         }
     }
     Ok(())
@@ -619,7 +811,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 }
             })?;
             if added {
-                notify_parts_for_names(lua, owner, &[&group])?;
+                renumber_parts(lua, owner)?;
             }
             none()
         })(),
@@ -654,7 +846,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 }
             })?;
             if removed {
-                notify_parts_for_names(lua, owner, &[&group])?;
+                renumber_parts(lua, owner)?;
             }
             none()
         })(),
@@ -687,7 +879,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 }
             })?;
             if renamed {
-                notify_parts_for_names(lua, owner, &[&from, &to])?;
+                renumber_parts(lua, owner)?;
             }
             none()
         })(),
@@ -732,14 +924,18 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let Some(part) = part.filter(|_| is_part) else {
                 return Err(rt_err("Parameter 1 must be BasePart in SetPartCollisionGroup."));
             };
-            let s = String::from_utf8_lossy(&group).into_owned();
-            if !s.is_empty() {
-                let mut w = world(lua)?;
-                if let Some(inst) = w.dm().dom.get_by_ref_mut(part) {
-                    inst.properties.insert(ustr("CollisionGroup"), Variant::String(s));
+            if !group.is_empty() {
+                {
+                    let mut w = world(lua)?;
+                    if let Some(inst) = w.dm().dom.get_by_ref_mut(part) {
+                        inst.properties.insert(ustr("CollisionGroup"), name_value(&group));
+                    }
+                    w.dm().mark_prop(part, ustr("CollisionGroup"));
+                    w.record(RepOp::Prop(part, "CollisionGroup".into()));
                 }
-                w.dm().mark_prop(part, ustr("CollisionGroup"));
-                w.record(RepOp::Prop(part, "CollisionGroup".into()));
+                // (and its id, worked out: REE collision_group_args
+                // "placed-set-part ok ArgA 1")
+                name_written(lua, part)?;
             }
             none()
         })(),

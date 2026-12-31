@@ -74,6 +74,7 @@ struct AddonsState {
     config: DiscoveryConfig,
     registry: AddonRegistry,
     enabled: BTreeMap<String, bool>,
+    active_chrome: rustudio_addons::chrome::Chrome,
     active_ui_theme_id: String,
     active_script_theme_id: String,
     active_icon_pack_id: String,
@@ -201,6 +202,7 @@ fn state() -> &'static RwLock<AddonsState> {
             config,
             registry,
             enabled,
+            active_chrome: Default::default(),
             active_ui_theme_id: DEFAULT_UI_THEME_ID.to_string(),
             active_script_theme_id: STUDIO_SETTINGS_SCRIPT_THEME_ID.to_string(),
             active_icon_pack_id: rs::DEFAULT_ICON_PACK.to_string(),
@@ -255,12 +257,12 @@ pub fn discovery_config_for_harness(
     harness: &crate::app::Harness,
     interactive: bool,
 ) -> DiscoveryConfig {
-    let deterministic = std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some();
+    let deterministic = rustudio_core::deterministic();
     let env_no_addons = env_disables_addons(std::env::var("RUSTUDIO_NO_ADDONS").ok().as_deref());
     DiscoveryConfig {
         interactive,
         deterministic,
-        no_addons: harness.no_addons || env_no_addons,
+        no_addons: harness.no_addons || harness.run.playtest_only || env_no_addons,
         with_addons: harness.with_addons,
         extra_dirs: harness.addon_dirs.clone(),
         user_dir: None,
@@ -280,7 +282,11 @@ fn sync_active_state(s: &mut AddonsState, bump_theme_always: bool) {
     s.active_ui_theme_id = chosen_ui.theme.id.clone();
     let palette = to_engine_palette(&chosen_ui.theme);
     s.active_style_guide = convert_style_guide(&chosen_ui.theme.studio_style_guide);
-    if bump_theme_always || palette != theme::palette() {
+    let chrome_changed = s.active_chrome != chosen_ui.theme.chrome;
+    if chrome_changed {
+        s.active_chrome.clone_from(&chosen_ui.theme.chrome);
+    }
+    if bump_theme_always || chrome_changed || palette != theme::palette() {
         theme::set_palette(&palette);
     }
 
@@ -525,11 +531,14 @@ pub fn reload() -> usize {
     s.config = config;
     s.registry = registry;
     s.enabled = enabled;
+    let previous_script = s.active_script_theme_id.clone();
     sync_active_state(&mut s, true);
+    let script_changed = s.active_script_theme_id != previous_script;
     // Always refresh fonts & keymap on explicit reload in case on-disk files changed.
     FONT_CONFIG_REV.fetch_add(1, Ordering::Relaxed);
     KEYMAP_REV.fetch_add(1, Ordering::Relaxed);
     drop(s);
+    if script_changed { crate::studio_settings::script_theme_changed(); }
     bump_host_sync_rev();
     count
 }
@@ -579,11 +588,13 @@ pub fn select_ui_theme(id: &str) -> bool {
 /// Switches the active Script Editor syntax theme live and persists `addon_script_theme`.
 pub fn select_script_theme(id: &str) -> bool {
     let mut s = state().write().unwrap();
+    let previous = s.active_script_theme_id.clone();
     if id == STUDIO_SETTINGS_SCRIPT_THEME_ID {
         s.active_script_theme_id = STUDIO_SETTINGS_SCRIPT_THEME_ID.to_string();
         sync_active_state(&mut s, false);
         drop(s);
         rs::set_addon_script_theme(STUDIO_SETTINGS_SCRIPT_THEME_ID);
+        if previous != STUDIO_SETTINGS_SCRIPT_THEME_ID { crate::studio_settings::script_theme_changed(); }
         return true;
     }
     let Some(entry) = s
@@ -598,6 +609,7 @@ pub fn select_script_theme(id: &str) -> bool {
     sync_active_state(&mut s, false);
     drop(s);
     rs::set_addon_script_theme(&active_id);
+    if previous != active_id { crate::studio_settings::script_theme_changed(); }
     true
 }
 
@@ -709,6 +721,7 @@ pub fn set_addon_enabled(addon_id: &str, enabled: bool) -> bool {
     }
     if new_script != prev_script {
         rs::set_addon_script_theme(&new_script);
+        crate::studio_settings::script_theme_changed();
     }
     if new_icon != prev_icon {
         rs::set_addon_icon_pack(&new_icon);
@@ -778,9 +791,14 @@ pub fn active_script_theme_seed(fallback_appearance: Appearance) -> (ScriptTheme
     }
 }
 
+pub(crate) fn active_chrome() -> rustudio_addons::chrome::Chrome {
+    state().read().unwrap().active_chrome.clone()
+}
+
 /// Applies a draft [`UiTheme`] live to `rustudio_engine::theme` for instant
 /// real-time preview without modifying persisted settings.
 pub fn preview_ui_theme(draft: &UiTheme) {
+    state().write().unwrap().active_chrome.clone_from(&draft.chrome);
     let palette = to_engine_palette(draft);
     theme::set_palette(&palette);
 }
@@ -798,6 +816,19 @@ pub fn preview_script_theme(draft: &ScriptTheme) {
 pub fn restore_active_ui_theme() {
     let mut s = state().write().unwrap();
     sync_active_state(&mut s, true);
+}
+
+// A customizer save rebuilds the package. Never replace a mixed bundle
+// with just two TOML files, which would silently drop assets and commands.
+fn can_update_theme(id: &str) -> bool {
+    let s = state().read().unwrap();
+    let Some(addon) = s.registry.find_addon(id) else { return false };
+    let c = &addon.manifest.contributes;
+    matches!(addon.source, AddonSource::UserDir(_) | AddonSource::Memory(_))
+        && c.ui_themes.len() == 1 && c.script_themes.len() <= 1
+        && c.font_packs.is_empty() && c.icon_packs.is_empty()
+        && c.keymaps.is_empty() && c.snippets.is_empty() && c.visuals.is_empty()
+        && addon.manifest.runtime.is_none()
 }
 
 /// Saves a customized [`UiTheme`] (and optional companion [`ScriptTheme`]) as
@@ -820,6 +851,9 @@ pub fn save_custom_ui_theme(
     let addon_id = match overwrite_addon_id {
         Some(existing) if !existing.is_empty() && !is_builtin_addon_id(existing) => {
             rustudio_addons::validate_addon_id(existing)?;
+            if !can_update_theme(existing) {
+                return Err("Save a copy to preserve the original add-on and its assets.".into());
+            }
             existing.to_string()
         }
         _ => {
@@ -965,14 +999,47 @@ pub fn active_studio_icon_source() -> Option<StudioIconSource> {
         .and_then(|p| p.studio_source)
 }
 
-/// Paints a Modern Studio Ribbon icon PNG for `action` when the active Icon Pack
-/// uses `StudioIconSource::Modern`. Returns `true` if painted.
+/// Command icons reuse the icon pack loader, including archive path checks,
+/// in-memory packages and the texture revision bumped by pack changes.
+pub(crate) fn paint_command_icon(
+    p: &egui::Painter, r: egui::Rect, scope: &str, command: &str, tint: Color32,
+) -> bool {
+    let rev = ti::icon_pack_rev();
+    if rev == 0 {
+        return false;
+    }
+    let key = format!("{scope}.{command}");
+    let (bytes, glyph, color) = {
+        let s = state().read().unwrap();
+        let Some(pack) = &s.active_icon_pack else { return false };
+        let Some(ov) = pack.ui.get(&key) else { return false };
+        let bytes = ov.image.as_ref().and_then(|path| pack.images.get(path)).cloned();
+        (bytes, ov.glyph.clone(), ov.color.map(rgba_to_color32))
+    };
+    if bytes.is_some_and(|bytes| {
+        ti::paint_cached_bitmap_tinted(p, r, "addon-command", rev, &key, &bytes, tint)
+    }) {
+        return true;
+    }
+    if let Some(glyph) = glyph.filter(|g| ti::glyph(g).is_some()) {
+        let ink = color.unwrap_or_else(theme::text).gamma_multiply(tint.a() as f32 / 255.);
+        ti::paint(p, r, &glyph, ink);
+        return true;
+    }
+    false
+}
+
+/// Paint an available native icon for the active Studio pack, otherwise let
+/// the caller supply its theme or plugin fallback.
 pub fn paint_studio_ribbon_icon(
     p: &egui::Painter,
     r: egui::Rect,
     action: &str,
     tint: Color32,
 ) -> bool {
+    if paint_command_icon(p, r, "ribbon", action, tint) {
+        return true;
+    }
     if active_studio_icon_source() != Some(StudioIconSource::Modern) {
         return false;
     }
@@ -983,6 +1050,41 @@ pub fn paint_studio_ribbon_icon(
     let rev = ti::icon_pack_rev();
     let key = format!("studio-ribbon:{}:{action}", if dark { "dark" } else { "light" });
     ti::paint_cached_bitmap_tinted(p, r, "addon-studio-ribbon", rev, &key, &bytes, tint)
+}
+
+/// Paints a Script Editor autocomplete kind icon using the player's active Icon
+/// Pack: local Studio artwork when a Studio icon pack is active, otherwise
+/// `ti::paint` (which honors custom Icon Pack glyph/bitmap/font overlays and
+/// falls back to RusTudio's bundled Tabler icon set).
+pub fn paint_autocomplete_icon(
+    p: &egui::Painter,
+    r: egui::Rect,
+    studio_stem: &str,
+    tabler_name: &str,
+    color: Color32,
+    light_bg_unselected: bool,
+) {
+    if matches!(
+        active_studio_icon_source(),
+        Some(StudioIconSource::Modern | StudioIconSource::Classic)
+    ) {
+        let rev = ti::icon_pack_rev();
+        if light_bg_unselected {
+            if let Some(bytes) = studio_icons::resolve_studio_autocomplete_icon(studio_stem, false) {
+                let key = format!("studio-ac:light:{studio_stem}");
+                if ti::paint_cached_bitmap(p, r, "addon-studio-ac", rev, &key, &bytes) {
+                    return;
+                }
+            }
+        }
+        if let Some(bytes) = studio_icons::resolve_studio_autocomplete_icon(studio_stem, true) {
+            let key = format!("studio-ac:dark:{studio_stem}");
+            if ti::paint_cached_bitmap_tinted(p, r, "addon-studio-ac", rev, &key, &bytes, color) {
+                return;
+            }
+        }
+    }
+    ti::paint(p, r, tabler_name, color);
 }
 
 /// Resolves an Explorer class icon override from the active Icon Pack (explicit
@@ -1683,6 +1785,57 @@ pub(crate) static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_theme_protects_artwork_and_commands_follow_the_pack() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut config = DiscoveryConfig::builtins_only();
+        config.no_addons = false;
+        config.memory_packages.push(rustudio_addons::MemoryAddonPackage {
+            label: "sample.rsaddon".into(),
+            files: BTreeMap::from([
+                ("addon.toml".into(), br#"schema = 1
+id = "test.dawn"
+version = "1.0.0"
+name = "Dawn"
+[contributes]
+ui_themes = ["ui.toml"]
+icon_packs = ["icons.toml"]
+"#.to_vec()),
+                ("ui.toml".into(), b"appearance = 'light'\n[chrome.surfaces.ribbon]\ncolors=['#fed38f', '#81c9bd']".to_vec()),
+                ("icons.toml".into(), br#"[ui]
+"ribbon.tool_move" = { image = "move.png" }
+"menu.new" = { image = "broken.png", glyph = "file-plus" }
+"strip.missing" = { image = "broken.png" }
+"#.to_vec()),
+                ("move.png".into(), include_bytes!("../../assets/icons/rustudio-16.png").to_vec()),
+                ("broken.png".into(), Vec::new()),
+            ]),
+        });
+        init(config);
+        assert!(select_ui_theme("test.dawn"));
+        assert!(select_icon_pack("test.dawn"));
+        assert!(!can_update_theme("test.dawn"));
+        assert!(save_custom_ui_theme(&UiTheme::base_light(), None, Some("test.dawn")).is_err());
+        assert!(active_chrome().surfaces.contains_key(&rustudio_addons::chrome::Role::Ribbon));
+        let ctx = egui::Context::default();
+        apply_fonts(&ctx);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let paint = |scope, key| paint_command_icon(ui.painter(),
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(24.)),
+                scope, key, Color32::WHITE);
+            assert!(paint("ribbon", "tool_move"));
+            assert!(!paint("menu", "tool_move"));
+            assert!(paint("menu", "new"));
+            assert!(!paint("strip", "missing"));
+            assert!(select_icon_pack(rs::DEFAULT_ICON_PACK));
+            assert!(!paint("ribbon", "tool_move"));
+        });
+        out.textures_delta.clear();
+        assert!(select_ui_theme(DEFAULT_UI_THEME_ID));
+        assert_eq!(active_chrome(), Default::default());
+        init(DiscoveryConfig::builtins_only());
+    }
 
     #[test]
     fn studio_dark_addon_matches_engine_default_palette_exactly() {

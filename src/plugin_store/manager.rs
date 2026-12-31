@@ -280,6 +280,9 @@ impl PluginManager {
             };
             if let Some(current) = who {
                 self.signed_in = current.is_some();
+                if current.is_none() {
+                    self.sync_requested_for = None;
+                }
             }
             if let Some(Some(uid)) = who {
                 self.switch_user(uid);
@@ -572,6 +575,9 @@ impl PluginManager {
     /// cloud plugin metadata list.
     pub fn remove(&mut self, client: Option<SharedClient>, asset_id: u64) {
         let id = super::cloud_id(asset_id);
+        self.startup.retain(|p| p.id != id);
+        self.busy.remove(&id);
+        self.errors.remove(&id);
         if self.runtime.loaded().contains(&id) {
             self.runtime.unload(&id);
         }
@@ -583,7 +589,10 @@ impl PluginManager {
                 self.delete_cloud_row(client, asset_id);
                 self.info(format!("Removed plugin {id}"));
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                self.errors.insert(id, e.clone());
+                self.error(e);
+            }
         }
     }
 
@@ -696,8 +705,11 @@ impl PluginManager {
         });
     }
 
-    /// Removes a local plugin (used on Web where there is no native OS Plugins folder).
+    /// Removes a local plugin (used on Web/mobile where there is no native OS Plugins folder).
     pub fn remove_local(&mut self, id: &str) {
+        self.startup.retain(|p| p.id != id);
+        self.busy.remove(id);
+        self.errors.remove(id);
         if self.runtime.loaded().contains(&id.to_string()) {
             self.runtime.unload(id);
         }
@@ -708,7 +720,10 @@ impl PluginManager {
                 }
                 self.info(format!("Removed local plugin {id}"));
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                self.errors.insert(id.to_string(), e.clone());
+                self.error(e);
+            }
         }
     }
 
@@ -863,6 +878,9 @@ impl PluginManager {
                 let asset_id = meta.plugin_asset_id;
                 let id = super::cloud_id(asset_id);
                 self.busy.remove(&id);
+                if why == Why::Fetch && self.store.meta.uninstalled.contains(&asset_id) {
+                    return;
+                }
                 let was_loaded = self.runtime.loaded().contains(&id);
                 let had_zero_version = self
                     .store
@@ -1184,5 +1202,39 @@ mod tests {
             ["user_eclipse.lua"],
             "active local plugin must reload after user_id switch"
         );
+    }
+
+    #[test]
+    fn uninstall_drops_startup_entry_and_ignores_late_fetch_download() {
+        let root = tmp("mgr-uninstall-race");
+        let mut store = Store::open(root.clone(), root.join("Plugins"), 7);
+        let meta = InstalledMeta {
+            plugin_asset_id: 99,
+            asset_version_id: 1001,
+            enabled: true,
+            plugin_name: "Eclipse Animator".into(),
+            ..Default::default()
+        };
+        store.install_bytes(meta.clone(), &tiny_rbxm()).unwrap();
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        m.tick(None, 1); // queues startup, does not load on frame 1
+        m.remove(None, 99);
+        assert!(m.store.get("cloud_99").is_none());
+        // Advancing frames must not load the uninstalled plugin from `startup`.
+        for f in 2..6 {
+            m.tick(None, f);
+        }
+        assert!(m.runtime.loaded().is_empty());
+        // A late background fetch completion for the uninstalled plugin must not resurrect it.
+        m.handle(
+            Msg::Downloaded {
+                meta,
+                bytes: tiny_rbxm(),
+                why: Why::Fetch,
+            },
+            None,
+        );
+        assert!(m.store.get("cloud_99").is_none());
+        assert!(m.runtime.loaded().is_empty());
     }
 }

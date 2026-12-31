@@ -1,0 +1,25 @@
+name = "rustudio-web-static"
+main = "worker.js"
+compatibility_date = "2025-10-01"
+workers_dev = false
+preview_urls = false
+
+[[r2_buckets]]
+binding = "STATIC_BUCKET"
+bucket_name = "rustudio-web-static"
+
+[[routes]]
+pattern = "web.rustudio.org/rustudio-web-*"
+zone_name = "rustudio.org"
+
+[[routes]]
+pattern = "web.rustudio.org/studio-*"
+zone_name = "rustudio.org"
+
+[[routes]]
+pattern = "web.rustudio.org/DataModelPatch.rbxm"
+zone_name = "rustudio.org"
+
+[[routes]]
+pattern = "web.rustudio.org/rbx-assets/*"
+zone_name = "rustudio.org"

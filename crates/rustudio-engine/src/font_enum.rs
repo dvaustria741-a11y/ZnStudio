@@ -104,6 +104,7 @@ pub fn enum_of_face(face: &Font) -> u32 {
 /// GothamSSm.json or Arial.json (what Font.Gotham* / Font.Arial* store); it
 /// draws Montserrat and Arimo for them (GetTextSize: Arial = Arimo).
 pub fn drawn_family(family: &str) -> String {
+    let family = family.trim();
     if family.ends_with("/GothamSSm.json") {
         format!("{PREFIX}Montserrat.json")
     } else if family == "rbxasset://fonts/families/Arial.json" {

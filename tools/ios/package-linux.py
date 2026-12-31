@@ -25,7 +25,8 @@ DEV = Path(sys.argv[1])
 SWIFT = DEV / "swift/usr"
 FRONTEND = DEV / "swift-frontend/usr/bin/swift-frontend"
 TARGET = f"arm64-apple-ios{MIN_OS}"
-RUST_LIBRARY = OUT / "cargo/aarch64-apple-ios/release/librustudio_ios.a"
+RUST_PROFILE = os.environ.get("RUSTUDIO_IOS_PROFILE", "release")
+RUST_LIBRARY = OUT / f"cargo/aarch64-apple-ios/{RUST_PROFILE}/librustudio_ios.a"
 FRAMEWORKS = re.findall(r"- sdk: (\w+)\.framework", (IOS / "project.yml").read_text())
 LIBRARIES = ["z", "iconv", "resolv", "sqlite3"]
 
@@ -34,9 +35,11 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
+SWIFT_SOURCES = sorted((IOS / "Sources").glob("*.swift"))
+
+
 def compile_bridge(build):
     # Cache the single Swift compilation, including SDK and compiler identity.
-    source = IOS / "Sources/IosBridge.swift"
     obj = OUT / "bridge.o"
     stamp = OUT / "bridge.key"
     cmd = [
@@ -57,11 +60,12 @@ def compile_bridge(build):
         "-module-name",
         "Rustudio",
         "-O",
+        "-whole-module-optimization",
         "-c",
-        source,
+        *SWIFT_SOURCES,
     ]
     key = hashlib.sha256(
-        source.read_bytes() + repr((cmd, build, FRONTEND.stat().st_mtime_ns)).encode()
+        b"\0".join(source.read_bytes() for source in SWIFT_SOURCES) + repr((cmd, build, FRONTEND.stat().st_mtime_ns)).encode()
     ).hexdigest()
     if not obj.exists() or not stamp.exists() or stamp.read_text() != key:
         print("Compiling Swift bridge", flush=True)
@@ -166,6 +170,18 @@ def compile_icons(stage, app):
         partial,
         catalog,
     )
+    # x86sim's Linux actool multiplies channels by 255x in SingleSizeIcon.downsampleRGBA
+    # when generating the loose fallback PNGs read by sideloaders like SideStore.
+    # Re-render them cleanly from the flattened 1024x1024 icon.
+    for filename, size in (("AppIcon60x60@2x.png", 120), ("AppIcon76x76@2x~ipad.png", 152)):
+        run(
+            "magick",
+            icons / "AppIcon.png",
+            "-resize",
+            f"{size}x{size}!",
+            "-strip",
+            f"PNG24:{app / filename}",
+        )
     return plistlib.loads(partial.read_bytes())
 
 
@@ -213,7 +229,7 @@ def xtool_project(stage, app, info, output):
     """Export the editable bridge with the exact library and resources just linked."""
     # XTool Mobile schema 1 requires iOS 16+. Its main branch uses linkFiles
     # for prebuilt archives and supplies -lSystem, -lobjc and -lc++ itself.
-    sources = ["Sources/IosBridge.swift", "Sources/main.m"]
+    sources = [str(p.relative_to(IOS)) for p in SWIFT_SOURCES] + ["Sources/main.m"]
     library = f"lib/{RUST_LIBRARY.name}"
     files = sorted(
         p.relative_to(app)

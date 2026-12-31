@@ -4,9 +4,10 @@
 
 #   tools/android/build-apk.sh                 # arm64-v8a release APK (real devices)
 #   tools/android/build-apk.sh --arm32         # armeabi-v7a 32-bit ARM release APK
-#   tools/android/build-apk.sh --x86_64        # x86_64 APK (local Android emulator)
+#   tools/android/build-apk.sh --x86_64        # x86_64 APK (defaults to fast `agent` profile locally; pass --release for LTO)
 #   tools/android/build-apk.sh --universal     # arm64-v8a + x86_64 APK
 #   tools/android/build-apk.sh --profile agent # faster incremental build profile
+#   tools/android/build-apk.sh --release       # force release-android LTO profile
 
 # Output: target/android/rustudio-<version>-<abi>.apk
 set -euo pipefail
@@ -17,6 +18,7 @@ ROOT=$(pwd)
 ABIS=("arm64-v8a")
 OUT_SUFFIX="arm64-v8a"
 PROFILE="release-android"
+EXPLICIT_PROFILE=0
 LOCKED="--locked"
 
 while [ "$#" -gt 0 ]; do
@@ -40,6 +42,11 @@ while [ "$#" -gt 0 ]; do
         --profile)
             shift
             PROFILE="${1:?missing profile name}"
+            EXPLICIT_PROFILE=1
+            ;;
+        --release)
+            PROFILE="release-android"
+            EXPLICIT_PROFILE=1
             ;;
         --unlocked)
             LOCKED=""
@@ -51,6 +58,12 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+# Local x86_64 emulator iteration defaults to the fast incremental `agent`
+# profile unless --release / --profile was passed or running in CI.
+if [ "$EXPLICIT_PROFILE" = 0 ] && [ "$OUT_SUFFIX" = "x86_64" ] && [ -z "${CI:-}" ]; then
+    PROFILE="agent"
+fi
 
 # Locate Android SDK / NDK / build-tools / platform.
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
@@ -178,6 +191,8 @@ mkdir -p \
     "$STAGE/res/mipmap-xhdpi" \
     "$STAGE/res/mipmap-xxhdpi" \
     "$STAGE/res/mipmap-xxxhdpi"
+mkdir -p "$STAGE/res/xml"
+cp "$ROOT/tools/android/data_extraction_rules.xml" "$STAGE/res/xml/"
 cp "$ROOT/assets/icons/rustudio-48.png"  "$STAGE/res/mipmap-mdpi/ic_launcher.png"
 cp "$ROOT/assets/icons/rustudio-64.png"  "$STAGE/res/mipmap-hdpi/ic_launcher.png"
 cp "$ROOT/assets/icons/rustudio-128.png" "$STAGE/res/mipmap-xhdpi/ic_launcher.png"

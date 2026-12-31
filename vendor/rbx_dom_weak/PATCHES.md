@@ -22,6 +22,16 @@ Changes, in `src/dom.rs`, `src/instance.rs`, `src/lib.rs`, and `src/props.rs` (m
   defaults and copy-on-write per-instance overrides so binary deserialization,
   Play/replication DOM clones, and heavy-blob spill/restore avoid duplicating
   property storage for unmodified instances.
+- Copy-on-write delta instance storage (`src/instances.rs`): clones share one
+  `Arc` table and keep only mutated/inserted/removed entries in a small side
+  map, so the first write to a Play copy copies only the touched instances
+  rather than all instances in the place. `WeakDom::own_table` has another
+  thread make a copy a table of its own, for one that is read for long.
+- `WeakDom::copy_tree_from`: copies a subtree keeping its referents, so a
+  cached CoreScripts patch installs without decoding again.
+- `WeakDom::instances` and `WeakDom::find` / `find_classes` (`src/find.rs`):
+  linear scan over stored instances with tree-order sorting for sparse
+  startup queries on large places.
 
 Why: `Instance:Destroy()` and `ClearAllChildren()` on large models
 (tens of thousands of parts) removed children one at a time, scanning the

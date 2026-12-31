@@ -17,6 +17,8 @@ use crate::{
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct TextEditUndoer {
     inner: crate::util::undoer::Undoer<(CCursorRange, String)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    grouped: bool,
 }
 
 impl TextEditUndoer {
@@ -24,6 +26,7 @@ impl TextEditUndoer {
     pub fn with_settings(settings: crate::util::undoer::Settings) -> Self {
         Self {
             inner: crate::util::undoer::Undoer::with_settings(settings),
+            grouped: false,
         }
     }
 
@@ -58,6 +61,9 @@ impl TextEditUndoer {
 
     /// Add an undo point if, and only if, the text has changed since the latest undo point.
     pub fn add_undo(&mut self, current_state: &(CCursorRange, String)) {
+        if self.grouped {
+            return;
+        }
         if let Some(last) = self.inner.latest_undo_mut()
             && last.1 == current_state.1
         {
@@ -83,6 +89,9 @@ impl TextEditUndoer {
         cursor_range: CCursorRange,
         text: &str,
     ) {
+        if self.grouped {
+            return;
+        }
         self.inner.feed_state_with(
             current_time,
             text,
@@ -94,6 +103,9 @@ impl TextEditUndoer {
     /// Update the stored cursor on the latest undo entry when its text matches `text`
     /// right before a user edit, so undoing that edit returns the caret to the edit site.
     pub(crate) fn update_latest_cursor(&mut self, cursor_range: CCursorRange, text: &str) {
+        if self.grouped {
+            return;
+        }
         if let Some(last) = self.inner.latest_undo_mut()
             && last.1 == text
         {
@@ -156,6 +168,11 @@ impl TextEditState {
 
     pub fn store(self, ctx: &Context, id: Id) {
         ctx.data_mut(|d| d.insert_persisted(id, self));
+    }
+
+    /// Rustudio: keep the last checkpoint through a compound edit, even across typing pauses.
+    pub fn set_undo_grouped(&self, grouped: bool) {
+        self.undoer.lock().grouped = grouped;
     }
 
     pub fn undoer(&self) -> TextEditUndoer {

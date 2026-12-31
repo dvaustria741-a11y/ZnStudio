@@ -24,7 +24,7 @@
 //! copies at noise-picked offsets).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// One material's row of a Studio material table. `detail` is the detail
@@ -355,6 +355,8 @@ pub struct Pixels {
     pub height: Vec<u8>,
     /// Linear RG8 mip chain (emissive mask, terrain tint mask).
     pub emission_tint: Vec<u8>,
+    /// Optional SurfaceAppearance emissive mask decoded from a TexturePack XML `<emissive>` entry.
+    pub emissive: Option<rustudio_core::texture::Rgba>,
     _held: Held,
 }
 
@@ -416,7 +418,17 @@ pub fn preview_levels() -> Vec<(usize, u32)> {
 impl Maps {
     fn new(pack: u64, found: [bool; 5], color: u32, pixels: Pixels) -> Maps {
         let standalone = is_surface_appearance_pack(pack);
-        let from = mip_levels().into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+        let preview = if standalone {
+            Vec::new()
+        } else {
+            let level0_bytes = (LAYER_SIZE * LAYER_SIZE * 4) as usize;
+            if pixels.albedo.len() == level0_bytes {
+                preview_from_level0(&pixels.albedo)
+            } else {
+                let from = mip_levels().into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+                pixels.albedo.get(from..).unwrap_or_default().to_vec()
+            }
+        };
         Maps {
             pack,
             // Texture-pack <tiling> is a 0..2 layout enum, not a UV scale
@@ -424,7 +436,7 @@ impl Maps {
             // Repeat density comes from uvScale and PartMaterialConsts instead.
             tiling: 1.0,
             found,
-            preview: if standalone { Vec::new() } else { pixels.albedo.get(from..).unwrap_or_default().to_vec() },
+            preview,
             mean: if standalone { [1.0; 3] } else { top_level_mean(&pixels.albedo) },
             color,
             source_maps: pixels.source_maps,
@@ -487,10 +499,13 @@ struct Store {
     wake: Condvar,
     /// Bumped whenever a pack finishes (or fails), so draws are rebuilt.
     generation: AtomicU64,
+    /// Queued or actively building pack jobs across worker threads / web queue.
+    inflight: AtomicUsize,
 }
 
 impl Store {
     fn enqueue(&self, pack: u64, color: u32, keep: bool) {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_arch = "wasm32")]
         {
             use std::cell::RefCell;
@@ -537,7 +552,8 @@ impl Store {
                             }
                         }
                         drop(states);
-                        s.generation.fetch_add(1, Ordering::Relaxed);
+                        s.generation.fetch_add(1, Ordering::Release);
+                        s.inflight.fetch_sub(1, Ordering::Release);
                         // Yield one frame between material packs so decoding +
                         // uploading stays smooth and never spikes WASM memory.
                         rustudio_core::studio_vfs::sleep_ms(16).await;
@@ -686,7 +702,8 @@ fn store() -> &'static Store {
                         }
                     }
                     drop(states);
-                    s.generation.fetch_add(1, Ordering::Relaxed);
+                    s.generation.fetch_add(1, Ordering::Release);
+                    s.inflight.fetch_sub(1, Ordering::Release);
                 })
                 .ok();
         }
@@ -697,6 +714,7 @@ fn store() -> &'static Store {
             rebuilding: Mutex::new(Default::default()),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
+            inflight: AtomicUsize::new(0),
         }
     })
 }
@@ -805,7 +823,7 @@ pub fn retry_surface_appearance_pack(pack: u64) -> bool {
     }
     drop(states);
     if remove || cleared_refusal {
-        s.generation.fetch_add(1, Ordering::Relaxed);
+        s.generation.fetch_add(1, Ordering::Release);
         return true;
     }
     false
@@ -860,7 +878,7 @@ pub fn init_from_env() {
 /// captured offline (offline Studio can't download packs), so they switch them off.
 pub fn set_enabled(on: bool) {
     if PACKS_OFF.swap(!on, Ordering::Relaxed) == on {
-        store().generation.fetch_add(1, Ordering::Relaxed);
+        store().generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -869,9 +887,42 @@ pub fn enabled() -> bool {
     !PACKS_OFF.load(Ordering::Relaxed)
 }
 
-/// Changes whenever a pack finished loading or failed.
+/// True while any material pack is queued or being decoded on background workers.
+pub fn busy() -> bool {
+    store().inflight.load(Ordering::Acquire) > 0
+}
+
+/// Wake draw caches waiting for a failed GPU layer allocation to become retryable.
+pub(crate) fn retry_deferred_layers() {
+    store().generation.fetch_add(1, Ordering::Release);
+}
+
+/// Changes whenever a pack finished loading, failed, or can be retried.
 pub fn generation() -> u64 {
-    store().generation.load(Ordering::Relaxed)
+    store().generation.load(Ordering::Acquire)
+}
+
+/// Inserts a synthetic ready pack with level-0 pixels into the global store
+/// so offline unit tests can exercise GPU material upload budgeting without
+/// hitting the network.
+#[doc(hidden)]
+pub fn seed_ready_pack_for_test(pack: u64, color: u32) {
+    let texels = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let pixels = Pixels {
+        size: LAYER_SIZE,
+        size_y: LAYER_SIZE,
+        source_maps: None,
+        albedo: vec![180u8; texels * 4],
+        surface: vec![128u8; texels * 4],
+        height: vec![128u8; texels],
+        emission_tint: vec![0u8; texels * 2],
+        emissive: None,
+        _held: Held::new(),
+    };
+    let maps = Arc::new(Maps::new(pack, [true, true, true, false, false], color, pixels));
+    let s = store();
+    s.states.lock().expect("material states").insert(pack, State::Ready(maps));
+    s.generation.fetch_add(1, Ordering::Release);
 }
 
 /// Blocks until a pack is ready or failed (tests).
@@ -936,7 +987,6 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         let n = (LAYER_SIZE * LAYER_SIZE) as usize;
         let albedo = vec![255u8; n * 4];
         let mut surface = vec![0u8; n * 4];
-        let emissive = vec![0u8; n * 4];
         for i in 0..n {
             // DXT5nm layout: normal X in alpha, normal Y in green.
             surface[i * 4] = img.pixels[i * 4 + 3];
@@ -950,13 +1000,11 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
                 size: LAYER_SIZE,
                 size_y: LAYER_SIZE,
                 source_maps: None,
-                albedo: mip_chain(&albedo, true),
-                surface: mip_chain(&surface, false),
-                height: height_chain(None),
-                emission_tint: mip_chain(&emissive, false)
-                    .chunks_exact(4)
-                    .flat_map(|pixel| [pixel[0], 0])
-                    .collect(),
+                albedo,
+                surface,
+                height: vec![128u8; n],
+                emission_tint: vec![0u8; n * 2],
+                emissive: None,
                 _held: Held::new(),
             },
         ));
@@ -1009,7 +1057,8 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
     let [r, g, b] = rgb(color);
     let mut albedo = vec![0u8; n * 4];
     let mut surface = vec![0u8; n * 4];
-    let mut emissive = vec![0u8; n * 4];
+    let mut emission_tint = vec![0u8; n * 2];
+    let mut height_level0 = vec![128u8; n];
     for i in 0..n {
         let px = |m: &Option<rustudio_core::texture::Rgba>, c: usize, none: u8| {
             m.as_ref().map_or(none, |m| m.pixels[i * 4 + c])
@@ -1018,25 +1067,66 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         albedo[i * 4 + 1] = px(&colour, 1, g);
         albedo[i * 4 + 2] = px(&colour, 2, b);
         albedo[i * 4 + 3] = px(&colour, 3, 255);
-        emissive[i * 4] = px(&emission, 0, 0);
+        emission_tint[i * 2] = px(&emission, 0, 0);
         surface[i * 4] = px(&normal, 0, 128);
         surface[i * 4 + 1] = px(&normal, 1, 128);
         surface[i * 4 + 2] = px(&rough, 0, 255);
         surface[i * 4 + 3] = px(&metal, 0, 0);
+        if let Some(h) = &height {
+            height_level0[i] = h.pixels[i * 4];
+        }
     }
+    // Level 0 only: GPU `MipGenerator` builds the mip chain on upload
+    // (`MipMode::Squared` for albedo, `MipMode::Linear` for surface & emission).
     Ok((found, Pixels {
         size: LAYER_SIZE,
         size_y: LAYER_SIZE,
         source_maps: None,
-        albedo: mip_chain(&albedo, true),
-        surface: mip_chain(&surface, false),
-        height: height_chain(height.as_ref()),
-        emission_tint: mip_chain(&emissive, false).chunks_exact(4).flat_map(|pixel| [pixel[0], 0]).collect(),
+        albedo,
+        surface,
+        height: height_level0,
+        emission_tint,
+        emissive: None,
         _held: Held::new(),
     }))
 }
 
+/// Builds the small `PREVIEW_SIZE²`..`1×1` squared-albedo mip chain for
+/// `Maps::preview` directly from a `LAYER_SIZE²` level-0 buffer.
+fn preview_from_level0(level0: &[u8]) -> Vec<u8> {
+    let mut size = LAYER_SIZE;
+    let mut cur = level0.to_vec();
+    while size > PREVIEW_SIZE && size > 1 {
+        cur = halve_rgba_squared(&cur, size);
+        size /= 2;
+    }
+    mip_chain_from(&cur, size, true)
+}
+
+fn halve_rgba_squared(src: &[u8], size: u32) -> Vec<u8> {
+    let half = size / 2;
+    let mut next = vec![0u8; (half * half * 4) as usize];
+    for y in 0..half {
+        for x in 0..half {
+            for c in 0..4 {
+                let at = |dx: u32, dy: u32| {
+                    src[(((y * 2 + dy) * size + x * 2 + dx) * 4) as usize + c] as f32 / 255.0
+                };
+                let v = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                let avg = if c < 3 {
+                    (v.iter().map(|v| v * v).sum::<f32>() * 0.25).sqrt()
+                } else {
+                    v.iter().sum::<f32>() * 0.25
+                };
+                next[((y * half + x) * 4) as usize + c] = (avg * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    next
+}
+
 /// Keep height linear through every mip; colour alpha remains a part tint mask.
+#[cfg(test)]
 fn height_chain(image: Option<&rustudio_core::texture::Rgba>) -> Vec<u8> {
     let n = (LAYER_SIZE * LAYER_SIZE) as usize;
     let mut rgba = vec![128; n * 4];
@@ -1074,13 +1164,28 @@ fn terrain_key(pack: u64) -> u64 {
 
 /// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
+#[cfg(test)]
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
-    let mut out = level0.to_vec();
-    let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
+    mip_chain_from(level0, LAYER_SIZE, squared)
+}
+
+fn mip_chain_from(level0: &[u8], start_size: u32, squared: bool) -> Vec<u8> {
+    let mut total = level0.len();
+    let mut s = start_size;
+    while s > 1 {
+        s /= 2;
+        total += (s * s * 4) as usize;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(level0);
+    let mut prev_start = 0usize;
+    let mut size = start_size;
     while size > 1 {
         let half = size / 2;
-        let mut next = vec![0u8; (half * half * 4) as usize];
+        let next_start = out.len();
+        out.resize(next_start + (half * half * 4) as usize, 0);
+        let (head, next) = out.split_at_mut(next_start);
+        let prev = &head[prev_start..];
         for y in 0..half {
             for x in 0..half {
                 for c in 0..4 {
@@ -1097,8 +1202,7 @@ fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
                 }
             }
         }
-        out.extend_from_slice(&next);
-        prev = next;
+        prev_start = next_start;
         size = half;
     }
     out
@@ -1254,15 +1358,16 @@ mod material_shading_contract {
     #[test]
     fn part_specular_fade_uses_view_depth_off_axis() {
         // DefaultUnifiedTiledVS.3 and GlassTransparentVS.55 supply clip W.
-        // The fragment builtin supplies its reciprocal across the pane.
+        // view_depth gets it from the camera-relative position.
         let shader = include_str!("shader.wgsl");
-        assert!(shader.contains("let spec_depth = 1.0 / in.clip.w;"));
-        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * ENV_SPEC_FADE, 0.0, 1.0);"));
+        assert!(shader.contains("let spec_depth = view_depth(pd.rel);"));
+        assert!(shader.contains("let fade = clamp(1.0 - spec_depth * select(g.env_spec.x, ENV_SPEC_FADE, is_glass), 0.0, 1.0);"));
         let projection = glam::Mat4::perspective_infinite_reverse_rh(1.5, 1.8, 0.1);
         for x in [0.0, 600.0] {
-            let clip = projection * glam::Vec4::new(x, 0.0, -600.0, 1.0);
-            let frag_w = 1.0 / clip.w;
-            let fade = 1.0 - (1.0 / frag_w) * rustudio_core::mech::ENV_SPEC_FADE;
+            let rel = glam::Vec4::new(x, 0.0, -600.0, 1.0);
+            let depth = rel.dot(projection.row(3));
+            assert_eq!(depth, (projection * rel).w);
+            let fade = 1.0 - depth * rustudio_core::mech::ENV_SPEC_FADE;
             assert!((fade - 0.5).abs() < 1e-6);
         }
     }
@@ -1324,11 +1429,15 @@ fn top_level_mean(albedo: &[u8]) -> [f32; 3] {
 
 
 /// The three representations: (priority list, base64 of
-/// [{"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// [{"format":"ktx2","majorVersion":"8","fidelity":…},
+///  {"format":"ktx2","majorVersion":"7rdo","fidelity":…}], fidelity bytes).
+/// Roblox transcodes newly created TexturePacks as `majorVersion: "8"`
+/// while older packs also serve `"7rdo"`; preferring `"8"` with `"7rdo"` fallback
+/// hits KTX2 directly for both legacy and 2026+ packs.
 const ACR_REPS: [(&str, &str); 3] = [
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IkFrQT0ifV0=", "0240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IklrQT0ifV0=", "2240"),
-    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjdyZG8iLCJmaWRlbGl0eSI6IlFrQT0ifV0=", "4240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IkFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJBa0E9In1d", "0240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IklrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJJa0E9In1d", "2240"),
+    ("W3siZm9ybWF0Ijoia3R4MiIsIm1ham9yVmVyc2lvbiI6IjgiLCJmaWRlbGl0eSI6IlFrQT0ifSx7ImZvcm1hdCI6Imt0eDIiLCJtYWpvclZlcnNpb24iOiI3cmRvIiwiZmlkZWxpdHkiOiJRa0E9In1d", "4240"),
 ];
 
 fn acr_enabled() -> bool {
@@ -1613,7 +1722,7 @@ fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
         }
     }
     let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, _held: Held::new() }))
+    Ok(([true, true, true, has_metal, true], Pixels { size: LAYER_SIZE, size_y: LAYER_SIZE, source_maps: None, albedo, surface, height, emission_tint, emissive: None, _held: Held::new() }))
 }
 
 fn resized_2d(img: rustudio_core::texture::Rgba, w: u32, h: u32) -> rustudio_core::texture::Rgba {
@@ -1668,19 +1777,20 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
     let normal = fetch(source.normal);
     let rough = fetch(source.roughness);
     let metal = fetch(source.metalness);
+    let emissive = fetch(source.emissive);
     // If the pack explicitly declares a ColorMap and it failed to download or
     // decode (e.g. still moderating right after mesh upload), fail the pack so
     // it isn't permanently cached as Ready with an all-zero transparent albedo.
     if source.color.is_some() && color.is_none() {
         return Err("SurfaceAppearance pack color map unavailable".into());
     }
-    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
+    if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() && emissive.is_none() {
         return Err("SurfaceAppearance pack has no decodable loose maps".into());
     }
     let (mut w, mut h) = if let Some(c) = &color {
         (c.width.max(1), c.height.max(1))
     } else {
-        [&normal, &rough, &metal]
+        [&normal, &rough, &metal, &emissive]
             .into_iter()
             .flatten()
             .fold((1u32, 1u32), |(mw, mh), im| (mw.max(im.width), mh.max(im.height)))
@@ -1715,19 +1825,19 @@ fn build_surface_appearance_loose(source: &rustudio_core::texture_pack::Pack) ->
         surface_top[i * 4 + 2] = px(&rough, 0, 255);
         surface_top[i * 4 + 3] = px(&metal, 0, 0);
     }
-    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), false];
-    let albedo = rustudio_core::texture::mip_chain(w, h, &albedo_top);
-    let surface = rustudio_core::texture::data_mip_chain(w, h, &surface_top);
+    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), emissive.is_some()];
+    // Level 0 only: `add_texture_surface` generates both mip chains on the GPU.
     Ok((
         found,
         Pixels {
             size: w,
             size_y: h,
             source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
-            albedo,
-            surface,
+            albedo: albedo_top,
+            surface: surface_top,
             height: Vec::new(),
             emission_tint: Vec::new(),
+            emissive,
             _held: Held::new(),
         },
     ))
@@ -1772,8 +1882,12 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
             }
         }
         let has_metal = surface.chunks_exact(4).any(|pixel| pixel[3] != 0);
+        let emissive = source.emissive.and_then(|id| {
+            let bytes = rustudio_core::assets::public_cached(id).ok()?;
+            rustudio_core::texture::decode(&bytes).ok()
+        });
         Ok((
-            [true, true, true, has_metal, false],
+            [true, true, true, has_metal, emissive.is_some()],
             Pixels {
                 size: max_w,
                 size_y: max_h,
@@ -1782,6 +1896,7 @@ fn build_surface_appearance_acr(pack: u64) -> Result<([bool; 5], Pixels), String
                 surface,
                 height: Vec::new(),
                 emission_tint: Vec::new(),
+                emissive,
                 _held: Held::new(),
             },
         ))

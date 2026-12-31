@@ -189,6 +189,11 @@ pub fn vm(lua: &Lua) -> Option<mlua::AppDataRefMut<'_, PluginVm>> {
     lua.app_data_mut::<PluginVm>()
 }
 
+/// True when `id` is already loaded in this VM.
+pub fn is_loaded(lua: &Lua, id: PluginId) -> bool {
+    lua.app_data_ref::<PluginVm>().is_some_and(|v| v.by_id(id).is_some())
+}
+
 /// Makes `lua` able to host plugins (once per VM).
 pub fn install(lua: &Lua) {
     if lua.app_data_ref::<PluginVm>().is_none() {
@@ -430,7 +435,7 @@ fn load_inner(
             root
         };
         if !bc_out.is_empty() {
-            w.core_scripts.modules.extend(bc_out);
+            std::sync::Arc::make_mut(&mut w.core_scripts.modules).extend(bc_out);
         }
         let d = w.d();
         let (mut now, mut later) = (Vec::new(), Vec::new());
@@ -526,42 +531,67 @@ pub fn start_later(rt: &Runtime) {
 /// value of it remains.
 pub fn unload(rt: &Runtime, id: PluginId) {
     let lua = &rt.lua;
-    let Some(p) = vm(lua).and_then(|v| v.by_id(id).cloned()) else { return };
-    // A plugin that parented itself somewhere is taken out first.
-    if world(lua).is_ok_and(|w| w.d().dom.get_by_ref(p.root).is_some_and(|i| i.parent().is_some())) {
-        rt.apply_parent(p.root, Ref::none());
+    let roots: Vec<Ref> = match vm(lua) {
+        Some(v) => v.plugins.iter().filter(|p| p.id == id).map(|p| p.root).collect(),
+        None => return,
+    };
+    if roots.is_empty() {
+        return;
     }
-    rt.fire_bare(p.root, "Unloading", vec![]);
+    // A plugin that parented itself somewhere is taken out first.
+    for &root in &roots {
+        if world(lua).is_ok_and(|w| w.d().dom.get_by_ref(root).is_some_and(|i| i.parent().is_some())) {
+            rt.apply_parent(root, Ref::none());
+        }
+        rt.fire_bare(root, "Unloading", vec![]);
+    }
     rt.dispatch();
+    // Re-read every matching VmPlugin after Unloading ran so any objects,
+    // scripts, or toolbars created during Unloading are also torn down cleanly.
+    let plugins: Vec<VmPlugin> = match vm(lua) {
+        Some(v) => v.plugins.iter().filter(|p| p.id == id).cloned().collect(),
+        None => return,
+    };
+    if plugins.is_empty() {
+        return;
+    }
+    let all_owned: Vec<Ref> = plugins.iter().flat_map(|p| p.owned.iter().copied()).collect();
     // Its open PluginMenu popups close (their ShowAsync return nil), and
     // per-object toolbar/widget/menu registry tables are cleaned up.
     crate::plugin_host::api::menus::close_plugin_menus(lua, id);
-    crate::plugin_host::api::menus::clear_menus(lua, &p.owned);
-    crate::plugin_host::api::toolbar::clear_buttons(lua, &p.owned);
-    crate::plugin_host::api::widgets::clear_widgets(lua, &p.owned);
+    crate::plugin_host::api::menus::clear_menus(lua, &all_owned);
+    crate::plugin_host::api::toolbar::clear_buttons(lua, &all_owned);
+    crate::plugin_host::api::widgets::clear_widgets(lua, &all_owned);
     if let Some(mut v) = vm(lua) {
         if v.active == Some(id) {
             v.active = None;
             v.activation_seq += 1;
         }
     }
-    for s in &p.scripts {
-        rt.stop_script(*s);
+    let mut code: HashSet<Ref> = HashSet::new();
+    for p in &plugins {
+        for s in &p.scripts {
+            rt.stop_script(*s);
+        }
+        code.extend(p.code.iter().copied());
+        code.extend(p.scripts.iter().copied());
+        code.extend(p.later.iter().copied());
     }
     // Threads parked inside its ModuleScripts (a task.wait in a required
     // module's function) or in scripts it moved elsewhere end too: none of
     // its code runs after Unloading (a resumed one would call into a Plugin
     // that is gone).
-    let mut code: HashSet<Ref> = p.code.iter().chain(p.scripts.iter()).copied().collect();
     if let Ok(w) = world(lua) {
         let d = w.d();
-        for top in std::iter::once(&p.root).chain(p.owned.iter()) {
-            if d.dom.get_by_ref(*top).is_none() {
-                continue;
-            }
-            for i in d.dom.descendants_of(*top) {
-                if matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
-                    code.insert(i.referent());
+        for p in &plugins {
+            for top in std::iter::once(&p.root).chain(p.owned.iter()) {
+                if d.dom.get_by_ref(*top).is_none() {
+                    continue;
+                }
+                for i in d.dom.descendants_of(*top) {
+                    if matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                        code.insert(i.referent());
+                    }
                 }
             }
         }
@@ -569,29 +599,37 @@ pub fn unload(rt: &Runtime, id: PluginId) {
     rt.stop_code_of(&code);
     // Its WebStreamClients' connections end with it.
     rustudio_engine::runtime::domains::services::close_streams_of(lua, &code);
-    for r in p.owned.iter().chain(p.mouse.iter()) {
-        let parented = world(lua).is_ok_and(|w| w.d().dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some()));
-        if parented {
-            rt.apply_parent(*r, Ref::none());
+    for p in &plugins {
+        for r in p.owned.iter().chain(p.mouse.iter()) {
+            let parented = world(lua).is_ok_and(|w| w.d().dom.get_by_ref(*r).is_some_and(|i| i.parent().is_some()));
+            if parented {
+                rt.apply_parent(*r, Ref::none());
+            }
         }
     }
     if let Ok(mut w) = world(lua) {
+        let modules = std::sync::Arc::make_mut(&mut w.core_scripts.modules);
         for r in &code {
-            w.core_scripts.modules.remove(r);
+            modules.remove(r);
         }
-        for r in p.owned.iter().chain(p.mouse.iter()).chain(std::iter::once(&p.root)) {
-            if w.d().dom.get_by_ref(*r).is_some() {
-                w.orphans.insert(*r);
+        for p in &plugins {
+            for r in p.owned.iter().chain(p.mouse.iter()).chain(std::iter::once(&p.root)) {
+                if w.d().dom.get_by_ref(*r).is_some() {
+                    w.orphans.insert(*r);
+                }
             }
         }
         w.gc_busy = true;
     }
-    rt.dispatch();
     if let Some(mut v) = vm(lua) {
         v.plugins.retain(|x| x.id != id);
         v.ui.retain(|u| u.plugin != id);
         v.ui_rev = v.ui_rev.wrapping_add(1);
     }
+    rt.dispatch();
+    // Ensure no callback triggered during unparenting left a runnable thread of
+    // this unloaded plugin queued behind its removal.
+    rt.stop_code_of(&code);
 }
 
 /// Every Ref the collector must keep: plugin roots and their objects.

@@ -6,9 +6,9 @@ use epaint::text::{Galley, LayoutJob, TextWrapMode, cursor::CCursor};
 use crate::{
     Align, Align2, AsIdSalt, AtomExt as _, AtomKind, AtomLayout, Atoms, Color32, Context,
     CursorIcon, Event, EventFilter, FontSelection, Frame, IMEPurpose, Id, IdSalt, ImeEvent,
-    IntoAtoms, IntoSizedResult, Key, KeyboardShortcut, Margin, Modifiers, NumExt as _, Response,
-    Sense, SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetInfo, WidgetWithState,
-    epaint,
+    IntoAtoms, IntoSizedResult, Key, KeyboardShortcut, LayerId, Margin, Modifiers, NumExt as _,
+    Response, Sense, SizedAtomKind, TextBuffer, TextStyle, Ui, Vec2, Widget, WidgetInfo,
+    WidgetWithState, epaint,
     os::OperatingSystem,
     output::OutputEvent,
     response,
@@ -20,6 +20,219 @@ use crate::{
 };
 
 use super::{TextEditOutput, TextEditState};
+
+/// Temp data key for the currently focused [`TextEdit`]'s laid-out text & row geometry,
+/// published each frame for native mobile text-selection bridges (e.g. iOS `UITextInput` /
+/// `UITextInteraction`).
+pub const RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY: &str = "rustudio_focused_text_snapshot";
+
+/// Temp data key for queued native text-selection / range-replacement commands coming back
+/// from the platform bridge (e.g. iOS `UITextInteraction` grabber drags, double-tap word
+/// select, loupe cursor moves, and `replace(_:withText:)`).
+pub const RUSTUDIO_NATIVE_TEXT_CMDS_KEY: &str = "rustudio_native_text_cmds";
+
+/// One visible visual row of a focused [`TextEdit`] in global egui points.
+#[derive(Clone, Debug)]
+pub struct RustudioFocusedTextRow {
+    pub rect: Rect,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
+    pub ends_with_newline: bool,
+    /// Screen-space X coordinate for every UTF-16 code unit boundary in `start_utf16..=end_utf16`.
+    pub x_offsets: Vec<f32>,
+}
+
+/// Snapshot of the focused [`TextEdit`]'s visible text window, selection range, and per-row
+/// glyph geometry in global egui points.
+#[derive(Clone, Debug)]
+pub struct RustudioFocusedTextSnapshot {
+    pub frame: u64,
+    pub widget_id: Id,
+    pub layer_id: LayerId,
+    pub editable: bool,
+    pub multiline: bool,
+    pub password: bool,
+    pub field_rect: Rect,
+    pub window_base_char: usize,
+    pub total_chars: usize,
+    pub text: String,
+    pub sel_start_utf16: u32,
+    pub sel_end_utf16: u32,
+    pub sel_start_char: usize,
+    pub sel_end_char: usize,
+    pub rows: Vec<RustudioFocusedTextRow>,
+    /// Keep UIKit first responder in selection-only (0pt `inputView`) mode even when
+    /// `sel_start == sel_end` and the keyboard is hidden (e.g. Script Editor `Text Select`
+    /// mode, Output Panel, or read-only selectable boxes).
+    pub keep_selection_responder: bool,
+    /// When `true` (default for `egui::TextEdit` and Output Panel), the snapshot is only
+    /// active while `ctx.memory(|m| m.focused()) == Some(widget_id)`. Set `false` for
+    /// custom non-egui focus owners like Play-mode Roblox `TextBox`.
+    pub requires_egui_focus: bool,
+}
+
+/// Command emitted by a native platform text-selection bridge (e.g. iOS `UITextInteraction`)
+/// to update a focused [`TextEdit`]'s selection or replace a character range.
+#[derive(Clone, Debug)]
+pub enum RustudioNativeTextCommand {
+    SetSelection {
+        widget_id_raw: u64,
+        start_char: usize,
+        end_char: usize,
+    },
+    ReplaceRange {
+        widget_id_raw: u64,
+        start_char: usize,
+        end_char: usize,
+        text: String,
+    },
+}
+
+/// Builds a [`RustudioFocusedTextSnapshot`] from an already laid-out [`Galley`] and its
+/// screen transform. Shared by `egui::TextEdit` and custom text widgets (e.g. Play-mode
+/// Roblox `TextBox`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_rustudio_text_snapshot_from_galley(
+    frame: u64,
+    widget_id: Id,
+    layer_id: LayerId,
+    editable: bool,
+    multiline: bool,
+    password: bool,
+    vis_clip: Rect,
+    to_global: TSTransform,
+    galley: &Galley,
+    galley_pos: crate::Pos2,
+    row_height: f32,
+    sel_lo_char: usize,
+    sel_hi_char: usize,
+) -> RustudioFocusedTextSnapshot {
+    let total_rows = galley.rows.len();
+    let total_chars: usize = galley
+        .rows
+        .iter()
+        .map(|r| r.char_count_including_newline().0)
+        .sum();
+    let base_offset = galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0);
+    let scale = to_global.scaling;
+    let vis_expand = vis_clip.expand(row_height * 2.0);
+
+    let (win_start_row, win_end_row) = if total_rows <= 400 && total_chars <= 24_000 {
+        (0, total_rows)
+    } else {
+        let mut vis_first = None;
+        let mut vis_last = 0usize;
+        for (idx, prow) in galley.rows.iter().enumerate() {
+            let r_global = to_global * prow.rect().translate(base_offset);
+            if r_global.max.y >= vis_expand.min.y && r_global.min.y <= vis_expand.max.y {
+                if vis_first.is_none() {
+                    vis_first = Some(idx);
+                }
+                vis_last = idx + 1;
+            }
+        }
+        let first = vis_first.unwrap_or(0);
+        let last = vis_last.max(first + 1).min(total_rows);
+        (first.saturating_sub(32), (last + 32).min(total_rows))
+    };
+
+    let window_base_char: usize = galley.rows[..win_start_row]
+        .iter()
+        .map(|r| r.char_count_including_newline().0)
+        .sum();
+
+    let mut text = String::new();
+    let mut rows = Vec::new();
+    let mut cur_char = window_base_char;
+    let mut cur_utf16: u32 = 0;
+    let mut sel_start_utf16: Option<u32> = None;
+    let mut sel_end_utf16: Option<u32> = None;
+
+    for prow in &galley.rows[win_start_row..win_end_row] {
+        let row_start_utf16 = cur_utf16;
+        let row_origin = to_global * (prow.pos + base_offset);
+        let row_h = prow.row.size.y.max(row_height) * scale;
+        let row_w = prow.row.size.x * scale;
+        let row_rect = Rect::from_min_size(row_origin, vec2(row_w, row_h));
+        let is_vis = rows.len() < 200
+            && row_rect.max.y >= vis_expand.min.y
+            && row_rect.min.y <= vis_expand.max.y;
+
+        let mut x_offsets = if is_vis {
+            Vec::with_capacity(prow.row.glyphs.len() + 2)
+        } else {
+            Vec::new()
+        };
+
+        for glyph in prow.row.glyphs.iter().filter(|g| !g.extra) {
+            if sel_start_utf16.is_none() && cur_char >= sel_lo_char {
+                sel_start_utf16 = Some(cur_utf16);
+            }
+            if sel_end_utf16.is_none() && cur_char >= sel_hi_char {
+                sel_end_utf16 = Some(cur_utf16);
+            }
+            let u16_len = glyph.chr.len_utf16() as u32;
+            if is_vis {
+                let gx = row_origin.x + glyph.pos.x * scale;
+                x_offsets.push(gx);
+                if u16_len == 2 {
+                    x_offsets.push(gx);
+                }
+            }
+            text.push(glyph.chr);
+            cur_char += 1;
+            cur_utf16 = cur_utf16.saturating_add(u16_len);
+        }
+
+        let row_end_utf16 = cur_utf16;
+        if sel_start_utf16.is_none() && cur_char >= sel_lo_char {
+            sel_start_utf16 = Some(cur_utf16);
+        }
+        if sel_end_utf16.is_none() && cur_char >= sel_hi_char {
+            sel_end_utf16 = Some(cur_utf16);
+        }
+
+        if is_vis {
+            x_offsets.push(row_origin.x + row_w);
+            rows.push(RustudioFocusedTextRow {
+                rect: row_rect,
+                start_utf16: row_start_utf16,
+                end_utf16: row_end_utf16,
+                ends_with_newline: prow.ends_with_newline,
+                x_offsets,
+            });
+        }
+
+        if prow.ends_with_newline {
+            text.push('\n');
+            cur_char += 1;
+            cur_utf16 = cur_utf16.saturating_add(1);
+        }
+    }
+
+    let sel_start_utf16 = sel_start_utf16.unwrap_or(cur_utf16);
+    let sel_end_utf16 = sel_end_utf16.unwrap_or(cur_utf16).max(sel_start_utf16);
+
+    RustudioFocusedTextSnapshot {
+        frame,
+        widget_id,
+        layer_id,
+        editable,
+        multiline,
+        password,
+        field_rect: vis_clip,
+        window_base_char,
+        total_chars,
+        text,
+        sel_start_utf16,
+        sel_end_utf16,
+        sel_start_char: sel_lo_char.min(total_chars),
+        sel_end_char: sel_hi_char.min(total_chars),
+        rows,
+        keep_selection_responder: !editable,
+        requires_egui_focus: true,
+    }
+}
 
 type LayouterFn<'t> = &'t mut dyn FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley>;
 
@@ -569,6 +782,146 @@ impl TextEdit<'_> {
         let mut cursor_range = None;
         let mut prev_cursor_range = None;
 
+        // rustudio patch: protect focus & prevent underlying TextEdit click-collapse
+        // while the user is touching or dragging one of this widget's touch selection
+        // handles or interacting with its floating Cut/Copy/Paste/Select All bar.
+        let handle_drag_key = id.with("rustudio_sel_handle_drag");
+        let cur_frame_nr = ui.ctx().cumulative_frame_nr();
+        let touching_own_sel_handle = if interactive {
+            let drag_active = ui
+                .ctx()
+                .data(|d| d.get_temp::<(bool, usize)>(handle_drag_key).is_some())
+                && ui.input(|i| i.pointer.primary_down());
+            let keep_focus_active = ui.ctx().data(|d| {
+                d.get_temp::<(Id, u64)>(Id::new("rustudio_touch_text_keep_focus"))
+                    .is_some_and(|(owner, until)| owner == id && cur_frame_nr <= until)
+            });
+            let press_on_handle = ui.ctx().data(|d| {
+                let owner = d.get_temp::<Id>(Id::new("rustudio_touch_sel_handles_owner"));
+                let prev_f = d
+                    .get_temp::<u64>(Id::new("rustudio_touch_sel_handles_frame"))
+                    .unwrap_or(0);
+                if owner == Some(id) && cur_frame_nr.saturating_sub(prev_f) <= 2 {
+                    d.get_temp::<Vec<Rect>>(Id::new("rustudio_touch_sel_handles"))
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|rects| {
+                ui.input(|i| {
+                    let down = i.pointer.primary_down() || i.pointer.primary_pressed();
+                    let p = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
+                    down && p.is_some_and(|pos| rects.iter().any(|r| r.contains(pos)))
+                })
+            });
+            let press_on_action_bar = ui.ctx().data(|d| {
+                let owner = d.get_temp::<Id>(Id::new("rustudio_touch_text_menu_owner"));
+                let prev_f = d
+                    .get_temp::<u64>(Id::new("rustudio_touch_text_menu_frame"))
+                    .unwrap_or(0);
+                if owner == Some(id) && cur_frame_nr.saturating_sub(prev_f) <= 2 {
+                    d.get_temp::<Rect>(Id::new("rustudio_touch_text_menu_rect"))
+                } else {
+                    None
+                }
+            })
+            .is_some_and(|rect| {
+                ui.input(|i| {
+                    let down = i.pointer.primary_down()
+                        || i.pointer.primary_pressed()
+                        || i.pointer.primary_released();
+                    let p = i.pointer.press_origin().or_else(|| i.pointer.interact_pos());
+                    down && p.is_some_and(|pos| rect.contains(pos))
+                })
+            });
+            if drag_active || keep_focus_active || press_on_handle || press_on_action_bar {
+                ui.memory_mut(|mem| mem.request_focus(id));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        // rustudio patch: drain native platform text-selection / replacement commands
+        // targeting this focused TextEdit (e.g. from iOS UITextInteraction).
+        let mut pending_native_selection: Option<(usize, usize)> = None;
+        let mut text_changed = false;
+        if interactive && ui.memory(|mem| mem.has_focus(id)) {
+            let my_raw_id = id.value();
+            let cmds: Vec<RustudioNativeTextCommand> = ui.ctx().data_mut(|d| {
+                let Some(mut all) =
+                    d.get_temp::<Vec<RustudioNativeTextCommand>>(Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY))
+                else {
+                    return Vec::new();
+                };
+                let mut mine = Vec::new();
+                let mut rest = Vec::new();
+                for cmd in all.drain(..) {
+                    let target = match &cmd {
+                        RustudioNativeTextCommand::SetSelection { widget_id_raw, .. }
+                        | RustudioNativeTextCommand::ReplaceRange { widget_id_raw, .. } => {
+                            *widget_id_raw
+                        }
+                    };
+                    if target == 0 || target == my_raw_id {
+                        mine.push(cmd);
+                    } else {
+                        rest.push(cmd);
+                    }
+                }
+                if rest.is_empty() {
+                    d.remove_temp::<Vec<RustudioNativeTextCommand>>(Id::new(
+                        RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+                    ));
+                } else {
+                    d.insert_temp(Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY), rest);
+                }
+                mine
+            });
+            for cmd in cmds {
+                match cmd {
+                    RustudioNativeTextCommand::SetSelection {
+                        start_char,
+                        end_char,
+                        ..
+                    } => {
+                        pending_native_selection = Some((start_char, end_char));
+                    }
+                    RustudioNativeTextCommand::ReplaceRange {
+                        start_char,
+                        end_char,
+                        text: replacement,
+                        ..
+                    } => {
+                        if text.is_mutable() {
+                            let len = text.as_str().chars().count();
+                            let lo = start_char.min(end_char).min(len);
+                            let hi = start_char.max(end_char).min(len);
+                            if lo < hi {
+                                text.delete_char_range(
+                                    epaint::text::CharIndex(lo)..epaint::text::CharIndex(hi),
+                                );
+                            }
+                            let mut ins = replacement;
+                            if !multiline {
+                                ins = ins.replace(['\r', '\n'], " ");
+                            }
+                            let inserted = if ins.is_empty() {
+                                0
+                            } else {
+                                text.insert_text(&ins, epaint::text::CharIndex(lo))
+                            };
+                            let next_pos = lo + inserted;
+                            pending_native_selection = Some((next_pos, next_pos));
+                            text_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         let owns_ime_events = ui.memory(|mem| mem.owns_ime_events(id));
         if !owns_ime_events && !state.cursor_purpose.is_selection() {
             // rustudio patch: only collapse cursor range when cancelling an
@@ -585,7 +938,6 @@ impl TextEdit<'_> {
             }
         }
 
-        let mut text_changed = false;
         let text_mutable = text.is_mutable();
 
         let mut handle_events = |ui: &Ui, galley: &mut Arc<Galley>, layouter, wrap_width, text| {
@@ -598,6 +950,18 @@ impl TextEdit<'_> {
                     CCursorRange::default()
                 };
                 prev_cursor_range = state.cursor.range(galley);
+
+                // rustudio patch: apply pending native selection/replacement cursor BEFORE
+                // handling `raw.events` so same-frame autocorrect (`ReplaceRange` followed
+                // by `Event::Text(" ")`) inserts at the post-replacement caret.
+                if let Some((start_c, end_c)) = pending_native_selection {
+                    let max_c = galley.end().index;
+                    let lo = epaint::text::CharIndex(start_c.min(max_c.0));
+                    let hi = epaint::text::CharIndex(end_c.min(max_c.0));
+                    let ccr = CCursorRange::two(CCursor::new(lo), CCursor::new(hi));
+                    state.cursor.set_char_range(Some(ccr));
+                    state.cursor_purpose = TextEditCursorPurpose::Selection;
+                }
 
                 let (changed, new_cursor_range) = events(
                     ui,
@@ -800,6 +1164,13 @@ impl TextEdit<'_> {
         response.flags -= response::Flags::FAKE_PRIMARY_CLICKED;
         let text_clip_rect = inner_rect;
         let painter = ui.painter_at(text_clip_rect.expand(1.0)); // expand to avoid clipping cursor
+        // UIKit draws its own insertion point. Keep the IME rect, selection,
+        // scrolling and native text snapshot even when we skip our caret.
+        let native_caret = |ui: &Ui| {
+            ui.ctx().data(|d| {
+                d.get_temp::<Id>(Id::new(super::RUSTUDIO_NATIVE_CARET_OWNER_KEY)) == Some(id)
+            })
+        };
 
         if interactive && let Some(pointer_pos) = response.interact_pointer_pos() {
             if response.hovered() && text.is_mutable() {
@@ -815,6 +1186,7 @@ impl TextEdit<'_> {
             if ui.visuals().text_cursor.preview
                 && response.hovered()
                 && ui.input(|i| i.pointer.is_moving())
+                && !native_caret(ui)
             {
                 // text cursor preview:
                 let cursor_rect = TSTransform::from_translation(
@@ -824,15 +1196,19 @@ impl TextEdit<'_> {
             }
 
             let is_being_dragged = ui.is_being_dragged(response.id);
-            let did_interact = state.cursor.pointer_interaction(
-                ui,
-                &response,
-                cursor_at_pointer,
-                &galley,
-                is_being_dragged,
-            );
+            let did_interact = if touching_own_sel_handle {
+                false
+            } else {
+                state.cursor.pointer_interaction(
+                    ui,
+                    &response,
+                    cursor_at_pointer,
+                    &galley,
+                    is_being_dragged,
+                )
+            };
 
-            if did_interact || response.clicked() {
+            if did_interact || (!touching_own_sel_handle && response.clicked()) {
                 ui.memory_mut(|mem| mem.request_focus(response.id));
                 state.cursor_purpose = TextEditCursorPurpose::Selection;
 
@@ -909,6 +1285,7 @@ impl TextEdit<'_> {
                 text_color,
             );
 
+            let mut handle_updated_range: Option<CCursorRange> = None;
             if has_focus && let Some(cursor_range) = state.cursor.range(&galley) {
                 let primary_cursor_rect = cursor_rect(&galley, &cursor_range.primary, row_height)
                     .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0));
@@ -937,6 +1314,7 @@ impl TextEdit<'_> {
                             &state.cursor_purpose
                         };
                         match cursor_purpose {
+                            TextEditCursorPurpose::Selection if native_caret(ui) => {}
                             TextEditCursorPurpose::Selection => {
                                 text_selection::visuals::paint_text_cursor(
                                     ui,
@@ -983,12 +1361,66 @@ impl TextEdit<'_> {
                     }
                 }
 
+                // rustudio patch: publish focused TextEdit geometry & text window for native
+                // iOS UIKit `UITextInput` / `UITextInteraction` text selection and non-iOS
+                // touch text callout menus (`touch_text_menu`). On non-iOS platforms, skip
+                // building the snapshot when the widget suppresses `touch_text_menu` (e.g.
+                // the Script Editor on Android/desktop, which uses its own touch toolbar),
+                // avoiding per-frame full-galley glyph/UTF-16 walks on large scripts.
+                let skip_snapshot = !cfg!(target_os = "ios")
+                    && ui.ctx().data(|d| {
+                        d.get_temp::<(Id, u64)>(Id::new("rustudio_touch_text_menu_suppress"))
+                            .is_some_and(|(sup_id, f)| {
+                                sup_id == id && cur_frame_nr.saturating_sub(f) <= 1
+                            })
+                    });
+                if !skip_snapshot && interactive && let Some(cr) = state.cursor.char_range() {
+                    let to_global = ui
+                        .ctx()
+                        .layer_transform_to_global(ui.layer_id())
+                        .unwrap_or_default();
+                    let vis_clip = to_global * ui.clip_rect().intersect(inner_rect.expand(4.0));
+                    let lo_c = cr.primary.index.0.min(cr.secondary.index.0);
+                    let hi_c = cr.primary.index.0.max(cr.secondary.index.0);
+                    let snap = build_rustudio_text_snapshot_from_galley(
+                        cur_frame_nr,
+                        id,
+                        ui.layer_id(),
+                        text.is_mutable(),
+                        multiline,
+                        password,
+                        vis_clip,
+                        to_global,
+                        &galley,
+                        galley_pos,
+                        row_height,
+                        lo_c,
+                        hi_c,
+                    );
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new(RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY), snap);
+                    });
+                }
+
                 // rustudio patch: iOS/Android-style draggable teardrop selection handles
                 // whenever a non-empty text selection is active on a touch screen
                 // (works for both editable inputs and read-only selectable boxes).
-                let touch_handles_enabled =
-                    cfg!(any(target_os = "ios", target_os = "android"))
-                        || ui.input(|i| i.has_touch_screen());
+                // On native iOS, Apple's official UIKit `UITextInteraction` provides native
+                // grabber handles, magnifying loupe, and callout menu, so skip duplicate
+                // custom egui handles unless explicitly disabled.
+                let native_ios_handles = cfg!(target_os = "ios")
+                    && ui.ctx().data(|d| {
+                        d.get_temp::<bool>(Id::new("rustudio_ios_native_sel_enabled"))
+                            .unwrap_or(true)
+                    });
+                let touch_handles_enabled = !native_ios_handles
+                    && (cfg!(any(target_os = "ios", target_os = "android"))
+                        || ui.input(|i| i.has_touch_screen()));
+                if !ui.input(|i| i.pointer.primary_down()) {
+                    ui.ctx().data_mut(|d| {
+                        d.remove_temp::<(bool, usize)>(handle_drag_key);
+                    });
+                }
                 if touch_handles_enabled
                     && interactive
                     && let Some(mut cr) = state.cursor.char_range()
@@ -1002,24 +1434,37 @@ impl TextEdit<'_> {
                             .unwrap_or_default();
                         let offset = galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0);
                         let vis_clip = to_global * ui.clip_rect().intersect(inner_rect.expand(4.0));
-                        let lo_rect = to_global
-                            * cursor_rect(&galley, &CCursor::new(lo_idx), row_height)
+                        let active_drag = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<(bool, usize)>(handle_drag_key));
+                        // While dragging a handle, keep that handle's Area ID bound to
+                        // `cr.primary` (the moving end under the user's finger) and the
+                        // opposite handle bound to `cr.secondary` (the pinned anchor) so
+                        // dragging one handle past the other never flips or teleports them.
+                        let (start_c, end_c) = match active_drag {
+                            Some((true, _)) => (cr.primary.index, cr.secondary.index),
+                            Some((false, _)) => (cr.secondary.index, cr.primary.index),
+                            None => (lo_idx, hi_idx),
+                        };
+                        let start_rect = to_global
+                            * cursor_rect(&galley, &CCursor::new(start_c), row_height)
                                 .translate(offset);
-                        let hi_rect = to_global
-                            * cursor_rect(&galley, &CCursor::new(hi_idx), row_height)
+                        let end_rect = to_global
+                            * cursor_rect(&galley, &CCursor::new(end_c), row_height)
                                 .translate(offset);
                         let handle_col = Color32::from_rgb(10, 132, 255); // iOS tint blue
-                        let hit_r = 16.0_f32;
-                        let knob_r = 5.5_f32;
+                        let hit_r = 22.0_f32;
+                        let knob_r = 6.0_f32;
                         let handles_key = crate::Id::new("rustudio_touch_sel_handles");
-                        let cur_frame = ui.ctx().cumulative_frame_nr();
                         let handles_frame_key = crate::Id::new("rustudio_touch_sel_handles_frame");
+                        let handles_owner_key = crate::Id::new("rustudio_touch_sel_handles_owner");
 
-                        let mut paint_handle = |is_start: bool, caret: Rect| {
+                        let mut drag_scroll_rect: Option<Rect> = None;
+                        let mut paint_handle = |is_start_id: bool, caret: Rect, is_top_visual: bool, opp_idx: usize| {
                             if !vis_clip.intersects(caret.expand(2.0)) {
                                 return;
                             }
-                            let knob_center = if is_start {
+                            let knob_center = if is_top_visual {
                                 crate::Pos2::new(caret.center().x, caret.min.y - knob_r + 0.5)
                             } else {
                                 crate::Pos2::new(caret.center().x, caret.max.y + knob_r - 0.5)
@@ -1030,16 +1475,17 @@ impl TextEdit<'_> {
                             );
                             ui.ctx().data_mut(|d| {
                                 let prev_f = d.get_temp::<u64>(handles_frame_key).unwrap_or(0);
-                                let mut list = if prev_f == cur_frame {
+                                let mut list = if prev_f == cur_frame_nr {
                                     d.get_temp::<Vec<Rect>>(handles_key).unwrap_or_default()
                                 } else {
-                                    d.insert_temp(handles_frame_key, cur_frame);
+                                    d.insert_temp(handles_frame_key, cur_frame_nr);
                                     Vec::new()
                                 };
                                 list.push(hit_rect);
                                 d.insert_temp(handles_key, list);
+                                d.insert_temp(handles_owner_key, id);
                             });
-                            let h_id = id.with(if is_start {
+                            let h_id = id.with(if is_start_id {
                                 "rustudio_sel_handle_start"
                             } else {
                                 "rustudio_sel_handle_end"
@@ -1047,11 +1493,13 @@ impl TextEdit<'_> {
                             crate::Area::new(h_id)
                                 .order(crate::Order::Foreground)
                                 .fixed_pos(hit_rect.min)
+                                .default_size(hit_rect.size())
                                 .constrain(false)
+                                .sense(Sense::hover())
                                 .show(ui.ctx(), |ui| {
                                     let (_, h_resp) = ui.allocate_exact_size(
                                         hit_rect.size(),
-                                        Sense::click_and_drag(),
+                                        Sense::drag(),
                                     );
                                     let p = ui.painter();
                                     let active = h_resp.dragged() || h_resp.is_pointer_button_down_on();
@@ -1066,43 +1514,66 @@ impl TextEdit<'_> {
                                     p.circle_filled(knob_center, r_draw + 1.0, Color32::WHITE);
                                     p.circle_filled(knob_center, r_draw, handle_col);
                                     if active {
+                                        // Keep TextEdit focused WITHOUT clearing `o.ime` so an
+                                        // already-open soft keyboard never disappears/reappears.
                                         ui.memory_mut(|m| m.request_focus(id));
-                                        ui.output_mut(|o| o.ime = None);
+                                    }
+                                    if h_resp.drag_started()
+                                        || (active && active_drag.is_none())
+                                    {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(handle_drag_key, (is_start_id, opp_idx));
+                                        });
                                     }
                                     if h_resp.dragged()
                                         && let Some(ptr) = h_resp.interact_pointer_pos()
                                     {
+                                        let anchor = ui
+                                            .ctx()
+                                            .data(|d| d.get_temp::<(bool, usize)>(handle_drag_key))
+                                            .filter(|(which, _)| *which == is_start_id)
+                                            .map_or(opp_idx, |(_, a)| a);
                                         let local_ptr = to_global.inverse() * ptr;
                                         let sample = crate::Pos2::new(
                                             local_ptr.x,
-                                            local_ptr.y + if is_start { knob_r + row_height * 0.45 } else { -(knob_r + row_height * 0.45) },
+                                            local_ptr.y
+                                                + if is_top_visual {
+                                                    knob_r + row_height * 0.45
+                                                } else {
+                                                    -(knob_r + row_height * 0.45)
+                                                },
                                         );
                                         let next_c = galley.cursor_from_pos(
                                             sample - galley_pos + vec2(galley.rect.left(), 0.0),
                                         );
-                                        let (new_lo, new_hi) = if is_start {
-                                            (next_c.index, hi_idx)
-                                        } else {
-                                            (lo_idx, next_c.index)
-                                        };
-                                        if new_lo != new_hi {
-                                            cr = if is_start {
-                                                CCursorRange::two(CCursor::new(new_lo), CCursor::new(new_hi))
-                                            } else {
-                                                CCursorRange::two(CCursor::new(new_hi), CCursor::new(new_lo))
-                                            };
+                                        if next_c.index.0 != anchor {
+                                            cr = CCursorRange::two(
+                                                CCursor::new(epaint::text::CharIndex(anchor)),
+                                                next_c,
+                                            );
                                             state.cursor.set_char_range(Some(cr));
-                                            state.cursor_purpose = TextEditCursorPurpose::Selection;
+                                            state.cursor_purpose =
+                                                TextEditCursorPurpose::Selection;
+                                            handle_updated_range = Some(cr);
+                                            let active_local = cursor_rect(&galley, &next_c, row_height)
+                                                .translate(offset);
+                                            drag_scroll_rect = Some(active_local);
                                             ui.ctx().request_repaint();
                                         }
                                     }
                                 });
                         };
 
-                        paint_handle(true, lo_rect);
-                        paint_handle(false, hi_rect);
+                        paint_handle(true, start_rect, start_c <= end_c, end_c.0);
+                        paint_handle(false, end_rect, end_c < start_c, start_c.0);
+                        if let Some(r) = drag_scroll_rect {
+                            ui.scroll_to_rect(r, None);
+                        }
                     }
                 }
+            }
+            if let Some(updated) = handle_updated_range {
+                cursor_range = Some(updated);
             }
         }
 

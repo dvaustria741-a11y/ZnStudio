@@ -27,26 +27,34 @@ impl Chunk {
 
         let data = if header.compressed_len == 0 {
             log::trace!("No compression");
-            let mut data = Vec::with_capacity(header.len as usize);
-            reader.take(header.len as u64).read_to_end(&mut data)?;
-            data
+            reader.read_bytes(header.len as usize)?
         } else {
-            let mut compressed_data = Vec::with_capacity(header.compressed_len as usize);
-            reader
-                .take(header.compressed_len as u64)
-                .read_to_end(&mut compressed_data)?;
+            let compressed_data = reader.read_bytes(header.compressed_len as usize)?;
 
-            if &compressed_data[0..4] == ZSTD_MAGIC_NUMBER {
+            if compressed_data.starts_with(ZSTD_MAGIC_NUMBER) {
                 log::trace!("ZSTD compression");
-                zstd::bulk::decompress(&compressed_data, header.len as usize)?
+                let mut decoder = zstd::stream::read::Decoder::new(&compressed_data[..])?;
+                let data = decoder.read_bytes(header.len as usize)?;
+                let mut extra = [0u8; 1];
+                if decoder.read(&mut extra)? != 0 {
+                    return Err(malformed("a chunk's length is wrong"));
+                }
+                data
             } else {
                 log::trace!("LZ4 compression");
+                // (LZ4 makes at most 255 bytes from one. A damaged length
+                // beyond that would be gigabytes, made before decompressing.)
+                if header.len as usize / 255 > compressed_data.len() {
+                    return Err(malformed("a chunk's length is not possible"));
+                }
                 lz4_flex::block::decompress(&compressed_data, header.len as usize)
                     .map_err(io::Error::other)?
             }
         };
 
-        assert_eq!(data.len(), header.len as usize);
+        if data.len() != header.len as usize {
+            return Err(malformed("a chunk's length is wrong"));
+        }
 
         Ok(Chunk {
             name: header.name,
@@ -166,6 +174,10 @@ impl fmt::Display for ChunkHeader {
     }
 }
 
+fn malformed(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("Malformed file: {why}"))
+}
+
 fn decode_chunk_header<R: Read>(source: &mut R) -> io::Result<ChunkHeader> {
     let mut name = [0; 4];
     source.read_exact(&mut name)?;
@@ -175,10 +187,7 @@ fn decode_chunk_header<R: Read>(source: &mut R) -> io::Result<ChunkHeader> {
     let reserved = source.read_le_u32()?;
 
     if reserved != 0 {
-        panic!(
-            "Chunk reserved space was not zero, it was {}. This chunk may be malformed.",
-            reserved
-        );
+        return Err(malformed("a chunk's reserved space is not zero"));
     }
 
     Ok(ChunkHeader {

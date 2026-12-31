@@ -2748,6 +2748,7 @@ fn bee_animate_multi_rig_project_round_trip() {
     assert_ne!(head(&bee.inner.state).rot,head(&other.state).rot);
     bee.extras.camera_fx.enabled = true;
     bee.extras.camera_fx.keys.insert(0, CameraKey::capture(ctx.cam));
+    bee.extras.camera_fx.keys.insert(2400, CameraKey::capture(ctx.cam));
     bee.extras.camera_fx.easing.insert(0,[0.1,0.7]);
     let saved = bee.encode(ctx.doc).unwrap();
     #[cfg(not(target_arch = "wasm32"))]
@@ -2999,7 +3000,7 @@ fn bee_mcp_r15_author_sample_history_and_save() {
     crate::anim_editor::rig::save_clip_to_anim_saves(&mut doc,&mut rig,&existing,"Existing").unwrap();
     ed.game.doc=doc;
     let mut call=|name:&str,args:J|->Result<J,String>{
-        let Step::Done(response)=ed.mcp_call(name,&args) else{panic!("async")};
+        let Step::Done(response)=ed.mcp_call(&context,name,&args) else{panic!("async")};
         if response.is_error{return Err(response.summary())}
         Ok(serde_json::from_str(response.content[0]["text"].as_str().unwrap()).unwrap())
     };

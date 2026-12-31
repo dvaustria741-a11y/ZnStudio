@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn get_text_size_matches_studio() {
         if face_path("rbxasset://fonts/families/SourceSansPro.json", 400, false).is_none() {
-            eprintln!("no Studio content folder: skipped");
+            rustudio_core::test_files::skip("Roblox Studio's fonts");
             return;
         }
         let cases: &[(&str, f32, &str, f32, [f32; 2])] = &[

@@ -41,6 +41,25 @@ const ROOT_CLASSES: &[&str] = &[
     "ServiceProvider",
 ];
 
+/// settings() / UserSettings() themselves.
+fn is_settings_root(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    d.class_of(r).is_some_and(|c| matches!(c.as_str(), "GlobalSettings" | "UserSettings"))
+}
+
+/// One of a settings root's services (GameSettings, UserGameSettings…).
+pub fn is_settings_service(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    d.class_of(r).is_some_and(|c| is_settings_service_class(&c))
+        && d.dom.get_by_ref(r).is_some_and(|i| is_settings_root(d, i.parent()))
+}
+
+/// A settings root or one of its services: nothing clones, nothing is
+/// added under them (REE tools/parity/expected/global_settings_tree.txt
+/// "clone child error Rendering cannot be cloned", "add root error Not
+/// allowed to add that under settings").
+pub fn in_settings_tree(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    is_settings_root(d, r) || is_settings_service(d, r)
+}
+
 const REFUSED: &[&str] = &[
     "AdService", "AnalyticsService", "AnimationFromVideoCreatorService", "AssetDeliveryProxy", "AvatarCreationService",
     "AvatarEditorService", "BadgeService", "CaptureService", "ChangeHistoryService", "Chat", "CommerceService",

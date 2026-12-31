@@ -116,6 +116,11 @@ impl PlayerApp {
         rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
+        if std::env::var_os("RUSTUDIO_GAME_CLOCK").is_none() {
+            if let Some(sim_dt) = rustudio_core::sim_clock::dt_f64() {
+                rustudio_engine::runtime::advance_sim_clock_frame(sim_dt);
+            }
+        }
         let ctx = ui.ctx().clone();
         if rustudio_engine::fallback::poll(&ctx) {
             rustudio_engine::ti::install(&ctx);
@@ -132,6 +137,8 @@ impl PlayerApp {
         game.frame_no += 1;
         rustudio_core::load_trace::frame(game.frame_no - 1, dt as f64 * 1000.0);
         game.poll_assets();
+        game.tick_effects(&ctx);
+        game.game_keys(&ctx, true);
         if let Some(net) = &mut self.network {
             let step = game.play_step(dt);
             if let Err(e) = net.tick(game, &mut self.host, &ctx, step, self.run.input.shift) {
@@ -143,14 +150,15 @@ impl PlayerApp {
                 self.run.start_play = false;
                 self.run.play_started.get_or_insert_with(rustudio_core::sim_clock::now);
                 if game.fixed_dt.is_some() {
-                    *self.run.play_game_time.get_or_insert(0.0) += step;
+                    self.run.advance_play_game_time(step, game.fixed_dt);
                 }
             }
         } else if game.is_playing() {
             let step = game.play_step(dt);
             if game.fixed_dt.is_some() {
-                *self.run.play_game_time.get_or_insert(0.0) += step;
+                self.run.advance_play_game_time(step, game.fixed_dt);
             }
+            game.pre_capture_focused_client_input(&ctx);
             let _scope = rustudio_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
             if rustudio_core::motion_trace::on() {
@@ -172,8 +180,10 @@ impl PlayerApp {
             }
         }
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
+        if game.is_playing() {
+            game.drain_play_clients_for_render(None);
+        }
         game.scene.sync(&mut game.doc);
-        game.game_keys(&ctx, true);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
             let _scope = rustudio_core::bench::scope("viewport");
             game.player_viewport(ui, self.run.started);
@@ -214,6 +224,7 @@ impl PlayerApp {
                     ui.allocate_rect(rect, egui::Sense::click_and_drag());
                 });
         }
+        game.show_microphone(&ctx);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
@@ -311,6 +322,7 @@ pub fn run() -> eframe::Result<()> {
     let mut result = None;
     let mut headless = false;
     let mut no_render = false;
+    let mut device_scale: Option<f32> = None;
     let mut show_core_ui: Option<bool> = None;
     let mut multi_clients: Option<usize> = None;
     let mut args = argv.iter().skip(1).cloned();
@@ -433,7 +445,7 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match HarnessAction::parse_rdrag(&v) {
                     Some(x) => actions.extend(x),
-                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
+                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS[:X,Y])"),
                 }
             }
             "--clients" => {
@@ -510,12 +522,22 @@ pub fn run() -> eframe::Result<()> {
                 headless = true;
                 no_render = true;
             }
+            "--device-scale" => {
+                let v = args.next().unwrap_or_default();
+                match offscreen::parse_device_scale(&v) {
+                    Some(s) => device_scale = Some(s),
+                    None => {
+                        eprintln!("--device-scale: can't read {v:?} (a scale above 0, at most 8: 1.5, 2)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--show-core-ui" => show_core_ui = Some(true),
             "--hide-core-ui" | "--no-core-ui" => show_core_ui = Some(false),
             // (read at the start of main)
             "--audio" | "--play" | "--play-only" | "--no-ui" => {}
             "-h" | "--help" => {
-                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--seconds N] [--result FILE]");
+                println!("usage: rustudio-player [PLACE] [--clients N | --play-multi N] [--luau server|client[:N] FILE@S] [--headless | --no-render] [--device-scale S] [--seconds N] [--result FILE]");
                 println!("       rustudio-player [PLACE] --play-host IP:PORT --play-invite NEW_FILE");
                 println!("       rustudio-player --play-connect IP:PORT --play-invite FILE");
                 return Ok(());
@@ -527,6 +549,7 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if device_scale.is_some() && !headless { invalid("--device-scale: only with --headless or --no-render (a window takes its display's scale)"); }
     if invite.is_some() && network_addr.is_none() { invalid("--play-invite requires --play-host or --play-connect"); }
     let network = network_addr.map(|(hosting, addr)| {
         let path = invite.as_ref().unwrap_or_else(|| invalid("--play-invite FILE is required"));
@@ -593,6 +616,8 @@ pub fn run() -> eframe::Result<()> {
             shot_lines: Vec::new(),
             from_play,
             play_started: None,
+            playtest_only: false,
+            playtest_seen: false,
             play_game_time: None,
             frame_ms: Vec::new(),
             last_frame: None,
@@ -625,12 +650,31 @@ pub fn run() -> eframe::Result<()> {
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: [width, height], render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options {
+                size: [width, height],
+                render: !no_render,
+                paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                scale: device_scale.unwrap_or(1.0),
+            },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,
+            |_| false,
         );
         drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));
+    }
+    // A window a person plays in (not a scripted, timed or measured run).
+    if run.bench.is_none()
+        && run.profile.is_none()
+        && run.screenshot.is_none()
+        && run.shots.is_empty()
+        && run.input.actions.is_empty()
+        && run.result.is_none()
+        && run.end_after.is_none()
+        && !run.fail_on_error
+        && !rustudio_core::sim_clock::on()
+    {
+        rustudio_engine::microphone::shared().arm();
     }
     // The standalone player has no redraw pacing of its own (the editor's
     // native_loop.rs paces mailbox frames): it keeps vsync.
@@ -675,4 +719,75 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     let i = argv.iter().position(|a| a == "--window")?;
     let (w, h) = argv.get(i + 1)?.split_once('x')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustudio_engine::runtime::Side;
+
+    /// Single-frame key taps (pressed and released within one `RawInput`, like
+    /// `--key Backtick@T` or a quick user tap) must reach `UserInputService.InputBegan`
+    /// in the same `play_tick` frame as held keys when `game_keys` runs before `play_tick`.
+    #[test]
+    fn single_frame_key_tap_reaches_same_play_tick_as_held_key() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local uis = game:GetService("UserInputService")
+                _G.seen = {}
+                uis.InputBegan:Connect(function(inp)
+                    table.insert(_G.seen, inp.KeyCode.Name)
+                end)
+            "#),
+            None
+        );
+
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        // Held key W + single-frame tap E in the same RawInput.
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::E,
+            physical_key: Some(egui::Key::E),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::E,
+            physical_key: Some(egui::Key::E),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        game.phys.ingest(&raw);
+        ctx.begin_pass(raw);
+        game.game_keys(&ctx, true);
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        ctx.end_pass().textures_delta.clear();
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hasW, hasE = false, false
+                for _, k in _G.seen do
+                    if k == "W" then hasW = true end
+                    if k == "E" then hasE = true end
+                end
+                assert(hasW and hasE, "expected both W and E in same frame, got: " .. table.concat(_G.seen, ","))
+            "#),
+            None
+        );
+    }
 }

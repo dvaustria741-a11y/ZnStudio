@@ -25,7 +25,6 @@ Blender files at runtime.
   shoulder joint, spine, drivers and separate pole widgets are outside this
   implementation.
 
-The geometry is listed in [the mechanics reference](../../).
 The solver projects a bend direction onto the plane perpendicular to the
 reach vector and uses the cosine rule for the lower segment angle. It
 preserves the keyed orientation offset and clamps the distance to the

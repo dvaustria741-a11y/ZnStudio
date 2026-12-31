@@ -57,6 +57,13 @@ pub fn call(lua: &Lua, class: &str, name: &str, _this: Ref, args: &MultiValue) -
             // Applied after the caller yields (measured in Studio: right after
             // the call IsActivated is still true and the tool still the old
             // one; Deactivation then sees the new tool).
+            // A copy in a running DataModel picks the playtest's tool.
+            if world(lua)?.mode != rustudio_engine::runtime::RunMode::Edit {
+                if let Ok(mut p) = PLAY_TOOL.lock() {
+                    *p = Some(tool.name.to_string());
+                }
+                return ret0();
+            }
             if let Ok(mut p) = PENDING_TOOL.lock() {
                 *p = Some(tool.name.to_string());
             }
@@ -219,6 +226,13 @@ fn push(lua: &Lua, req: vm::EditorRequest) {
     if let Some(mut v) = vm::vm(lua) {
         v.requests.push(req);
     }
+}
+
+/// A SelectRibbonTool from a plugin's copy in a Play DataModel.
+static PLAY_TOOL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn take_play_tool() -> Option<String> {
+    PLAY_TOOL.lock().ok()?.take()
 }
 
 /// A SelectRibbonTool waiting for the end of the frame.

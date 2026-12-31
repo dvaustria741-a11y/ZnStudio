@@ -57,18 +57,38 @@ impl LegacyMessages {
             return;
         }
         let doc::Marks::Some(marks) = marks else { return };
+        let mut any_tree = false;
         for m in marks {
             let doc::Mark::Tree(t) = m else { continue };
-            if !d.exists(*t) || !shown_under(d, *t, ws, pg) {
+            any_tree = true;
+            let Some(inst) = d.dom.get_by_ref(*t) else {
+                continue;
+            };
+            let self_msg = matches!(inst.class.as_str(), "Message" | "Hint");
+            if inst.children().is_empty() {
+                if !self_msg {
+                    continue;
+                }
+                if shown_under(d, *t, ws, pg) && !self.list.contains(t) {
+                    self.list.push(*t);
+                }
                 continue;
             }
-            for r in d.subtree(*t) {
-                if is_message(d, r) && !self.list.contains(&r) {
-                    self.list.push(r);
+            if !shown_under(d, *t, ws, pg) {
+                continue;
+            }
+            for child in d.dom.descendants_of(*t) {
+                if matches!(child.class.as_str(), "Message" | "Hint") {
+                    let r = child.referent();
+                    if !self.list.contains(&r) {
+                        self.list.push(r);
+                    }
                 }
             }
         }
-        self.list.retain(|r| d.exists(*r) && is_message(d, *r) && shown_under(d, *r, ws, pg));
+        if any_tree && !self.list.is_empty() {
+            self.list.retain(|r| d.exists(*r) && is_message(d, *r) && shown_under(d, *r, ws, pg));
+        }
     }
 }
 

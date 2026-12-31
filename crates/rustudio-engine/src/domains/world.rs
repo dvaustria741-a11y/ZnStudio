@@ -31,13 +31,15 @@ use crate::runtime::*;
 #[path = "world_part.rs"]
 pub mod part;
 #[path = "world_camera.rs"]
-mod camera;
+pub(crate) mod camera;
 #[path = "world_constraints.rs"]
 mod constraints;
 #[path = "world_terrain.rs"]
 mod terrain;
 #[path = "world_misc.rs"]
 pub mod misc;
+#[path = "procedural_model.rs"]
+pub mod procedural_model;
 #[path = "world_controls.rs"]
 pub mod controls;
 #[path = "world_drag.rs"]
@@ -70,6 +72,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("JoinToOutsiders", "Workspace"),
     ("UnjoinFromOutsiders", "Workspace"),
     ("PGSIsEnabled", "Workspace"),
+    ("CalculateJumpHeight", "Workspace"),
+    ("CalculateJumpPower", "Workspace"),
+    ("CalculateJumpDistance", "Workspace"),
     // Collision groups (WorldRoot & PhysicsService)
     ("RegisterCollisionGroup", "WorldRoot"),
     ("UnregisterCollisionGroup", "WorldRoot"),
@@ -217,6 +222,9 @@ pub const METHODS: &[(&str, &str)] = &[
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
+    // Present in Studio reflection but omitted from the public dump.
+    // Game scripts can connect; toggling a pair does not notify them.
+    ("CollisionGroupCollidableChanged", "PhysicsService"),
     // play.rs fires these beside Touched / TouchEnded (Studio does).
     ("LocalSimulationTouched", "BasePart"),
     ("StoppedTouching", "BasePart"),
@@ -266,6 +274,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     if let Some(r) = controls::call(lua, name, this, &class, args) {
         return Some(r);
     }
+    if let Some(r) = procedural_model::call(lua, name, this, &class, args) {
+        return Some(r);
+    }
     misc::call(lua, name, this, &class, args)
 }
 
@@ -282,6 +293,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if let Some(v) = controls::prop_get(lua, r, class, key)? {
         return Ok(Some(v));
     }
+    if let Some(v) = procedural_model::prop_get(lua, r, class, key)? {
+        return Ok(Some(v));
+    }
     misc::prop_get(lua, r, class, key)
 }
 
@@ -289,6 +303,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     Ok(part::newindex(lua, r, class, key, value)?
         || camera::newindex(lua, r, class, key, value)?
         || constraints::newindex(lua, r, class, key, value)?
+        || procedural_model::newindex(lua, r, class, key, value)?
         || misc::newindex(lua, r, class, key, value)?
         || controls::newindex(lua, r, class, key, value)?)
 }
@@ -297,6 +312,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("TrussPart", "Size"))
         || camera::write_acts(class, key)
         || constraints::write_acts(class, key)
+        || procedural_model::write_acts(class, key)
         || misc::write_acts(class, key)
 }
 
@@ -313,6 +329,12 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
 
 pub fn on_enter(lua: &Lua) {
     groups::on_enter(lua);
+}
+
+/// The render step's camera work after the PreRender handlers
+/// (camera::screen_current): whether it queued signals.
+pub fn render_step(lua: &Lua) -> mlua::Result<bool> {
+    camera::screen_current(lua)
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
@@ -371,7 +393,9 @@ pub(crate) mod util {
     pub fn vec3_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec3> {
         match arg(args, i) {
             Value::Nil => Err(missing(i)),
-            v => ud::<LVector3>(&v).map(|v| v.0).ok_or_else(|| rt_err("Unable to cast value to Vector3")),
+            v => ud::<LVector3>(&v)
+                .map(|v| v.0)
+                .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", crate::runtime::ext::cast_type_name(&v)))),
         }
     }
     pub fn enum_item(lua: &Lua, ty: &str, name: &str) -> mlua::Result<Value> {
@@ -417,10 +441,8 @@ pub(crate) mod util {
         rustudio_render::scene::vec3_of(d.prop(r, name))
     }
     /// An attachment's world frame (walking nested Attachment / Bone chains
-    /// up to its hosting BasePart, applying Bone.Transform). None when it
-    /// isn't under a BasePart.
+    /// up to its hosting BasePart, Model, or Camera, applying Bone.Transform).
     pub fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
-        rustudio_core::body::attachment_part(d, a)?;
         rustudio_core::attachment::world(d, a, true)
     }
     /// Whether `r` is under Workspace.

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -99,6 +99,7 @@ pub enum MobileAction {
     Separate,
     // Drawers / panels
     DrawerExplorer,
+    DrawerBrowser,
     DrawerProps,
     DrawerOutput,
     DrawerToolbox,
@@ -174,6 +175,7 @@ impl MobileAction {
         Self::DrawerPlugins,
         Self::DrawerAssets,
         Self::DrawerAssistant,
+        Self::DrawerBrowser,
         Self::DrawerRigs,
         Self::DrawerProfiler,
         Self::DrawerController,
@@ -228,6 +230,7 @@ impl MobileAction {
             Self::Negate => "Negate",
             Self::Separate => "Separate",
             Self::DrawerExplorer => "Explorer",
+            Self::DrawerBrowser => "Browser",
             Self::DrawerProps => "Properties",
             Self::DrawerOutput => "Output",
             Self::DrawerToolbox => "Toolbox",
@@ -274,6 +277,7 @@ impl MobileAction {
             Self::Intersect => "Isect",
             Self::Separate => "Split",
             Self::DrawerExplorer => "Explorer",
+            Self::DrawerBrowser => "Tab",
             Self::DrawerProps => "Props",
             Self::DrawerOutput => "Output",
             Self::DrawerToolbox => "Toolbox",
@@ -339,6 +343,7 @@ impl MobileAction {
             Self::Negate => "square-minus",
             Self::Separate => "squares",
             Self::DrawerExplorer => "list-tree",
+            Self::DrawerBrowser => "world",
             Self::DrawerProps => "list-details",
             Self::DrawerOutput => "terminal",
             Self::DrawerToolbox => "package",
@@ -401,6 +406,7 @@ impl MobileAction {
             | Self::Insert => "Edit",
             Self::DrawerExplorer
             | Self::DrawerProps
+            | Self::DrawerBrowser
             | Self::DrawerOutput
             | Self::DrawerToolbox
             | Self::DrawerTerrain
@@ -915,6 +921,7 @@ impl MobileLayoutConfig {
                             MenuItem::Action { action: MobileAction::DrawerPlugins },
                             MenuItem::Action { action: MobileAction::DrawerAssets },
                             MenuItem::Action { action: MobileAction::DrawerAssistant },
+                            MenuItem::Action { action: MobileAction::DrawerBrowser },
                             MenuItem::Action { action: MobileAction::DrawerRigs },
                             MenuItem::Action { action: MobileAction::DrawerProfiler },
                         ],
@@ -1051,6 +1058,7 @@ impl MobileLayoutConfig {
                             MobileAction::DrawerPlugins,
                             MobileAction::DrawerAssets,
                             MobileAction::DrawerAssistant,
+                            MobileAction::DrawerBrowser,
                             MobileAction::DrawerRigs,
                             MobileAction::DrawerProfiler,
                         ],
@@ -1653,6 +1661,30 @@ impl MobileLayoutConfig {
                 }
             }
         }
+        // v11 first placed Tab after Explorer. v12 groups it with Assistant.
+        // Keep deliberate removals and custom positions in v11 layouts.
+        if saved_version < 12 {
+            use MobileAction::{DrawerAssistant, DrawerBrowser, DrawerExplorer};
+            for widget in &mut self.widgets {
+                let WidgetKind::Bar { items, .. } = &mut widget.kind else { continue };
+                if widget.id == "drawers" {
+                    changed |= migrate_browser_position(
+                        items, saved_version, MAX_ITEMS_PER_BAR,
+                        [DrawerExplorer, DrawerAssistant, DrawerBrowser].map(|action| MenuItem::Action { action }),
+                    );
+                }
+                for item in items {
+                    if let MenuItem::Dropdown { id, items, .. } = item {
+                        if id == "dd_panels" {
+                            changed |= migrate_browser_position(
+                                items, saved_version, MAX_ITEMS_PER_DROPDOWN,
+                                [DrawerExplorer, DrawerAssistant, DrawerBrowser],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         changed
     }
 
@@ -1683,6 +1715,28 @@ impl MobileLayoutConfig {
             let _ = std::fs::write(&path, json);
         }
     }
+}
+
+fn migrate_browser_position<T: PartialEq>(
+    items: &mut Vec<T>,
+    saved_version: u32,
+    limit: usize,
+    [explorer, assistant, browser]: [T; 3],
+) -> bool {
+    let assistant_index = items.iter().position(|item| *item == assistant);
+    if let Some(index) = items.iter().position(|item| *item == browser) {
+        if index == 0 || items[index - 1] != explorer || assistant_index.is_none() {
+            return false;
+        }
+        items.remove(index);
+    } else if saved_version >= 11 || items.len() >= limit
+        || (assistant_index.is_none() && !items.contains(&explorer))
+    {
+        return false;
+    }
+    let at = items.iter().position(|item| *item == assistant).map_or(items.len(), |i| i + 1);
+    items.insert(at, browser);
+    true
 }
 
 fn any_bar_contains_action(w: &HudWidget, target: MobileAction) -> bool {
@@ -1986,7 +2040,11 @@ mod tests {
             .expect("plugins");
         assert_eq!(bee_i, scripts_i + 1);
         assert_eq!(plugins_i, bee_i + 1);
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 13);
+        assert!(items.windows(2).any(|pair| matches!(pair, [
+            MenuItem::Action { action: MobileAction::DrawerAssistant },
+            MenuItem::Action { action: MobileAction::DrawerBrowser },
+        ])));
 
         let min = MobileLayoutConfig::preset_minimal_dropdowns();
         assert!(
@@ -2037,6 +2095,54 @@ mod tests {
             MobileAction::DrawerProfiler,
         ] {
             assert!(bar_contains_action(d, act), "migrated missing {act:?}");
+        }
+    }
+
+    #[test]
+    fn browser_moves_from_explorer_to_assistant_in_both_panel_lists() {
+        use MobileAction::{DrawerAssistant, DrawerBrowser, DrawerExplorer};
+        for preset in [MobileLayoutConfig::default_ergonomic(), MobileLayoutConfig::preset_minimal_dropdowns()] {
+            for version in [10, 11] {
+                let mut cfg = preset.clone();
+                for w in &mut cfg.widgets {
+                    let WidgetKind::Bar { items, .. } = &mut w.kind else { continue };
+                    if w.id == "drawers" {
+                        items.retain(|i| !matches!(i, MenuItem::Action { action: DrawerBrowser }));
+                        if version == 11 {
+                            items.insert(1, MenuItem::Action { action: DrawerBrowser });
+                        }
+                    }
+                    for item in items {
+                        if let MenuItem::Dropdown { id, items, .. } = item {
+                            if id == "dd_panels" {
+                                assert!(items.windows(2).any(|pair| pair == [DrawerAssistant, DrawerBrowser]));
+                                assert_eq!(items[0], DrawerExplorer);
+                                items.retain(|a| *a != DrawerBrowser);
+                                if version == 11 {
+                                    items.insert(1, DrawerBrowser);
+                                }
+                            }
+                        }
+                    }
+                }
+                assert!(cfg.migrate_saved(version));
+                assert_eq!(cfg, preset);
+                assert!(!cfg.migrate_saved(version));
+            }
+        }
+    }
+
+    #[test]
+    fn browser_migration_respects_custom_positions_and_removals() {
+        use MobileAction::{DrawerAssistant, DrawerBrowser, DrawerExplorer, DrawerScripts};
+        for mut items in [
+            vec![DrawerExplorer, DrawerScripts, DrawerBrowser, DrawerAssistant],
+            vec![DrawerExplorer, DrawerScripts, DrawerAssistant],
+        ] {
+            let original = items.clone();
+            assert!(!migrate_browser_position(&mut items, 11, MAX_ITEMS_PER_BAR,
+                [DrawerExplorer, DrawerAssistant, DrawerBrowser]));
+            assert_eq!(items, original);
         }
     }
 

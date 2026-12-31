@@ -532,6 +532,65 @@ pub struct TextFormat {
     /// instead of filled (a `UIStroke` on text; see [`GlyphOutline`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub outline: Option<GlyphOutline>,
+
+    /// rustudio: when above 0, each glyph is drawn blurred by a Gaussian of
+    /// this standard deviation, in points (a `UIShadow` on text).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub blur: f32,
+
+    /// rustudio: the application's glyph advances for a
+    /// [`Self::studio_text_size`] section (see [`StudioAdvance`]). Without it
+    /// each advance is FreeType's, rounded to a whole device px on its own.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub studio_advance: Option<StudioAdvance>,
+}
+
+/// rustudio: one shaped glyph of a [`TextFormat::studio_text_size`] section,
+/// as a [`StudioAdvance`] sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct StudioGlyph {
+    /// The glyph's `hmtx` advance, in font units.
+    pub nominal: i32,
+    /// Its advance as shaped (`hmtx` plus GPOS / `kern`), in font units.
+    pub shaped: i32,
+    /// The face's FreeType 16.16 scale at the section's size, in device px
+    /// (`FontFace::studio_y_scale`).
+    pub scale: i64,
+    pub units_per_em: i32,
+}
+
+/// rustudio: works out a [`StudioGlyph`]'s advance in device px. The `i64`
+/// is state the function keeps for the whole layout job (each job starts
+/// it at 0 and passes it through every section, row and paragraph in
+/// order), so an advance can depend on the glyphs before it.
+#[derive(Clone, Copy)]
+pub struct StudioAdvance(pub fn(&StudioGlyph, &mut i64) -> f32);
+
+impl StudioAdvance {
+    #[inline]
+    fn key(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl PartialEq for StudioAdvance {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl core::hash::Hash for StudioAdvance {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
+
+impl std::fmt::Debug for StudioAdvance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StudioAdvance({:#x})", self.key())
+    }
 }
 
 impl Default for TextFormat {
@@ -551,6 +610,8 @@ impl Default for TextFormat {
             valign: Align::BOTTOM,
             studio_text_size: None,
             outline: None,
+            blur: 0.0,
+            studio_advance: None,
         }
     }
 }
@@ -601,6 +662,8 @@ impl core::hash::Hash for TextFormat {
             valign,
             studio_text_size,
             outline,
+            blur,
+            studio_advance,
         } = self;
         font_id.hash(state);
         emath::OrderedFloat(*extra_letter_spacing).hash(state);
@@ -617,6 +680,8 @@ impl core::hash::Hash for TextFormat {
         valign.hash(state);
         studio_text_size.map(emath::OrderedFloat).hash(state);
         outline.hash(state);
+        emath::OrderedFloat(*blur).hash(state);
+        studio_advance.hash(state);
     }
 }
 
@@ -885,6 +950,12 @@ pub struct Row {
     /// One for each `char`.
     pub glyphs: Vec<Glyph>,
 
+    /// rustudio: cached count of glyphs in `glyphs` with `extra == true`,
+    /// so `char_count_excluding_newline` is O(1) and `glyph_index` fast-paths
+    /// to O(1) when there are no extra glyphs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra_glyph_count: usize,
+
     /// Logical size based on font heights etc.
     /// Includes leading and trailing whitespace.
     pub size: Vec2,
@@ -979,6 +1050,12 @@ pub struct Glyph {
     /// Which is our first vertex in [`RowVisuals::mesh`].
     pub first_vertex: u32,
 
+    /// rustudio: an extra glyph of a cluster that shapes to more glyphs than it has
+    /// chars (Thai SARA AM becomes two). It is drawn but is not a char of its own,
+    /// so char/cursor counts skip it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra: bool,
+
     /// rustudio: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) bidi_level: u8,
@@ -1011,28 +1088,60 @@ impl Glyph {
 impl Row {
     /// The text on this row, excluding the implicit `\n` if any.
     pub fn text(&self) -> String {
-        self.glyphs.iter().map(|g| g.chr).collect()
+        self.glyphs.iter().filter(|g| !g.extra).map(|g| g.chr).collect()
     }
 
     /// Excludes the implicit `\n` after the [`Row`], if any.
     #[inline]
     pub fn char_count_excluding_newline(&self) -> CharIndex {
-        CharIndex(self.glyphs.len())
+        debug_assert_eq!(
+            self.extra_glyph_count,
+            self.glyphs.iter().filter(|g| g.extra).count(),
+            "Row::extra_glyph_count out of sync with Row::glyphs"
+        );
+        CharIndex(self.glyphs.len().saturating_sub(self.extra_glyph_count))
+    }
+
+    /// rustudio: index in `glyphs` of the `column`-th char (`glyphs.len()` if past the end).
+    #[inline]
+    pub fn glyph_index(&self, column: usize) -> usize {
+        if self.extra_glyph_count == 0 {
+            return column.min(self.glyphs.len());
+        }
+        self.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.extra)
+            .nth(column)
+            .map_or(self.glyphs.len(), |(i, _)| i)
     }
 
     /// Closest char at the desired x coordinate in row-relative coordinates.
     /// Returns something in the range `[0, char_count_excluding_newline()]`.
     pub fn char_at(&self, desired_x: f32) -> CharIndex {
-        for (i, glyph) in self.glyphs.iter().enumerate() {
-            if desired_x < glyph.logical_rect().center().x {
-                return CharIndex(i);
+        let mut char_idx = 0;
+        let mut gi = 0;
+        while gi < self.glyphs.len() {
+            let glyph = &self.glyphs[gi];
+            gi += 1;
+            if glyph.extra {
+                continue;
             }
+            let mut advance_width = glyph.advance_width;
+            while gi < self.glyphs.len() && self.glyphs[gi].extra {
+                advance_width += self.glyphs[gi].advance_width;
+                gi += 1;
+            }
+            if desired_x < glyph.pos.x + 0.5 * advance_width {
+                return CharIndex(char_idx);
+            }
+            char_idx += 1;
         }
         self.char_count_excluding_newline()
     }
 
     pub fn x_offset(&self, column: CharIndex) -> f32 {
-        if let Some(glyph) = self.glyphs.get(column.0) {
+        if let Some(glyph) = self.glyphs.get(self.glyph_index(column.0)) {
             glyph.pos.x
         } else {
             self.size.x
@@ -1059,7 +1168,7 @@ impl PlacedRow {
     /// Includes the implicit `\n` after the [`PlacedRow`], if any.
     #[inline]
     pub fn char_count_including_newline(&self) -> CharIndex {
-        CharIndex(self.row.glyphs.len() + (self.ends_with_newline as usize))
+        CharIndex(self.row.char_count_excluding_newline().0 + (self.ends_with_newline as usize))
     }
 }
 

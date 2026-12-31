@@ -36,6 +36,21 @@ enum Show {
     Shortcuts,
     /// RUSTUDIO_UI_SHOTS=script_editor: upgraded script editor showcase.
     ScriptDemo(&'static str),
+    /// RUSTUDIO_UI_SHOTS=reupload_animations / reupload_animations_mobile.
+    ReuploadAnimations(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral: AI Assistant tab with top popup (`false`)
+    /// and Providers & API keys area (`true`).
+    AssistantReferral(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral_mobile: Mobile UI AI Assistant drawer with
+    /// top popup (`false`) and Providers & API keys area (`true`).
+    AssistantReferralMobile(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral_configured: Configured LowerInference card
+    /// (top promo hidden) and clean overflow menu.
+    AssistantReferralConfigured(bool),
+    /// RUSTUDIO_UI_SHOTS=device_play / device_play_mobile: LAN Device Play states.
+    DevicePlay(&'static str),
+    /// RUSTUDIO_UI_SHOTS=bee_mobile: Clip Editor+ mobile contextual action strips.
+    BeeMobile(bool, crate::bee_animate::ui::MobileStrip),
 }
 
 pub struct UiShots {
@@ -52,6 +67,154 @@ pub struct UiShots {
 
 impl UiShots {
     pub fn new(dir: PathBuf) -> Self {
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("device_play") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("dp-host-waiting".into(), Show::DevicePlay("host_waiting")),
+                    ("dp-host-verify".into(), Show::DevicePlay("host_verify")),
+                    ("dp-host-paired".into(), Show::DevicePlay("host_paired")),
+                    ("dp-host-syncing".into(), Show::DevicePlay("host_syncing")),
+                    ("dp-start-idle".into(), Show::DevicePlay("start_idle")),
+                    ("dp-start-discovered".into(), Show::DevicePlay("start_discovered")),
+                    ("dp-start-paired".into(), Show::DevicePlay("start_paired")),
+                    ("dp-guest-verify".into(), Show::DevicePlay("guest_verify")),
+                    ("dp-guest-syncing".into(), Show::DevicePlay("guest_syncing")),
+                    ("dp-error".into(), Show::DevicePlay("error")),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("device_play_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("dp-mobile-start-idle".into(), Show::DevicePlay("mobile_start_idle")),
+                    ("dp-mobile-start-discovered".into(), Show::DevicePlay("mobile_start_discovered")),
+                    ("dp-mobile-start-paired".into(), Show::DevicePlay("mobile_start_paired")),
+                    ("dp-mobile-guest-verify".into(), Show::DevicePlay("mobile_guest_verify")),
+                    ("dp-mobile-guest-syncing".into(), Show::DevicePlay("mobile_guest_syncing")),
+                    ("dp-mobile-error".into(), Show::DevicePlay("mobile_error")),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-desktop".into(), Show::ReuploadAnimations(false))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-mobile".into(), Show::ReuploadAnimations(true))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-top-popup".into(), Show::AssistantReferral(false)),
+                    ("assistant-api-keys".into(), Show::AssistantReferral(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-mobile-top-popup".into(), Show::AssistantReferralMobile(false)),
+                    ("assistant-mobile-api-keys".into(), Show::AssistantReferralMobile(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("bee_mobile") {
+            use crate::bee_animate::ui::MobileStrip;
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("bee-bottom-root".into(), Show::BeeMobile(false, MobileStrip::Root)),
+                    ("bee-bottom-camera".into(), Show::BeeMobile(false, MobileStrip::Camera)),
+                    ("bee-bottom-pose".into(), Show::BeeMobile(false, MobileStrip::Pose)),
+                    ("bee-bottom-motion".into(), Show::BeeMobile(false, MobileStrip::Motion)),
+                    ("bee-bottom-rig".into(), Show::BeeMobile(false, MobileStrip::Rig)),
+                    ("bee-split-root".into(), Show::BeeMobile(true, MobileStrip::Root)),
+                    ("bee-split-camera".into(), Show::BeeMobile(true, MobileStrip::Camera)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral_configured") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-configured-chat".into(), Show::AssistantReferralConfigured(false)),
+                    ("assistant-configured-keys".into(), Show::AssistantReferralConfigured(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
         if std::env::var("RUSTUDIO_UI_SHOTS").as_deref()==Ok("live") {
             let _=std::fs::create_dir_all(&dir);
             return UiShots {dir,shots:vec![("live-collaborators".into(),Show::LiveCollaborators),("live-script-draft".into(),Show::LiveDraft)],i:0,t:0,queue:Vec::new(),asked:false,rects:Default::default(),view_baseline: None, done:false};
@@ -286,6 +449,9 @@ impl Editor {
                     })).unwrap()).expect("write view validation");
                 s.queue.push(Event::PointerMoved(self.game.viewport_rect.center()));
                 eprintln!("VIEW VALIDATED {label}: selection preserved, no drag/marquee, focus {:?}, distance {}, forward {:?}", self.game.cam.focus, self.game.cam.pos.distance(self.game.cam.focus), self.game.cam.forward());
+            }
+            (0, Show::ReuploadAnimations(mobile)) => {
+                self.open_reupload_animations_ui_shot(*mobile);
             }
             (0,Show::LiveCollaborators)=>self.cloud.live_collaborators_open=true,
             (0,Show::LiveDraft)=>{
@@ -536,6 +702,157 @@ impl Editor {
                     }
                 }
             }
+            (0, Show::AssistantReferral(settings_open)) => {
+                self.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferral(settings_open)) => {
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (0, Show::AssistantReferralMobile(settings_open)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::Assistant);
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferralMobile(settings_open)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::Assistant);
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (0, Show::AssistantReferralConfigured(settings_open)) => {
+                self.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+                let id = self.assistant.byok.add_lower_inference_provider();
+                if let Some(p) = self.assistant.byok.custom_provider_mut(&id) {
+                    p.api_key = "li_live_example_key_1234567890".into();
+                    p.model = "deepseek/deepseek-v4.1-flash-1214".into();
+                }
+                self.assistant.byok.select_provider_key(
+                    Some(&crate::assistant::ProviderKey::Custom(id)),
+                    Some("deepseek/deepseek-v4.1-flash-1214".into()),
+                );
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferralConfigured(settings_open)) => {
+                self.assistant.settings_open = *settings_open;
+            }
+            (0, Show::DevicePlay(which)) => {
+                let mobile = which.starts_with("mobile_");
+                rustudio_core::rustudio_settings::set_mobile_ui_session(mobile);
+                let kind = which.strip_prefix("mobile_").unwrap_or(which);
+                let on_start = matches!(
+                    kind,
+                    "start_idle" | "start_discovered" | "start_paired" | "guest_verify" | "guest_syncing" | "error"
+                );
+                if on_start {
+                    self.show_start_page();
+                    self.start.layout.set_collapsed("devices", false);
+                    let visible: Vec<String> = [
+                        "templates",
+                        "recent",
+                        "files",
+                        "devices",
+                        "mine",
+                        "shared",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+                    self.start.layout.move_to_top(&visible, "devices");
+                    if mobile {
+                        self.start.mobile_tab = match kind {
+                            "start_idle" | "start_discovered" => crate::start_page::MobileTab::Devices,
+                            _ => crate::start_page::MobileTab::Recent,
+                        };
+                    }
+                } else {
+                    self.start.visible = false;
+                }
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                match kind {
+                    "host_waiting" => self.device_play.preview_waiting(&self.game),
+                    "host_verify" => self.device_play.preview_host_verify(&self.game),
+                    "host_paired" => self.device_play.preview_host_paired(&self.game),
+                    "host_syncing" => self.device_play.preview_host_syncing(&self.game),
+                    "start_idle" => self.device_play.preview_start_idle(&self.game),
+                    "start_discovered" => self.device_play.preview_start_discovered(&self.game),
+                    "start_paired" => self.device_play.preview_start_paired(ctx, &self.game),
+                    "guest_verify" => self.device_play.preview_guest_verify(&self.game),
+                    "guest_syncing" => self.device_play.preview_guest_syncing(&self.game),
+                    "error" => self.device_play.preview_error(&self.game),
+                    _ => {}
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                let _ = (ctx, kind);
+            }
+            (0, Show::BeeMobile(split, strip)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.start.visible = false;
+                if self.game.doc.selection.is_empty() {
+                    self.character_action("block_rig");
+                }
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::BeeAnimate);
+                self.mobile_ui.anim_split_view = *split;
+                if let Some(hosted) = self.plugins.native_mut().find_mut(crate::bee_animate::host::PLUGIN_ID) {
+                    if let Some(bee) = hosted.plugin.as_any_mut().downcast_mut::<crate::bee_animate::BeeAnimatePlugin>() {
+                        if bee.inner.state.animation_data.is_none() {
+                            crate::anim_editor::ops::create_new_animation(
+                                &mut bee.inner.state,
+                                "Automatic Save".into(),
+                            );
+                        }
+                        bee.extras.mobile_strip = *strip;
+                        if *strip == crate::bee_animate::ui::MobileStrip::Camera
+                            && bee.extras.camera_fx.keys.is_empty()
+                        {
+                            bee.extras.camera_fx.enabled = true;
+                            bee.extras.camera_fx.keys.insert(
+                                0,
+                                crate::bee_animate::extras::CameraKey::capture(&self.game.cam),
+                            );
+                            bee.extras.camera_fx.keys.insert(
+                                1600,
+                                crate::bee_animate::extras::CameraKey::capture(&self.game.cam),
+                            );
+                            bee.extras.camera_fx.shakes.push(
+                                crate::bee_animate::extras::ShakeEvent {
+                                    tick: 800,
+                                    duration_frames: 6,
+                                    intensity: 1.8,
+                                    frequency: 24.0,
+                                    seed: 1,
+                                    decay: crate::bee_animate::extras::ShakeDecay::Punch,
+                                    roll: 0.45,
+                                },
+                            );
+                            bee.extras.camera_fx.impacts.push(
+                                crate::bee_animate::extras::ImpactEvent {
+                                    tick: 400,
+                                    duration_frames: 2,
+                                    style: crate::bee_animate::extras::ImpactStyle::WhiteFlash,
+                                    intensity: 0.9,
+                                    fade_out: true,
+                                    tint: [255, 214, 92],
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            (3, Show::BeeMobile(split, strip)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::BeeAnimate);
+                self.mobile_ui.anim_split_view = *split;
+                if let Some(hosted) = self.plugins.native_mut().find_mut(crate::bee_animate::host::PLUGIN_ID) {
+                    if let Some(bee) = hosted.plugin.as_any_mut().downcast_mut::<crate::bee_animate::BeeAnimatePlugin>() {
+                        bee.extras.mobile_strip = *strip;
+                    }
+                }
+            }
             (8, show) if !s.asked && !matches!(show, Show::OutputRun) => {
                 s.asked = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -562,7 +879,7 @@ impl Editor {
                     info.insert("anchor".into(), rect_json(*r));
                 }
             }
-            for k in ["test.type", "account", "explorer.search", "props.panel", "output.panel", "brick.popup", "color.dialog", "props.slider", "props.spin"] {
+            for k in ["test.type", "account", "explorer.search", "props.panel", "output.panel", "brick.popup", "color.dialog", "props.slider", "props.spin", "assistant.panel"] {
                 if let Some(r) = self.ui_rects.get(k) {
                     info.insert(k.into(), rect_json(*r));
                 }

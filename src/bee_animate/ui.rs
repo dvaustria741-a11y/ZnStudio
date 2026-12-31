@@ -39,6 +39,17 @@ pub enum ProToolTab {
     PropsCamera,
     PosesExport,
     Track,
+    Rig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MobileStrip {
+    #[default]
+    Root,
+    Pose,
+    Camera,
+    Motion,
+    Rig,
 }
 
 /// Extension UI state owned by `BeeAnimatePlugin` alongside its embedded `AnimationEditorPlugin`.
@@ -48,6 +59,8 @@ pub struct BeeExtrasState {
     pub show_bodymap_window: bool,
     pub inspector_open: bool,
     pub pro_tab: ProToolTab,
+    pub mobile_strip: MobileStrip,
+    pub mobile_feedback: Option<(String, f64)>,
     pub last_easing: EasingPreset,
     pub breakdown_bias: f32,
     pub precision_snap_deg: f32,
@@ -59,8 +72,11 @@ pub struct BeeExtrasState {
     pub physics_cfg: PhysicsBakeConfig,
     pub pose_library: PoseLibrary,
     pub pose_blend: f32,
+    pub pose_selected_only: bool,
+    pub pose_clipboard: Option<bee_ops::SavedPose>,
     pub new_pose_name: String,
     pub export_status: Option<String>,
+    pub rig_ui: super::rig_ui::RigSetupUiState,
 }
 
 impl Default for BeeExtrasState {
@@ -71,6 +87,8 @@ impl Default for BeeExtrasState {
             show_bodymap_window: false,
             inspector_open: false,
             pro_tab: ProToolTab::RetimePhysics,
+            mobile_strip: MobileStrip::Root,
+            mobile_feedback: None,
             last_easing: EasingPreset::Smooth,
             breakdown_bias: 0.5,
             precision_snap_deg: 5.0,
@@ -82,14 +100,19 @@ impl Default for BeeExtrasState {
             physics_cfg: PhysicsBakeConfig::default(),
             pose_library: PoseLibrary::load_with_builtins(),
             pose_blend: 1.0,
-            new_pose_name: "My Pose".to_string(),
+            pose_selected_only: false,
+            pose_clipboard: None,
+            new_pose_name: String::new(),
             export_status: None,
+            rig_ui: super::rig_ui::RigSetupUiState::default(),
         }
     }
 }
 
 #[derive(Default)]
 pub struct BeeExtrasAction {
+    pub framed_path: bool,
+    pub pause_path: bool,
     pub needs_rig_step: bool,
     pub open_module: bool,
     pub add_selected_prop: bool,
@@ -343,8 +366,11 @@ pub fn show_extension_bar(
     };
 
     let bar_w = bar_rect.width();
-    let tight = bar_w < 460.0 && full_rect.width() >= 600.0;
-    let sz = if full_rect.width() < 600.0 {
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let tight = !mobile && bar_w < 460.0 && full_rect.width() >= 600.0;
+    let sz = if mobile {
+        32.
+    } else if full_rect.width() < 600.0 {
         24.0
     } else if tight {
         18.0
@@ -612,15 +638,39 @@ pub fn show_extension_bar(
                     }
                     if ace_icon_btn(
                         ui,
+                        "link",
+                        extras.inspector_open && extras.pro_tab == ProToolTab::Rig,
+                        true,
+                        sz,
+                        "Rig & Accessories (Animate Accessories, Models & Custom Joints)",
+                    )
+                    .clicked()
+                    {
+                        if extras.inspector_open && extras.pro_tab == ProToolTab::Rig {
+                            extras.inspector_open = false;
+                        } else {
+                            extras.pro_tab = ProToolTab::Rig;
+                            extras.inspector_open = true;
+                        }
+                    }
+                    if ace_icon_btn(
+                        ui,
                         "stack-2",
-                        extras.inspector_open,
+                        extras.inspector_open && extras.pro_tab != ProToolTab::Rig,
                         has_clip,
                         sz,
                         "Retiming, Physics Bake, Props, Camera FX, Poses & Event Scripts",
                     )
                     .clicked()
                     {
-                        extras.inspector_open = !extras.inspector_open;
+                        if extras.inspector_open && extras.pro_tab != ProToolTab::Rig {
+                            extras.inspector_open = false;
+                        } else {
+                            if extras.pro_tab == ProToolTab::Rig {
+                                extras.pro_tab = ProToolTab::RetimePhysics;
+                            }
+                            extras.inspector_open = true;
+                        }
                     }
 
                     ace_vsep_w(ui, sep_w, sz);
@@ -842,7 +892,7 @@ fn select_joint_in_ace(state: &mut EditorState, part: &str, additive: bool) {
     state.sync_selected_track_instances();
 }
 
-fn show_bodymap_contents(
+pub(super) fn show_bodymap_contents(
     ui: &mut Ui,
     state: &mut EditorState,
     extras: &mut BeeExtrasState,
@@ -926,7 +976,7 @@ fn show_bodymap_contents(
     changed
 }
 
-fn show_precision_dial_contents(
+pub(super) fn show_precision_dial_contents(
     ui: &mut Ui,
     state: &mut EditorState,
     extras: &mut BeeExtrasState,
@@ -949,7 +999,7 @@ fn show_precision_dial_contents(
         return false;
     };
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().button_padding.x = 5.;
         ui.label("Snap");
         for &(lbl, v) in &[("Free", 0.0f32), ("1°", 1.0), ("5°", 5.0), ("15°", 15.0)] {
@@ -997,8 +1047,21 @@ fn show_precision_dial_contents(
         5.0
     };
     ui.separator();
-    super::timeline::section(ui, "rotate-3d", "Rotation");
-    ui.spacing_mut().slider_width = (ui.available_width() - 160.).max(90.);
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    if mobile {
+        super::timeline::section(ui, "rotate-3d", &format!("Rotation · {part}"));
+        ui.spacing_mut().slider_width = (ui.available_width() - 175.).max(76.);
+    } else {
+        super::timeline::section(ui, "rotate-3d", "Rotation");
+        ui.spacing_mut().slider_width = (ui.available_width() - 160.).max(90.);
+    }
+    let nudge = |ui: &mut Ui, label| {
+        if mobile {
+            ui.add_sized([36.; 2], egui::Button::new(label))
+        } else {
+            ui.small_button(label)
+        }
+    };
     for (ax, lbl) in ["X", "Y", "Z"].iter().enumerate() {
         ui.horizontal(|ui| {
             let axis = [
@@ -1007,7 +1070,7 @@ fn show_precision_dial_contents(
                 Color32::from_rgb(86, 161, 252),
             ][ax];
             ui.label(RichText::new(*lbl).size(13.).strong().color(axis));
-            if ui.small_button("-").clicked() {
+            if nudge(ui, "−").clicked() {
                 history::add_waypoint(state);
                 rot_deg[ax] = (rot_deg[ax] - step).clamp(-180.0, 180.0);
                 edited = true;
@@ -1035,7 +1098,7 @@ fn show_precision_dial_contents(
                 rot_deg[ax] = v.clamp(-180.0, 180.0);
                 edited = true;
             }
-            if ui.small_button("+").clicked() {
+            if nudge(ui, "+").clicked() {
                 history::add_waypoint(state);
                 rot_deg[ax] = (rot_deg[ax] + step).clamp(-180.0, 180.0);
                 edited = true;
@@ -1099,233 +1162,564 @@ pub(super) fn show_retime_physics_tab(
     extras: &mut BeeExtrasState,
     act: &mut BeeExtrasAction,
 ) {
-    group(ui, "clock", "Retiming", |ui| {
-        ui.weak("Scale duration");
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 32.) / 5.;
-            for (lbl, f) in [
-                ("0.5×", 0.5),
-                ("0.75×", 0.75),
-                ("1.25×", 1.25),
-                ("1.5×", 1.5),
-                ("2×", 2.),
-            ] {
-                if ui.add_sized([w, 26.], egui::Button::new(lbl)).clicked()
-                    && bee_ops::retime_scale(state, f) > 0
-                {
-                    act.needs_rig_step = true;
-                }
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let wide_two_col = mobile && ui.available_width() >= 520.0;
+
+    let draw_guides = |ui: &mut Ui, extras: &mut BeeExtrasState| {
+        group(ui, "ghost", "Viewport guides", |ui| {
+            let skin = &mut extras.onion_skin;
+            form::toggle(ui, &mut skin.enabled, "Onion skin (ghost frames)");
+            if skin.enabled {
+                ui.indent("onion_opts", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        form::toggle(ui, &mut skin.solid, "Solid");
+                        ui.add(
+                            egui::DragValue::new(&mut skin.before_count)
+                                .prefix("Before ")
+                                .range(0..=5),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut skin.after_count)
+                                .prefix("After ")
+                                .range(0..=5),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut skin.frame_step)
+                                .prefix("Step ")
+                                .range(1..=8),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.color_edit_button_srgb(&mut skin.past);
+                        ui.label("Past");
+                        ui.add_space(8.0);
+                        ui.color_edit_button_srgb(&mut skin.future);
+                        ui.label("Future");
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut skin.opacity, 0.05..=0.9)
+                            .text("Opacity")
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
+                });
+            }
+
+            ui.add_space(2.0);
+            form::toggle(ui, &mut extras.motion_paths.enabled, "Motion trails (arcs)");
+            if extras.motion_paths.enabled {
+                ui.indent("trail_opts", |ui| {
+                    form::toggle(
+                        ui,
+                        &mut extras.motion_paths.show_all_effectors,
+                        "Show all effectors",
+                    );
+                });
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            for (lbl, df) in [("−5f", -5), ("−1f", -1), ("+1f", 1), ("+5f", 5)] {
-                if ui.button(lbl).clicked() && bee_ops::retime_shift(state, df) > 0 {
-                    act.needs_rig_step = true;
-                }
-            }
-            if ui.button("Reverse").clicked() && bee_ops::retime_reverse(state) > 0 {
-                act.needs_rig_step = true;
-            }
-        });
-    });
-    group(ui, "ghost", "Onion skin", |ui| {
-        let skin = &mut extras.onion_skin;
-        ui.horizontal_wrapped(|ui| {
-            form::toggle(ui, &mut skin.enabled, "Show ghosts");
-            form::toggle(ui, &mut skin.solid, "Solid");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::DragValue::new(&mut skin.before_count)
-                    .prefix("Before  ")
-                    .range(0..=5),
-            );
-            ui.add(
-                egui::DragValue::new(&mut skin.after_count)
-                    .prefix("After  ")
-                    .range(0..=5),
-            );
-            ui.add(
-                egui::DragValue::new(&mut skin.frame_step)
-                    .prefix("Step  ")
-                    .range(1..=8),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.color_edit_button_srgb(&mut skin.past);
-            ui.label("Past");
-            ui.add_space(12.);
-            ui.color_edit_button_srgb(&mut skin.future);
-            ui.label("Future");
-        });
-        ui.add(
-            egui::Slider::new(&mut skin.opacity, 0.05..=0.9)
-                .text("Opacity")
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.)),
-        );
-    });
-    group(ui, "route", "Motion paths", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            form::toggle(ui, &mut extras.motion_paths.enabled, "Show paths");
-            form::toggle(
-                ui,
-                &mut extras.motion_paths.show_all_effectors,
-                "All effectors",
-            );
-        });
-    });
-    group(ui, "bolt", "Physics", |ui| {
-        let cfg = &mut extras.physics_cfg;
-        egui::Grid::new("bee_physics_settings")
-            .num_columns(2)
-            .spacing([16., 7.])
-            .show(ui, |ui| {
-                for (name, v, range) in [
-                    ("Gravity", &mut cfg.gravity, 0.0..=100.0),
-                    ("Stiffness", &mut cfg.stiffness, 2.0..=60.0),
-                    ("Damping", &mut cfg.damping, 0.2..=15.0),
-                    ("Impulse Y", &mut cfg.impulse_y, -10.0..=10.0),
-                ] {
-                    ui.label(name);
-                    ui.add(egui::Slider::new(v, range));
-                    ui.end_row();
-                }
+    };
+
+    let draw_retime_and_physics =
+        |ui: &mut Ui, state: &mut EditorState, extras: &mut BeeExtrasState, act: &mut BeeExtrasAction| {
+            group(ui, "clock", "Retiming", |ui| {
+                let gap = 4.0;
+                let w5 = ((ui.available_width() - gap * 4.0) / 5.0).max(38.0);
+                let h = if mobile { 26.0 } else { 24.0 };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (lbl, f) in [
+                        ("0.5×", 0.5),
+                        ("0.75×", 0.75),
+                        ("1.25×", 1.25),
+                        ("1.5×", 1.5),
+                        ("2×", 2.0),
+                    ] {
+                        if ui.add_sized([w5, h], egui::Button::new(lbl)).clicked()
+                            && bee_ops::retime_scale(state, f) > 0
+                        {
+                            act.needs_rig_step = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (lbl, df) in [("−5f", -5), ("−1f", -1), ("+1f", 1), ("+5f", 5)] {
+                        if ui.add_sized([w5, h], egui::Button::new(lbl)).clicked()
+                            && bee_ops::retime_shift(state, df) > 0
+                        {
+                            act.needs_rig_step = true;
+                        }
+                    }
+                    if ui.add_sized([w5, h], egui::Button::new("Rev")).clicked()
+                        && bee_ops::retime_reverse(state) > 0
+                    {
+                        act.needs_rig_step = true;
+                    }
+                });
             });
-        if form::primary(ui, "Bake to selected tracks").clicked()
-            && bee_ops::bake_physics_to_keyframes(state, cfg) > 0
-        {
-            act.needs_rig_step = true;
-        }
-    });
+
+            group(ui, "bolt", "Spring physics bake", |ui| {
+                egui::CollapsingHeader::new(RichText::new("Configure & bake").size(11.5))
+                    .default_open(!mobile)
+                    .show(ui, |ui| {
+                        let cfg = &mut extras.physics_cfg;
+                        egui::Grid::new("bee_physics_settings")
+                            .num_columns(2)
+                            .spacing([12.0, 6.0])
+                            .show(ui, |ui| {
+                                for (name, v, range) in [
+                                    ("Gravity", &mut cfg.gravity, 0.0..=100.0),
+                                    ("Stiffness", &mut cfg.stiffness, 2.0..=60.0),
+                                    ("Damping", &mut cfg.damping, 0.2..=15.0),
+                                    ("Impulse Y", &mut cfg.impulse_y, -10.0..=10.0),
+                                ] {
+                                    ui.label(name);
+                                    ui.add(egui::Slider::new(v, range));
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(4.0);
+                        if form::primary(ui, "Bake to selected tracks").clicked()
+                            && bee_ops::bake_physics_to_keyframes(state, cfg) > 0
+                        {
+                            act.needs_rig_step = true;
+                        }
+                    });
+            });
+        };
+
+    if wide_two_col {
+        ui.columns(2, |cols| {
+            draw_guides(&mut cols[0], extras);
+            draw_retime_and_physics(&mut cols[1], state, extras, act);
+        });
+    } else {
+        draw_guides(ui, extras);
+        draw_retime_and_physics(ui, state, extras, act);
+    }
 }
 
-pub(super) fn show_props_camera_tab(
+/// Prop attachments (now displayed inside the Rig tab where props & accessories belong).
+pub(super) fn show_prop_attachments_group(
     ui: &mut Ui,
     state: &mut EditorState,
     extras: &mut BeeExtrasState,
     doc: &Document,
-    _cam: &Camera,
+    act: &mut BeeExtrasAction,
+) {
+    group(ui, "cube", "Prop attachments", |ui| {
+        show_prop_attachments_contents(ui, state, extras, doc, act);
+    });
+}
+
+/// Flat prop attachments list (used directly inside mobile popups with zero nested box).
+pub(super) fn show_prop_attachments_contents(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+    doc: &Document,
     act: &mut BeeExtrasAction,
 ) {
     let tick = state.playback.playhead;
-    group(ui, "cube", "Prop attachments", |ui| {
-        if extras.props.is_empty() {
-            ui.weak("Select a part in Explorer to attach it to the rig.");
-        }
-        if ui.button("+  Attach selected part").clicked() {
-            act.add_selected_prop = true;
-        }
-
-        let targets = [
-            (
-                "Right hand",
-                Some(if state.rig_cache.part_refs.contains_key("RightHand") {
-                    "RightHand"
-                } else {
-                    "Right Arm"
-                }),
-            ),
-            (
-                "Left hand",
-                Some(if state.rig_cache.part_refs.contains_key("LeftHand") {
-                    "LeftHand"
-                } else {
-                    "Left Arm"
-                }),
-            ),
-            (
-                "Torso",
-                Some(if state.rig_cache.part_refs.contains_key("UpperTorso") {
-                    "UpperTorso"
-                } else {
-                    "Torso"
-                }),
-            ),
-            ("Head", Some("Head")),
-            ("World", None),
-        ];
-        let mut switch_req: Option<(usize, Option<&'static str>)> = None;
-        for (idx, prop) in extras.props.iter().enumerate() {
-            ui.label(RichText::new(&prop.name).strong().size(11.0));
-            ui.horizontal_wrapped(|ui| {
-                for &(lbl, tp) in &targets {
-                    if ui.button(lbl).clicked() {
-                        switch_req = Some((idx, tp));
-                    }
-                }
-            });
-        }
-        if let Some((idx, tp)) = switch_req {
-            let rig_world = sample_rig_world_at(state, doc, tick);
-            extras.props[idx].switch_parent(&rig_world, tick, tp.map(str::to_string));
-            act.needs_rig_step = true;
-        }
-    });
-    group(ui, "sparkles", "Camera effects", |ui| {
+    if extras.props.is_empty() {
+        ui.weak("Select a Part in Explorer to attach it to a limb.");
+    }
+    if ui.button("+ Attach selected part").clicked() {
+        act.add_selected_prop = true;
+    }
+    let targets = [
+        (
+            "R Hand",
+            Some(if state.rig_cache.part_refs.contains_key("RightHand") {
+                "RightHand"
+            } else {
+                "Right Arm"
+            }),
+        ),
+        (
+            "L Hand",
+            Some(if state.rig_cache.part_refs.contains_key("LeftHand") {
+                "LeftHand"
+            } else {
+                "Left Arm"
+            }),
+        ),
+        (
+            "Torso",
+            Some(if state.rig_cache.part_refs.contains_key("UpperTorso") {
+                "UpperTorso"
+            } else {
+                "Torso"
+            }),
+        ),
+        ("Head", Some("Head")),
+        ("World", None),
+    ];
+    let mut switch_req: Option<(usize, Option<&'static str>)> = None;
+    for (idx, prop) in extras.props.iter().enumerate() {
+        ui.label(RichText::new(&prop.name).strong().size(11.5));
         ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Shake").clicked() {
+            for &(lbl, tp) in &targets {
+                if ui.button(lbl).clicked() {
+                    switch_req = Some((idx, tp));
+                }
+            }
+        });
+    }
+    if let Some((idx, tp)) = switch_req {
+        let rig_world = sample_rig_world_at(state, doc, tick);
+        extras.props[idx].switch_parent(&rig_world, tick, tp.map(str::to_string));
+        act.needs_rig_step = true;
+    }
+}
+
+/// Camera Shake & Impact Frame effects wrapped in a section card (desktop / wide panels).
+pub(super) fn show_camera_effects_group(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+    act: &mut BeeExtrasAction,
+) {
+    group(ui, "sparkles", "Camera effects", |ui| {
+        show_camera_effects_contents(ui, state, extras, act);
+    });
+}
+
+/// Flat Camera Shake & Impact Frame editor (used inside mobile's `FX ▾` popup with
+/// ZERO nested inner card background, rich per-effect customization, and color-coded
+/// jump badges matching the amber/violet timeline markers).
+pub(super) fn show_camera_effects_contents(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+    act: &mut BeeExtrasAction,
+) {
+    use crate::bee_animate::extras::ShakeDecay;
+    let tick = state.playback.playhead;
+    let fps = state.frame_rate.max(1);
+    let tpf = bee_ops::ticks_per_frame(fps).max(1);
+    let cur_frame = ((tick as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+    let amber = Color32::from_rgb(245, 158, 11);
+    let violet = Color32::from_rgb(217, 70, 239);
+
+    // Quick Shake presets + Impact Flash at current playhead
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Add at f{cur_frame}"))
+                .size(11.0)
+                .strong()
+                .color(st::text_dim()),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        for (lbl, intensity, dur, freq, decay, roll) in [
+            ("Subtle", 0.5_f32, 8_u32, 16.0_f32, ShakeDecay::FadeOut, 0.2_f32),
+            ("Hit", 1.6, 6, 32.0, ShakeDecay::Punch, 0.55),
+            ("Heavy", 3.2, 14, 24.0, ShakeDecay::FadeOut, 0.75),
+            ("Quake", 4.5, 24, 18.0, ShakeDecay::Constant, 0.9),
+        ] {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(format!("+ {lbl}")).size(11.0))
+                        .min_size(Vec2::new(0.0, 24.0)),
+                )
+                .on_hover_text(format!("Add {lbl} camera shake at f{cur_frame}"))
+                .clicked()
+            {
                 extras.camera_fx.enabled = true;
                 let seed = (extras.camera_fx.shakes.len() as u32) + 1;
                 extras.camera_fx.shakes.push(ShakeEvent {
                     tick,
-                    duration_frames: 10,
-                    intensity: 1.2,
-                    frequency: 24.0,
+                    duration_frames: dur,
+                    intensity,
+                    frequency: freq,
                     seed,
+                    decay,
+                    roll,
                 });
+                act.needs_rig_step = true;
             }
-            if ui.button("+ Impact Frame").clicked() {
-                extras.camera_fx.enabled = true;
-                extras.camera_fx.impacts.push(ImpactEvent {
-                    tick,
-                    duration_frames: 2,
-                    style: ImpactStyle::WhiteFlash,
-                });
+        }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("+ Impact")
+                        .size(11.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(violet.gamma_multiply(0.75))
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(0.0, 24.0)),
+            )
+            .on_hover_text(format!("Add impact flash frame at f{cur_frame}"))
+            .clicked()
+        {
+            extras.camera_fx.enabled = true;
+            extras.camera_fx.impacts.push(ImpactEvent {
+                tick,
+                duration_frames: 2,
+                style: ImpactStyle::WhiteFlash,
+                intensity: 0.85,
+                fade_out: true,
+                tint: [255, 214, 92],
+            });
+            act.needs_rig_step = true;
+        }
+    });
+
+    if extras.camera_fx.shakes.is_empty() && extras.camera_fx.impacts.is_empty() {
+        ui.add_space(4.0);
+        ui.weak("Added effects appear directly on the timeline (amber = Shake, violet = Impact).");
+        return;
+    }
+
+    ui.add_space(4.0);
+    let sep_col = crate::mobile_ui::glass_ink(20);
+    let mut jump_tick: Option<i32> = None;
+    let mut del_s = None;
+
+    for (i, sh) in extras.camera_fx.shakes.iter_mut().enumerate() {
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, sep_col),
+        );
+        ui.add_space(5.0);
+        let mut f = ((sh.tick as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("f{f}"))
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(Color32::from_rgb(28, 18, 4)),
+                    )
+                    .fill(amber)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(36.0, 22.0)),
+                )
+                .on_hover_text("Jump playhead to this shake")
+                .clicked()
+            {
+                jump_tick = Some(sh.tick);
             }
-        });
-        let mut del_s = None;
-        for (i, sh) in extras.camera_fx.shakes.iter_mut().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                let f = ((sh.tick as f64) * (state.frame_rate.max(1) as f64)
-                    / (TICK_FREQUENCY as f64))
-                    .round() as i32;
-                ui.label(format!("Shake f{f}"));
-                ui.add(
-                    egui::DragValue::new(&mut sh.intensity)
-                        .speed(0.1)
-                        .range(0.1..=10.0),
-                );
-                if form::icon_button(ui, "trash", "Remove shake").clicked() {
+            ui.label(RichText::new("Shake").size(12.0).strong());
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(sh.decay.label()).size(10.5))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                )
+                .on_hover_text("Cycle falloff curve (Fade Out / Punch / Constant)")
+                .clicked()
+            {
+                let pos = ShakeDecay::ALL
+                    .iter()
+                    .position(|&d| d == sh.decay)
+                    .unwrap_or(0);
+                sh.decay = ShakeDecay::ALL[(pos + 1) % ShakeDecay::ALL.len()];
+                act.needs_rig_step = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").size(13.0).color(st::text_dim()))
+                            .frame(false)
+                            .min_size(Vec2::new(22.0, 22.0)),
+                    )
+                    .on_hover_text("Remove shake")
+                    .clicked()
+                {
                     del_s = Some(i);
                 }
             });
-        }
-        if let Some(i) = del_s {
-            extras.camera_fx.shakes.remove(i);
-        }
-        let mut del_i = None;
-        for (i, imp) in extras.camera_fx.impacts.iter_mut().enumerate() {
-            ui.horizontal_wrapped(|ui| {
-                let f = ((imp.tick as f64) * (state.frame_rate.max(1) as f64)
-                    / (TICK_FREQUENCY as f64))
-                    .round() as i32;
-                ui.label(format!("Impact f{f}"));
-                if ui.button(imp.style.label()).clicked() {
-                    let pos = ImpactStyle::ALL
-                        .iter()
-                        .position(|&s| s == imp.style)
-                        .unwrap_or(0);
-                    imp.style = ImpactStyle::ALL[(pos + 1) % ImpactStyle::ALL.len()];
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut f)
+                        .prefix("Start f")
+                        .range(0..=3600),
+                )
+                .changed()
+            {
+                sh.tick = (f * tpf).max(0);
+                act.needs_rig_step = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut sh.duration_frames)
+                        .prefix("Dur ")
+                        .suffix("f")
+                        .range(1..=120),
+                )
+                .changed()
+            {
+                act.needs_rig_step = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut sh.intensity)
+                        .prefix("Int ")
+                        .speed(0.1)
+                        .range(0.1..=10.0),
+                )
+                .changed()
+            {
+                act.needs_rig_step = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut sh.frequency)
+                        .prefix("Freq ")
+                        .suffix("Hz")
+                        .speed(0.5)
+                        .range(4.0..=60.0),
+                )
+                .changed()
+            {
+                act.needs_rig_step = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut sh.roll)
+                        .prefix("Roll ")
+                        .speed(0.05)
+                        .range(0.0..=1.5),
+                )
+                .changed()
+            {
+                act.needs_rig_step = true;
+            }
+        });
+        ui.add_space(3.0);
+    }
+    if let Some(i) = del_s {
+        extras.camera_fx.shakes.remove(i);
+        act.needs_rig_step = true;
+    }
+
+    let mut del_i = None;
+    for (i, imp) in extras.camera_fx.impacts.iter_mut().enumerate() {
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            ui.cursor().top(),
+            Stroke::new(1.0, sep_col),
+        );
+        ui.add_space(5.0);
+        let mut f = ((imp.tick as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("f{f}"))
+                            .monospace()
+                            .size(10.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(violet)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(Vec2::new(36.0, 22.0)),
+                )
+                .on_hover_text("Jump playhead to this impact frame")
+                .clicked()
+            {
+                jump_tick = Some(imp.tick);
+            }
+            ui.label(RichText::new("Impact").size(12.0).strong());
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(imp.style.label()).size(10.5))
+                        .min_size(Vec2::new(0.0, 22.0)),
+                )
+                .on_hover_text("Cycle impact style")
+                .clicked()
+            {
+                let pos = ImpactStyle::ALL
+                    .iter()
+                    .position(|&s| s == imp.style)
+                    .unwrap_or(0);
+                imp.style = ImpactStyle::ALL[(pos + 1) % ImpactStyle::ALL.len()];
+                act.needs_rig_step = true;
+            }
+            if imp.style == ImpactStyle::CustomTint {
+                if ui.color_edit_button_srgb(&mut imp.tint).changed() {
+                    act.needs_rig_step = true;
                 }
-                if form::icon_button(ui, "trash", "Remove impact").clicked() {
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("×").size(13.0).color(st::text_dim()))
+                            .frame(false)
+                            .min_size(Vec2::new(22.0, 22.0)),
+                    )
+                    .on_hover_text("Remove impact")
+                    .clicked()
+                {
                     del_i = Some(i);
                 }
             });
-        }
-        if let Some(i) = del_i {
-            extras.camera_fx.impacts.remove(i);
-        }
-    });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut f)
+                        .prefix("Start f")
+                        .range(0..=3600),
+                )
+                .changed()
+            {
+                imp.tick = (f * tpf).max(0);
+                act.needs_rig_step = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut imp.duration_frames)
+                        .prefix("Dur ")
+                        .suffix("f")
+                        .range(1..=30),
+                )
+                .changed()
+            {
+                act.needs_rig_step = true;
+            }
+            let mut pct = (imp.intensity * 100.0).round();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut pct)
+                        .prefix("Str ")
+                        .suffix("%")
+                        .speed(2.0)
+                        .range(15.0..=100.0),
+                )
+                .changed()
+            {
+                imp.intensity = (pct / 100.0).clamp(0.15, 1.0);
+                act.needs_rig_step = true;
+            }
+            if form::toggle(ui, &mut imp.fade_out, "Fade").changed() {
+                act.needs_rig_step = true;
+            }
+        });
+        ui.add_space(3.0);
+    }
+    if let Some(i) = del_i {
+        extras.camera_fx.impacts.remove(i);
+        act.needs_rig_step = true;
+    }
+    if let Some(jt) = jump_tick {
+        state.playback.set_play_state(PlayState::Pause);
+        state.playback.playhead = jt;
+        act.needs_rig_step = true;
+    }
 }
 
 pub(super) fn show_poses_export_tab(
@@ -1334,144 +1728,357 @@ pub(super) fn show_poses_export_tab(
     extras: &mut BeeExtrasState,
     act: &mut BeeExtrasAction,
 ) {
-    group(ui, "body-scan", "Pose library", |ui| {
-        ui.add(
-            egui::Slider::new(&mut extras.pose_blend, 0.1..=1.0)
-                .prefix("Blend ")
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut extras.new_pose_name)
-                    .hint_text("Pose name")
-                    .desired_width((ui.available_width() - 110.).max(110.)),
-            );
-            if form::primary(ui, "Save pose").clicked() {
-                let name = extras.new_pose_name.clone();
-                extras.pose_library.capture(state, name);
-            }
-        });
-        let poses = extras.pose_library.poses.clone();
-        let mut del_name = None;
-        let width = (ui.available_width() - 8.) * 0.5;
-        for pair in poses.chunks(2) {
+    let has_clip = state.animation_data.is_some();
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let accent = if mobile {
+        st::accent()
+    } else {
+        AceTheme::from_egui(ui.visuals()).accent
+    };
+    let row_h = if mobile { 28.0 } else { 24.0 };
+    let wide_two_col = mobile && ui.available_width() >= 540.0;
+
+    let draw_quick_and_breakdown = |ui: &mut Ui,
+                                        state: &mut EditorState,
+                                        extras: &mut BeeExtrasState,
+                                        act: &mut BeeExtrasAction| {
+        // 1. Quick Pose actions (Reset / Mirror / Copy / Paste) with Selected-only scope
+        group(ui, "body-scan", "Quick pose", |ui| {
             ui.horizontal(|ui| {
-                for p in pair {
-                    let tile = pose_tile(ui, p, width);
-                    if tile.clicked()
-                        && bee_ops::apply_pose_blended(state, p, extras.pose_blend) > 0
-                    {
-                        act.needs_rig_step = true;
+                let sel_count = state.selected_tracks.len();
+                let scope_label = if sel_count > 0 {
+                    format!("Selected joints only ({sel_count})")
+                } else {
+                    "Selected joints only".to_string()
+                };
+                form::toggle(ui, &mut extras.pose_selected_only, &scope_label);
+            });
+            let gap = 5.0;
+            let btn_w = ((ui.available_width() - gap * 3.0) / 4.0).max(44.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if ui
+                    .add_enabled(
+                        has_clip,
+                        egui::Button::new("Reset").min_size(Vec2::new(btn_w, row_h)),
+                    )
+                    .on_hover_text("Reset pose at playhead to rest (0, 0, 0)")
+                    .clicked()
+                    && bee_ops::reset_pose_at_playhead(state, extras.pose_selected_only) > 0
+                {
+                    act.needs_rig_step = true;
+                }
+                if ui
+                    .add_enabled(
+                        has_clip,
+                        egui::Button::new("Mirror").min_size(Vec2::new(btn_w, row_h)),
+                    )
+                    .on_hover_text("Mirror pose Left <-> Right")
+                    .clicked()
+                    && bee_ops::mirror_pose_lr(state) > 0
+                {
+                    act.needs_rig_step = true;
+                }
+                if ui
+                    .add_enabled(
+                        has_clip,
+                        egui::Button::new("Copy").min_size(Vec2::new(btn_w, row_h)),
+                    )
+                    .on_hover_text("Copy current pose at playhead")
+                    .clicked()
+                {
+                    let snap = bee_ops::capture_pose_snapshot(
+                        state,
+                        "Clipboard".to_string(),
+                        extras.pose_selected_only,
+                    );
+                    if !snap.joints.is_empty() {
+                        extras.pose_clipboard = Some(snap);
                     }
-                    if !p.builtin {
-                        tile.context_menu(|ui| {
-                            if ui.button("Delete pose").clicked() {
-                                del_name = Some(p.name.clone());
-                                ui.close();
-                            }
-                        });
+                }
+                let can_paste = has_clip && extras.pose_clipboard.is_some();
+                if ui
+                    .add_enabled(
+                        can_paste,
+                        egui::Button::new("Paste").min_size(Vec2::new(btn_w, row_h)),
+                    )
+                    .on_hover_text("Paste copied pose at playhead")
+                    .clicked()
+                {
+                    if let Some(clip_pose) = extras.pose_clipboard.clone() {
+                        if bee_ops::apply_pose_blended_scoped(
+                            state,
+                            &clip_pose,
+                            1.0,
+                            extras.pose_selected_only,
+                        ) > 0
+                        {
+                            act.needs_rig_step = true;
+                        }
                     }
                 }
             });
+        });
+
+        // 2. Breakdown Machine (Prev <-> Next in-between blender + overshoot ticks)
+        group(ui, "adjustments", "Breakdown (Prev ↔ Next)", |ui| {
+            ui.horizontal(|ui| {
+                ui.weak("Blend between surrounding keys");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{:.0}%", extras.breakdown_bias * 100.0))
+                            .monospace()
+                            .strong()
+                            .color(accent),
+                    );
+                });
+            });
+            let prev_bias = extras.breakdown_bias;
+            let slider = ui.add_enabled(
+                has_clip,
+                egui::Slider::new(&mut extras.breakdown_bias, -0.20..=1.20)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if (slider.dragged() || slider.changed())
+                && (extras.breakdown_bias - prev_bias).abs() > 1e-3
+                && bee_ops::apply_breakdown(state, extras.breakdown_bias) > 0
+            {
+                act.needs_rig_step = true;
+            }
+            let ticks = [
+                ("-15%", -0.15_f32),
+                ("25%", 0.25),
+                ("50%", 0.50),
+                ("75%", 0.75),
+                ("115%", 1.15),
+            ];
+            let gap = 4.0;
+            let tw = ((ui.available_width() - gap * (ticks.len() as f32 - 1.0))
+                / ticks.len() as f32)
+                .max(36.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (lbl, bias) in ticks {
+                    let active = (extras.breakdown_bias - bias).abs() < 0.015;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .size(11.0)
+                            .monospace()
+                            .color(if active { st::text_on(accent) } else { st::text() }),
+                    )
+                    .fill(if active {
+                        accent
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    })
+                    .min_size(Vec2::new(tw, 24.0));
+                    if ui.add_enabled(has_clip, btn).clicked() {
+                        extras.breakdown_bias = bias;
+                        if bee_ops::apply_breakdown(state, bias) > 0 {
+                            act.needs_rig_step = true;
+                        }
+                    }
+                }
+            });
+        });
+    };
+
+    if wide_two_col {
+        ui.columns(2, |cols| {
+            draw_quick_and_breakdown(&mut cols[0], state, extras, act);
+            show_saved_poses_section(&mut cols[1], state, extras, act);
+        });
+    } else {
+        draw_quick_and_breakdown(ui, state, extras, act);
+        show_saved_poses_section(ui, state, extras, act);
+    }
+}
+
+pub(super) fn show_saved_poses_section(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+    act: &mut BeeExtrasAction,
+) {
+    group(ui, "bookmark", "Saved poses", |ui| {
+        show_saved_poses_contents(ui, state, extras, act);
+    });
+}
+
+/// Flat Saved Poses + Events content (used directly inside mobile's `Saved Poses ▾`
+/// popup with ZERO nested card background).
+pub(super) fn show_saved_poses_contents(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    extras: &mut BeeExtrasState,
+    act: &mut BeeExtrasAction,
+) {
+    let has_clip = state.animation_data.is_some();
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let accent = if mobile {
+        st::accent()
+    } else {
+        AceTheme::from_egui(ui.visuals()).accent
+    };
+    let mut do_save = false;
+    ui.horizontal(|ui| {
+        let input_w = (ui.available_width() - 74.0).max(90.0);
+        let edit = ui.add_enabled(
+            has_clip,
+            egui::TextEdit::singleline(&mut extras.new_pose_name)
+                .hint_text("Name current pose…")
+                .desired_width(input_w),
+        );
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            do_save = true;
+        }
+        if ui
+            .add_enabled(
+                has_clip,
+                egui::Button::new(RichText::new("+ Save").color(st::text_on(accent)))
+                    .fill(accent)
+                    .stroke(Stroke::NONE),
+            )
+            .clicked()
+        {
+            do_save = true;
+        }
+    });
+    if do_save {
+        let name = std::mem::take(&mut extras.new_pose_name);
+        extras
+            .pose_library
+            .capture_scoped(state, name, extras.pose_selected_only);
+    }
+
+    let poses = extras.pose_library.poses.clone();
+    if poses.is_empty() {
+        ui.weak("Pose your rig, then tap + Save to reuse it here.");
+    } else {
+        let mut del_name: Option<String> = None;
+        for p in &poses {
+            let row_bg = if mobile {
+                crate::mobile_ui::glass_ink(10)
+            } else {
+                ui.visuals().widgets.inactive.bg_fill.gamma_multiply(0.55)
+            };
+            let row_stroke = if mobile {
+                Stroke::new(1.0, crate::mobile_ui::glass_ink(18))
+            } else {
+                Stroke::new(1.0, st::divider().gamma_multiply(0.5))
+            };
+            egui::Frame::new()
+                .fill(row_bg)
+                .stroke(row_stroke)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new(&p.name).size(12.0).strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} joint{}",
+                                    p.joints.len(),
+                                    if p.joints.len() == 1 { "" } else { "s" }
+                                ))
+                                .size(10.0)
+                                .color(st::text_dim()),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(12.0).color(st::text_dim()),
+                                    )
+                                    .frame(false)
+                                    .min_size(Vec2::new(22.0, 24.0)),
+                                )
+                                .on_hover_text("Delete pose")
+                                .clicked()
+                            {
+                                del_name = Some(p.name.clone());
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_clip,
+                                    egui::Button::new(RichText::new("50%").size(11.0))
+                                        .min_size(Vec2::new(36.0, 24.0)),
+                                )
+                                .on_hover_text("Blend 50% toward this pose")
+                                .clicked()
+                                && bee_ops::apply_pose_blended_scoped(
+                                    state,
+                                    p,
+                                    0.5,
+                                    extras.pose_selected_only,
+                                ) > 0
+                            {
+                                act.needs_rig_step = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_clip,
+                                    egui::Button::new(RichText::new("Apply").size(11.0))
+                                        .min_size(Vec2::new(46.0, 24.0)),
+                                )
+                                .on_hover_text("Apply full pose at playhead")
+                                .clicked()
+                                && bee_ops::apply_pose_blended_scoped(
+                                    state,
+                                    p,
+                                    1.0,
+                                    extras.pose_selected_only,
+                                ) > 0
+                            {
+                                act.needs_rig_step = true;
+                            }
+                        });
+                    });
+                });
         }
         if let Some(dn) = del_name {
             extras.pose_library.delete(&dn);
         }
-    });
-    group(ui, "file-export", "Animation events", |ui| {
-        let count = bee_ops::clip_fragments(state).count();
-        ui.weak(format!(
-            "{count} fragments • Linked automatically in ReplicatedStorage"
-        ));
-        ui.monospace("Clip.Bind(track, rig)");
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open event script").clicked() {
-                act.open_module = true;
-            }
-            if ui.button("Copy pose & event snapshot").clicked() {
-                extras.export_status = Some(match bee_ops::generate_luau_modulescript(state) {
-                    Ok(source) => {
-                        ui.ctx().copy_text(source);
-                        "Copied clip module".into()
-                    }
-                    Err(error) => format!("Export failed: {error}"),
-                });
+    }
+
+    // Compact Animation Events export footer
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new("Animation events & export").size(11.5))
+        .default_open(false)
+        .show(ui, |ui| {
+            let count = bee_ops::clip_fragments(state).count();
+            ui.weak(format!(
+                "{count} fragments • Linked in ReplicatedStorage (Clip.Bind)"
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open event script").clicked() {
+                    act.open_module = true;
+                }
+                if ui.button("Copy Luau module").clicked() {
+                    extras.export_status = Some(match bee_ops::generate_luau_modulescript(state) {
+                        Ok(source) => {
+                            ui.ctx().copy_text(source);
+                            "Copied clip module".into()
+                        }
+                        Err(error) => format!("Export failed: {error}"),
+                    });
+                }
+            });
+            if let Some(msg) = &extras.export_status {
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(if msg.starts_with("Export failed") {
+                            st::error()
+                        } else {
+                            st::success()
+                        }),
+                );
             }
         });
-        if let Some(msg) = &extras.export_status {
-            ui.label(
-                RichText::new(msg)
-                    .size(12.)
-                    .color(if msg.starts_with("Export failed") {
-                        st::error()
-                    } else {
-                        st::success()
-                    }),
-            );
-        }
-    });
-}
-
-/// Project the saved joint angles to a compact three-quarter pose thumbnail.
-fn pose_tile(ui: &mut Ui, pose: &bee_ops::SavedPose, width: f32) -> Response {
-    use glam::Vec3;
-    let (r, response) = ui.allocate_exact_size(Vec2::new(width, 87.), Sense::click());
-    let painter = ui.painter_at(r);
-    let accent = AceTheme::from_egui(ui.visuals()).accent;
-    painter.rect_filled(
-        r,
-        5.,
-        if response.hovered() {
-            accent.gamma_multiply(0.19)
-        } else {
-            ui.visuals().widgets.inactive.bg_fill
-        },
-    );
-    let center = r.center() - Vec2::new(0., 7.);
-    let project = |p: Vec3| center + Vec2::new(p.x * 0.87 + p.z * 0.48, -p.y + p.z * 0.12) * 11.;
-    let angle = |part: &str, fallback: &str| {
-        let v = pose
-            .joints
-            .get(part)
-            .or_else(|| pose.joints.get(fallback))
-            .map(|p| p.1)
-            .unwrap_or_default();
-        Mat3::from_euler(
-            EulerRot::XYZ,
-            v[0].to_radians(),
-            v[1].to_radians(),
-            v[2].to_radians(),
-        )
-    };
-    let torso = angle("Torso", "UpperTorso");
-    let hip = Vec3::new(0., -0.4, 0.);
-    let shoulder = hip + torso * Vec3::Y * 1.55;
-    let bone = |a, b, w, c| {
-        painter.line_segment([project(a), project(b)], Stroke::new(w, c));
-    };
-    let ink = ui.visuals().text_color();
-    bone(hip, shoulder, 10., ink);
-    painter.circle_filled(project(shoulder + torso * Vec3::Y * 0.72), 5., accent);
-    for (side, sign) in [("Left", -1.), ("Right", 1.)] {
-        for (part, origin, offset, length, col) in [
-            ("Arm", shoulder, 0.89, 0.88, accent),
-            ("Leg", hip, 0.42, 1., ink),
-        ] {
-            let from = origin + torso * Vec3::X * offset * sign;
-            let rotation = torso * angle(&format!("{side}Upper{part}"), &format!("{side} {part}"));
-            let mid = from - rotation * Vec3::Y * length;
-            let end = mid - rotation * angle(&format!("{side}Lower{part}"), "") * Vec3::Y * length;
-            bone(origin, from, 4., col);
-            bone(from, mid, 4., col);
-            bone(mid, end, 3.5, col);
-        }
-    }
-    painter.text(
-        r.center_bottom() - Vec2::new(0., 5.),
-        Align2::CENTER_BOTTOM,
-        &pose.name,
-        FontId::proportional(11.5),
-        ink,
-    );
-    response.on_hover_text(format!("Apply {}", pose.name))
 }

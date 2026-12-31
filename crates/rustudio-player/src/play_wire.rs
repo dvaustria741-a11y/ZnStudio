@@ -5,7 +5,9 @@ use super::*;
 use rbx_dom_weak::{Ustr, WeakDom};
 use rustudio_core::doc::{Mark, Marks, Reader};
 use rustudio_core::{terrain::Voxels, terrain_store};
-use rustudio_engine::runtime::{RemoteMsg, Xfer};
+use rustudio_engine::runtime::domains::media::playback;
+use rustudio_engine::runtime::{domains::players_chat::Outgoing as ChatLine, RemoteMsg, Xfer};
+use rustudio_engine::voice_stream::Packet as VoicePacket;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -15,6 +17,9 @@ pub(super) enum CallKind {
     Invoke(u64),
     Reply(u64, bool),
     Tool(bool),
+    /// A client's grip of its player's own tool (`RemoteKind::ToolGrip`):
+    /// the model holding it is the call's argument.
+    Grip,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,6 +37,7 @@ impl Call {
             RemoteKind::Invoke(id) => CallKind::Invoke(id),
             RemoteKind::Reply(id, ok) => CallKind::Reply(id, ok),
             RemoteKind::ToolEvent(name) => CallKind::Tool(name == "Activated"),
+            RemoteKind::ToolGrip => CallKind::Grip,
         };
         let inst = if matches!(kind, CallKind::Reply(..)) {
             Ref::none()
@@ -53,6 +59,192 @@ pub(super) enum Motion {
     Angular(Vec3, bool),
 }
 
+/// Steady-state client-owned Humanoid properties synced in `CharacterControl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct HumanoidState {
+    pub walk_speed: Option<f32>,
+    pub jump_power: Option<f32>,
+    pub jump_height: Option<f32>,
+    pub use_jump_power: Option<bool>,
+    pub hip_height: Option<f32>,
+    pub max_slope_angle: Option<f32>,
+    pub auto_rotate: bool,
+    pub platform_stand: bool,
+    pub sit: bool,
+    pub evaluate_state_machine: bool,
+    pub health: Option<f32>,
+    pub move_direction: [f32; 3],
+    pub states_off: Vec<String>,
+}
+
+/// Steady-state client character control envelope (diff-gated on Guest).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterState {
+    #[serde(default)]
+    pub character: Option<Ref>,
+    pub workspace_gravity: Option<f32>,
+    pub gameplay_paused: bool,
+    pub camera_yaw: Option<f32>,
+    pub humanoid: Option<HumanoidState>,
+    pub root_anchored: Option<bool>,
+    pub in_workspace: bool,
+    pub collision_group: Option<String>,
+    pub movers: Vec<rustudio_physics::physics::ClientMoverSpec>,
+    pub vehicle_input: Option<(Ref, f32, f32)>,
+}
+
+/// One-shot client character impulses/requests carried alongside `CharacterState`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterImpulse {
+    pub jump: bool,
+    pub forced_state: Option<String>,
+    pub move_target: Option<[f32; 3]>,
+    pub sit_on: Option<Ref>,
+    pub root_pose: Option<Xform>,
+    pub linear_velocity: Option<[f32; 3]>,
+    /// Base velocity read before a read-modify-write (`+=` / `ApplyImpulse`),
+    /// or `None` for a pure absolute `AssemblyLinearVelocity` assignment.
+    #[serde(default)]
+    pub linear_velocity_base: Option<[f32; 3]>,
+    /// True only for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`);
+    /// false for `AssemblyLinearVelocity` / `Velocity` property assignments.
+    #[serde(default)]
+    pub linear_velocity_additive: bool,
+    /// Client-observed `Humanoid:GetState()` when `linear_velocity` was written.
+    #[serde(default)]
+    pub linear_velocity_state: Option<State>,
+    /// Latest host `state_sim_gen` observed by the guest when `linear_velocity` was written.
+    #[serde(default)]
+    pub observed_sim_gen: u64,
+    pub angular_velocity: Option<[f32; 3]>,
+}
+
+impl CharacterImpulse {
+    pub fn is_empty(&self) -> bool {
+        !self.jump
+            && self.forced_state.is_none()
+            && self.move_target.is_none()
+            && self.sit_on.is_none()
+            && self.root_pose.is_none()
+            && self.linear_velocity.is_none()
+            && self.angular_velocity.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterControl {
+    #[serde(default)]
+    pub control_seq: u64,
+    pub state: CharacterState,
+    pub impulse: CharacterImpulse,
+}
+
+/// Who authoritatively simulates the local player's character assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum CharOwnerMode {
+    ClientOwned,
+    ServerOwned,
+}
+
+/// Host -> Guest authoritative character ownership grant / teleport fence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterGrant {
+    pub character: Ref,
+    pub root: Ref,
+    pub epoch: u64,
+    pub mode: CharOwnerMode,
+    pub pose: Xform,
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub state: State,
+    pub snap_pose: bool,
+}
+
+/// Host -> Guest server-authored velocity or impulse write on a ClientOwned
+/// character without snapping the client's position backward.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) enum ServerCharImpulse {
+    SetLinearVelocity { character: Ref, vel: [f32; 3] },
+    AddLinearVelocity { character: Ref, delta: [f32; 3] },
+    SetAngularVelocity { character: Ref, vel: [f32; 3] },
+    AddAngularVelocity { character: Ref, delta: [f32; 3] },
+}
+
+/// Guest -> Host authoritative physics sample for a ClientOwned character.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterPose {
+    pub character: Ref,
+    pub epoch: u64,
+    pub root_pose: Xform,
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub state: State,
+    pub state_changes: Vec<(State, State)>,
+    pub running_speed: Option<f32>,
+    pub move_event: Option<(State, f32)>,
+    pub limb_poses: Vec<(Ref, Xform)>,
+    pub died: bool,
+    pub sub_positions: Vec<[f32; 3]>,
+}
+
+/// Guest -> Host touch edge between a ClientOwned character part and a
+/// replicated BasePart (wire refs only; client-only parts never cross).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct ClientTouchEdge {
+    pub char_part: Ref,
+    pub other_part: Ref,
+    pub began: bool,
+}
+
+/// Guest world/UI interaction events forwarded to the host server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(in crate::play) enum GuestAction {
+    ClickDetector {
+        det: Ref,
+        event: String,
+    },
+    DragStart {
+        part: Ref,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        hit: [f32; 3],
+        normal: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragContinue {
+        origin: [f32; 3],
+        dir: [f32; 3],
+        view: Xform,
+        mode: bool,
+    },
+    DragEnd,
+    EquipTool {
+        tool: Option<Ref>,
+        by_parent: bool,
+    },
+    DropTool,
+    ToolActivate {
+        tool: Ref,
+        activated: bool,
+    },
+    Chat(String),
+    /// A line or command for the server's chat (TextChannel:SendAsync).
+    TextChat(ChatLine),
+    /// 20 ms of the player's speech, sent unreliably. It doesn't say whose:
+    /// it is the player's whose connection this is.
+    Voice(VoicePacket),
+    /// The player's microphone went on or off.
+    VoiceActive(bool),
+    Idled(f64),
+    ResetCharacter,
+    GuiButton {
+        button: Ref,
+        click: bool,
+        args: Vec<f64>,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum ToHost {
     Simulated(Vec<super::bodies::State>),
@@ -61,6 +253,11 @@ pub(super) enum ToHost {
     Bodies(Vec<(Ref, Motion)>),
     Calls(Vec<Call>),
     Movement([f32; 3], bool),
+    CharacterControl(Box<CharacterControl>),
+    CharacterPose(Box<CharacterPose>),
+    ClientTouch(Vec<ClientTouchEdge>),
+    ClientLinkSync(Box<rustudio_physics::physics::ClientLinkSync>),
+    Action(Vec<GuestAction>),
     Stream(u64, [f32; 3]),
     CancelStream(u64),
     Tracks(Ref, Vec<rustudio_engine::anim_replicate::ClientTrackSnap>),
@@ -83,7 +280,99 @@ pub(super) struct Update {
     pub scripts: Vec<Ref>,
     pub calls: Vec<Call>,
     pub streamed: Vec<u64>,
+    /// More join snapshot frames follow this one: a large place's initial
+    /// snapshot crosses in parent-before-child chunks of `Change::Create`.
+    /// Only the first carries `welcome`; the guest joins on the last.
+    #[serde(default)]
+    pub welcome_more: bool,
+    /// Authoritative server fixed-simulation frame (`FixedSim::frame()`) when
+    /// `Workspace.UseFixedSimulation` or `AuthorityMode == Server` is active.
+    #[serde(default)]
+    pub server_frame: Option<u64>,
+    /// Server's queued input count for this peer (input latency feedback).
+    #[serde(default)]
+    pub server_input_depth: Option<u8>,
+    /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
+    #[serde(default)]
+    pub host_time: f64,
+    /// The host's last step in its own seconds. The time between two updates
+    /// is no measure of it: a step with nothing to tell sends none.
+    #[serde(default)]
+    pub host_step: f32,
+    /// Authoritative character ownership grant / teleport fence for the owning guest.
+    #[serde(default)]
+    pub char_grant: Option<CharacterGrant>,
+    /// Server-authored velocity/impulse writes targeting a ClientOwned character.
+    #[serde(default)]
+    pub char_impulses: Vec<ServerCharImpulse>,
+    /// `Player:Kick`'s message, when the server kicked this guest.
+    #[serde(default)]
+    pub kicked: Option<String>,
+    /// Chat lines delivered to this guest's player, with their senders' UserIds.
+    #[serde(default)]
+    pub chat: Vec<(i64, ChatLine)>,
+    /// What other players (by Player) say to this guest's.
+    #[serde(default)]
+    pub voice: Vec<(Ref, VoicePacket)>,
 }
+
+impl Update {
+    /// An update carrying nothing.
+    pub fn empty() -> Self {
+        Self {
+            simulation: None,
+            lifecycle: Vec::new(),
+            bodies: Vec::new(),
+            ack: None,
+            schemas: Vec::new(),
+            welcome: None,
+            rtt: None,
+            persistent_loaded: false,
+            changes: Vec::new(),
+            scripts: Vec::new(),
+            calls: Vec::new(),
+            streamed: Vec::new(),
+            welcome_more: false,
+            server_frame: None,
+            server_input_depth: None,
+            host_time: 0.0,
+            host_step: 0.0,
+            char_grant: None,
+            char_impulses: Vec::new(),
+            kicked: None,
+            chat: Vec::new(),
+            voice: Vec::new(),
+        }
+    }
+
+    /// Whether this update carries only join snapshot data (`welcome`,
+    /// `welcome_more` and `changes`), as a partial join frame must.
+    pub fn bootstrap_only(&self) -> bool {
+        self.simulation.is_none()
+            && self.lifecycle.is_empty()
+            && self.bodies.is_empty()
+            && self.ack.is_none()
+            && self.schemas.is_empty()
+            && self.rtt.is_none()
+            && !self.persistent_loaded
+            && self.scripts.is_empty()
+            && self.calls.is_empty()
+            && self.streamed.is_empty()
+            && self.char_grant.is_none()
+            && self.char_impulses.is_empty()
+            && self.kicked.is_none()
+            && self.chat.is_empty()
+            && self.voice.is_empty()
+    }
+}
+
+/// Places with more instances than this join in several snapshot frames.
+pub(super) const JOIN_CHUNK_INSTANCES: usize = 4096;
+/// A snapshot frame stops growing once its estimated plain size reaches
+/// this (a single larger instance, such as a big terrain grid, still goes).
+pub(super) const JOIN_CHUNK_MAX_PLAIN_BYTES: usize = 4 * 1024 * 1024;
+/// Largest number of instances a guest accepts in its join snapshot.
+const MAX_BOOTSTRAP_INSTANCES: usize = 4_000_000;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Change {
@@ -103,22 +392,74 @@ pub(super) enum Change {
     Remove(Ref),
     Park(Ref, u64),
     Departure(replicate::Departure),
+    /// A replicated event (`Played`, `Paused`, `Resumed`, `Stopped`, or
+    /// `CharacterWrite`) recorded on the server: the guest's copy handles it
+    /// ahead of property writes in the same publication (`RepOp::Event`).
+    Event(Ref, String),
+    /// A server script's ParticleEmitter:Emit or :Clear
+    /// (`RepOp::Particles`).
+    Particles(Ref, Option<u32>),
     Terrain(
         Ref,
         Vec<[i32; 3]>,
         #[serde(serialize_with = "blob")] Vec<u8>,
     ),
+    /// In-process only: the replica and guest can share immutable property storage.
+    #[serde(skip)]
+    LocalCreate(Ref, Ref, Ustr, String, rbx_dom_weak::PropMap),
 }
 
 fn blob<S: serde::Serializer>(v: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_bytes(v)
 }
 
+/// First byte of a compressed frame: MessagePack never uses it, so no plain
+/// frame starts with it.
+const COMPRESSED: u8 = 0xc1;
+/// Frames from this size go compressed: a join snapshot of a big place is
+/// many times the link's message limit as plain MessagePack.
+const COMPRESS_FROM: usize = 64 * 1024;
+/// Largest frame a compressed one may expand to.
+const MAX_FRAME_BYTES: usize = 1024 * 1024 * 1024;
+
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))
+    let plain = rmp_serde::to_vec(value).map_err(|e| format!("Cannot encode Play frame: {e}"))?;
+    if plain.len() < COMPRESS_FROM {
+        return Ok(plain);
+    }
+    let bound = zstd::zstd_safe::compress_bound(plain.len());
+    let mut out = Vec::with_capacity(1 + bound);
+    out.push(COMPRESSED);
+    out.resize(1 + bound, 0);
+    let n = zstd::bulk::compress_to_buffer(&plain, &mut out[1..], 1).map_err(|e| format!("Cannot compress Play frame: {e}"))?;
+    if 1 + n >= plain.len() {
+        return Ok(plain);
+    }
+    out.truncate(1 + n);
+    Ok(out)
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, String> {
+    decode_within(data, MAX_FRAME_BYTES)
+}
+
+/// Decodes a frame that may expand to at most `limit` bytes.
+pub(super) fn decode_within<T: serde::de::DeserializeOwned>(data: &[u8], limit: usize) -> Result<T, String> {
+    let plain;
+    let data = match data.split_first() {
+        Some((&COMPRESSED, z)) => {
+            let size = zstd::zstd_safe::get_frame_content_size(z)
+                .ok()
+                .flatten()
+                .ok_or("Invalid Play frame: compressed frame without its size")?;
+            if size > limit as u64 {
+                return Err(format!("Invalid Play frame: expands to {size} bytes, limit {limit}"));
+            }
+            plain = zstd::bulk::decompress(z, size as usize).map_err(|e| format!("Invalid Play frame: {e}"))?;
+            plain.as_slice()
+        }
+        _ => data,
+    };
     let mut codec = rmp_serde::Deserializer::from_read_ref(data);
     codec.set_max_depth(128);
     T::deserialize(&mut codec).map_err(|e| format!("Invalid Play frame: {e}"))
@@ -126,6 +467,7 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, S
 
 #[derive(Default)]
 pub(super) struct Publisher {
+    local: bool,
     // Child -> parent at the last publication. Only a tree edit needs
     // membership checks. Ordinary physics ticks touch changed properties.
     parents: HashMap<Ref, Ref>,
@@ -136,6 +478,10 @@ pub(super) struct Publisher {
 }
 
 impl Publisher {
+    pub fn new(local: bool) -> Self {
+        Self { local, ..Self::default() }
+    }
+
     fn property(&mut self, d: &Document, r: Ref, key: Ustr, incremental: bool) -> Option<Change> {
         let i = d.dom.get_by_ref(r)?;
         if key == "SmoothGrid" {
@@ -183,27 +529,70 @@ impl Publisher {
             }
             self.children.entry(i.parent()).or_default().insert(r);
         }
-        if old.is_none() || resync {
-            let props = i
-                .properties
-                .iter()
-                .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
-                    Change::Set(_, name, Some(v)) => Some((name, v)),
-                    _ => None,
-                })
-                .collect();
-            if old.is_none() {
+        if old.is_none() {
+            // These properties need the filtering or conversion in `property`
+            // even when no bytes cross a socket.
+            if self.local && !["Source", "SmoothGrid", "Name"].iter().any(|key| i.properties.contains_key(&ustr(key))) {
+                out.push(Change::LocalCreate(r, i.parent(), i.class, i.name.clone(), i.properties.clone()));
+            } else {
                 out.push(Change::Create {
                     id: r,
                     parent: i.parent(),
                     class: i.class.to_string(),
                     name: i.name.clone(),
-                    props,
+                    props: self.snapshot_props(d, r),
                 });
-            } else {
-                out.push(Change::Refresh(r, i.name.clone(), props));
             }
+        } else if resync {
+            out.push(Change::Refresh(r, i.name.clone(), self.snapshot_props(d, r)));
         }
+    }
+
+    /// Every property of `r` as a join snapshot or refresh carries it.
+    fn snapshot_props(&mut self, d: &Document, r: Ref) -> Vec<(String, Variant)> {
+        let Some(i) = d.dom.get_by_ref(r) else { return Vec::new() };
+        i.properties
+            .iter()
+            .filter_map(|(key, _)| match self.property(d, r, *key, false)? {
+                Change::Set(_, name, Some(v)) => Some((name, v)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The next join snapshot frame of `snapshot` (a frozen copy of the
+    /// replica already `seed`ed into this publisher): `Change::Create`s for
+    /// the refs at the front of `pending`, in its parent-before-child order,
+    /// up to `max_count` instances or about `max_bytes` of plain encoding.
+    pub fn snapshot_chunk(
+        &mut self,
+        snapshot: &Document,
+        pending: &mut std::collections::VecDeque<Ref>,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Vec<Change> {
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        while out.len() < max_count {
+            let Some(&r) = pending.front() else { break };
+            let Some(i) = snapshot.dom.get_by_ref(r) else {
+                pending.pop_front();
+                continue;
+            };
+            let (parent, class, name) = (i.parent(), i.class.to_string(), i.name.clone());
+            let props = self.snapshot_props(snapshot, r);
+            let size = 48
+                + class.len()
+                + name.len()
+                + props.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>();
+            if !out.is_empty() && bytes + size > max_bytes {
+                break;
+            }
+            pending.pop_front();
+            bytes += size;
+            out.push(Change::Create { id: r, parent, class, name, props });
+        }
+        out
     }
 
     fn unlink(&mut self, parent: Ref, r: Ref) {
@@ -241,8 +630,36 @@ impl Publisher {
         out[first..].reverse();
     }
 
+    /// Seeds incremental tracking from a document already handed directly to an
+    /// in-process local guest, avoiding a 500k-instance `Change::Create` walk.
+    pub fn seed(&mut self, d: &mut Document) {
+        let _ = d.marks_for(Reader::PlayNetwork);
+        self.parents.clear();
+        self.children.clear();
+        self.terrain = None;
+        self.parents.reserve(d.dom.len());
+        let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+        for inst in d.dom.descendants() {
+            let r = inst.referent();
+            let p = inst.parent();
+            self.parents.insert(r, p);
+            self.children.entry(p).or_default().insert(r);
+            if inst.class == "Terrain" {
+                if let Some(Variant::BinaryString(raw)) = inst.properties.get(&smooth_key) {
+                    if let Some((store, rev)) = terrain_store::stand_in_of(raw.as_ref()) {
+                        self.terrain = Some((r, store, rev));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn published(&self, id: Ref) -> bool {
         self.parents.contains_key(&id)
+    }
+
+    pub fn published_count(&self) -> usize {
+        self.parents.len()
     }
 
     #[cfg(test)]
@@ -369,6 +786,43 @@ impl Publisher {
     }
 }
 
+/// The replicated events carried across the Play wire (`Change::Event`):
+/// Sound transport events, a server script's `Player.Character` write
+/// marker (`Runtime::apply_sound_event`) and its AudioPlayer Play and Stop
+/// (`Runtime::apply_playback`).
+const PLAY_EVENTS: [&str; 7] =
+    ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite", playback::PLAY, playback::STOP];
+
+/// Puts a publication's replicated events after the instances it makes or moves
+/// and before its property writes, so a guest's Sound fires `Played` before
+/// its `Playing` changes and a `CharacterWrite` marker arrives ahead of the
+/// `Player.Character` property write, as a local client's does (REE
+/// tools/parity/expected/loopback/sound_replication.txt, character_write.txt).
+pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'static str)>) {
+    if events.is_empty() {
+        return;
+    }
+    let at = changes
+        .iter()
+        .position(|c| !matches!(c, Change::Create { .. } | Change::LocalCreate(..) | Change::Parent(..) | Change::Refresh(..)))
+        .unwrap_or(changes.len());
+    changes.splice(at..at, events.into_iter().map(|(r, name)| Change::Event(r, name.to_string())));
+}
+
+/// A rough size of `v` as plain MessagePack, for splitting join frames.
+fn approx_variant_bytes(v: &Variant) -> usize {
+    match v {
+        Variant::String(s) => s.len() + 5,
+        Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len() + 5,
+        Variant::SharedString(s) => s.data().len() + 5,
+        Variant::NetAssetRef(n) => n.data().len() + 5,
+        Variant::Content(_) | Variant::ContentId(_) => 64,
+        Variant::Attributes(a) => 16 + a.iter().map(|(k, v)| k.len() + approx_variant_bytes(v)).sum::<usize>(),
+        Variant::Tags(t) => 8 + t.iter().map(|s| s.len() + 2).sum::<usize>(),
+        _ => 32,
+    }
+}
+
 fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) -> InstanceBuilder {
     InstanceBuilder::new(class)
         .with_referent(id)
@@ -376,39 +830,65 @@ fn builder(id: Ref, class: String, name: String, props: Vec<(String, Variant)>) 
         .with_properties(props)
 }
 
-pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
-    let mut changes = changes.into_iter();
-    let Some(Change::Create {
-        id,
-        parent,
-        class,
-        name,
-        props,
-    }) = changes.next()
-    else {
-        return Err("Missing Play root".into());
-    };
-    if id.is_none() || parent.is_some() || class != "DataModel" {
-        return Err("Invalid Play root".into());
+/// A guest's join snapshot as it arrives, frame by frame, built straight
+/// into its DOM (parents before children, the root first).
+pub(super) struct BootstrapAcc {
+    title: String,
+    dom: Option<WeakDom>,
+}
+
+impl BootstrapAcc {
+    pub fn new(title: String) -> Self {
+        Self { title, dom: None }
     }
-    let mut dom = WeakDom::new(builder(id, class, name, props));
-    for change in changes {
-        let Change::Create {
-            id,
-            parent,
-            class,
-            name,
-            props,
-        } = change
-        else {
-            return Err("Invalid join data".into());
-        };
-        if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
-            return Err("Invalid join tree".into());
+
+    pub fn instance_count(&self) -> usize {
+        self.dom.as_ref().map_or(0, |d| d.len())
+    }
+
+    pub fn push(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        for change in changes {
+            let Change::Create {
+                id,
+                parent,
+                class,
+                name,
+                props,
+            } = change
+            else {
+                return Err("Invalid join data".into());
+            };
+            match &mut self.dom {
+                None => {
+                    if id.is_none() || parent.is_some() || class != "DataModel" {
+                        return Err("Invalid Play root".into());
+                    }
+                    self.dom = Some(WeakDom::new(builder(id, class, name, props)));
+                }
+                Some(dom) => {
+                    if dom.len() >= MAX_BOOTSTRAP_INSTANCES {
+                        return Err("Play join snapshot too large".into());
+                    }
+                    if id.is_none() || dom.get_by_ref(id).is_some() || dom.get_by_ref(parent).is_none() {
+                        return Err("Invalid join tree".into());
+                    }
+                    dom.insert(parent, builder(id, class, name, props));
+                }
+            }
         }
-        dom.insert(parent, builder(id, class, name, props));
+        Ok(())
     }
-    Ok(Document::from_play_dom(dom, title))
+
+    pub fn finish(self) -> Result<Document, String> {
+        let dom = self.dom.ok_or("Missing Play root")?;
+        Ok(Document::from_play_dom(dom, self.title))
+    }
+}
+
+pub(super) fn bootstrap(title: String, changes: Vec<Change>) -> Result<Document, String> {
+    let mut acc = BootstrapAcc::new(title);
+    acc.push(changes)?;
+    acc.finish()
 }
 
 #[derive(Default)]
@@ -418,6 +898,7 @@ pub(super) struct Delta {
     pub park_roots: Vec<Ref>,
     pub parked: Vec<(Ref, u64)>,
     pub departures: Vec<replicate::Departure>,
+    pub sound_candidates: Vec<Ref>,
 }
 
 fn tags(v: Option<&Variant>) -> HashSet<String> {
@@ -499,6 +980,35 @@ fn set(
     d.mark_prop(id, prop);
 }
 
+/// Replaces any host-shared `terrain_store` stand-in in a directly-cloned
+/// in-process welcome document with a guest-local `terrain_store::Shared`, so
+/// the host and guest never mutate the same grid and incremental terrain
+/// patches apply cleanly.
+pub(super) fn materialize_local_terrain(d: &mut Document, terrain: &mut TerrainMirror) {
+    terrain.0 = None;
+    let smooth_key = rbx_dom_weak::ustr("SmoothGrid");
+    let found: Option<(Ref, Arc<terrain_store::Shared>)> = d.dom.descendants().find_map(|inst| {
+        if inst.class != "Terrain" {
+            return None;
+        }
+        let Variant::BinaryString(raw) = inst.properties.get(&smooth_key)? else {
+            return None;
+        };
+        let Ok(shared) = terrain_store::resolve(raw.as_ref())? else {
+            return None;
+        };
+        let (voxels, _) = shared.snapshot();
+        Some((inst.referent(), terrain_store::Shared::from_voxels(voxels)))
+    });
+    if let Some((r, local)) = found {
+        if let Some(inst) = d.dom.get_by_ref_mut(r) {
+            inst.properties
+                .insert(smooth_key, Variant::BinaryString(local.stand_in().into()));
+        }
+        terrain.0 = Some((r, local));
+    }
+}
+
 /// The mirror and client share a guest-local grid. Materialize the base
 /// once, on the first patch, so static places keep their original blob.
 #[derive(Default)]
@@ -546,22 +1056,29 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
     let mut departures = Vec::new();
     let mut park_roots = Vec::new();
     let mut parked = Vec::new();
+    let mut sound_candidates = Vec::new();
     let mut ops = Vec::with_capacity(changes.len());
     for change in changes {
+        if let Change::Create { id, parent, .. } | Change::LocalCreate(id, parent, ..) = &change {
+            if id.is_none() || d.dom.get_by_ref(*id).is_some() || d.dom.get_by_ref(*parent).is_none() {
+                return Err("Invalid Play creation".into());
+            }
+        }
+        let mut create = |id: Ref, parent, is_sound, instance| {
+            d.dom.insert(parent, instance);
+            d.mark_tree(id);
+            ops.push(RepOp::Parent(id));
+            if is_sound {
+                sound_candidates.push(id);
+            }
+        };
         match change {
-            Change::Create {
-                id,
-                parent,
-                class,
-                name,
-                props,
-            } => {
-                if id.is_none() || d.dom.get_by_ref(id).is_some() || d.dom.get_by_ref(parent).is_none() {
-                    return Err("Invalid Play creation".into());
-                }
-                d.dom.insert(parent, builder(id, class, name, props));
-                d.mark_tree(id);
-                ops.push(RepOp::Parent(id));
+            Change::Create { id, parent, class, name, props } => {
+                create(id, parent, class == "Sound", builder(id, class, name, props));
+            }
+            Change::LocalCreate(id, parent, class, name, props) => {
+                let instance = InstanceBuilder::empty().with_referent(id).with_class(class).with_name(name).with_prop_map(props);
+                create(id, parent, class == "Sound", instance);
             }
             Change::Refresh(id, name, props) => {
                 terrain.forget(id);
@@ -642,8 +1159,26 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                 d.dom.transfer_within(id, p);
                 d.mark_tree(id);
                 ops.push(RepOp::Parent(id));
+                for inst in d.dom.descendants_of(id) {
+                    if inst.class == "Sound" {
+                        sound_candidates.push(inst.referent());
+                    }
+                }
             }
             Change::Departure(event) => departures.push(event),
+            Change::Particles(id, call) => {
+                if d.dom.get_by_ref(id).is_some() {
+                    ops.push(RepOp::Particles(id, call));
+                }
+            }
+            Change::Event(id, name) => {
+                let Some(&event) = PLAY_EVENTS.iter().find(|e| **e == name) else {
+                    return Err("Invalid Play event".into());
+                };
+                if d.dom.get_by_ref(id).is_some() {
+                    ops.push(RepOp::Event(id, event));
+                }
+            }
             Change::Remove(id) | Change::Park(id, _) => {
                 if id == d.dom.root_ref() {
                     return Err("Invalid Play removal".into());
@@ -670,6 +1205,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
         park_roots,
         parked,
         departures,
+        sound_candidates,
     })
 }
 
@@ -684,6 +1220,25 @@ mod tests {
     fn copy(doc: &mut Document, publisher: &mut Publisher) -> Document {
         let b = encode(&publisher.changes(doc)).unwrap();
         bootstrap("copy".into(), decode(&b).unwrap()).unwrap()
+    }
+
+    /// A guest's grip of its player's own tool crosses as a Grip call on the
+    /// tool naming the model that holds it; the guest-local grip has no wire
+    /// id and arrives as nil (the host's copy pairs with it on its way back:
+    /// replicate.rs `own_grip`).
+    #[test]
+    fn a_guest_grip_crosses_the_wire_with_its_holder() {
+        use rustudio_engine::runtime::{RemoteKind, RemoteMsg, Xfer};
+        let (tool, holder, grip) = (Ref::new(), Ref::new(), Ref::new());
+        let (wire_tool, wire_holder) = (Ref::new(), Ref::new());
+        let refs: rustudio_core::RefMap = [(tool, wire_tool), (holder, wire_holder)].into_iter().collect();
+        let msg = RemoteMsg { inst: tool, target: None, kind: RemoteKind::ToolGrip, args: vec![Xfer::Inst(holder), Xfer::Inst(grip)] };
+        let call = Call::from_vm(msg, &refs).unwrap();
+        let bytes = encode(&ToHost::Calls(vec![call])).unwrap();
+        let ToHost::Calls(calls) = decode::<ToHost>(&bytes).unwrap() else { panic!("not calls") };
+        let [call] = calls.as_slice() else { panic!("one call") };
+        assert!(call.inst == wire_tool && matches!(call.kind, CallKind::Grip));
+        assert!(matches!(call.args.as_slice(), [Xfer::Inst(h), Xfer::Nil] if *h == wire_holder));
     }
 
     #[test]
@@ -709,6 +1264,64 @@ mod tests {
             }
             assert_eq!(mirror.prop(part, "CFrame"), Some(Variant::CFrame(cf)));
         }
+    }
+
+    /// A Sound's events reach the guest in order, ahead of the property
+    /// writes of the same publication, also for a Sound made in it.
+    #[test]
+    fn sound_events_cross_the_wire_before_their_property_writes() {
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let old = host.dom.insert(root, InstanceBuilder::new("Sound"));
+        let mut publisher = Publisher::default();
+        let mut mirror = copy(&mut host, &mut publisher);
+        let new = host.dom.insert(root, InstanceBuilder::new("Sound"));
+        host.mark_tree(new);
+        host.set_prop_live(old, ustr("Playing"), Variant::Bool(true));
+        let mut changes = publisher.changes(&mut host);
+        insert_events(&mut changes, vec![(old, "Played"), (new, "Played"), (old, "Paused")]);
+        let delta = apply(&mut mirror, decode(&encode(&changes).unwrap()).unwrap(), &mut TerrainMirror::default()).unwrap();
+        assert_eq!(
+            delta.ops,
+            [
+                RepOp::Parent(new),
+                RepOp::Event(old, "Played"),
+                RepOp::Event(new, "Played"),
+                RepOp::Event(old, "Paused"),
+                RepOp::Prop(old, "Playing".into()),
+            ]
+        );
+        let bad = vec![Change::Event(old, "Destroying".into())];
+        assert!(apply(&mut mirror, bad, &mut TerrainMirror::default()).is_err());
+    }
+
+    /// A server script's `Player.Character` write carries `CharacterWrite`
+    /// ahead of the `Character` property update so the guest fires
+    /// `CharacterRemoving`/`CharacterAdded` when the property arrives.
+    #[test]
+    fn character_write_event_crosses_the_wire_before_character_property_write() {
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let player = host.dom.insert(root, InstanceBuilder::new("Player"));
+        let old_char = host.dom.insert(root, InstanceBuilder::new("Model"));
+        host.set_prop_live(player, ustr("Character"), Variant::Ref(old_char));
+        let mut publisher = Publisher::default();
+        let mut mirror = copy(&mut host, &mut publisher);
+        let new_char = host.dom.insert(root, InstanceBuilder::new("Model"));
+        host.mark_tree(new_char);
+        host.set_prop_live(player, ustr("Character"), Variant::Ref(new_char));
+        let mut changes = publisher.changes(&mut host);
+        insert_events(&mut changes, vec![(player, "CharacterWrite")]);
+        let delta = apply(&mut mirror, decode(&encode(&changes).unwrap()).unwrap(), &mut TerrainMirror::default()).unwrap();
+        assert_eq!(
+            delta.ops,
+            [
+                RepOp::Parent(new_char),
+                RepOp::Event(player, "CharacterWrite"),
+                RepOp::Prop(player, "Character".into()),
+            ]
+        );
+        assert_eq!(mirror.prop(player, "Character"), Some(Variant::Ref(new_char)));
     }
 
     #[test]
@@ -837,18 +1450,20 @@ mod tests {
         let changes = publisher.changes(&mut d);
         assert!(matches!(changes.as_slice(), [Change::Terrain(r, keys, _)] if *r == id && keys == &[[-1,0,0]]));
         let frame = encode(&changes).unwrap();
-        let whole = encode(&[Change::Set(
+        // (Sizes before compression: what the delta saves, not zstd.)
+        let whole = rmp_serde::to_vec(&[Change::Set(
             id,
             "SmoothGrid".into(),
             Some(Variant::BinaryString(shared.read(Voxels::encode).into())),
         )])
         .unwrap();
+        let frame_plain = rmp_serde::to_vec(&changes).unwrap();
         eprintln!(
             "one edit in 256 chunks, whole {} bytes, delta {} bytes",
             whole.len(),
-            frame.len()
+            frame_plain.len()
         );
-        assert!(frame.len() * 100 < whole.len());
+        assert!(frame_plain.len() * 100 < whole.len());
         let delta = apply(&mut mirror, decode(&frame).unwrap(), &mut terrain).unwrap();
         assert!(matches!(delta.ops.as_slice(), [RepOp::Prop(r,k)] if *r == id && k == "SmoothGrid"));
         same(&mirror, &shared);
@@ -906,6 +1521,25 @@ mod tests {
             .contains_key(&ustr("Source")));
         assert_eq!(mirror.prop(client, "Source"), Some(Variant::String("print(1)".into())));
         assert_eq!(mirror.prop(p, "MaterialData"), Some(bytes));
+    }
+
+    #[test]
+    fn local_streamed_properties_are_isolated_and_server_sources_stay_private() {
+        let mut host = scene();
+        let mut publisher = Publisher::new(true);
+        publisher.seed(&mut host);
+        let mut guest = Document::from_play_dom(host.dom.clone(), "guest".into());
+        let part = host.dom.insert(host.dom.root_ref(), InstanceBuilder::new("Part").with_property("Anchored", true));
+        let script = host.dom.insert(part, InstanceBuilder::new("Script").with_property("Source", "private"));
+        host.mark_tree(part);
+        let changes = publisher.changes(&mut host);
+        host.set_prop_live(part, ustr("Anchored"), Variant::Bool(false));
+        apply(&mut guest, changes, &mut TerrainMirror::default()).unwrap();
+        assert_eq!(guest.prop(part, "Anchored"), Some(Variant::Bool(true)));
+        assert_eq!(guest.dom.get_by_ref(script).unwrap().parent(), part);
+        assert!(!guest.dom.get_by_ref(script).unwrap().properties.contains_key(&ustr("Source")));
+        guest.set_prop_live(part, ustr("Transparency"), Variant::Float32(0.75));
+        assert!(!host.dom.get_by_ref(part).unwrap().properties.contains_key(&ustr("Transparency")));
     }
 
     #[test]
@@ -968,5 +1602,68 @@ mod tests {
             .ops
             .iter()
             .all(|op| matches!(op, RepOp::Attr(_, name) if name=="Step" || name=="fixed2")));
+    }
+
+    #[test]
+    fn seeded_welcome_doc_clone_reachable_allows_parked_orphan_to_reenter() {
+        use rbx_dom_weak::types::UniqueId;
+
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let live_uid = UniqueId::now().unwrap();
+        let orphan_uid = UniqueId::now().unwrap();
+        let ws = host.dom.insert(
+            root,
+            InstanceBuilder::new("Workspace")
+                .with_name("Workspace")
+                .with_property("UniqueId", live_uid),
+        );
+        let live = host.dom.insert(ws, InstanceBuilder::new("Part").with_name("Live"));
+        let parked = host.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Parked")
+                .with_property("UniqueId", orphan_uid),
+        );
+        let parked_child = host.dom.insert(parked, InstanceBuilder::new("Decal").with_name("Face"));
+        // Detach `parked` to `Ref::none()` (as streaming park / hidden does)
+        // before seeding and cloning the local welcome document.
+        host.dom.transfer_within(parked, Ref::none());
+
+        host.dom.share_properties();
+        let mut publisher = Publisher::default();
+        publisher.seed(&mut host);
+        assert_eq!(publisher.published_count(), 3);
+        assert_eq!(host.dom.len(), 5);
+
+        let welcome_dom = if publisher.published_count() == host.dom.len() {
+            host.dom.clone()
+        } else {
+            host.dom.clone_reachable()
+        };
+        let mut mirror = Document::from_play_dom(welcome_dom, host.title.clone());
+        assert_eq!(mirror.dom.len(), 3);
+        assert!(mirror.exists(live));
+        assert!(mirror.dom.get_by_ref(parked).is_none());
+        assert!(mirror.dom.get_by_ref(parked_child).is_none());
+        assert_eq!(mirror.dom.get_unique_id(ws), Some(live_uid));
+        assert!(mirror.dom.get_unique_id(parked).is_none());
+
+        // Later unparking re-attaches the same `Ref` under Workspace:
+        // Publisher emits `Change::Create { id: parked, .. }` and `wire::apply`
+        // must accept it cleanly instead of failing with "Invalid Play creation".
+        host.dom.transfer_within(parked, ws);
+        host.mark_tree(parked);
+        let changes = publisher.changes(&mut host);
+        assert!(
+            changes.iter().any(|c| matches!(c, Change::Create { id, parent, .. } if *id == parked && *parent == ws)),
+            "expected Create for unparked instance (changes.len() = {})",
+            changes.len()
+        );
+        let delta = apply(&mut mirror, changes, &mut TerrainMirror::default())
+            .expect("unparking a previously detached instance must apply cleanly");
+        assert!(delta.ops.contains(&RepOp::Parent(parked)));
+        assert_eq!(mirror.dom.get_by_ref(parked).map(|i| i.parent()), Some(ws));
+        assert_eq!(mirror.dom.get_by_ref(parked_child).map(|i| i.parent()), Some(parked));
     }
 }

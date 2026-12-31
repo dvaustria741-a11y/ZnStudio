@@ -45,7 +45,7 @@ pub(crate) mod utf8_norm;
 mod starting;
 #[path = "services_query.rs"]
 mod query;
-pub use starting::populate_starting_tree;
+pub use starting::{connection_stats_item, populate_starting_tree};
 
 /// The web answer Roblox's CoreScripts wait on first as they start (the
 /// GUAC app policy), fetched on a thread of its own so a client about to
@@ -389,9 +389,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("HandleSelfieConsentResult", "AvatarCreationService"),
     ("HandleSelfieQRResult", "AvatarCreationService"),
     ("CreateCageMeshPartsWithScaleForExportAsync", "AvatarCreationService"),
-    ("ClearProductInfoCaches", "MarketplaceService"),
-    ("IsPurchaseSimulated", "MarketplaceService"),
-    ("PlayerCanMakePurchases", "MarketplaceService"),
     ("PrepareCollectiblesPurchase", "MarketplaceService"),
     ("PromptCollectiblesPurchase", "MarketplaceService"),
     ("PromptNativePurchase", "MarketplaceService"),
@@ -409,7 +406,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SignalClientPurchaseSuccess", "MarketplaceService"),
     ("SignalMockPurchasePremium", "MarketplaceService"),
     ("SignalMockPurchaseRobloxSubscription", "MarketplaceService"),
-    ("SignalPromptBulkPurchaseFinished", "MarketplaceService"),
     ("SignalPromptBundlePurchaseFinished", "MarketplaceService"),
     ("SignalPromptGamePassPurchaseFinished", "MarketplaceService"),
     ("SignalPromptPremiumPurchaseFinished", "MarketplaceService"),
@@ -426,12 +422,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetUserSubscriptionDetailsInternalAsync", "MarketplaceService"),
     ("PerformBulkPurchase", "MarketplaceService"),
     ("PerformCancelSubscription", "MarketplaceService"),
-    ("PerformPurchase", "MarketplaceService"),
-    ("PerformPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchase", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV3Async", "MarketplaceService"),
-    ("PerformSubscriptionPurchaseWithRobuxAsync", "MarketplaceService"),
     // PlayerScripts / TelemetryService CoreScript members
     ("GetRegisteredComputerCameraMovementModes", "PlayerScripts"),
     ("GetRegisteredComputerMovementModes", "PlayerScripts"),
@@ -459,7 +452,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetAudioApiByDefault", "SoundService"),
     ("GetPeakLevel", "SoundService"),
     ("GetListenerWorldCFrame", "SoundService"),
-    ("GetAudioInstances", "SoundService"),
     ("GetSoundMemoryData", "SoundService"),
     ("GetIsMaterialActionAsToolEnabled", "MaterialService"),
     ("GetMaterialOverrideChanged", "MaterialService"),
@@ -508,7 +500,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetLogHistory", "LogService"),
     ("GetLogger", "LogService"),
     ("Info", "LogService"),
-    ("Log", "LogService"),
     ("Output", "LogService"),
     ("RequestHttpResultApproved", "LogService"),
     ("RequestServerHttpResult", "LogService"),
@@ -522,6 +513,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Warn", "Logger"),
     ("EnableCoverage", "ScriptContext"),
     ("GetCoverageStats", "ScriptContext"),
+    ("SetTimeout", "ScriptContext"),
     ("GetBrowserTrackerId", "Stats"),
     ("GetHarmonyQualityLevel", "Stats"),
     ("GetMemoryCategoryNames", "Stats"),
@@ -607,7 +599,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Close", "WebStreamClient"),
     ("GetEditorSource", "ScriptEditorService"),
     ("UpdateSourceAsync", "ScriptEditorService"),
-    ("GetDescendants", "Instance"),
     ("FindFirstChild", "DataModel"),
 ];
 
@@ -615,6 +606,7 @@ pub const METHODS: &[(&str, &str)] = &[
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("Error", "LogService"),
     ("Error", "Logger"),
+    ("Log", "LogService"),
     ("GetLogHistoryAsync", "LogService"),
     ("GetCore", "StarterGui"),
     ("SavePlace", "DataModel"),
@@ -853,8 +845,22 @@ struct State {
     play_session: bool,
     /// True once CollectionService:CreateCollection has created a CollectionHandle.
     has_collections: bool,
+    /// Instances with a tag hook queued (`note_collection_event` "tag",
+    /// taken as it runs): a move hook ahead of it leaves the instance to it.
+    col_tag_pending: HashMap<Ref, u32>,
+    /// `World::conn_seq` at each instance's last move or tag change while a
+    /// collection lived (`note_collection_event`).
+    col_touched: HashMap<Ref, u64>,
     /// Optional LogService context tables keyed by `World.output` line index.
     pending_log_ctx: HashMap<usize, mlua::RegistryKey>,
+    /// Client Play `LogService.MessageOut` lines buffered across `with_side` until the render step.
+    pending_msg_out: Vec<(String, u32, Option<mlua::RegistryKey>)>,
+    /// True while `LogService.MessageOut` handlers are running (lines they log do not re-trigger `MessageOut`).
+    in_msg_out: bool,
+    /// The last LogService:Error / Log(MessageError) error tables (address,
+    /// message, stack text): an uncaught one is reported by its stack
+    /// alone, its message already logged (`log_error_at`).
+    log_errors: std::collections::VecDeque<(usize, String, String)>,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -1014,6 +1020,20 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     Some(call_inner(lua, name, owner, &class, this, args))
 }
 
+/// A server's connections, one a player: its ServerReplicator in the
+/// NetworkServer and its item under the Stats' Network, made before the
+/// player's PlayerAdded and taken out after its leave (REE
+/// tools/parity/expected/loopback/starting_replicators.txt). Lua app data.
+#[derive(Default)]
+pub struct Connections(pub Vec<Connection>);
+
+pub struct Connection {
+    /// The player, once it came into Players (none before).
+    pub player: Ref,
+    pub replicator: Ref,
+    pub stats: Ref,
+}
+
 /// Syncs `World.predicted.character` from `Players.LocalPlayer.Character` on the
 /// client under Server Authority
 /// so `RunService:GetPredictionStatus(hrp)` returns `Predicted` immediately on
@@ -1059,38 +1079,6 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
     let me = arg(args, 0);
     match (owner, name) {
         // ---------------------------------------------------- Instance
-        ("Instance", "GetDescendants") => {
-            let refs: Vec<Ref> = {
-                let w = world(lua)?;
-                let d = w.d();
-                let skip_hidden = d.dom.root_ref() == this
-                    && crate::runtime::security::hides_core_services(lua);
-                let mut out = Vec::new();
-                let mut stack: Vec<Ref> = Vec::new();
-                if let Some(i) = d.dom.get_by_ref(this) {
-                    for &c in i.children().iter().rev() {
-                        if skip_hidden
-                            && d.dom.get_by_ref(c).is_some_and(|ci| {
-                                crate::runtime::security::is_hidden_service_class(&ci.class)
-                            })
-                        {
-                            continue;
-                        }
-                        stack.push(c);
-                    }
-                }
-                while let Some(r) = stack.pop() {
-                    out.push(r);
-                    if let Some(i) = d.dom.get_by_ref(r) {
-                        for &c in i.children().iter().rev() {
-                            stack.push(c);
-                        }
-                    }
-                }
-                out
-            };
-            ok(Value::Table(list(lua, refs)?))
-        }
         ("Instance", "QueryDescendants") => ok(Value::Table(query::query_descendants(lua, this, args)?)),
         ("Instance", _) => lcall(lua, name, args.clone()),
         ("IntConstrainedValue" | "DoubleConstrainedValue", "GetPropertyChangedSignal") => {
@@ -1144,6 +1132,20 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("BaseRemoteEvent", "FireClient") => remote_fire_client(lua, this, args),
         ("BaseRemoteEvent", "FireAllClients") => remote_fire_all_clients(lua, this, args),
         ("Path" | "PathfindingService", "Clone") => ok(Value::Nil),
+        // The script timeout for every script from now on (Studio's
+        // PluginSecurity method; REE timeout_points sets 0.3 s).
+        ("ScriptContext", "SetTimeout") => {
+            let secs = match arg(args, 1) {
+                Value::Number(n) => n,
+                Value::Integer(i) => i as f64,
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                other => {
+                    return Err(rt_err(format!("Unable to cast {} to double", crate::runtime::ext::cast_type_name(&other))));
+                }
+            };
+            world(lua)?.script_timeout = Some(secs);
+            ok(Value::Nil)
+        }
         // ---------------------------------------------------- DataModel
         ("DataModel", "GetMessage") => ok(s(lua, "")?),
         ("DataModel", "GetService" | "FindService" | "FindFirstChildOfClass") => {
@@ -1701,7 +1703,11 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                             _ => None,
                         })
                 } else {
-                    None
+                    // (a server's: its connection's player, from when it came
+                    // into Players, after the leave too)
+                    lua.app_data_ref::<Connections>()
+                        .and_then(|c| c.0.iter().find(|c| c.replicator == this).map(|c| c.player))
+                        .filter(|p| p.is_some() && d.dom.get_by_ref(*p).is_some())
                 }
             };
             match player {
@@ -1751,27 +1757,34 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
                 _ => String::new(),
             };
             // Run callback in a fresh non-yieldable thread so yielding raises
-            // "Incorrect number of return values." as Roblox Studio does.
-            let th = lua.create_thread(cb)?;
-            let res = th.resume::<MultiValue>(cur);
+            // "Incorrect number of return values." as Roblox Studio does. A
+            // pcall inside keeps the error as raised: its message alone, a
+            // non-string error none (REE script_editor "error ... Unexpected
+            // error (@86: bad callback) while invoking callback", "error-table
+            // ... Unexpected error while invoking callback").
+            let guarded: Function = lua
+                .load("local cb, src = ... return pcall(cb, src)")
+                .set_name("=ScriptEditorService")
+                .into_function()?;
+            let th = lua.create_thread(guarded)?;
+            let res = th.resume::<MultiValue>((cb, cur));
             let vals = match res {
                 Ok(_) if th.status() == mlua::thread::ThreadStatus::Resumable => {
                     return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
                 }
-                Ok(v) => v,
-                Err(e) => {
-                    let msg = match &e {
-                        mlua::Error::RuntimeError(s) => s.clone(),
-                        mlua::Error::CallbackError { cause, .. } => match cause.as_ref() {
-                            mlua::Error::RuntimeError(s) => s.clone(),
+                Ok(mut v) => {
+                    if !matches!(v.pop_front(), Some(Value::Boolean(true))) {
+                        let msg = match v.pop_front() {
+                            Some(Value::String(s)) => s.to_string_lossy(),
                             _ => String::new(),
-                        },
-                        _ => String::new(),
-                    };
-                    return Err(rt_err(format!(
-                        "ScriptEditorService: Unexpected error (Unexpected error ({msg}) while invoking callback) while invoking UpdateSourceAsync"
-                    )));
+                        };
+                        return Err(rt_err(format!(
+                            "ScriptEditorService: Unexpected error (Unexpected error ({msg}) while invoking callback) while invoking UpdateSourceAsync"
+                        )));
+                    }
+                    v
                 }
+                Err(e) => return Err(e),
             };
             if vals.len() != 1 {
                 return Err(rt_err("ScriptEditorService: Unexpected error (Incorrect number of return values.) while invoking UpdateSourceAsync"));
@@ -1904,6 +1917,10 @@ fn emit(lua: &Lua, level: rustudio_core::log::Level, text: String) -> mlua::Resu
 /// Turns output lines the session hasn't seen into log history and
 /// LogService.MessageOut (fired deferred, as Studio does).
 fn capture_output(lua: &Lua) -> mlua::Result<()> {
+    capture_output_inner(lua, false)
+}
+
+fn capture_output_inner(lua: &Lua, buffer_msg_out: bool) -> mlua::Result<()> {
     let Some(st) = lua.app_data_ref::<State>() else { return Ok(()) };
     let seen = st.seen;
     drop(st);
@@ -1942,10 +1959,26 @@ fn capture_output(lua: &Lua) -> mlua::Result<()> {
         let mut st = state(lua)?;
         st.seen += fresh.len();
         st.history.extend(lines.iter().cloned());
-        // A long session keeps its most recent lines.
         if st.history.len() > 40_000 {
             st.history.drain(..10_000);
         }
+    }
+    if buffer_msg_out {
+        let mut st = state(lua)?;
+        if !st.in_msg_out {
+            for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
+                let out_idx = seen + idx;
+                let ctx_key = st.pending_log_ctx.remove(&out_idx);
+                st.pending_msg_out.push((msg, ty, ctx_key));
+            }
+        } else {
+            for idx in 0..fresh.len() {
+                if let Some(k) = st.pending_log_ctx.remove(&(seen + idx)) {
+                    let _ = lua.remove_registry_value(k);
+                }
+            }
+        }
+        return Ok(());
     }
     if let Some(ls) = log_service {
         for (idx, (msg, ty, _)) in lines.into_iter().enumerate() {
@@ -1997,7 +2030,10 @@ pub fn on_enter(lua: &Lua) {
 
 /// The runtime is about to hand its World back (and its output drained).
 pub fn on_leave(lua: &Lua) {
-    let _ = capture_output(lua);
+    let buffer_client_log = lua
+        .app_data_ref::<World>()
+        .is_some_and(|w| w.side == Side::Client && w.mode == RunMode::Play);
+    let _ = capture_output_inner(lua, buffer_client_log);
     if let Some(mut st) = lua.app_data_mut::<State>() {
         if let Some(t) = st.step_started.take() {
             st.heartbeat_time = t.elapsed().as_secs_f64();
@@ -2008,6 +2044,89 @@ pub fn on_leave(lua: &Lua) {
 /// Flushes pending session output lines into LogService history and `MessageOut`.
 pub fn flush_output(lua: &Lua) {
     let _ = capture_output(lua);
+}
+
+/// Captures any pending `World.output` lines into the client Play `MessageOut` buffer and returns its length.
+pub fn snapshot_client_msg_out(lua: &Lua) -> usize {
+    let _ = capture_output_inner(lua, true);
+    lua.app_data_ref::<State>().map(|st| st.pending_msg_out.len()).unwrap_or(0)
+}
+
+/// Delivers buffered client Play `LogService.MessageOut` lines (up to `limit`, or all when `None`).
+pub fn deliver_client_msg_out(lua: &Lua, limit: Option<usize>) {
+    if limit.is_none() {
+        let _ = capture_output_inner(lua, true);
+    }
+    let batch: Vec<(String, u32, Option<mlua::RegistryKey>)> = {
+        let Some(mut st) = lua.app_data_mut::<State>() else { return };
+        let n = limit.map_or(st.pending_msg_out.len(), |l| l.min(st.pending_msg_out.len()));
+        if n == 0 {
+            return;
+        }
+        st.pending_msg_out.drain(..n).collect()
+    };
+    let ls = lua.app_data_ref::<World>().and_then(|w| {
+        w.doc
+            .as_ref()
+            .and_then(|d| d.find_child(d.dom.root_ref(), "LogService"))
+            .filter(|ls| w.listening.contains(ls))
+    });
+    if let Some(ls) = ls {
+        for (msg, ty, ctx_key) in batch {
+            let ctx_tbl = ctx_key
+                .and_then(|k| {
+                    let v = lua.registry_value::<Value>(&k).ok();
+                    let _ = lua.remove_registry_value(k);
+                    v
+                })
+                .and_then(|v| match v {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                })
+                .or_else(|| lua.create_table().ok());
+            let Some(ctx_tbl) = ctx_tbl else { continue };
+            let Ok(s) = lua.create_string(&msg) else { continue };
+            let Ok(mt) = enum_val(lua, "MessageType", ty) else { continue };
+            let args = vec![Value::String(s), mt, Value::Table(ctx_tbl)];
+            if let Ok(mut w) = world(lua) {
+                w.fire(ls, "MessageOut", args);
+            }
+        }
+    } else {
+        for (_, _, ctx_key) in batch {
+            if let Some(k) = ctx_key {
+                let _ = lua.remove_registry_value(k);
+            }
+        }
+    }
+}
+
+/// Marks whether `LogService.MessageOut` handlers are currently executing.
+pub fn set_in_msg_out(lua: &Lua, active: bool) {
+    if let Some(mut st) = lua.app_data_mut::<State>() {
+        st.in_msg_out = active;
+    }
+}
+
+/// The message and stack text of the LogService error table an uncaught
+/// error's text names ("<table 0x…>", mlua's text for a table value).
+pub(crate) fn log_error_at(lua: &Lua, text: &str) -> Option<(String, String)> {
+    let hex = text.strip_prefix("<table 0x")?.strip_suffix('>')?;
+    let ptr = usize::from_str_radix(hex, 16).ok()?;
+    let st = lua.try_app_data_ref::<State>().ok().flatten()?;
+    st.log_errors.iter().rev().find(|(p, _, _)| *p == ptr).map(|(_, m, s)| (m.clone(), s.clone()))
+}
+
+fn note_log_error(lua: &Lua, err: &Table) {
+    let (Ok(message), Ok(stack)) = (err.raw_get::<String>("message"), err.raw_get::<String>("stack")) else {
+        return;
+    };
+    if let Ok(mut st) = state(lua) {
+        if st.log_errors.len() >= 64 {
+            st.log_errors.pop_front();
+        }
+        st.log_errors.push_back((err.to_pointer() as usize, message, stack));
+    }
 }
 
 // ------------------------------------------------------------------ HTTP
@@ -2163,7 +2282,7 @@ fn http_start_inner(lua: &Lua, (hs, method, url, headers, body): (LInst, String,
         url,
         headers: http::studio_headers(hv, place_id),
         body: body.map(|b| b.as_bytes().to_vec()),
-    }))
+    }, crate::runtime::security::current(lua) == crate::runtime::security::PLUGIN_IDENT))
 }
 
 /// `__svc_http_internal_start(method, url, headers, body)` → request id (CoreScript / built-in plugin only).
@@ -2202,6 +2321,9 @@ fn http_internal_start(
         Value::String(b) => Some(b.as_bytes().to_vec()),
         _ => None,
     };
+    if let Some((status, body)) = super::media::voice::chat::answer(lua, &method, &url) {
+        return Ok((Some(http::answered(status, body)), None));
+    }
     let id = http::start_internal(http::Request {
         method,
         url,
@@ -2664,6 +2786,14 @@ fn is_hidden_service(side: Side, name: &str) -> bool {
         || (side == Side::Client && name == "ClusterPacketCache")
 }
 
+/// A service game scripts never see: a reference to it (an ObjectValue
+/// holding it) reads nil to them (REE script_editor "game GameRef nil").
+/// CoreGui and CorePackages read as themselves and refuse each access
+/// instead (`runtime::check_instance_access`).
+pub(crate) fn hidden_from_game(class: &str) -> bool {
+    HIDDEN_SERVICES.binary_search(&class).is_ok() && !crate::runtime::security::is_hidden_service_class(class)
+}
+
 fn is_starting_service(side: Side, name: &str) -> bool {
     let list = if side == Side::Client { CLIENT_STARTING_SERVICES } else { SERVER_STARTING_SERVICES };
     list.contains(&name)
@@ -2710,6 +2840,13 @@ fn ensure_dm_service(lua: &Lua, dm: Ref, class: &str) -> mlua::Result<Ref> {
         w.record(RepOp::Parent(r));
     }
     Ok(r)
+}
+
+/// Replication can instantiate a service before any client GetService call.
+pub(crate) fn note_replicated_service(lua: &Lua, service: Ref) {
+    if let Some(mut st) = lua.app_data_mut::<State>() {
+        st.created_services.insert(service);
+    }
 }
 
 fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -2779,6 +2916,14 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
                 None => ensure_dm_service(lua, dm, c)?,
             };
             return ok(inst_value(lua, r)?);
+        }
+        // A service whose children replicate is the client's once the server
+        // has it (REE tools/parity/expected/loopback/replicated_services.txt:
+        // Chat, TestService, InsertService... arrive and are found).
+        if side == Side::Client && crate::replicate::replicated_service(c) {
+            if let Some(r) = existing {
+                return ok(inst_value(lua, r)?);
+            }
         }
         if was_created {
             if let Some(r) = existing {
@@ -3282,11 +3427,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         "ServerRegion" if class == "DataModel" => s(lua, "")?,
         "GearGenreSetting" if class == "DataModel" => enum_val(lua, "GearGenreSetting", 0)?,
         "ClientGitHash" if class == "RunService" => s(lua, "000000")?,
-        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(0),
+        "ClientFeatures" | "ServerFeatures" if class == "AvatarChatService" => Value::Integer(super::media::voice::chat::features(lua)),
         "ClientFeaturesInitialized" if class == "AvatarChatService" => Value::Boolean(true),
         "Active" if class == "VideoCaptureService" => Value::Boolean(false),
         "CameraID" if class == "VideoCaptureService" => s(lua, "")?,
-        "VideoCaptureEnabled" if class == "GameSettings" => Value::Boolean(false),
         "Version" if class == "CoreGui" => Value::Integer(2),
         "FrameNumber" if class == "RunService" => return Err(capability("read", key, "InternalTest")),
         // Plugins and the command bar read it (measured in Studio: Stopped in
@@ -3643,11 +3787,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
                 w.record(RepOp::Prop(r, "Value".into()));
             }
-            let v = Value::Number(next as f64);
-            let mut w = world(lua)?;
-            w.fire(r, "Changed", vec![v.clone()]);
-            w.fire(r, "changed", vec![v]);
-            w.fire(r, "Changed:Value", vec![]);
+            world(lua)?.property_changed(r, "Value", Value::Number(next as f64));
         }
         return Ok(true);
     }
@@ -3709,14 +3849,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept as f64);
                             let mut w = world(lua)?;
                             w.fire(r, "Changed:Value", vec![]);
-                            w.fire(r, "changed", vec![v.clone()]);
                             w.fire(r, "Changed", vec![v]);
                         }
                     } else {
@@ -3733,45 +3874,92 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 let mut w = world(lua)?;
                                 if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(kept));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
                                 w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept);
                             let mut w = world(lua)?;
                             w.fire(r, "Changed:Value", vec![]);
-                            w.fire(r, "changed", vec![v.clone()]);
                             w.fire(r, "Changed", vec![v]);
                         }
                     }
                 } else if is_int {
                     let def = if key == "MaxValue" { 10 } else { 0 };
-                    let old = read_i64(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_i64(d, key, def), read_i64(d, "Value", 0), read_i64(d, "MinValue", 0), read_i64(d, "MaxValue", 10))
+                    };
                     let next = cast_i64(raw_f64);
                     if next != old {
+                        let (min, max) = if key == "MinValue" { (next, cur_max) } else { (cur_min, next) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Int64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, key.to_string()));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped as f64);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 } else {
                     let def = if key == "MaxValue" { 1.0 } else { 0.0 };
-                    let old = read_num(world(lua)?.d(), key, def);
+                    let (old, old_val, cur_min, cur_max) = {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        (read_num(d, key, def), read_num(d, "Value", 0.0), read_num(d, "MinValue", 0.0), read_num(d, "MaxValue", 1.0))
+                    };
                     if raw_f64 != old {
+                        let (min, max) = if key == "MinValue" { (raw_f64, cur_max) } else { (cur_min, raw_f64) };
+                        let mut clamped = old_val;
+                        if clamped < min { clamped = min; }
+                        if clamped > max { clamped = max; }
                         {
                             let mut w = world(lua)?;
                             if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
+                                if clamped != old_val {
+                                    inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(clamped));
+                                    inst.properties.insert(rbx_dom_weak::ustr("value"), Variant::Float64(clamped));
+                                }
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
                             w.record(RepOp::Prop(r, key.to_string()));
+                            if clamped != old_val {
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.dm().mark_prop(r, rbx_dom_weak::ustr("value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
+                            }
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
+                        if clamped != old_val {
+                            let v = Value::Number(clamped);
+                            let mut w = world(lua)?;
+                            w.fire(r, "Changed:Value", vec![]);
+                            w.fire(r, "Changed", vec![v]);
+                        }
                     }
                 }
                 return Ok(true);
@@ -3891,10 +4079,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         return Err(rt_err("Cannot change Parent of type TextFilterResult"));
     }
     if class == "RemoteFunction" {
-        if key == "OnServerInvoke" && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
+        // (a plugin in the other side's play-test DataModel may: `security::plugin_caller`)
+        let plugin = crate::runtime::security::plugin_caller(lua);
+        if key == "OnServerInvoke" && !plugin && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("OnServerInvoke can only be implemented on the server"));
         }
-        if key == "OnClientInvoke" && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
+        if key == "OnClientInvoke" && !plugin && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
             return Err(rt_err("OnClientInvoke can only be implemented on the client"));
         }
     }
@@ -4034,7 +4224,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         "Source" if class == "CustomEventReceiver" => {
             let new = opt_inst(value);
             if new.is_none() && !matches!(value, Value::Nil) {
-                return Err(rt_err("Unable to assign property Source. Object expected"));
+                return Err(rt_err(format!(
+                    "Unable to assign property Source. Instance expected, got {}",
+                    crate::cmeta::type_name(value)
+                )));
             }
             let old = match world(lua)?.d().prop(r, "Source") {
                 Some(Variant::Ref(o)) if !o.is_none() => Some(o),
@@ -4135,10 +4328,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     rs.set(
+        "note_log_error",
+        lua.create_function(|lua, err: Table| {
+            note_log_error(lua, &err);
+            Ok(())
+        })?,
+    )?;
+    rs.set(
         "output",
         lua.create_function(|lua, (level, text, ctx): (String, String, Option<Table>)| {
             use rustudio_core::log::Level;
             let mark = STACK_MARK;
+            // (logged from a MessageOut handler: dropped, runtime_signals deliver)
+            if world(lua)?.message_out_depth > 0 {
+                return Ok(());
+            }
             let (lv, t) = match level.as_str() {
                 "warn" => (Level::Warn, text),
                 "error" => (Level::Error, text),
@@ -4163,6 +4367,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, text: String| {
             eprintln!("rustudio: {text}");
             Ok(())
+        })?,
+    )?;
+    // A plain userdata carrying the metatable it is given: typeof reads its
+    // `__type` ("Object" for a Logger, "CollectionHandle"), which Luau ignores
+    // on a newproxy (REE tools/parity/expected/logger_members.txt `root:`,
+    // collection_handles.txt `type`).
+    rs.set(
+        "typed_object",
+        lua.create_function(|lua, mt: Table| unsafe {
+            lua.exec_raw::<Value>(mt, |l| {
+                mlua::ffi::lua_newuserdata(l, 0);
+                mlua::ffi::lua_insert(l, 1);
+                mlua::ffi::lua_setmetatable(l, 1);
+            })
         })?,
     )?;
     rs.set(
@@ -4220,6 +4438,63 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(r) = opt_inst(&v) else { return Ok(true) };
             let w = world(lua)?;
             Ok(w.destroyed.contains(&r) || w.d().dom.get_by_ref(r).is_none())
+        })?,
+    )?;
+    rs.set(
+        "query_validate",
+        lua.create_function(|_, q: mlua::LuaString| {
+            match query::parse_selector_str(&q.as_bytes()) {
+                Ok(()) => Ok((true, None)),
+                Err(msg) => Ok((false, Some(msg))),
+            }
+        })?,
+    )?;
+    rs.set(
+        "query_eval",
+        lua.create_function(|lua, (root, q, tree_order): (Value, mlua::LuaString, Option<bool>)| {
+            let Some(r) = opt_inst(&root) else {
+                return Ok(lua.create_table()?);
+            };
+            query::eval_selector_str(lua, r, &q.as_bytes(), tree_order.unwrap_or(false))
+        })?,
+    )?;
+    rs.set(
+        "query_matches",
+        lua.create_function(|lua, (root, q, inst): (Value, mlua::LuaString, Value)| {
+            let (Some(r), Some(t)) = (opt_inst(&root), opt_inst(&inst)) else {
+                return Ok(false);
+            };
+            query::matches_one_str(lua, r, &q.as_bytes(), t)
+        })?,
+    )?;
+    rs.set(
+        "cast_str",
+        lua.create_function(|lua, (v, idx): (Value, usize)| {
+            crate::runtime::ext::cast_string_param(lua, &v, idx, true)
+        })?,
+    )?;
+    rs.set(
+        "col_defer",
+        lua.create_function(|lua, (kind, id, inst, extra): (String, usize, Value, Value)| {
+            let kind_v = Value::String(lua.create_string(&kind)?);
+            let id_v = Value::Integer(id as mlua::Integer);
+            if let Ok(mut w) = world(lua) {
+                let (seq, depth) = (w.conn_seq, w.defer_depth);
+                w.events.push((
+                    Ref::none(),
+                    rbx_dom_weak::ustr("\0col"),
+                    vec![kind_v, id_v, inst, extra],
+                    seq,
+                    depth,
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    rs.set(
+        "make_signal",
+        lua.create_function(|_, (data, methods): (Table, Table)| {
+            Ok(crate::ltypes::LSignal::new(data, methods))
         })?,
     )?;
     // Enum.StepFrequency value → simulation frames between calls
@@ -4425,7 +4700,7 @@ pub fn wrap_post_bind(lua: &Lua) -> mlua::Result<()> {
             end
         "#)
         .set_name("=rustudio.services.remotes_post")
-        .call::<()>((lm, validate_invoke, orig_is, orig_ic))?;
+        .call::<()>((lm, crate::cmeta::wrap(lua, validate_invoke, false)?, orig_is, orig_ic))?;
     }
     Ok(())
 }
@@ -4439,6 +4714,57 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
                 crate::audio::set_master_global(*n as f32);
             } else if let Value::Integer(n) = v {
                 crate::audio::set_master_global(*n as f32);
+            }
+        }
+        "MouseSensitivity" => {
+            let f = match v {
+                Value::Number(n) if n.is_finite() => Some(*n as f32),
+                Value::Integer(n) => Some(*n as f32),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                for sibling in ["MouseSensitivityFirstPerson", "MouseSensitivityThirdPerson"] {
+                    let same = matches!(
+                        t.raw_get::<Value>(sibling),
+                        Ok(Value::UserData(ref u))
+                            if u.borrow::<crate::ltypes::LVector2>()
+                                .is_ok_and(|cur| (cur.0.x - f).abs() <= 1e-6 && (cur.0.y - f).abs() <= 1e-6)
+                    );
+                    if !same {
+                        let ud = Value::UserData(
+                            lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::splat(f)))?,
+                        );
+                        t.raw_set(sibling, ud)?;
+                        let mut w = world(lua)?;
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string(sibling)?)]);
+                        w.fire(r, &format!("Changed:{sibling}"), vec![]);
+                    }
+                }
+            }
+        }
+        "MouseSensitivityFirstPerson" | "MouseSensitivityThirdPerson" => {
+            let f = match v {
+                Value::UserData(u) => u
+                    .borrow::<crate::ltypes::LVector2>()
+                    .ok()
+                    .map(|v2| v2.0.x as f64)
+                    .filter(|n| n.is_finite()),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                let prev = match t.raw_get::<Value>("MouseSensitivity") {
+                    Ok(Value::Number(n)) => Some(n),
+                    Ok(Value::Integer(n)) => Some(n as f64),
+                    _ => None,
+                };
+                if prev.is_none_or(|p| (p - f).abs() > 1e-6) {
+                    let nv = Value::Number(f);
+                    t.raw_set("MouseSensitivity", nv.clone())?;
+                    persist_ugs_prop("MouseSensitivity", &nv);
+                    let mut w = world(lua)?;
+                    w.fire(r, "Changed", vec![Value::String(lua.create_string("MouseSensitivity")?)]);
+                    w.fire(r, "Changed:MouseSensitivity", vec![]);
+                }
             }
         }
         "PerformanceStatsVisible" => {
@@ -4470,6 +4796,9 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
             }
         }
         "ReducedMotion" | "PreferredTransparency" | "PreferredTextSize" => {
+            if key == "ReducedMotion" {
+                world(lua)?.reduced_motion_enabled = matches!(v, Value::Boolean(true));
+            }
             let gs_prop = if key == "ReducedMotion" { "ReducedMotionEnabled" } else { key };
             let gs_ref = {
                 let w = world(lua)?;
@@ -4522,7 +4851,7 @@ fn ugs_settings_path() -> Option<std::path::PathBuf> {
             .load(std::sync::atomic::Ordering::Relaxed)
             .then_some(p);
     }
-    if cfg!(test) || std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
+    if cfg!(test) || rustudio_core::deterministic() {
         return None;
     }
     if let Ok(p) = std::env::var("RUSTUDIO_GAME_SETTINGS_FILE") {
@@ -4661,6 +4990,11 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
                 "UiNavigationKeyBindEnabled" => {
                     crate::gui::share().ui_nav_toggle_disabled = !matches!(lv, Value::Boolean(true));
                 }
+                "ReducedMotion" => {
+                    if let Ok(mut w) = world(lua) {
+                        w.reduced_motion_enabled = matches!(lv, Value::Boolean(true));
+                    }
+                }
                 "SavedQualityLevel" => {
                     let level = match &lv {
                         Value::UserData(u) => u.borrow::<crate::ltypes::LEnumItem>().ok().map(|e| e.value as u8),
@@ -4757,6 +5091,119 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let _ = f.call::<()>(());
     }
     Ok(())
+}
+
+/// Whether any `CollectionService:CreateCollection` handle is live.
+#[inline]
+pub fn has_collections(lua: &Lua) -> bool {
+    state(lua).is_ok_and(|st| st.has_collections)
+}
+
+/// Queues a deferred CollectionHandle update when any collection handle is live.
+/// Zero cost when no `CollectionService:CreateCollection` handle exists.
+pub fn note_collection_event(lua: &Lua, kind: &str, r: Ref, prop: Option<&str>) {
+    if !state(lua).is_ok_and(|st| st.has_collections) {
+        return;
+    }
+    let Ok(kind_v) = lua.create_string(kind).map(Value::String) else { return };
+    let Ok(inst_v) = inst_value(lua, r) else { return };
+    let prop_v = match prop {
+        Some(p) => lua.create_string(p).map(Value::String).unwrap_or(Value::Nil),
+        None => Value::Nil,
+    };
+    // Eligibility depends on where this write happened, not just on where
+    // the object ends up when deferred callbacks run.
+    let parent = world(lua).ok().and_then(|w| w.d().dom.get_by_ref(r).map(|i| i.parent()));
+    let parent_v = match parent.filter(|p| p.is_some()) {
+        Some(p) => match inst_value(lua, p) { Ok(v) => v, Err(_) => return },
+        None => Value::Nil,
+    };
+    // A collection hears an instance's Changed through a connection it makes
+    // as the instance joins, and the newest connection hears first: after
+    // the instance moved or was tagged since the script connected its own
+    // Changed, the collection's OnChanged comes first (REE collection_moves
+    // "in, write, out, in ... OnChanged(A2,Name) A2.Changed(Name)", "tag off
+    // and on, write OnChanged(A3,Name) A3.Changed(Name)"); a member since
+    // the collection was made hears after (collection_changed "rename
+    // A.Changed(Name) OnChanged(A2,string:Name)").
+    let seq = world(lua).map(|w| w.conn_seq).unwrap_or(0);
+    let before = match kind {
+        "move" | "tag" => {
+            if let Ok(mut st) = state(lua) {
+                if st.col_touched.len() > 4096 {
+                    if let Ok(w) = world(lua) {
+                        st.col_touched.retain(|t, _| w.d().exists(*t));
+                    }
+                }
+                st.col_touched.insert(r, seq);
+                if kind == "tag" {
+                    *st.col_tag_pending.entry(r).or_default() += 1;
+                }
+            }
+            false
+        }
+        "prop" => {
+            let touched = state(lua).ok().and_then(|st| st.col_touched.get(&r).copied());
+            touched.is_some_and(|t| crate::runtime::newest_conn(lua, r, "Changed").is_some_and(|c| t >= c))
+        }
+        _ => false,
+    };
+    if let Ok(mut w) = world(lua) {
+        let depth = w.defer_depth;
+        let at = if before {
+            let changed = rbx_dom_weak::ustr("Changed");
+            w.events.iter().rposition(|e| {
+                e.0 == r
+                    && e.1 == changed
+                    && matches!((e.2.first(), prop), (Some(Value::String(s)), Some(p)) if s.as_bytes() == p.as_bytes())
+            })
+        } else {
+            None
+        };
+        let ev = (Ref::none(), rbx_dom_weak::ustr("\0col"), vec![kind_v, Value::Integer(0), inst_v, prop_v, parent_v], seq, depth);
+        match at {
+            Some(i) => w.events.insert(i, ev),
+            None => w.events.push(ev),
+        }
+    }
+}
+
+/// Dispatches a queued `"\0col"` deferred CollectionHandle hook inside `Runtime::dispatch`.
+/// A move's hook leaves its instance to a tag hook queued after it: the
+/// collection counts the instance as of the tag change (REE
+/// collection_handles "added signal E 3": E, parented and then tagged,
+/// isn't counted yet when InstanceAdded's handler runs ahead of the tag's
+/// own update).
+pub fn run_collection_hook(lua: &Lua, args: &[Value]) {
+    let kind = match args.first() {
+        Some(Value::String(s)) => s.as_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    let mut later_tag = false;
+    if let (Some(r), Ok(mut st)) = (args.get(2).and_then(crate::runtime::opt_inst), state(lua)) {
+        if let Some(n) = st.col_tag_pending.get_mut(&r) {
+            match kind.as_slice() {
+                b"tag" => {
+                    *n -= 1;
+                    if *n == 0 {
+                        st.col_tag_pending.remove(&r);
+                    }
+                }
+                b"move" => later_tag = true,
+                _ => {}
+            }
+        }
+    }
+    if let Ok(f) = impl_fn(lua, "collections_hook") {
+        let mut mv: MultiValue = args.iter().cloned().collect();
+        if later_tag {
+            while mv.len() < 5 {
+                mv.push_back(Value::Nil);
+            }
+            mv.push_back(Value::Boolean(true));
+        }
+        let _ = f.call::<()>(mv);
+    }
 }
 
 /// CollectionService.TagAdded / TagRemoved and ServiceProvider.ServiceAdded
@@ -4997,6 +5444,8 @@ mod offline_data_model_tests {
     #[test]
     fn coreui_settings_and_guistate_side_effects() {
         use crate::runtime::security;
+        // (a channel of its own: other tests' clicks are not for an open menu)
+        let _channel = crate::gui::share_channel(1);
         let runtime = Runtime::new().unwrap();
         let mut w = World::new(Document::new_place(), RunMode::Play);
         w.side = crate::runtime::Side::Client;
@@ -5491,5 +5940,132 @@ mod fixed_simulation_bind_tests {
             output.iter().all(|(_, msg)| !msg.contains("is a stub")),
             "unexpected stub warning: {output:?}"
         );
+    }
+
+    #[test]
+    fn ugs_mouse_sensitivity_syncs_scalar_and_vector_properties() {
+        let rt = server_world(false);
+        let run = |code: &str| {
+            crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+                rt.lua
+                    .load(code)
+                    .set_name("=CoreGui.RobloxGui.CoreScripts/SensSyncTest")
+                    .exec()
+                    .unwrap();
+            });
+            rt.dispatch();
+        };
+
+        run(r#"
+            _G.ugs = UserSettings():GetService("UserGameSettings")
+            _G.ms_fires, _G.fp_fires, _G.tp_fires = 0, 0, 0
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivity"):Connect(function() _G.ms_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityFirstPerson"):Connect(function() _G.fp_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityThirdPerson"):Connect(function() _G.tp_fires += 1 end)
+            _G.ugs.MouseSensitivity = 0.52
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.Y - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.Y - 0.52) < 1e-5)
+            assert(_G.ms_fires == 1 and _G.fp_fires == 1 and _G.tp_fires == 1,
+                string.format("counts: %d %d %d", _G.ms_fires, _G.fp_fires, _G.tp_fires))
+
+            -- CoreScripts GameSettings.lua writes FirstPerson then ThirdPerson with the same Vector2.
+            ugs.MouseSensitivityFirstPerson = Vector2.new(0.68, 0.68)
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.68, 0.68)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.68) < 1e-5)
+            assert(_G.ms_fires == 2, "expected one MouseSensitivity signal, got " .. tostring(_G.ms_fires))
+
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.36, 0.36)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.36) < 1e-5)
+            assert(_G.ms_fires == 3, "expected MouseSensitivity signal from ThirdPerson, got " .. tostring(_G.ms_fires))
+            _G.ok = true
+        "#);
+        assert_eq!(global(&rt, "return tostring(_G.ok)"), "true");
+    }
+
+    #[test]
+    fn constrained_values_read_serialized_lowercase_value_and_clamp_bounds() {
+        let rt = server_world(false);
+        {
+            let mut w = rt.world_mut().unwrap();
+            let ws = w.d().workspace().unwrap();
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("DoubleConstrainedValue")
+                    .with_name("LeftArm")
+                    .with_property("MinValue", 0.0f64)
+                    .with_property("MaxValue", 100.0f64)
+                    .with_property("value", 100.0f64),
+            );
+            w.dm().dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("IntConstrainedValue")
+                    .with_name("DoorAngle")
+                    .with_property("MinValue", 0i64)
+                    .with_property("MaxValue", 90i64)
+                    .with_property("value", 45i64),
+            );
+        }
+
+        rt.lua
+            .load(r#"
+                local arm = workspace:WaitForChild("LeftArm")
+                local door = workspace:WaitForChild("DoorAngle")
+                assert(arm.Value == 100, "expected 100 from serialized lowercase value, got " .. tostring(arm.Value))
+                assert(arm.ConstrainedValue == 100)
+                assert(arm.value == 100)
+                assert(door.Value == 45, "expected 45 from serialized lowercase value, got " .. tostring(door.Value))
+
+                local seen = {}
+                arm.Changed:Connect(function(v) table.insert(seen, v) end)
+
+                -- Writing same value must not fire Changed.
+                arm.Value = 100
+                -- Writing out of bounds clamps to [0, 100].
+                arm.Value = 150
+                arm.Value = 65.5
+                -- Lowering MaxValue below Value clamps Value and fires Changed.
+                arm.MaxValue = 50
+                -- Raising MinValue above Value clamps Value and fires Changed.
+                arm.MinValue = 60
+                arm.MaxValue = 80
+                _G.arm_val = arm.Value
+                _G.seen_len = #seen
+                _G.seen_1 = seen[1]
+                _G.seen_2 = seen[2]
+                _G.seen_3 = seen[3]
+
+                -- Lowering door.MaxValue clamps integer value too.
+                door.MaxValue = 30
+                _G.door_val = door.Value
+            "#)
+            .set_name("=ConstrainedValueTest")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+
+        assert_eq!(global(&rt, "return tostring(_G.arm_val)"), "60");
+        assert_eq!(global(&rt, "return tostring(_G.door_val)"), "30");
+        assert_eq!(global(&rt, "return tostring(_G.seen_1)"), "65.5");
+        assert_eq!(global(&rt, "return tostring(_G.seen_2)"), "50");
+        assert_eq!(global(&rt, "return tostring(_G.seen_3)"), "60");
+
+        // Serialized lowercase `value` stays in sync for saving/cloning.
+        let w = rt.world_mut().unwrap();
+        let ws = w.d().workspace().unwrap();
+        let arm = w.d().find_named(ws, "LeftArm").unwrap();
+        let door = w.d().find_named(ws, "DoorAngle").unwrap();
+        assert_eq!(w.d().dom.get_by_ref(arm).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Float64(60.0)));
+        assert_eq!(w.d().dom.get_by_ref(door).unwrap().properties.get(&rbx_dom_weak::ustr("value")), Some(&rbx_dom_weak::types::Variant::Int64(30)));
     }
 }

@@ -262,10 +262,23 @@ pub fn close(rt: &rustudio_engine::runtime::Runtime, r: Ref) {
         return;
     }
     let lua = &rt.lua;
-    let cb = store_table(lua, r).and_then(|t| t.get::<Value>("__close")).unwrap_or(Value::Nil);
+    let st = store_table(lua, r).ok();
+    let cb = st.as_ref().and_then(|t| t.get::<Value>("__close").ok()).unwrap_or(Value::Nil);
     match cb {
         Value::Function(f) => {
             if let Ok(th) = rustudio_engine::runtime::domains::assets_cloud::scene::create_thread(lua, f) {
+                let ident = st
+                    .as_ref()
+                    .and_then(|t| t.get::<u8>("__close_ident").ok())
+                    .unwrap_or(rustudio_engine::runtime::security::PLUGIN_IDENT);
+                let slot = st
+                    .as_ref()
+                    .and_then(|t| t.get::<u32>("__close_slot").ok())
+                    .unwrap_or(0);
+                rustudio_engine::runtime::security::set(&th, ident);
+                if slot != 0 {
+                    rustudio_engine::runtime::security::set_thread_script_slot(lua, &th, slot);
+                }
                 rustudio_engine::runtime::resume(lua, &th, Vec::new());
             }
         }

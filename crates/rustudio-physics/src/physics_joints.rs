@@ -1058,6 +1058,7 @@ impl Physics {
     /// the body's for a simulated part, the collider's own for an anchored one.
     fn studio_mass(&self, doc: &Document, att: Ref) -> f32 {
         let Some(part) = attachment_part(doc, att) else { return 0.0 };
+        let part = self.hums.desc_remap.get(&part).copied().unwrap_or(part);
         if let Some(b) = self.body_of(part).and_then(|b| self.world.bodies.get(b)) {
             return b.mass();
         }

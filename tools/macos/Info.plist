@@ -59,6 +59,8 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>While you play a place with voice chat, rustudio sends your voice to the other players in the session and lets the place react to it. rustudio asks you first, and you can mute it at any time.</string>
 	<!-- Roblox Studio's own place type (the same identifier, so either
 	     declaration describes the same files). -->
 	<key>UTImportedTypeDeclarations</key>

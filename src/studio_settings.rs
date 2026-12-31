@@ -89,6 +89,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Line Thickness"),
     ("Studio", "DraggerSoftSnapMarginFactor"),
     ("Studio", "Use Bounding Box Move Handles"),
+    ("Studio", "DraggerMaxSoftSnaps"),
     ("Studio", "DraggerShowTargetSnap"),
     ("Studio", "DraggerShowMeasurement"),
     ("Studio", "GizmoSizePercent"),
@@ -107,6 +108,56 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Hover Line Thickness"),
     ("Studio", "Font"),
     ("Studio", "Text Wrapping"),
+    ("Studio", "Show plus button on hover in Explorer"),
+    ("Studio", "CommandBarFont"),
+    ("Studio", "CommandBarEnterExec"),
+    ("Studio", "CommandBarHistoryLen"),
+    ("Studio", "Highlight Current Line"),
+    ("Studio", "Current Line Highlight Color"),
+    ("Studio", "EnableIndentationRulers"),
+    ("Studio", "IndentationRulerColor"),
+    ("Studio", "Enable Signature Help"),
+    ("Studio", "Enable Type Hover"),
+    ("Studio", "Enable Scrollbar Markers"),
+    ("Studio", "Show Whitespace"),
+    ("Studio", "Whitespace Color"),
+    ("Studio", "Rulers"),
+    ("Studio", "Ruler Color"),
+    ("Studio", "Scroll Past Last Line"),
+    ("Studio", "Auto Closing Brackets"),
+    ("Studio", "Auto Closing Quotes"),
+    ("Studio", "Auto Delete Closing Brackets and Quotes"),
+    ("Studio", "Skip Closing Brackets and Quotes"),
+    ("Studio", "Enable Autocomplete"),
+    ("Studio", "EnableOnTypeAutocomplete"),
+    ("Studio", "ScriptEditorShouldShowPluginMethods"),
+    ("Studio", "Enable Autocomplete Doc View"),
+    ("Studio", "AutocompleteAcceptanceBehavior"),
+    ("Studio", "Menu Item Background Color"),
+    ("Studio", "Selected Menu Item Background Color"),
+    ("Studio", "Primary Text Color"),
+    ("Studio", "Secondary Text Color"),
+    ("Studio", "Selected Text Color"),
+    ("Studio", "Script Editor Scrollbar Background Color"),
+    ("Studio", "Script Editor Scrollbar Handle Color"),
+    ("Studio", "EnableCodeAssist"),
+    ("Studio", "Automatically trigger AI Code Completion"),
+    ("Studio", "Bool Color"),
+    ("Studio", "Luau Keyword Color"),
+    ("Studio", "Function Name Color"),
+    ("Studio", "Method Color"),
+    ("Studio", "Property Color"),
+    ("Studio", "Bracket Color"),
+    ("Studio", "TypeColor"),
+    ("Studio", "Error Color"),
+    ("Studio", "Warning Color"),
+    ("Studio", "Find Selection Background Color"),
+    ("Studio", "MaxFindReplaceAllResults"),
+    ("Studio", "EnableFindOnType"),
+    ("Studio", "Highlight Occurances"),
+    ("Studio", "Matching Word Background Color"),
+    ("Studio", "Selection Color"),
+    ("Studio", "Selection Background Color"),
     ("Studio", "Text Color"),
     ("Studio", "Background Color"),
     ("Studio", "Keyword Color"),
@@ -121,9 +172,21 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Auto Indent Rule"),
     ("Studio", "Format On Type"),
     ("Studio", "Auto Clean Empty Line"),
+    ("Studio", "Auto Closing Brackets"),
+    ("Studio", "Auto Closing Quotes"),
+    ("Studio", "Auto Delete Closing Brackets and Quotes"),
+    ("Studio", "Skip Closing Brackets and Quotes"),
+    ("NetworkSettings", "IncomingReplicationLag"),
+    ("NetworkSettings", "InboundNetworkMinDelayMs"),
+    ("NetworkSettings", "OutboundNetworkMinDelayMs"),
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
+    ("RenderSettings", "EditQualityLevel"),
+    ("RenderSettings", "AutoFRMLevel"),
+    ("RenderSettings", "MeshPartDetailLevel"),
     ("RenderSettings", "ShowBoundingBoxes"),
+    ("RenderSettings", "GraphicsMode"),
+    ("RenderSettings", "FrameRateManager"),
 ];
 
 pub fn has_effect(d: &Def) -> bool {
@@ -141,16 +204,9 @@ pub struct Def {
     pub dflt: Dflt,
 }
 
-/// The dialog's pages in order.
-pub const PAGES: &[&str] = &["Studio", "Selection", "Script Editor", "Diagnostics", "Network", "Physics", "Rendering"];
-
-/// The page after Studio's: rustudio's own options (crates/rustudio-core/src/rustudio_settings.rs).
-pub const RUSTUDIO_PAGE: usize = PAGES.len();
-const RUSTUDIO_PAGE_NAME: &str = "rustudio";
-
-fn page_name(i: usize) -> &'static str {
-    PAGES.get(i).copied().unwrap_or(RUSTUDIO_PAGE_NAME)
-}
+/// The first page is also the default for a new dialog.
+pub const RUSTUDIO_PAGE: usize = 0;
+pub const PAGES: &[&str] = &["rustudio", "Studio", "Selection", "Script Editor", "Diagnostics", "Network", "Physics", "Rendering"];
 
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,7 +239,11 @@ impl Def {
 }
 
 fn default_dir(name: &str) -> String {
-    rustudio_core::paths::data().join("rustudio").join(name).display().to_string()
+    let dir = match name {
+        "Plugins" => rustudio_core::paths::plugins(),
+        _ => rustudio_core::paths::data().join("rustudio").join(name),
+    };
+    dir.display().to_string()
 }
 
 /// Index of (class, member) in DEFS.
@@ -196,7 +256,16 @@ pub fn index(class: &str, prop: &str) -> Option<usize> {
 
 // ------------------------------------------------------------------ store
 
+const RESET_ON_SWITCH: &str = "rustudio.resetScriptColorsOnSwitch";
+
+fn script_color(d: &Def) -> bool {
+    d.page == "Script Editor" && d.cat == "Theme" && matches!(d.kind, Kind::Color) && has_effect(d)
+}
+
 struct Store {
+    // Presence matters even when the chosen RGB equals Studio's default.
+    overrides: std::collections::HashSet<usize>,
+    reset_on_switch: bool,
     vals: Vec<Val>,
     file: Option<PathBuf>,
     /// Changed since the last write, and when.
@@ -207,7 +276,13 @@ fn store() -> &'static RwLock<Store> {
     static S: OnceLock<RwLock<Store>> = OnceLock::new();
     S.get_or_init(|| {
         let file = std::env::var_os("RUSTUDIO_STUDIO_SETTINGS").map(PathBuf::from);
-        let mut s = Store { vals: DEFS.iter().map(Def::default_val).collect(), file: None, dirty: None };
+        let mut s = Store {
+            overrides: Default::default(),
+            reset_on_switch: false,
+            vals: DEFS.iter().map(Def::default_val).collect(),
+            file: None,
+            dirty: None,
+        };
         if let Some(f) = file {
             load_into(&mut s, &f);
             s.file = Some(f);
@@ -220,6 +295,8 @@ fn default_file() -> PathBuf {
     rustudio_core::paths::config().join("rustudio").join("studio-settings.json")
 }
 
+static STARTUP_GRAPHICS_MODE: OnceLock<u32> = OnceLock::new();
+
 /// Startup: a run a person drives reads and keeps the user's settings
 /// (RUSTUDIO_STUDIO_SETTINGS already chose a file otherwise).
 pub fn init(persist: bool) {
@@ -230,6 +307,13 @@ pub fn init(persist: bool) {
         load_into(&mut s, &f);
         s.file = Some(f);
     }
+    let startup_mode = index("RenderSettings", "GraphicsMode")
+        .and_then(|i| match s.vals[i] {
+            Val::Enum(v) => Some(v),
+            _ => None,
+        })
+        .unwrap_or(GRAPHICS_MODE_AUTOMATIC);
+    let _ = STARTUP_GRAPHICS_MODE.set(startup_mode);
     drop(s);
     apply_all();
 }
@@ -244,10 +328,18 @@ pub fn install_hooks() {
     // The engine's view of the store (settings() items and the runtime's
     // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
-    // Physics and Play read Studio Settings from below the engine crate
-    // through rustudio_settings (core): this is that reader.
+    // Physics, Rendering, and Play read Studio Settings from below the engine crate
+    // through rustudio_settings (core): these are those readers.
     rustudio_core::rustudio_settings::install_studio_flag(|class, prop| match get(class, prop) {
         Some(Val::Bool(b)) => Some(b),
+        _ => None,
+    });
+    rustudio_core::rustudio_settings::install_studio_enum(|class, prop| match get(class, prop) {
+        Some(Val::Enum(v)) => Some(v),
+        _ => None,
+    });
+    rustudio_core::rustudio_settings::install_studio_num(|class, prop| match get(class, prop) {
+        Some(Val::Num(n)) if n.is_finite() => Some(n),
         _ => None,
     });
 }
@@ -276,9 +368,11 @@ fn load_into(s: &mut Store, f: &std::path::Path) {
             return;
         }
     };
+    s.reset_on_switch = map.get(RESET_ON_SWITCH).and_then(|v| v.as_bool()).unwrap_or(false);
     for (i, d) in DEFS.iter().enumerate() {
         if let Some(v) = map.get(&d.key()).and_then(|j| from_json(d, j)) {
             s.vals[i] = v;
+            if script_color(d) { s.overrides.insert(i); }
         }
     }
 }
@@ -317,10 +411,11 @@ fn from_json(d: &Def, j: &serde_json::Value) -> Option<Val> {
 fn file_text(s: &Store) -> String {
     let mut map = serde_json::Map::new();
     for (i, d) in DEFS.iter().enumerate() {
-        if s.vals[i] != d.default_val() {
+        if s.overrides.contains(&i) || s.vals[i] != d.default_val() {
             map.insert(d.key(), to_json(d, &s.vals[i]));
         }
     }
+    if s.reset_on_switch { map.insert(RESET_ON_SWITCH.into(), true.into()); }
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
 }
 
@@ -374,22 +469,60 @@ pub fn set(class: &str, prop: &str, v: Val) -> bool {
     let Some(i) = index(class, prop) else { return false };
     {
         let mut s = store().write().unwrap();
-        if s.vals[i] == v {
+        let added = script_color(&DEFS[i]) && s.overrides.insert(i);
+        if !added && s.vals[i] == v {
             return false;
         }
         s.vals[i] = v;
         s.dirty = Some(Instant::now());
     }
+    #[cfg(target_os = "android")]
+    if (DEFS[i].class, DEFS[i].prop) == ("RenderSettings", "GraphicsMode") {
+        crate::native_loop::clear_android_graphics_startup_marker();
+    }
     apply(i);
     true
 }
 
+pub(crate) fn script_override(prop: &str) -> Option<Color32> {
+    let i = index("Studio", prop)?;
+    let s = store().read().unwrap();
+    match s.vals[i] {
+        Val::Color(rgb) if s.overrides.contains(&i) => Some(color32(rgb)),
+        _ => None,
+    }
+}
+
+impl Store {
+    fn reset_colors(&mut self, only: Option<usize>) {
+        self.overrides.retain(|&i| {
+            if only.is_some_and(|target| target != i) { return true; }
+            self.vals[i] = DEFS[i].default_val();
+            self.dirty = Some(Instant::now());
+            false
+        });
+    }
+}
+
+pub(crate) fn script_theme_changed() {
+    let mut s = store().write().unwrap();
+    if s.reset_on_switch { s.reset_colors(None); }
+}
+
 /// Every setting back to its default (Reset all settings).
 pub fn reset_all() {
+    #[cfg(target_os = "android")]
+    let prev_graphics_mode = graphics_mode();
     {
         let mut s = store().write().unwrap();
+        s.overrides.clear();
+        s.reset_on_switch = false;
         s.vals = DEFS.iter().map(Def::default_val).collect();
         s.dirty = Some(Instant::now());
+    }
+    #[cfg(target_os = "android")]
+    if prev_graphics_mode != GRAPHICS_MODE_AUTOMATIC {
+        crate::native_loop::clear_android_graphics_startup_marker();
     }
     apply_all();
 }
@@ -417,6 +550,86 @@ pub(crate) fn gizmo_factor(prop: &str) -> f32 {
     pct.clamp(*GIZMO_PERCENT.start(), *GIZMO_PERCENT.end()) as f32 / 100.0
 }
 
+pub const GRAPHICS_MODE_AUTOMATIC: u32 = 1;
+pub const GRAPHICS_MODE_DIRECT3D11: u32 = 2;
+pub const GRAPHICS_MODE_OPENGL: u32 = 4;
+pub const GRAPHICS_MODE_METAL: u32 = 5;
+pub const GRAPHICS_MODE_VULKAN: u32 = 6;
+pub const GRAPHICS_MODE_NO_GRAPHICS: u32 = 9;
+
+pub fn graphics_mode() -> u32 {
+    match get("RenderSettings", "GraphicsMode") {
+        Some(Val::Enum(v)) => v,
+        _ => GRAPHICS_MODE_AUTOMATIC,
+    }
+}
+
+pub fn graphics_mode_name(mode: u32) -> &'static str {
+    match mode {
+        GRAPHICS_MODE_AUTOMATIC => "Automatic",
+        GRAPHICS_MODE_DIRECT3D11 => "Direct3D11",
+        GRAPHICS_MODE_OPENGL => "OpenGL",
+        GRAPHICS_MODE_METAL => "Metal",
+        GRAPHICS_MODE_VULKAN => "Vulkan",
+        GRAPHICS_MODE_NO_GRAPHICS => "NoGraphics",
+        _ => "Unknown",
+    }
+}
+
+/// Maps `RenderSettings.GraphicsMode` to a wgpu backend override for `os`
+/// (`std::env::consts::OS`), or `None` for Automatic / unsupported modes.
+pub fn graphics_mode_backends(mode: u32, os: &str) -> Option<egui_wgpu::wgpu::Backends> {
+    use egui_wgpu::wgpu::Backends;
+    match mode {
+        GRAPHICS_MODE_AUTOMATIC => None,
+        // wgpu has no D3D11 backend; map Studio's Direct3D11 choice to DX12 on Windows.
+        GRAPHICS_MODE_DIRECT3D11 => matches!(os, "windows").then_some(Backends::DX12),
+        GRAPHICS_MODE_OPENGL => matches!(os, "android" | "linux" | "windows").then_some(Backends::GL),
+        GRAPHICS_MODE_METAL => matches!(os, "macos" | "ios").then_some(Backends::METAL),
+        GRAPHICS_MODE_VULKAN => matches!(os, "android" | "linux" | "windows").then_some(Backends::VULKAN),
+        _ => None,
+    }
+}
+
+/// Applies `RenderSettings.GraphicsMode` to `options` when `WGPU_BACKEND` is unset.
+pub fn apply_graphics_mode(options: &mut egui_wgpu::WgpuConfiguration) {
+    use egui_wgpu::{wgpu::Backends, WgpuSetup};
+    if Backends::from_env().is_some() {
+        return;
+    }
+    let mode = graphics_mode();
+    if mode == GRAPHICS_MODE_AUTOMATIC {
+        return;
+    }
+    let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
+        return;
+    };
+    match graphics_mode_backends(mode, std::env::consts::OS) {
+        Some(backends) => {
+            setup.instance_descriptor.backends = backends;
+            log::info!(
+                target: "rustudio::gpu",
+                "RenderSettings.GraphicsMode={} -> wgpu backend {:?}",
+                graphics_mode_name(mode),
+                backends
+            );
+        }
+        None => {
+            log::warn!(
+                target: "rustudio::gpu",
+                "RenderSettings.GraphicsMode={} is not supported on {}; using Automatic",
+                graphics_mode_name(mode),
+                std::env::consts::OS
+            );
+        }
+    }
+}
+
+fn restart_pending(d: &Def) -> bool {
+    (d.class, d.prop) == ("RenderSettings", "GraphicsMode")
+        && STARTUP_GRAPHICS_MODE.get().is_some_and(|&at_start| graphics_mode() != at_start)
+}
+
 pub fn num(class: &str, prop: &str, or: f64) -> f64 {
     match get(class, prop) {
         Some(Val::Num(n)) if n.is_finite() => n,
@@ -435,6 +648,16 @@ pub fn color(class: &str, prop: &str, or: Color32) -> Color32 {
     match get(class, prop) {
         Some(Val::Color(c)) => color32(c),
         _ => or,
+    }
+}
+
+/// Keep the theme's translucent overlay unless the user chose a custom RGB color.
+pub fn overlay_color(prop: &str, theme_color: Color32, opacity: f32) -> Color32 {
+    let Some(i) = index("Studio", prop) else { return theme_color };
+    let store = store().read().unwrap();
+    match store.vals[i] {
+        Val::Color(rgb) if store.overrides.contains(&i) => color32(rgb).linear_multiply(opacity),
+        _ => theme_color,
     }
 }
 
@@ -745,6 +968,8 @@ pub struct Dialog {
     pub open_manage_addons_requested: bool,
     /// Set by the Addons section's "Customize Theme…" button.
     pub open_theme_customizer_requested: bool,
+    /// Set by the bottom bar's "Import from Studio…" button.
+    pub open_import_studio_requested: bool,
     #[cfg(target_arch = "wasm32")]
     web_debug_tag: Option<String>,
     #[cfg(target_arch = "wasm32")]
@@ -780,24 +1005,33 @@ impl Dialog {
         self.scroll_to = scroll.parse().ok();
         if let Some(i) = PAGES.iter().position(|p| p.eq_ignore_ascii_case(page)) {
             self.page = i;
-        } else if page.eq_ignore_ascii_case(RUSTUDIO_PAGE_NAME) {
-            self.page = RUSTUDIO_PAGE;
         }
     }
 
     fn matches(&self, d: &Def) -> bool {
+        if d.cat == "Code Assist" && rustudio_core::rustudio_settings::hide_ai_features() {
+            return false;
+        }
         let q = self.search.trim().to_lowercase();
         q.is_empty() || d.label.to_lowercase().contains(&q)
+            || (script_color(d) && ("reset theme colors".contains(&q)
+                || "reset colors when switching script themes".contains(&q)))
     }
 
     fn matches_opt(&self, o: &rustudio_core::rustudio_settings::Opt) -> bool {
         let q = self.search.trim().to_lowercase();
         q.is_empty()
+            || (o.key == "hide_ai_features" && ["assistant", "code assist", "ai generator"]
+                .iter().any(|name| name.contains(&q)))
+            || (o.key == "script_bottom_toolbar"
+                && ["bottom bar", "keyboard bar", "snippet bar", "touch buttons", "quick bar"]
+                    .iter()
+                    .any(|name| name.contains(&q)))
             || (o.key == "resolution" && "quality preset".contains(&q))
             || (o.key == "rotation_lock" && "screen orientation".contains(&q))
             || o.cat.to_lowercase().contains(&q)
             || o.label.to_lowercase().contains(&q)
-            || RUSTUDIO_PAGE_NAME.contains(&q)
+            || PAGES[RUSTUDIO_PAGE].contains(&q)
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
@@ -869,12 +1103,15 @@ impl Dialog {
         }
 
         // Pages that have a matching row; the shown page stays one of them.
-        let mut visible: Vec<usize> = (0..PAGES.len())
-            .filter(|&i| DEFS.iter().any(|d| d.page == PAGES[i] && self.matches(d)))
+        let visible: Vec<usize> = (0..PAGES.len())
+            .filter(|&i| {
+                if i == RUSTUDIO_PAGE {
+                    rustudio_core::rustudio_settings::OPTS.iter().any(|o| self.matches_opt(o))
+                } else {
+                    DEFS.iter().any(|d| d.page == PAGES[i] && self.matches(d))
+                }
+            })
             .collect();
-        if rustudio_core::rustudio_settings::OPTS.iter().any(|o| self.matches_opt(o)) {
-            visible.push(RUSTUDIO_PAGE);
-        }
         if !visible.contains(&self.page) {
             if let Some(&f) = visible.first() {
                 self.page = f;
@@ -887,10 +1124,9 @@ impl Dialog {
         let list = Rect::from_min_max(Pos2::new(full.min.x, top), Pos2::new(full.min.x + list_w, bottom));
         p.rect_filled(list, 0.0, c::list());
         for (n, &i) in visible.iter().enumerate() {
-            // (rustudio's page sits apart from Studio's, below a rule.)
-            let gap = if i == RUSTUDIO_PAGE && n > 0 { 9.0 } else { 0.0 };
+            let gap = if n > 0 && visible[0] == RUSTUDIO_PAGE { 9.0 } else { 0.0 };
             let r = Rect::from_min_size(Pos2::new(list.min.x, list.min.y + n as f32 * LIST_ROW_H + gap), Vec2::new(list_w, LIST_ROW_H));
-            if gap > 0.0 {
+            if n == 1 && gap > 0.0 {
                 p.hline(list.min.x + 4.0..=list.max.x - 4.0, r.min.y - gap / 2.0, egui::Stroke::new(1.0, c::divider()));
             }
             let resp = ui.interact(r, egui::Id::new(("studio_settings_page", i)), Sense::click());
@@ -900,7 +1136,7 @@ impl Dialog {
             } else if resp.hovered() {
                 p.rect_filled(r, 0.0, c::list_hover());
             }
-            p.text(Pos2::new(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, page_name(i), FontId::proportional(FONT), c::text());
+            p.text(Pos2::new(r.min.x + 4.0, r.center().y), egui::Align2::LEFT_CENTER, PAGES[i], FontId::proportional(FONT), c::text());
             if resp.clicked() && i != self.page {
                 self.page = i;
                 self.editing = None;
@@ -936,8 +1172,14 @@ impl Dialog {
         };
         let by = full.max.y - 22.0;
         let rw = ui.fonts_mut(|f| f.layout_no_wrap("Reset all settings".into(), font.clone(), c::text()).size().x) + 10.0;
-        if button(ui, Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0)), "studio_settings_reset", "Reset all settings") {
+        let reset_r = Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0));
+        if button(ui, reset_r, "studio_settings_reset", "Reset all settings") {
             self.confirm_reset = true;
+        }
+        let iw = ui.fonts_mut(|f| f.layout_no_wrap("Import from Studio…".into(), font.clone(), c::text()).size().x) + 12.0;
+        let import_r = Rect::from_center_size(Pos2::new(reset_r.max.x + 8.0 + iw / 2.0, by), Vec2::new(iw, 24.0));
+        if button(ui, import_r, "studio_settings_import", "Import from Studio…") {
+            self.open_import_studio_requested = true;
         }
         let close_r = Rect::from_center_size(Pos2::new(full.max.x - 4.0 - 37.0, by), Vec2::new(74.0, 24.0));
         self.hits.push((Hit::Close, close_r));
@@ -987,6 +1229,7 @@ impl Dialog {
             .fold(0.0f32, f32::max);
         let col = (22.0 + label_w + 8.0).min((w * 0.55).max(120.0));
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let palette = (page == "Script Editor").then(|| crate::script_editor::effective_colors(ui));
         let mut cat = "";
         for &i in &rows {
             let d = &DEFS[i];
@@ -1002,19 +1245,34 @@ impl Dialog {
                         self.collapsed.remove(&(self.page, cat));
                     }
                 }
+                if open && page == "Script Editor" && cat == "Theme" {
+                    let (any, mut auto) = {
+                        let s = store().read().unwrap();
+                        (!s.overrides.is_empty(), s.reset_on_switch)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if ui.add_enabled(any, egui::Button::new("Reset Theme Colors")).clicked() {
+                            self.editing = None;
+                            store().write().unwrap().reset_colors(None);
+                        }
+                        if ui.checkbox(&mut auto, "Reset colors when switching script themes").changed() {
+                            let mut s = store().write().unwrap();
+                            s.reset_on_switch = auto;
+                            s.dirty = Some(Instant::now());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
             }
             if self.collapsed.contains(&(self.page, d.cat)) {
                 continue;
             }
-            self.row(ui, i, w, col);
+            self.row(ui, i, w, col, palette.as_ref().and_then(|p| p.get(d.prop)).copied());
         }
     }
 
-    fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
-        self.row_inner(ui, i, w, col);
-    }
-
-    fn row_inner(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32) {
+    fn row(&mut self, ui: &mut egui::Ui, i: usize, w: f32, col: f32, effective: Option<Color32>) {
         const NO_EFFECT_TIP: &str = "No effect in rustudio yet (scripts can still read it through settings())";
         let d = &DEFS[i];
         let no_effect = !has_effect(d);
@@ -1038,19 +1296,44 @@ impl Dialog {
         let dim = ro || no_effect;
         let tc = if dim { c::text_dim() } else { c::text() };
         let font = FontId::proportional(FONT);
-        let label_rect = Rect::from_min_max(
-            Pos2::new(r.min.x + 22.0, inner.min.y),
-            Pos2::new((r.min.x + col - 6.0).max(r.min.x + 22.0), inner.max.y),
-        );
-        let label_elided = paint_elided_text(ui, &p, label_rect, d.label, &font, tc);
+        let restart = restart_pending(d);
+        let label_elided = paint_setting_label(ui, inner, col, d.label, &font, tc, restart, matches!(d.kind, Kind::Bool));
         if label_elided && no_effect {
             resp.on_hover_text(format!("{}\n\n{NO_EFFECT_TIP}", d.label));
+        } else if label_elided && restart {
+            resp.on_hover_text(format!("{}\n\nTakes effect after restarting rustudio.", d.label));
         } else if label_elided {
             resp.on_hover_text(d.label);
         } else if no_effect {
             resp.on_hover_text(NO_EFFECT_TIP);
+        } else if restart {
+            resp.on_hover_text("Takes effect after restarting rustudio.");
         }
-        let v = store().read().unwrap().vals[i].clone();
+        let (mut v, modified) = {
+            let s = store().read().unwrap();
+            (s.vals[i].clone(), s.overrides.contains(&i))
+        };
+        let mut inner = inner;
+        if modified {
+            let reset = Rect::from_min_size(Pos2::new(inner.right() - 23.0, inner.top()), Vec2::new(22.0, inner.height()));
+            let button = ui.interact(reset, egui::Id::new(("reset_script_color", i)), Sense::click())
+                .on_hover_text("Reset to the active theme color");
+            if button.hovered() { p.rect_filled(reset, 3.0, c::list_hover()); }
+            rustudio_engine::ti::paint(&p, reset.shrink(3.0), "rotate-2", tc);
+            inner.max.x = reset.left();
+            if inner.width() - col > 130.0 {
+                p.text(Pos2::new(inner.right() - 3.0, inner.center().y), egui::Align2::RIGHT_CENTER,
+                    "Modified", FontId::proportional(11.0), c::text_dim());
+                inner.max.x -= 54.0;
+            }
+            if button.clicked() {
+                self.editing = None;
+                store().write().unwrap().reset_colors(Some(i));
+            }
+        } else if let Some(color) = effective {
+            let [r, g, b, _] = color.to_srgba_unmultiplied();
+            v = Val::Color([r, g, b].map(|b| b as f32 / 255.0));
+        }
         let vx = r.min.x + col;
         let vr = Rect::from_min_max(Pos2::new(vx, inner.min.y), inner.max);
         let vresp = ui.interact(vr, egui::Id::new(("studio_settings_value", i)), Sense::click());
@@ -1095,7 +1378,7 @@ impl Dialog {
         let mut value_tip: Option<String> = None;
         match (d.kind, &v) {
             (Kind::Bool, Val::Bool(b)) => {
-                let br = Rect::from_center_size(Pos2::new(vx + 10.0, r.center().y), Vec2::splat(15.0));
+                let br = setting_checkbox(r, col);
                 if *b {
                     let on_fill = if dim { c::text_dim() } else { c::check_on() };
                     p.rect_filled(br, 2.0, on_fill);
@@ -1178,7 +1461,7 @@ impl Dialog {
                         self.editing = None;
                     } else if te.lost_focus() || enter {
                         if let Some(nv) = parse(d, &text) {
-                            set(d.class, d.prop, nv);
+                            if !script_color(d) || text != shown(d, &v) { set(d.class, d.prop, nv); }
                         }
                         self.editing = None;
                     } else {
@@ -1254,10 +1537,13 @@ impl Dialog {
             }
             if o.key == "resolution" && !self.collapsed.contains(&(self.page, o.cat)) {
                 // Each row lists its Low, Medium, and High values. Frame pacing is independent.
+                // Keep SSAO off in mobile presets (matching mobile Quick Settings) so picking
+                // Medium/High on iOS/Android doesn't accidentally enable HBAO on mobile GPUs.
+                let mobile_ssao = cfg!(any(target_os = "ios", target_os = "android"));
                 let qualities = [
                     ("resolution", ["50", "75", "100"]),
                     ("detail", ["low", "medium", "high"]),
-                    ("ssao", ["off", "on", "on"]),
+                    ("ssao", if mobile_ssao { ["off", "off", "off"] } else { ["off", "on", "on"] }),
                     ("shadows", ["reduced", "reduced", "full"]),
                     ("grass", ["reduced", "reduced", "full"]),
                     ("bloom", ["off", "on", "on"]),
@@ -1323,15 +1609,8 @@ impl Dialog {
             p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, c::col_divider()));
             let dim = disabled;
             let tc = if dim { c::text_dim() } else { c::text() };
-            let label = p.text(Pos2::new(r.min.x + 22.0, top.center().y), egui::Align2::LEFT_CENTER, o.label, font.clone(), tc);
-            if rs::restart_pending(o) {
-                p.text(
-                    Pos2::new(label.max.x + 8.0, top.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Restart",
-                    font.clone(),
-                    c::warn(),
-                );
+            if paint_setting_label(ui, top, col, o.label, &font, tc, rs::restart_pending(o), matches!(o.kind, OptKind::Bool)) {
+                resp.on_hover_text(o.label);
             }
             p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::text_dim());
             let vx = r.min.x + col;
@@ -1355,7 +1634,7 @@ impl Dialog {
                     } else {
                         b
                     };
-                    let br = Rect::from_center_size(Pos2::new(vx + 10.0, top.center().y), Vec2::splat(15.0));
+                    let br = setting_checkbox(top, col);
                     let on = if dim { c::text_dim() } else { c::check_on() };
                     if effective_b {
                         p.rect_filled(br, 2.0, on);
@@ -1388,11 +1667,24 @@ impl Dialog {
                     let reset_w = if !is_default && !disabled { 42.0 } else { 0.0 };
                     let slider_w = (child.available_width() - 64.0 - reset_w).clamp(60.0, 180.0);
                     child.spacing_mut().slider_width = slider_w;
+                    let is_degrees = o.key == "arrow_key_camera_snap_degrees";
                     let slider = egui::Slider::new(&mut val, slider_min..=slider_max)
                         .logarithmic(log)
                         .clamping(egui::SliderClamping::Never)
-                        .custom_formatter(|n, _| rs::format_float(n as f32))
-                        .custom_parser(|s| rs::parse_float(s, min, max).map(f64::from));
+                        .custom_formatter(move |n, _| {
+                            if is_degrees {
+                                rs::format_degrees(n as f32)
+                            } else {
+                                rs::format_float(n as f32)
+                            }
+                        })
+                        .custom_parser(move |s| {
+                            if is_degrees {
+                                rs::parse_degrees(s, min, max).map(f64::from)
+                            } else {
+                                rs::parse_float(s, min, max).map(f64::from)
+                            }
+                        });
                     let resp = child.add_enabled(!disabled, slider);
                     if resp.changed() {
                         rs::set_float(o.key, val, default, min, max);
@@ -1448,7 +1740,7 @@ impl Dialog {
                 (OptKind::Choice(items), Shown::Choice(_)) if o.key == "fps" => {
                     let ei = DEFS.len() + i;
                     let fmt = |f: f32| if f.fract() == 0.0 { format!("{}", f as u32) } else { format!("{f}") };
-                    let current = rs::fps_limit();
+                    let current = rs::fps_limit_mode();
                     let arrow = Rect::from_min_max(Pos2::new(top.max.x - 20.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
                     let id = egui::Id::new(("rustudio_option_choice", i));
                     let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
@@ -1459,7 +1751,7 @@ impl Dialog {
                             er,
                             egui::TextEdit::singleline(&mut text)
                                 .id(egui::Id::new(("rustudio_option_edit", i)))
-                                .hint_text("FPS (empty: Unlimited)")
+                                .hint_text("FPS (empty: Display refresh)")
                                 .font(font.clone())
                                 .margin(egui::Margin::symmetric(2, 1)),
                         );
@@ -1471,22 +1763,31 @@ impl Dialog {
                         if esc {
                             self.editing = None;
                         } else if te.lost_focus() || enter {
-                            let t = text.trim();
-                            if t.is_empty() || t.eq_ignore_ascii_case("unlimited") {
-                                rs::set_choice(o.key, "unlimited", items[0].0);
-                            } else if let Some(f) = rs::parse_fps(t) {
-                                rs::set_choice(o.key, &fmt(f), items[0].0);
+                            match rs::parse_fps_limit(text.trim()) {
+                                Some(rs::FpsLimit::Display) => rs::set_choice(o.key, "display", items[0].0),
+                                Some(rs::FpsLimit::Unlimited) => rs::set_choice(o.key, "unlimited", items[0].0),
+                                Some(rs::FpsLimit::Cap(f)) => rs::set_choice(o.key, &fmt(f), items[0].0),
+                                None => {}
                             }
                             self.editing = None;
                         } else {
                             self.editing = Some((ei, text));
                         }
                     } else {
-                        let label = current.map_or_else(|| "Unlimited".to_string(), |f| format!("{} FPS", fmt(f)));
+                        let label = match current {
+                            rs::FpsLimit::Display => "Display refresh".to_string(),
+                            rs::FpsLimit::Unlimited => "Unlimited".to_string(),
+                            rs::FpsLimit::Cap(f) => format!("{} FPS", fmt(f)),
+                        };
                         p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
                         let on_arrow = ui.input(|inp| inp.pointer.interact_pos()).is_some_and(|q| arrow.contains(q));
                         if vresp.clicked() && !on_arrow && !disabled {
-                            self.editing = Some((ei, current.map(fmt).unwrap_or_default()));
+                            let initial = match current {
+                                rs::FpsLimit::Display => String::new(),
+                                rs::FpsLimit::Unlimited => "Unlimited".to_string(),
+                                rs::FpsLimit::Cap(f) => fmt(f),
+                            };
+                            self.editing = Some((ei, initial));
                         }
                         if vresp.clicked() && on_arrow && !disabled {
                             egui::Popup::open_id(ui.ctx(), id);
@@ -1505,7 +1806,7 @@ impl Dialog {
                             ui.set_width(width - 4.0);
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
                             for (n, (v, s)) in items.iter().enumerate() {
-                                let sel = rs::parse_fps(v) == current;
+                                let sel = rs::parse_fps_limit(v) == Some(current);
                                 let (ir, iresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 19.0), Sense::click());
                                 if sel || iresp.hovered() {
                                     ui.painter().rect_filled(ir, 0.0, if sel { c::list_sel() } else { c::list_hover() });
@@ -1555,6 +1856,15 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
+                        if matches!(
+                            o.key,
+                            "resolution" | "detail" | "ssao" | "shadows" | "grass" | "bloom" | "idle"
+                        ) && rs::performance_value("quality") == "automatic"
+                            && rs::overridden_by(rs::opt("quality")).is_none()
+                        {
+                            rs::set_choice("quality", "manual", "manual");
+                        }
+
                         if o.key == "rotation_lock" {
                             crate::android_bridge::set_orientation(rs::rotation_lock_mode());
                             rs::flush();
@@ -1744,6 +2054,9 @@ impl Dialog {
             }
             if o.key == "debug_logging" {
                 self.debug_logging_extras(ui, w);
+            }
+            if o.key == "speech_to_text" && !locked {
+                speech_places(ui, w);
             }
         }
     }
@@ -1935,6 +2248,65 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, max_w: f
     (format!("{}{ellipsis}", text[..end].trim_end()), true)
 }
 
+/// The answers places got to "may this place send sound to Roblox?".
+fn speech_places(ui: &mut egui::Ui, w: f32) {
+    use rustudio_core::speech;
+    let places = speech::place_answers();
+    if places.is_empty() {
+        return;
+    }
+    egui::Frame::new()
+        .fill(c::row())
+        .inner_margin(egui::Margin { left: 22, right: 10, top: 6, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_width((w - 32.0).max(160.0));
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            for (key, name, allowed) in places {
+                ui.push_id(&key, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = allowed;
+                        if ui.checkbox(&mut on, "Allowed").changed() {
+                            speech::set_place_answer(&key, &name, Some(on));
+                        }
+                        if ui.small_button("Forget").on_hover_text("The place asks again").clicked() {
+                            speech::set_place_answer(&key, &name, None);
+                        }
+                        let clean = speech::shown_name(&name);
+                        ui.add(egui::Label::new(&clean).truncate()).on_hover_text(&key);
+                    });
+                });
+            }
+        });
+}
+
+fn setting_checkbox(row: Rect, col: f32) -> Rect {
+    Rect::from_center_size(Pos2::new(row.left() + col + 10.0, row.center().y), Vec2::splat(15.0))
+}
+
+fn paint_setting_label(
+    ui: &egui::Ui, row: Rect, col: f32, label: &str, font: &FontId, color: Color32, restart: bool,
+    checkbox: bool,
+) -> bool {
+    let p = ui.painter();
+    let mut rect = row;
+    rect.min.x += 22.0;
+    rect.max.x = row.left() + col - 4.0;
+    if restart && checkbox {
+        let pos = setting_checkbox(row, col).right_center() + Vec2::new(8.0, 0.0);
+        p.text(pos, egui::Align2::LEFT_CENTER, "Restart", font.clone(), c::warn());
+    } else if restart {
+        let badge = p.text(
+            rect.right_center() - Vec2::new(4.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            "Restart",
+            font.clone(),
+            c::warn(),
+        );
+        rect.max.x = badge.left() - 4.0;
+    }
+    paint_elided_text(ui, p, rect, label, font, color)
+}
+
 /// Paints `text` left-aligned inside `rect`, eliding with `…` and clipping to `rect`.
 /// Returns `true` when the text had to be elided.
 fn paint_elided_text(
@@ -2109,13 +2481,225 @@ fn enum_from_lua(v: &mlua::Value, en: &str, items: &[(&str, u32, &str)]) -> Opti
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rustudio_opens_first_and_search_can_hide_it() {
+        let mut dialog = Dialog { open: true, fill: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let draw = |dialog: &mut Dialog| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| dialog.ui(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        draw(&mut dialog);
+        assert_eq!(PAGES[dialog.page], "rustudio");
+        let first = dialog.hit(Hit::Page(RUSTUDIO_PAGE)).unwrap();
+        let studio = PAGES.iter().position(|&p| p == "Studio").unwrap();
+        assert!(first.bottom() < dialog.hit(Hit::Page(studio)).unwrap().top());
+        dialog.search = "Scroll Towards Cursor Position".into();
+        draw(&mut dialog);
+        assert!(dialog.hit(Hit::Page(RUSTUDIO_PAGE)).is_none());
+        assert_eq!(dialog.page, studio);
+        dialog.open_at("Script Editor", false);
+        assert_eq!(PAGES[dialog.page], "Script Editor");
+    }
+
+    #[test]
+    fn editor_and_command_preferences_are_active() {
+        for prop in [
+            "Highlight Current Line", "Current Line Highlight Color",
+            "EnableIndentationRulers", "IndentationRulerColor", "Enable Signature Help",
+            "Enable Type Hover", "Enable Scrollbar Markers", "Show plus button on hover in Explorer",
+            "CommandBarHistoryLen", "CommandBarFont", "CommandBarEnterExec",
+            "Show Whitespace", "Whitespace Color", "Rulers", "Ruler Color", "Scroll Past Last Line",
+        ] {
+            assert!(has_effect(&DEFS[index("Studio", prop).unwrap()]), "{prop}");
+        }
+    }
+
+    #[test]
+    fn script_color_resets_preserve_unrelated_preferences() {
+        // Keep theme selection, persistence and the global store isolated from other editor tests.
+        let name = "studio_settings::tests::script_color_resets_preserve_unrelated_preferences";
+        if std::env::var_os("RUSTUDIO_COLOR_RESET_TEST").is_none() {
+            let path = std::env::temp_dir().join(format!("rustudio-colors-{}.json", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("RUSTUDIO_STUDIO_SETTINGS", &path)
+                .env("RUSTUDIO_COLOR_RESET_TEST", "1")
+                .output().unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        crate::addons::init(rustudio_addons::DiscoveryConfig::builtins_only());
+        let i = index("Studio", "Bracket Color").unwrap();
+        let red = Val::Color([1., 0., 0.]);
+        set("Studio", "Bracket Color", DEFS[i].default_val());
+        set("Studio", "Bool Color", red.clone());
+        set("Studio", "Tab Width", Val::Num(7.));
+        set("Studio", "Select Color", red.clone());
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_LIGHT_THEME_ID));
+        assert!(script_override("Bracket Color").is_some());
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        store().write().unwrap().reset_on_switch = true;
+        flush();
+        {
+            let mut s = store().write().unwrap();
+            let path = s.file.clone().unwrap();
+            s.overrides.clear();
+            s.reset_on_switch = false;
+            load_into(&mut s, &path);
+            assert!(s.overrides.contains(&i) && s.reset_on_switch);
+        }
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut dialog = Dialog::default();
+        dialog.open_at("Script Editor?Bracket Color", true);
+        let mut draw = |events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| dialog.ui(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        draw(Vec::new());
+        draw(Vec::new());
+        let pos = ctx.read_response(egui::Id::new(("reset_script_color", i))).unwrap().rect.center();
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            }]);
+        }
+        assert_eq!(script_override("Bracket Color"), None);
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_LIGHT_THEME_ID));
+        assert_eq!(script_override("Bool Color"), Some(Color32::RED));
+        assert!(crate::addons::select_script_theme(rustudio_addons::STUDIO_SETTINGS_SCRIPT_THEME_ID));
+        assert_eq!(script_override("Bool Color"), None);
+        assert_eq!(get("Studio", "Select Color"), Some(red));
+        assert_eq!(studio("Tab Width", 0.), 7.);
+        assert!(!file_text(&store().read().unwrap()).contains("Bool Color"));
+    }
+
+    #[test]
     fn has_effect_names_exist() {
         for (c, p) in super::HAS_EFFECT {
             assert!(super::index(c, p).is_some(), "{c}.{p}");
         }
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "EditQualityLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "FrameRateManager").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "AutoFRMLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "MeshPartDetailLevel").unwrap()]));
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hide_ai_features_persists_and_releases_shortcuts() {
+        use rustudio_core::rustudio_settings as rs;
+        // Isolate the global stores and the shortcut cache from parallel editor tests.
+        if std::env::var_os("RUSTUDIO_HIDE_AI_TEST").is_none() {
+            let path = std::env::temp_dir().join(format!("rustudio-hide-ai-{}.json", std::process::id()));
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "studio_settings::tests::hide_ai_features_persists_and_releases_shortcuts"])
+                .env("RUSTUDIO_SETTINGS_FILE", &path)
+                .env("RUSTUDIO_SHORTCUTS", path.with_extension("shortcuts.json"))
+                .env("RUSTUDIO_HIDE_AI_TEST", "1")
+                .env_remove("RUSTUDIO_DETERMINISTIC")
+                .env_remove("RUSTUDIO_HIDE_AI_FEATURES")
+                .env_remove("RUSTUDIO_STUDIO_SETTINGS")
+                .output().unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        rs::init(true);
+        let mut bindings = crate::shortcuts::ShortcutBindings::default();
+        let has_assistant = |bindings: &mut crate::shortcuts::ShortcutBindings| {
+            bindings.non_global_bindings().iter().any(|(_, id)| *id == "panel_assistant")
+        };
+        assert!(has_assistant(&mut bindings));
+        let key = "hide_ai_features";
+        rs::set_bool(key, true);
+        rs::flush();
+        rs::set_bool(key, false);
+        rs::init(true);
+        assert!(rs::hide_ai_features());
+        assert!(!has_assistant(&mut bindings));
+        let palette = crate::addons::palette::build_palette_items(&mut bindings, &[], &[]);
+        assert!(!palette.iter().any(|it| it.title.contains("AI Assistant") || it.title.contains("Generate Mesh")));
+        assert!(!crate::script_editor::code_assist::Cfg::from_settings().enabled);
+        assert!(flag("Studio", "Enable Autocomplete", true));
+
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        use crate::mobile_ui::MobileDrawer;
+        ed.mobile_ui.open_drawer = Some(MobileDrawer::Assistant);
+        ed.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+        ed.hide_ai_tools();
+        ed.mobile_open_drawer(MobileDrawer::Assistant);
+        assert_eq!(ed.mobile_ui.active_or_closing_drawer(), None);
+        assert!(!ed.ui.panel_requests.iter().any(|(t, _)| *t == crate::app::Tab::Assistant));
+        for id in ["panel_assistant", "material_generator", "generate_mesh", "generate_texture"] {
+            assert_eq!(ed.action_state(id), (false, None));
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| ed.studio_top_row(ui));
+        out.textures_delta.clear();
+        assert!(!ed.ui_rects.contains_key("assistant.button"));
+        assert!(ed.ui_rects.contains_key("mcp.button"));
+        rs::set_bool(key, false);
+        assert!(has_assistant(&mut bindings));
+        assert!(crate::script_editor::code_assist::Cfg::from_settings().enabled);
+    }
+
+    #[test]
+    fn code_assist_settings_are_active_and_control_suggestions() {
+        use crate::script_editor::code_assist::Cfg;
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = "EnableCodeAssist";
+        let auto = "Automatically trigger AI Code Completion";
+        for prop in [enabled, auto] {
+            assert!(has_effect(&DEFS[index("Studio", prop).unwrap()]));
+        }
+        let previous = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(false));
+        set("Studio", auto, Val::Bool(true));
+        let disabled = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(true));
+        set("Studio", auto, Val::Bool(false));
+        let manual = Cfg::from_settings();
+        set("Studio", enabled, Val::Bool(previous.enabled));
+        set("Studio", auto, Val::Bool(previous.auto_trigger));
+        assert!(!disabled.enabled && disabled.auto_trigger);
+        assert!(manual.enabled && !manual.auto_trigger);
+    }
+
+    #[test]
+    fn snap_limit_and_network_delays_are_active_numeric_settings() {
+        use rustudio_engine::runtime::domains::settings_host;
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_hooks();
+        for (class, prop) in [
+            ("Studio", "DraggerMaxSoftSnaps"),
+            ("NetworkSettings", "IncomingReplicationLag"),
+            ("NetworkSettings", "InboundNetworkMinDelayMs"),
+            ("NetworkSettings", "OutboundNetworkMinDelayMs"),
+        ] {
+            assert!(has_effect(&DEFS[index(class, prop).unwrap()]), "{class}.{prop}");
+            let previous = get(class, prop).unwrap();
+            set(class, prop, Val::Num(3.0));
+            let value = if class == "Studio" {
+                studio(prop, -1.0)
+            } else {
+                settings_host::num(class, prop, -1.0)
+            };
+            set(class, prop, previous);
+            assert_eq!(value, 3.0, "{class}.{prop}");
+        }
+    }
 
     #[test]
     fn schema_is_consistent() {
@@ -2202,8 +2786,11 @@ mod tests {
     /// command bar, RobloxScript ones refused, writes reaching the store and
     /// firing Changed, read-only and QFont members refused, game scripts
     /// kept out of settings() altogether.
+    static STORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn luau_settings_reads_and_writes_the_store() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use rustudio_engine::runtime::security::{with_main_identity, COMMAND, GAME};
         let rt = crate::studio_hooks::new_runtime().unwrap();
         let mut w = rustudio_engine::runtime::World::new(rustudio_core::doc::Document::new_place(), rustudio_engine::runtime::RunMode::Run);
@@ -2309,6 +2896,38 @@ mod tests {
     }
 
     #[test]
+    fn search_finds_script_bottom_toolbar_option() {
+        for query in ["bottom bar", "toolbar", "buttons", "keyboard"] {
+            let mut dlg = Dialog::default();
+            dlg.search = query.to_string();
+            let found = rustudio_core::rustudio_settings::OPTS
+                .iter()
+                .any(|o| o.key == "script_bottom_toolbar" && dlg.matches_opt(o));
+            assert!(found, "expected query {query:?} to match script_bottom_toolbar");
+        }
+    }
+
+    #[test]
+    fn restart_reminder_follows_checkbox() {
+        let label = rustudio_core::rustudio_settings::opt("builtin_plugins").label;
+        let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, ROW_H));
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            assert!(paint_setting_label(ui, row, 160.0, label, &FontId::proportional(FONT), Color32::WHITE, true, true));
+        });
+        out.textures_delta.clear();
+        let mut text = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        });
+        let badge = text.find(|t| t.galley.text() == "Restart").unwrap();
+        let label = text.find(|t| t.galley.text().ends_with('…')).unwrap();
+        let checkbox = setting_checkbox(row, 160.0);
+        assert!(label.pos.x + label.galley.size().x < checkbox.left());
+        assert!(badge.pos.x > checkbox.right());
+        assert!(badge.pos.x + badge.galley.size().x <= row.right());
+    }
+
+    #[test]
     fn elide_text_truncates_long_paths_to_fit() {
         let ctx = egui::Context::default();
         let long_path = "/home/user/.local/share/rustudio/CustomIconDirectory/extra/nested/folder";
@@ -2325,5 +2944,63 @@ mod tests {
             assert!(rendered_w <= 120.5, "elided text width {rendered_w} exceeded 120.0: {elided:?}");
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn graphics_mode_has_effect_and_maps_per_platform() {
+        use egui_wgpu::wgpu::Backends;
+        let d = &DEFS[index("RenderSettings", "GraphicsMode").unwrap()];
+        assert!(has_effect(d));
+
+        // Automatic / NoGraphics / unknown never override the platform default.
+        for os in ["android", "linux", "windows", "macos", "ios"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_AUTOMATIC, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_NO_GRAPHICS, os), None);
+            assert_eq!(graphics_mode_backends(99, os), None);
+        }
+
+        // OpenGL & Vulkan on Android / Linux / Windows, ignored on Apple platforms.
+        for os in ["android", "linux", "windows"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_OPENGL, os), Some(Backends::GL));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_VULKAN, os), Some(Backends::VULKAN));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_METAL, os), None);
+        }
+        for os in ["macos", "ios"] {
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_METAL, os), Some(Backends::METAL));
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_OPENGL, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_VULKAN, os), None);
+            assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, os), None);
+        }
+
+        // Direct3D11 maps to DX12 on Windows only.
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "windows"), Some(Backends::DX12));
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "android"), None);
+        assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "linux"), None);
+    }
+
+    #[test]
+    fn render_quality_settings_have_effect_and_bridge_to_core() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_hooks();
+        for prop in ["EditQualityLevel", "FrameRateManager", "AutoFRMLevel"] {
+            let d = &DEFS[index("RenderSettings", prop).unwrap()];
+            assert!(has_effect(d), "RenderSettings.{prop} should have effect");
+        }
+        let prev_eq = get("RenderSettings", "EditQualityLevel").unwrap();
+        let prev_frm = get("RenderSettings", "FrameRateManager").unwrap();
+        let prev_auto = get("RenderSettings", "AutoFRMLevel").unwrap();
+
+        set("RenderSettings", "EditQualityLevel", Val::Enum(1));
+        set("RenderSettings", "FrameRateManager", Val::Enum(2));
+        set("RenderSettings", "AutoFRMLevel", Val::Num(4.0));
+
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "EditQualityLevel", 21), 1);
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "FrameRateManager", 0), 2);
+        assert_eq!(rustudio_core::rustudio_settings::studio_num("RenderSettings", "AutoFRMLevel", 21.0), 4.0);
+
+        // Restore previous values so parallel tests see defaults.
+        set("RenderSettings", "EditQualityLevel", prev_eq);
+        set("RenderSettings", "FrameRateManager", prev_frm);
+        set("RenderSettings", "AutoFRMLevel", prev_auto);
     }
 }

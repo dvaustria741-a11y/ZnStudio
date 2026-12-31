@@ -1032,3 +1032,35 @@ impl Editor {
         self.project_settings = Some(d);
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Editor {
+    /// Open script tabs show what their files brought to the place. The tab
+    /// that has the keyboard too: its next key writes its whole text, which
+    /// would put the old one back over the file. (Typing reaches the place in
+    /// the same frame, so a tab never holds text the place lacks.)
+    pub(crate) fn script_tabs_follow_files(&mut self) {
+        let stale: Vec<_> = self
+            .scripts
+            .bufs
+            .iter()
+            .filter_map(|(r, buf)| match self.game.doc.prop(*r, "Source") {
+                Some(rbx_dom_weak::types::Variant::String(s)) if s != buf.text => {
+                    Some((*r, rustudio_net::jupiter::diff_to_char_atoms(&buf.text, &s), s))
+                }
+                _ => None,
+            })
+            .collect();
+        let ctx = self.dialogs.ctx.clone();
+        for (r, atoms, text) in stale {
+            match &ctx {
+                Some(ctx) => self.apply_live_script_text(ctx, r, &text, &atoms),
+                None => {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        buf.text = text;
+                    }
+                }
+            }
+        }
+    }
+}

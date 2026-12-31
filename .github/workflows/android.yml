@@ -19,6 +19,8 @@ permissions:
   contents: read
 
 env:
+  # The same as in ci.yml: they are part of the cache key.
+  CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -28,11 +30,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: ${{ inputs.abi == 'x86_64' && 'x86_64-linux-android' || (inputs.abi == 'armeabi-v7a' && 'armv7-linux-androideabi' || (inputs.abi == 'universal' && 'aarch64-linux-android,x86_64-linux-android' || 'aarch64-linux-android')) }}
-
-      - uses: Swatinem/rust-cache@v2
+          # The cache ci.yml's android-release job saves on main ("universal" has none).
+          shared-key: android-${{ inputs.abi }}-android-release
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -64,6 +66,11 @@ jobs:
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          fi
+          trap 'rm -f "$RUNNER_TEMP/release.keystore"' EXIT
           chmod +x tools/android/build-apk.sh
           case "${{ inputs.abi }}" in
             armeabi-v7a) tools/android/build-apk.sh --arm32 ;;

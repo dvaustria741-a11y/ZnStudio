@@ -336,8 +336,11 @@ impl Game {
                 if let Some(len) = Audio::length(&bytes) {
                     self.edit_audio.lengths.insert(r, len);
                     events.loaded.push((r, id, len));
-                } else if had_len {
-                    events.unloaded.push(r);
+                } else {
+                    self.edit_audio.unavailable.insert(id);
+                    if had_len {
+                        events.unloaded.push(r);
+                    }
                 }
             }
             Fetch::Pending => {
@@ -368,7 +371,7 @@ impl Game {
     /// (`Sound` or `AudioPlayer`): idle -> play, playing -> pause (keeping
     /// scrubber position), paused -> resume. Invisible to `Sound` scripts.
     pub fn edit_audio_preview_toggle(&mut self, r: Ref) {
-        if self.play.is_some() || !in_dm(&self.doc, r) || !is_audio_class(self.doc.class_of(r).as_deref()) {
+        if !in_dm(&self.doc, r) || !is_audio_class(self.doc.class_of(r).as_deref()) {
             return;
         }
         let mut ev = EditAudioEvents::default();
@@ -423,7 +426,7 @@ impl Game {
     /// Seeks the Properties-panel Preview scrubber for `r` to `secs` seconds.
     /// Does not modify `Sound.TimePosition` or fire any signals.
     pub fn edit_audio_preview_seek(&mut self, r: Ref, secs: f64) {
-        if self.play.is_some() || !in_dm(&self.doc, r) || !is_audio_class(self.doc.class_of(r).as_deref()) {
+        if !in_dm(&self.doc, r) || !is_audio_class(self.doc.class_of(r).as_deref()) {
             return;
         }
         let len = self.edit_audio.time_length(r);
@@ -595,9 +598,6 @@ impl Game {
         listener: Option<(u32, Option<Xform>, Option<Ref>)>,
     ) -> EditAudioEvents {
         let mut events = EditAudioEvents::default();
-        if self.play.is_some() {
-            return events;
-        }
         if self.edit_audio.doc_id != self.doc.id {
             self.edit_audio.reset();
             self.edit_audio.doc_id = self.doc.id;
@@ -605,6 +605,37 @@ impl Game {
             // never scans or decodes its Sounds.
             self.doc.discard_marks_for(doc::Reader::EditAudio);
             return events;
+        }
+
+        if self.play.is_some() {
+            // Only audition the selected instance. Play owns VM sound events
+            // and its document can have thousands of unrelated marks per frame.
+            if let [sel] = self.doc.selection.as_slice() {
+                let r = *sel;
+                if is_audio_class(self.doc.class_of(r).as_deref()) {
+                    if !in_dm(&self.doc, r) {
+                        if self.edit_audio.preview_ref() == Some(r) {
+                            self.edit_audio.stop_preview();
+                        }
+                        self.edit_clear_audio_load(r, &mut events);
+                    } else {
+                        let id = asset_id_of(&self.doc, r);
+                        let same_id = self.edit_audio.seen_ids.get(&r) == Some(&id);
+                        if !same_id && self.edit_audio.preview_ref() == Some(r) {
+                            self.edit_audio.stop_preview();
+                        }
+                        let already_handled = same_id
+                            && (self.edit_audio.lengths.contains_key(&r)
+                                || self.edit_audio.pending_loads.contains_key(&r)
+                                || id.trim().is_empty()
+                                || self.edit_audio.unavailable.contains(&id));
+                        if !already_handled {
+                            self.edit_register_audio_load(r, &mut events);
+                        }
+                    }
+                }
+            }
+            return self.tick_preview(events, listener);
         }
 
         // 1. Apply `SoundService:PlayLocalSound` commands queued by Edit Lua.
@@ -676,6 +707,14 @@ impl Game {
             }
         }
 
+        self.tick_preview(events, listener)
+    }
+
+    fn tick_preview(
+        &mut self,
+        mut events: EditAudioEvents,
+        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    ) -> EditAudioEvents {
         // 3. Selection changes:
         //    - Selecting a single Sound or AudioPlayer loads its IsLoaded/IsReady
         //      and TimeLength on demand for the Properties panel.
@@ -736,6 +775,8 @@ impl Game {
                     if let Some(len) = Audio::length(&bytes) {
                         self.edit_audio.lengths.insert(r, len);
                         events.loaded.push((r, id, len));
+                    } else {
+                        self.edit_audio.unavailable.insert(id);
                     }
                 }
                 Fetch::Pending => {}
@@ -792,11 +833,13 @@ impl Game {
         {
             if self.edit_audio.time_length(r) <= 0.0 {
                 let id = asset_id_of(&self.doc, r);
-                if !id.trim().is_empty() {
+                if !id.trim().is_empty() && !self.edit_audio.unavailable.contains(&id) {
                     if let Fetch::Ready(bytes) = self.edit_sound_bytes(&id) {
                         if let Some(len) = Audio::length(&bytes) {
                             self.edit_audio.lengths.insert(r, len);
                             events.loaded.push((r, id, len));
+                        } else {
+                            self.edit_audio.unavailable.insert(id);
                         }
                     }
                 }
@@ -899,6 +942,31 @@ mod tests {
         assert_eq!(g.doc.prop(s, "Playing"), Some(Variant::Bool(true)));
         assert_eq!(g.doc.prop(s, "TimePosition"), Some(Variant::Float64(0.0)));
         assert!(!g.doc.dom.get_by_ref(s).unwrap().properties.contains_key(&ustr("TimePosition")));
+    }
+
+    #[test]
+    fn properties_preview_during_play_is_independent_of_transport() {
+        let mut g = new_edit_game();
+        let ws = g.doc.workspace().unwrap();
+        let id = write_test_sound("play-properties-probe.wav", 0.5);
+        g.doc.insert(ws, InstanceBuilder::new("Sound").with_name("Probe")
+            .with_property("SoundId", Variant::ContentId(id.into())));
+        g.start_play_joined();
+        let r = g.doc.find_child(g.doc.workspace().unwrap(), "Sound").unwrap();
+        g.doc.selection = vec![r];
+        for _ in 0..2 {
+            g.edit_audio_tick(vec![], vec![], None);
+        }
+        assert!(g.edit_audio.is_loaded(r));
+        g.edit_audio_preview_toggle(r);
+        g.edit_audio_preview_seek(r, 0.25);
+        let (playing, position, length) = g.edit_audio.preview_state(r);
+        assert!(playing && position >= 0.24 && length > 0.49);
+        assert_ne!(g.doc.prop(r, "Playing"), Some(Variant::Bool(true)));
+        g.doc.selection.clear();
+        g.edit_audio_tick(vec![], vec![], None);
+        assert!(!g.edit_audio.preview_state(r).0);
+        g.stop_play(&mut ());
     }
 
     #[test]

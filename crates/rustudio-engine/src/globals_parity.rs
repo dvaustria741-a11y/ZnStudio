@@ -84,6 +84,20 @@ pub(crate) fn inherit_memory_category(parent_ptr: usize, child_ptr: usize) {
     });
 }
 
+/// Gives thread `to` the memory category thread `from` has now (or none).
+#[inline]
+pub(crate) fn copy_memory_category(from: usize, to: usize) {
+    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+        return;
+    }
+    match get_memory_category(from) {
+        Some(tag) => {
+            set_memory_category(to, tag);
+        }
+        None => forget_memory_category(to),
+    }
+}
+
 #[inline]
 pub(crate) fn forget_memory_category(thread_ptr: usize) {
     if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
@@ -137,6 +151,96 @@ pub(crate) unsafe fn current_thread_env_at(
             _ => None,
         }
     }
+}
+
+/// A new thread takes its creator's `getfenv(0)` environment, as a Luau
+/// thread takes its parent's globals (REE thread_globals "A task.spawn in M
+/// A", "A's child of a setfenv(0) thread: T"): recorded for the thread on
+/// `parent`'s stack top when it differs from that of the function at
+/// `fn_idx` (the thread's bottom, whose environment it reads otherwise).
+///
+/// # Safety
+/// `parent` is the running thread, the new thread on its stack top and its
+/// function at `fn_idx` (a positive index).
+pub(crate) unsafe fn inherit_thread_env(parent: *mut ffi::lua_State, fn_idx: c_int) {
+    unsafe {
+        if ffi::lua_checkstack(parent, 4) == 0 || lua_rsthreadenv(parent) == 0 {
+            return;
+        }
+        ffi::lua_getfenv(parent, fn_idx);
+        let same = ffi::lua_rawequal(parent, -1, -2) != 0;
+        ffi::lua_pop(parent, 1);
+        if same {
+            ffi::lua_pop(parent, 1);
+            return;
+        }
+        ffi::lua_getfield(parent, ffi::LUA_REGISTRYINDEX, c"rs_thread_envs".as_ptr());
+        if ffi::lua_istable(parent, -1) != 0 {
+            ffi::lua_pushvalue(parent, -3);
+            ffi::lua_pushvalue(parent, -3);
+            ffi::lua_rawset(parent, -3);
+        }
+        ffi::lua_pop(parent, 2);
+    }
+}
+
+/// coroutine.create's and coroutine.wrap's C functions (`note_coroutine_makers`).
+static CO_MAKERS: [std::sync::atomic::AtomicUsize; 2] =
+    [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+
+/// Remembers the library's coroutine.create and coroutine.wrap, before
+/// anything wraps them, for [`inherit_if_coroutine`].
+pub fn note_coroutine_makers(lua: &Lua) -> mlua::Result<()> {
+    let co: Table = lua.globals().raw_get("coroutine")?;
+    for (slot, name) in CO_MAKERS.iter().zip(["create", "wrap"]) {
+        let f: Function = co.raw_get(name)?;
+        let ptr = unsafe { lua.exec_raw::<usize>(&f, |l| {
+            let p = ffi::lua_tocfunction(l, -1).map_or(0, |p| p as usize);
+            ffi::lua_pop(l, 1);
+            ffi::lua_pushnumber(l, p as f64);
+        }) }?;
+        slot.store(ptr, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// [`inherit_thread_env`] for a thread coroutine.create or wrap is making on
+/// `parent` (its function their argument #1). Luau's `userthread` hook calls
+/// it inside `lua_newthread` for every new thread; the engine's own threads
+/// (handlers, callbacks, scripts) set theirs where it makes them.
+///
+/// # Safety
+/// As `inherit_thread_env`, from that hook.
+pub(crate) unsafe fn inherit_if_coroutine(parent: *mut ffi::lua_State) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (create, wrap) = (CO_MAKERS[0].load(Relaxed), CO_MAKERS[1].load(Relaxed));
+    if create == 0 {
+        return;
+    }
+    unsafe {
+        if ffi::lua_checkstack(parent, 1) == 0 {
+            return;
+        }
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        if ffi::lua_getinfo(parent, 0, c"f".as_ptr(), &mut ar) == 0 {
+            return;
+        }
+        let f = ffi::lua_tocfunction(parent, -1).map_or(0, |p| p as usize);
+        ffi::lua_pop(parent, 1);
+        if (f == create || f == wrap) && ffi::lua_type(parent, 1) == ffi::LUA_TFUNCTION {
+            inherit_thread_env(parent, 1);
+        }
+    }
+}
+
+/// [`inherit_thread_env`] for `th`, a thread the running thread made from `f`
+/// (task.spawn, task.defer, task.delay, spawn, delay given a function).
+pub fn inherit_env(lua: &Lua, th: &Thread, f: &Function) {
+    let Some(env) = current_thread_env(lua) else { return };
+    if f.environment().is_some_and(|e| e == env) {
+        return;
+    }
+    set_thread_env(lua, th, Some(&env));
 }
 
 /// Records (or clears) the Roblox-visible `getfenv(0)` environment for `th`
@@ -374,11 +478,13 @@ unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
             src_bytes.to_vec()
         };
         let chunk_name = String::from_utf8_lossy(&chunk_bytes).into_owned();
-        // Capture the caller's environment before compiling.
+        // The chunk's environment: the thread's (getfenv(0), its script's or
+        // what setfenv(0) gave it: REE thread_globals "A-T loadstring in M:
+        // chunk env T"), else the caller's.
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
         let mut level = 1;
-        let mut has_env = false;
-        while ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
+        let mut has_env = ffi::lua_checkstack(l, 2) != 0 && lua_rsthreadenv(l) != 0;
+        while !has_env && ffi::lua_getinfo(l, level, c"sf".as_ptr(), &mut ar) != 0 {
             let lua_fn = !ar.what.is_null()
                 && CStr::from_ptr(ar.what).to_bytes() != b"C"
                 && !ar.source.is_null()
@@ -399,11 +505,28 @@ unsafe extern "C-unwind" fn loadstring(l: *mut ffi::lua_State) -> c_int {
             ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
         }
         let env_idx = ffi::lua_gettop(l);
-        let res = lua
+        let res = match lua
             .load(src_bytes)
             .set_mode(mlua::chunk::ChunkMode::Text)
-            .set_name(chunk_name)
-            .into_function();
+            .set_name(chunk_name.clone())
+            .into_function()
+        {
+            Ok(func) => Ok(func),
+            Err(err) if crate::bytecode_cache::is_out_of_local_registers_error(&err) => {
+                match std::str::from_utf8(src_bytes)
+                    .ok()
+                    .and_then(crate::bytecode_cache::compile_o2_fallback)
+                {
+                    Some(b) => lua
+                        .load(&b[..])
+                        .set_mode(mlua::chunk::ChunkMode::Binary)
+                        .set_name(chunk_name)
+                        .into_function(),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        };
         match res {
             Ok(func) => {
                 lua.exec_raw_lua(|raw| {
@@ -459,8 +582,9 @@ unsafe extern "C-unwind" fn task_cancel(l: *mut ffi::lua_State) -> c_int {
 /// Pushes the environment of the function that called require (level 2:
 /// the C function asking, require, its caller), read without getfenv
 /// (which would clear the caller's safeenv and with it Luau's fast paths);
-/// with only C frames below (pcall(require, "./x")), the thread's globals.
-unsafe fn push_caller_env(l: *mut ffi::lua_State) {
+/// with only C frames below (`coroutine.wrap(require)`), the thread's
+/// globals, answering false.
+unsafe fn push_caller_env(l: *mut ffi::lua_State) -> bool {
     unsafe {
         ffi::lua_settop(l, 0);
         let mut ar: ffi::lua_Debug = std::mem::zeroed();
@@ -473,7 +597,7 @@ unsafe fn push_caller_env(l: *mut ffi::lua_State) {
             if lua_fn {
                 ffi::lua_getfenv(l, -1);
                 if ffi::lua_istable(l, -1) != 0 {
-                    return;
+                    return true;
                 }
                 ffi::lua_pop(l, 1);
             }
@@ -481,14 +605,19 @@ unsafe fn push_caller_env(l: *mut ffi::lua_State) {
             level += 1;
         }
         ffi::lua_pushvalue(l, ffi::LUA_GLOBALSINDEX);
+        false
     }
 }
 
 /// `__rs_caller_script()` for require-by-string: the `script` of the
-/// function that called require.
+/// function that called require; false when no Luau function did (Studio:
+/// "require must be called by a Luau function in this context").
 unsafe extern "C-unwind" fn caller_script(l: *mut ffi::lua_State) -> c_int {
     unsafe {
-        push_caller_env(l);
+        if !push_caller_env(l) {
+            ffi::lua_pushboolean(l, 0);
+            return 1;
+        }
         ffi::lua_pushstring(l, c"script".as_ptr());
         ffi::lua_rawget(l, -2);
         1
@@ -617,29 +746,52 @@ pub fn install(lua: &Lua, public: &Table) -> mlua::Result<()> {
     }
     let loadmodule = lua.create_function(crate::runtime::load_module_for_debug)?;
     debug.raw_set("loadmodule", crate::cmeta::wrap_named(lua, "loadmodule", loadmodule)?)?;
+    // A thread's category before one is set: its script's name, else (code
+    // no script runs) the name its outermost chunk was loaded under (REE
+    // tools/parity/expected/memory_category.txt "get-start ok =<chunk>",
+    // server/memory_category.txt "get-start ok ParityProbe").
     let default_cat = |lua: &Lua| -> String {
         let st = lua.exec_raw_lua(|raw| raw.state());
-        let Some(owner) = (unsafe { crate::runtime::security::script_of_state(lua, st) }) else {
-            return String::new();
-        };
-        lua.app_data_ref::<crate::runtime::World>()
-            .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
-            .unwrap_or_default()
+        if let Some(owner) = unsafe { crate::runtime::security::script_of_state(lua, st) } {
+            return lua
+                .app_data_ref::<crate::runtime::World>()
+                .and_then(|w| w.doc.as_ref().and_then(|d| d.dom.get_by_ref(owner)).map(|i| i.name.clone()))
+                .unwrap_or_default();
+        }
+        let mut outer = String::new();
+        for level in 0.. {
+            let Some(source) = lua.inspect_stack(level, |d| d.source().source.map(|s| s.into_owned())) else { break };
+            if let Some(s) = source.filter(|s| !s.contains("rustudio.") && s != "=[C]" && s != "[C]") {
+                outer = s;
+            }
+        }
+        outer
     };
-    let setmem = lua.create_function(move |lua, tag: String| {
+    let setmem = lua.create_function(move |lua, args: mlua::MultiValue| {
+        let tag = match args.front() {
+            None => {
+                return Err(mlua::Error::RuntimeError(
+                    "missing argument #1 to 'setmemorycategory' (string expected)".into(),
+                ))
+            }
+            Some(Value::String(s)) => s.to_string_lossy(),
+            Some(Value::Integer(i)) => i.to_string(),
+            Some(n @ Value::Number(_)) => lua.coerce_string(n.clone())?.map(|s| s.to_string_lossy()).unwrap_or_default(),
+            Some(v) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "invalid argument #1 to 'setmemorycategory' (string expected, got {})",
+                    crate::cmeta::lua_typeof(lua, v)
+                )))
+            }
+        };
         let k = lua.exec_raw_lua(|raw| raw.state() as usize);
         let prev = set_memory_category(k, tag).unwrap_or_else(|| default_cat(lua));
         Ok(prev)
     })?;
     debug.raw_set("setmemorycategory", crate::cmeta::wrap_named(lua, "setmemorycategory", setmem)?)?;
-    debug.raw_set(
-        "resetmemorycategory",
-        lua.create_function(|lua, ()| {
-            let k = lua.exec_raw_lua(|raw| raw.state() as usize);
-            forget_memory_category(k);
-            Ok(())
-        })?,
-    )?;
+    // (reset leaves the name getmemorycategory reads: REE
+    // memory_category.txt "get-after-reset ok def")
+    debug.raw_set("resetmemorycategory", lua.create_function(|_, ()| Ok(()))?)?;
     debug.raw_set(
         "getmemorycategory",
         lua.create_function(move |lua, ()| {
@@ -712,6 +864,9 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
             name_function(lua, &f, n);
         }
     }
+    // Studio's _VERSION carries no version number (REE tools/parity/expected/
+    // errors.txt "_VERSION Luau"); code reading the host globals sees it too.
+    g.raw_set("_VERSION", "Luau")?;
     for pair in g.pairs::<Value, Value>() {
         let (k, v) = pair?;
         let Value::String(name) = &k else { continue };
@@ -798,21 +953,25 @@ pub fn new_privileged_env(lua: &Lua, script: Option<Value>) -> mlua::Result<Tabl
 /// `new_env` in a given Luau VM: `vm` (`actor_vm`) for a script under an
 /// Actor or a module it requires, None for the main one.
 pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua::Result<Table> {
+    // Keys in Studio's order: `next` over an environment lists _G, script,
+    // shared (REE script_env; "script" and "shared" share a slot of the
+    // 4-node table, so the first one set comes first).
     let env = lua.create_table_with_capacity(0, 4)?;
-    match vm {
+    let (g, shared) = match vm {
         Some(vm) => {
-            env.raw_set("_G", vm.raw_get::<Table>("G")?)?;
-            env.raw_set("shared", vm.raw_get::<Table>("shared")?)?;
             reg::<Table>(lua, "rs_env_vm")?.raw_set(&env, vm)?;
+            (vm.raw_get::<Value>("G")?, vm.raw_get::<Value>("shared")?)
         }
-        None => {
-            env.raw_set("_G", reg::<Table>(lua, "rs_script_G")?)?;
-            env.raw_set("shared", lua.globals().raw_get::<Value>("shared")?)?;
-        }
-    }
+        None => (
+            Value::Table(reg::<Table>(lua, "rs_script_G")?),
+            lua.globals().raw_get::<Value>("shared")?,
+        ),
+    };
+    env.raw_set("_G", g)?;
     if let Some(s) = script {
         env.raw_set("script", s)?;
     }
+    env.raw_set("shared", shared)?;
     env.set_metatable(Some(reg::<Table>(lua, "rs_env_mt")?))?;
     env.set_safeenv(true);
     Ok(env)

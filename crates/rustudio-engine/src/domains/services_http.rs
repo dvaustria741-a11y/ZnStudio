@@ -91,12 +91,12 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
     h
 }
 
-pub fn start(req: Request) -> u64 {
+pub fn start(req: Request, plugin: bool) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, false).await;
+            let r = run_wasm(req, false, plugin).await;
             done().lock().unwrap().insert(id, r);
         });
         return id;
@@ -108,7 +108,7 @@ pub fn start(req: Request) -> u64 {
         .spawn(move || {
             let r = {
                 let _p = rustudio_core::profiler::scope("http_request", rustudio_core::profiler::Cat::Network);
-                run(req)
+                run(req, plugin)
             };
             done().lock().unwrap().insert(id, r);
         })
@@ -230,6 +230,15 @@ fn local_test_user_response(req: &Request) -> Option<Response> {
     None
 }
 
+/// A request rustudio answered itself, with JSON.
+pub fn answered(status: u16, body: String) -> u64 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let headers = vec![("content-type".to_string(), "application/json".to_string())];
+    let resp = Response { status, status_message: String::new(), headers, body: body.into_bytes() };
+    done().lock().unwrap().insert(id, Ok(resp));
+    id
+}
+
 /// Starts an internal Studio/CoreScript HTTP request (`HttpService:RequestInternal`,
 /// `HttpRbxApiService`). Uses the signed-in Roblox session (cookie + CSRF) for
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.
@@ -242,7 +251,7 @@ pub fn start_internal(req: Request) -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, true).await;
+            let r = run_wasm(req, true, false).await;
             done().lock().unwrap().insert(id, r);
         });
         return id;
@@ -264,7 +273,7 @@ pub fn start_internal(req: Request) -> u64 {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn run_wasm(req: Request, internal: bool) -> Result<Response, String> {
+async fn run_wasm(req: Request, internal: bool, plugin: bool) -> Result<Response, String> {
     let is_rbx = is_roblox_domain(&req.url);
     if is_rbx {
         let cookie = if internal {
@@ -329,6 +338,22 @@ async fn run_wasm(req: Request, internal: bool) -> Result<Response, String> {
     let win = web_sys::window().ok_or_else(|| "HttpError: ConnectFail".to_string())?;
     let init = web_sys::RequestInit::new();
     init.set_method(&req.method);
+    if !internal {
+        // Untrusted scripts and plugins must never send ambient editor
+        // credentials, follow redirects to different origins silently, or
+        // request the editor origin itself.
+        init.set_redirect(web_sys::RequestRedirect::Error);
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        let url = web_sys::Url::new(&req.url).map_err(|_| "HttpError: InvalidUrl")?;
+        if url.origin() == win.location().origin().map_err(|_| "HttpError: InvalidUrl")? {
+            let msg = if plugin {
+                "HttpError: Plugins cannot request the editor origin"
+            } else {
+                "HttpError: Scripts cannot request the editor origin"
+            };
+            return Err(msg.into());
+        }
+    }
     if let Some(body) = req.body.as_deref() {
         if !matches!(req.method.as_str(), "GET" | "HEAD") {
             let arr = js_sys::Uint8Array::from(body);
@@ -400,10 +425,10 @@ fn run_internal(req: Request) -> Result<Response, String> {
                 .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
             Ok(Response { status, status_message, headers, body })
         } else {
-            run(req)
+            run(req, false)
         }
     } else {
-        run(req)
+        run(req, false)
     };
     if dbg {
         match &res {
@@ -422,13 +447,15 @@ pub fn poll(id: u64) -> Option<Result<Response, String>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run(req: Request) -> Result<Response, String> {
+fn run(req: Request, plugin: bool) -> Result<Response, String> {
     // Studio talks HTTP/2 over TLS where the server offers it, and HTTP/2
     // has no reason phrase (StatusMessage "", "HTTP 404"); plain http is
     // HTTP/1.1 ("Not Found"). This client is HTTP/1.1 only, so https
     // answers are given HTTP/2's empty message.
     let req_https = req.url.starts_with("https://");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder();
+    let config = if plugin { config.max_redirects(0) } else { config };
+    let agent: ureq::Agent = config
         .timeout_global(Some(Duration::from_secs(30)))
         .http_status_as_error(false)
         .user_agent("RobloxStudio/WinInet RobloxApp/0.746.0.7461269 (GlobalDist; RobloxDirectDownload)")

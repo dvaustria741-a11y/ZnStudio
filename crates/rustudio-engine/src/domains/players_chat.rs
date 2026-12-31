@@ -544,7 +544,62 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         | "ReportChatAbuse"
         | "SetChatStyle"
         | "SetLocalPlayerInfo" => none(),
-        "Chat" => none(),
+        "Chat" => {
+            // Right-to-left: color (ChatColor?), message (string), partOrCharacter (Instance in Workspace).
+            if let Some(cv) = args.get(3).filter(|v| !v.is_nil()) {
+                let ok = match cv {
+                    Value::UserData(u) => u
+                        .borrow::<crate::ltypes::LEnumItem>()
+                        .is_ok_and(|e| e.enum_type == "ChatColor"),
+                    Value::String(s) => s
+                        .to_str()
+                        .ok()
+                        .is_some_and(|t| crate::ltypes::LEnumItem::from_name("ChatColor", &t).is_some()),
+                    Value::Integer(n) => crate::ltypes::LEnumItem::from_value("ChatColor", *n as u32).is_some(),
+                    Value::Number(f) => {
+                        *f >= 0.0
+                            && f.fract() == 0.0
+                            && crate::ltypes::LEnumItem::from_value("ChatColor", *f as u32).is_some()
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    let ty = match cv {
+                        Value::Number(_) | Value::Integer(_) => "double".to_string(),
+                        Value::Boolean(_) => "bool".to_string(),
+                        Value::UserData(u) => u
+                            .borrow::<crate::ltypes::LEnumItem>()
+                            .map(|e| e.enum_type.clone())
+                            .unwrap_or_else(|_| crate::cmeta::lua_typeof(lua, cv)),
+                        _ => crate::cmeta::lua_typeof(lua, cv),
+                    };
+                    return Err(rt_err(format!("Unable to cast {ty} to ChatColor")));
+                }
+            }
+            let msg = match args.get(2) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 2 missing or nil")),
+                Some(v) => crate::runtime::string_param(lua, v, 2, true, args.len())?,
+            };
+            let part = match args.get(1) {
+                None | Some(Value::Nil) => return Err(rt_err("partOrCharacter must be non-nil")),
+                Some(v) => match opt_inst(v) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let in_ws = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.workspace().is_some_and(|ws| part == ws || d.is_ancestor(ws, part))
+            };
+            if !in_ws {
+                return Err(rt_err("partOrCharacter must be in the Workspace"));
+            }
+            if msg.is_empty() {
+                return Err(rt_err("message must be non-empty"));
+            }
+            none()
+        }
         "ChatIsLoaded"
         | "SendEnableChatButtonClicked"
         | "SendEnableChatButtonShown"
@@ -1289,11 +1344,169 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
 }
 
+/// A server script's write of a Player's Character (REE services/players.rs
+/// set_character; loopback/character_write, character_respawn): the same
+/// value fires nothing; else CharacterRemoving with the old character, the
+/// old one taken out of its parent (destroyed a second on), then for a new
+/// one the player's new Backpack, CharacterAdded and, the character in the
+/// DataModel, the PlayerGui's reset; then Changed. The client hears
+/// CharacterRemoving and CharacterAdded as the change reaches it
+/// (`RepOp::Event` "CharacterWrite").
+fn character_write(lua: &Lua, player: Ref, value: &Value) -> mlua::Result<bool> {
+    let new = match value {
+        Value::Nil => Ref::none(),
+        v => match opt_inst(v) {
+            Some(m) if world(lua)?.d().class_of(m).is_some_and(|c| doc::is_a(&c, "Model")) => m,
+            // (the generic write's cast and its error)
+            _ => return Ok(false),
+        },
+    };
+    let (old, old_parent, in_dm) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let old = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) => c,
+            _ => Ref::none(),
+        };
+        let root = d.dom.root_ref();
+        (old, d.dom.get_by_ref(old).map_or_else(Ref::none, |i| i.parent()), new.is_some() && d.is_ancestor(root, new))
+    };
+    if old == new {
+        return Ok(true);
+    }
+    let call = |name: &str, args: MultiValue| -> mlua::Result<()> {
+        match lua.globals().get::<Function>(name) {
+            Ok(f) => f.call::<()>(args),
+            Err(_) => Ok(()),
+        }
+    };
+    if old.is_some() {
+        let arg = inst_value(lua, old)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        if old_parent.is_some() {
+            crate::runtime::set_parent(lua, old, Ref::none())?;
+        }
+        call("__rs_character_retire", MultiValue::from_vec(vec![inst_value(lua, old)?]))?;
+    }
+    if new.is_some() {
+        call("__rs_respawn_backpack", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        let arg = inst_value(lua, new)?;
+        world(lua)?.fire(player, "CharacterAdded", vec![arg]);
+        if in_dm {
+            call("__rs_spawn_player_gui", MultiValue::from_vec(vec![inst_value(lua, player)?]))?;
+        } else {
+            call("__rs_player_gui_waits", MultiValue::from_vec(vec![inst_value(lua, player)?, inst_value(lua, new)?]))?;
+        }
+    }
+    world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
+    store_prop(lua, player, "Character", Variant::Ref(new))?;
+    Ok(true)
+}
+
+/// A script on a server taking a Player out of Players (a Parent write or
+/// Destroy): the player's leave before the move. Players.DescendantRemoving
+/// of the player; when its Character is an instance, CharacterRemoving, the
+/// character out of its parent and Character nil, the character to go a
+/// second on; the PlayerGui destroyed. The move then fires the rest of the
+/// DescendantRemoving events, PlayerRemoving, then ChildRemoved
+/// (`fire_parent_signals`, `World::leaving_player`). False when `player` is
+/// not a player leaving (REE services/players.rs; loopback/player_leaving).
+pub fn player_leaving(lua: &Lua, player: Ref, new_parent: Ref) -> mlua::Result<bool> {
+    let (character, gui, players) = {
+        let w = world(lua)?;
+        if w.side != Side::Server || w.mode == RunMode::Edit || w.left_players.contains(&player) {
+            return Ok(false);
+        }
+        let d = w.d();
+        let Some(i) = d.dom.get_by_ref(player) else { return Ok(false) };
+        if i.class != "Player" {
+            return Ok(false);
+        }
+        let old = i.parent();
+        if old == new_parent || !d.class_of(old).is_some_and(|c| c == "Players") {
+            return Ok(false);
+        }
+        let character = match d.prop(player, "Character") {
+            Some(Variant::Ref(c)) if d.exists(c) => c,
+            _ => Ref::none(),
+        };
+        let gui = d.find_child(player, "PlayerGui").filter(|g| d.class_of(*g).is_some_and(|c| c == "PlayerGui"));
+        (character, gui, old)
+    };
+    let v = inst_value(lua, player)?;
+    world(lua)?.fire(players, "DescendantRemoving", vec![v]);
+    if character.is_some() {
+        let arg = inst_value(lua, character)?;
+        world(lua)?.fire(player, "CharacterRemoving", vec![arg]);
+        let parent = world(lua)?.d().dom.get_by_ref(character).map_or_else(Ref::none, |i| i.parent());
+        if parent.is_some() {
+            crate::runtime::set_parent(lua, character, Ref::none())?;
+        }
+        // (a client sees CharacterRemoving with the Character change, as for
+        // a script's write: REE "What a client sees of another player
+        // leaving")
+        world(lua)?.record(RepOp::Event(player, "CharacterWrite"));
+        store_prop(lua, player, "Character", Variant::Ref(Ref::none()))?;
+        if let Ok(f) = lua.globals().get::<Function>("__rs_character_retire") {
+            f.call::<()>(inst_value(lua, character)?)?;
+        }
+    }
+    if let Some(gui) = gui {
+        // (its Destroying, then its removal's DescendantRemoving and
+        // ChildRemoved: REE "gui Destroying, player.DescendantRemoving gui,
+        // Players.DescendantRemoving gui, game.DescendantRemoving gui,
+        // player.ChildRemoved gui")
+        let subtree: Vec<Ref> = world(lua)?.d().dom.descendants_of(gui).map(|i| i.referent()).collect();
+        crate::runtime::destroy_inst(lua, gui)?;
+        crate::runtime::fire_descendant_removing(lua, player, &subtree)?;
+        let v = inst_value(lua, gui)?;
+        world(lua)?.fire(player, "ChildRemoved", vec![v]);
+    }
+    world(lua)?.leaving_player = player;
+    Ok(true)
+}
+
+/// After a leaving player's move: its Parent locked, the session told (its
+/// InvokeClient calls fail), the Player to be destroyed five seconds on.
+pub fn player_left(lua: &Lua, player: Ref) -> mlua::Result<()> {
+    {
+        let mut w = world(lua)?;
+        w.leaving_player = Ref::none();
+        w.left_players.insert(player);
+        w.players_left.push(player);
+    }
+    if let Ok(f) = lua.globals().get::<Function>("__rs_player_retire") {
+        f.call::<()>(inst_value(lua, player)?)?;
+    }
+    Ok(())
+}
+
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     if loc::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
     match (class, key) {
+        ("Player", "Character") if world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit => {
+            character_write(lua, r, value)
+        }
+        // A LocalScript's write is the generic one. A camera with no subject
+        // takes the new character first [measured in Studio Play 2026-12-24:
+        // "CameraSubject, CameraType, Character"].
+        ("Player", "Character") if world(lua)?.mode != RunMode::Edit => {
+            let model = {
+                let w = world(lua)?;
+                let d = w.d();
+                let local = d.find_child(d.dom.root_ref(), "Players").and_then(|p| d.prop(p, "LocalPlayer"));
+                let new = local == Some(Variant::Ref(r));
+                opt_inst(value)
+                    .filter(|&m| new && d.prop(r, "Character") != Some(Variant::Ref(m)))
+                    .filter(|&m| d.class_of(m).is_some_and(|c| doc::is_a(&c, "Model")))
+            };
+            if let Some(m) = model {
+                super::world::camera::character_set(lua, m)?;
+            }
+            Ok(false)
+        }
         // Setting Player.Team [verified: matches Roblox]: the team
         // is only a way to set TeamColor and Neutral; the Team itself follows
         // from those (`relink_team`, run by their stores).
@@ -1301,12 +1514,19 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             let new_team = match value {
                 Value::Nil => Ref::none(),
                 v => {
+                    // Studio 0.747's object-property texts (REE teams).
                     let tr = opt_inst(v).ok_or_else(|| {
-                        rt_err(format!("Unable to assign property Team. Object expected, got {}", v.type_name()))
+                        rt_err(format!(
+                            "Unable to assign property Team. Team expected, got {}",
+                            crate::cmeta::type_name(v)
+                        ))
                     })?;
-                    let is_team = world(lua)?.d().class_of(tr).is_some_and(|c| c == "Team");
-                    if !is_team {
-                        return Err(rt_err("Unable to assign property Team. Team expected"));
+                    let got = world(lua)?.d().class_of(tr);
+                    if got.as_deref() != Some("Team") {
+                        return Err(rt_err(format!(
+                            "Expected Team got {} for Player.Team.",
+                            got.as_deref().unwrap_or("Instance")
+                        )));
                     }
                     tr
                 }
@@ -1354,8 +1574,25 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("TextChannel", "DirectChatRequester")
-        | ("TextSource", "UserId")
+        ("TextChannel", "DirectChatRequester") => {
+            // The value's type and class come before the read-only refusal
+            // (REE property_types "TextChannel.DirectChatRequester | Player <-
+            // table ... | Expected Player got Folder ...").
+            if !matches!(value, Value::Nil) {
+                let Some(x) = opt_inst(value) else {
+                    return Err(rt_err(format!(
+                        "Unable to assign property {key}. Player expected, got {}",
+                        crate::cmeta::type_name(value)
+                    )));
+                };
+                let cls = world(lua)?.d().class_of(x).map(|c| c.to_string()).unwrap_or_default();
+                if cls != "Player" {
+                    return Err(rt_err(format!("Expected Player got {cls} for TextChannel.{key}.")));
+                }
+            }
+            Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("TextSource", "UserId")
         | ("ChatInputBarConfiguration", "IsFocused" | "AbsolutePosition" | "AbsoluteSize")
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
@@ -1533,6 +1770,26 @@ pub(crate) fn team_link_after_parent(lua: &Lua, r: Ref, old: Ref, new_parent: Re
     Ok(())
 }
 
+/// Reads positive clothing and face asset IDs from a `HumanoidDescription`
+/// (`Shirt`, `Pants`, `GraphicTShirt`, `Face`) so async prefetch fetches them
+/// off the simulation thread before `dress_clothing_from_description` runs.
+fn desc_clothing_ids(d: &rustudio_core::doc::Document, desc: Ref) -> Vec<u64> {
+    let mut ids = Vec::with_capacity(4);
+    for prop in ["Shirt", "Pants", "GraphicTShirt", "Face"] {
+        let id = match d.prop(desc, prop) {
+            Some(Variant::Int64(v)) => v,
+            Some(Variant::Int32(v)) => v as i64,
+            Some(Variant::Float64(v)) => v as i64,
+            Some(Variant::Float32(v)) => v as i64,
+            _ => 0,
+        };
+        if id > 0 {
+            ids.push(id as u64);
+        }
+    }
+    ids
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let r = lua.create_table()?;
     r.set("stream_around", lua.create_function(|lua, (player, position): (Value, Value)| {
@@ -1577,6 +1834,30 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // (a load without the appearance has it loaded with no event:
+    // HasAppearanceLoaded true, REE services.luau HasAppearanceLoaded)
+    r.set(
+        "appearance_loaded",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            store_prop(lua, p, "InternalCharacterAppearanceLoaded", Variant::Bool(true))
+        })?,
+    )?;
+    r.set(
+        "gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(false) };
+            Ok(world(lua)?.gui_spawned.contains(&p))
+        })?,
+    )?;
+    r.set(
+        "mark_gui_spawned",
+        lua.create_function(|lua, player: Value| {
+            let Some(p) = opt_inst(&player) else { return Ok(()) };
+            world(lua)?.gui_spawned.insert(p);
+            Ok(())
+        })?,
+    )?;
     for (fn_name, core_only) in [("fire_game", false), ("fire_core", true)] {
         r.set(
             fn_name,
@@ -1601,6 +1882,16 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set("side", lua.create_function(|lua, ()| side_name(lua))?)?;
+    // The web unreachable (RUSTUDIO_OFFLINE=1): how long a web read takes to
+    // fail and how many frames a LoadCharacter waits for the appearance (mech.rs).
+    r.set(
+        "no_web",
+        lua.create_function(|_, ()| {
+            use rustudio_core::mech;
+            let off = rustudio_core::assets::offline();
+            Ok((off.then_some(mech::NO_WEB_REQUEST_S), off.then_some(mech::NO_WEB_LOAD_APPEARANCE_FRAMES)))
+        })?,
+    )?;
     // The chat step's per-frame reads, natively (players_chat.luau
     // `source_of`, `server_sources`): every frame it looked through each
     // channel's children for each player (an Instance made for every child,
@@ -1666,10 +1957,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set(
+        "defers",
+        lua.create_function(|lua, event: String| Ok(world(lua)?.signal_mode.defers(&event, &[])))?,
+    )?;
+    r.set(
         "load_character",
-        lua.create_function(|lua, p: Value| {
+        lua.create_function(|lua, (p, seq): (Value, Option<u64>)| {
             if let Some(p) = opt_inst(&p) {
-                world(lua)?.load_character.push(p);
+                world(lua)?.load_character.push((p, seq.unwrap_or(0)));
             }
             Ok(())
         })?,
@@ -1898,6 +2193,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
             }
+            {
+                let w = world(lua)?;
+                for id in desc_clothing_ids(w.d(), desc) {
+                    reqs.push((id, None));
+                }
+            }
             Ok(crate::runtime::domains::avatar::web::start_prefetch_assets(reqs) as f64)
         })?,
     )?;
@@ -1930,6 +2231,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             reqs.push((*id, Some("avatar_meshpart_accessory".to_string())));
                         }
                         reqs.push((*id, None));
+                    }
+                }
+                for id in [look.shirt_id, look.pants_id, look.tshirt_id, look.face_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    if id > 0 {
+                        reqs.push((id, None));
                     }
                 }
             } else {
@@ -2028,9 +2337,16 @@ M.GetTranslatorForLocaleAsync = function(self, locale)
     local s
     if type(locale) == "string" then s = locale
     elseif type(locale) == "table" then s = "{}"
+    -- (an Instance casts as its type: REE translator_wait "locale instance
+    -- ok … instance")
+    elseif typeof(locale) == "Instance" then s = "Instance"
     else s = tostring(locale) end
     if #s < 2 then error("Too few characters in locale id!", 0) end
-    task.wait()
+    -- The request waits for the experience's table, which an unpublished
+    -- place never has, until it gives up (REE translator_wait "locale fr-fr
+    -- ok … after 10.0 s", on a client and a server alike; arg_checks
+    -- "translator-for-locale 3 pending").
+    if game.GameId == 0 then task.wait(10) else task.wait() end
     return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).
@@ -2291,6 +2607,7 @@ pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> 
 
 /// A line or command the local player sent (TextChannel:SendAsync, whisper,
 /// or legacy chat), to carry to the server runtime.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Outgoing {
     pub kind: String,
     pub channel: Option<Ref>,
@@ -2299,6 +2616,17 @@ pub struct Outgoing {
     pub metadata: String,
     pub id: String,
     pub target_uid: i64,
+}
+
+impl Outgoing {
+    /// The line for another DataModel, its channel being `to` of this one's.
+    /// None when that one doesn't have the channel.
+    pub fn carried(mut self, to: impl FnOnce(Ref) -> Option<Ref>) -> Option<Self> {
+        if let Some(channel) = self.channel {
+            self.channel = Some(to(channel)?);
+        }
+        Some(self)
+    }
 }
 
 /// The client's queued SendAsync / chat messages.
@@ -2328,13 +2656,13 @@ pub fn take_outgoing(lua: &Lua) -> Vec<Outgoing> {
 
 /// The server runtime receives a message: Player.Chatted, commands,
 /// ShouldDeliverCallback. Returns the user ids it's delivered to.
-pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing) -> Vec<i64> {
+pub fn server_receive(lua: &Lua, player: Ref, m: &Outgoing) -> Vec<i64> {
     let f: Function = match lua.globals().get("__rs_pc_server_receive") {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
     let res = (|| -> mlua::Result<Vec<i64>> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
@@ -2363,12 +2691,12 @@ pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing
 
 /// The client runtime receives a delivered message (MessageReceived, the
 /// CoreGui window line, and the BubbleChat BillboardGui).
-pub fn client_receive(lua: &Lua, channel: Option<Ref>, sender: i64, m: &Outgoing) {
+pub fn client_receive(lua: &Lua, sender: i64, m: &Outgoing) {
     let Ok(f) = lua.globals().get::<Function>("__rs_pc_client_receive") else {
         return;
     };
     let r = (|| -> mlua::Result<()> {
-        let ch_val = match channel {
+        let ch_val = match m.channel {
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
@@ -2517,6 +2845,53 @@ mod tests {
             .eval()
             .expect("messages");
         assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
+    /// As in Studio, SendAsync returns at once for a line and doesn't return
+    /// for a command, whose thread isn't kept.
+    #[test]
+    fn send_async_of_a_command_does_not_return() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+        doc.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Me").with_property("UserId", 5i64));
+        let rt = Runtime::new().expect("runtime");
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().expect("globals");
+        rt.lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local channel = Instance.new("TextChannel")
+                channel.Parent = T
+                local command = Instance.new("TextChatCommand")
+                command.PrimaryAlias = "/do"
+                command.Parent = T
+                returned, threads = {}, setmetatable({}, { __mode = "v" })
+                for _, text in { "words", "/do it" } do
+                    threads[text] = task.spawn(function()
+                        channel:SendAsync(text)
+                        table.insert(returned, text)
+                    end)
+                end
+                "#,
+            )
+            .exec()
+            .expect("sends");
+        let sent: Vec<String> = take_outgoing(&rt.lua).into_iter().map(|m| m.kind).collect();
+        assert!(sent.contains(&"cmd".to_string()), "{sent:?}");
+        for _ in 0..3 {
+            rt.resume_legacy(30.0);
+            rt.dispatch();
+        }
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua
+            .load("assert(table.concat(returned, ',') == 'words', table.concat(returned, ',')) assert(threads['/do it'] == nil, 'kept')")
+            .exec()
+            .unwrap();
     }
 
     #[test]
@@ -2735,8 +3110,9 @@ mod tests {
         };
         let old = session();
         let new = session();
-        // (command-bar identity: a game script can't create a Player)
-        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::COMMAND, || {
+        // (CoreScript identity: neither a game script nor the command bar may
+        // create a Player, REE identity_four "new Player error ... WritePlayer")
+        crate::runtime::security::with_main_identity(&old.lua, crate::runtime::security::CORE, || {
             old.lua
                 .load(
                     r#"
@@ -3035,5 +3411,30 @@ mod removed_player_tests {
             .eval()
             .unwrap();
         assert_eq!(active, Some(false));
+    }
+
+    #[test]
+    fn desc_clothing_ids_collects_shirt_pants_tshirt_and_face() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let desc = d.dom.insert(
+            root,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("HumanoidDescription")
+                .with_property("Shirt", Variant::Int64(111))
+                .with_property("Pants", Variant::Int32(222))
+                .with_property("GraphicTShirt", Variant::Float64(333.0))
+                .with_property("Face", Variant::Int64(444)),
+        );
+        assert_eq!(super::desc_clothing_ids(&d, desc), vec![111, 222, 333, 444]);
+
+        let empty = d.dom.insert(
+            root,
+            InstanceBuilder::new("HumanoidDescription")
+                .with_name("Empty")
+                .with_property("Shirt", Variant::Int64(0))
+                .with_property("Pants", Variant::Int64(-5)),
+        );
+        assert!(super::desc_clothing_ids(&d, empty).is_empty());
     }
 }

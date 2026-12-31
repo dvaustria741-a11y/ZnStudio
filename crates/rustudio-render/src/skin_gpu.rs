@@ -86,10 +86,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// A skinned mesh's corners for the GPU.
-struct Source {
+/// A skinned mesh's deduplicated vertices and shared index buffer for the GPU.
+pub(crate) struct Source {
     buf: wgpu::Buffer,
-    corners: u32,
+    /// Shared index buffer when vertex deduplication saves >= 25% of corners;
+    /// reused across every skinned instance of this mesh asset.
+    pub(crate) ibuf: Option<wgpu::Buffer>,
+    /// Corner -> unique vertex mapping matching `ibuf`.
+    pub(crate) remap: Option<Arc<[u32]>>,
+    /// Source corner index for each unique vertex (`len() == verts`).
+    pub(crate) unique_corners: Vec<u32>,
+    /// Number of unique vertices deformed by the compute shader.
+    pub(crate) verts: u32,
+    /// Total triangle corners (`remap.len()` when indexed, else `verts`).
+    pub(crate) corners: u32,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+impl Drop for Source {
+    fn drop(&mut self) {
+        self.buf.destroy();
+        if let Some(ib) = &self.ibuf {
+            ib.destroy();
+        }
+    }
 }
 
 /// One skinned part's GPU state.
@@ -98,14 +118,14 @@ struct Job {
     params: wgpu::Buffer,
     bind: wgpu::BindGroup,
     bones: u32,
-    corners: u32,
+    verts: u32,
     /// The mesh slot (Renderer::meshes index without built-ins) it writes.
     slot: u32,
     /// The vertex buffer the bind group writes into (to notice a reslot).
     vbuf_id: usize,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 impl Drop for Job {
     fn drop(&mut self) {
         self.palette.destroy();
@@ -159,13 +179,19 @@ impl SkinGpu {
         SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), bytes: 0 }
     }
 
-    fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
+    /// Deduplicates `base`'s corners into unique skinnable vertices + shared
+    /// index buffer (typically 3x–5x fewer vertices than triangle corners),
+    /// uploading the read-only skin source and shared index buffer once per mesh.
+    pub(crate) fn prepare_source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
         if let Some(s) = self.sources.get(key) {
             return s.clone();
         }
         let n = base.positions.len();
-        let mut data: Vec<[f32; 4]> = Vec::with_capacity(n * 4);
-        for i in 0..n {
+        let (unique_corners, index_vec) = deduplicate_skin_corners(base);
+        let verts = unique_corners.len();
+        let mut data: Vec<[f32; 4]> = Vec::with_capacity(verts * 4);
+        for &ci in &unique_corners {
+            let i = ci as usize;
             let p = base.positions[i];
             let nm = base.normals.get(i).copied().unwrap_or(Vec3::Y);
             let ws = base.skin.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
@@ -180,9 +206,28 @@ impl SkinGpu {
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let (ibuf, remap) = match index_vec {
+            Some(indices) => {
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("skin indices"),
+                    contents: bytemuck::cast_slice(&indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                self.bytes += (indices.len() * 4) as u64;
+                (Some(ib), Some(Arc::<[u32]>::from(indices)))
+            }
+            None => (None, None),
+        };
         self.bytes += (data.len() * 16) as u64;
         rustudio_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
-        let s = Arc::new(Source { buf, corners: n as u32 });
+        let s = Arc::new(Source {
+            buf,
+            ibuf,
+            remap,
+            unique_corners,
+            verts: verts as u32,
+            corners: n as u32,
+        });
         self.sources.insert(key.to_string(), s.clone());
         s
     }
@@ -198,13 +243,13 @@ impl SkinGpu {
         req: &Request,
     ) {
         let Some(pipeline) = self.pipeline.clone() else { return };
-        let src = self.source(device, req.key, req.base);
+        let src = self.prepare_source(device, req.key, req.base);
         let bones = req.palette.len().max(1) as u32;
         let vbuf_id = vbuf as *const wgpu::Buffer as usize;
         let stale = self
             .jobs
             .get(&slot)
-            .is_none_or(|j| j.bones != bones || j.corners != src.corners || j.vbuf_id != vbuf_id || j.slot != slot);
+            .is_none_or(|j| j.bones != bones || j.verts != src.verts || j.vbuf_id != vbuf_id || j.slot != slot);
         if stale {
             let palette = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("skin palette"),
@@ -228,7 +273,7 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, verts: src.verts, slot, vbuf_id });
         }
         let job = &self.jobs[&slot];
         let rows: Vec<[f32; 4]> = req
@@ -255,7 +300,7 @@ impl SkinGpu {
             [to_part.x, to_part.y, to_part.z, 0.0],
             [from_part.x, from_part.y, from_part.z, 0.0],
             [e.x, e.y, e.z, 0.0],
-            [f32::from_bits(src.corners), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
+            [f32::from_bits(src.verts), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
             [o.x, o.y, o.z, 0.0],
         ];
         queue.write_buffer(&job.params, 0, bytemuck::cast_slice(&params));
@@ -299,7 +344,7 @@ impl SkinGpu {
         for slot in self.due.drain(..) {
             if let Some(j) = self.jobs.get(&slot) {
                 pass.set_bind_group(0, &j.bind, &[]);
-                pass.dispatch_workgroups(j.corners.div_ceil(64), 1, 1);
+                pass.dispatch_workgroups(j.verts.div_ceil(64), 1, 1);
             }
         }
     }
@@ -307,4 +352,51 @@ impl SkinGpu {
     pub fn take_bytes(&mut self) -> u64 {
         std::mem::take(&mut self.bytes)
     }
+}
+
+/// Deduplicates corners with identical (pos, normal, uv, color, weights, bones)
+/// so skinned parts allocate and deform unique vertices instead of 3x–5x
+/// bloated triangle soup. Returns `(unique_corner_indices, Some(indices))` when
+/// indexing saves at least 25% of vertices, else `((0..n), None)`.
+fn deduplicate_skin_corners(base: &crate::skin::Base) -> (Vec<u32>, Option<Vec<u32>>) {
+    let n = base.positions.len();
+    if n < 48 {
+        return ((0..n as u32).collect(), None);
+    }
+    let max_unique = n - n.div_ceil(4);
+    let mut map: rustc_hash::FxHashMap<[u32; 18], u32> = rustc_hash::FxHashMap::default();
+    map.reserve(n / 2);
+    let mut unique: Vec<u32> = Vec::with_capacity(n / 2);
+    let mut indices: Vec<u32> = Vec::with_capacity(n);
+    for i in 0..n {
+        let p = base.positions[i];
+        let nm = base.normals.get(i).copied().unwrap_or(Vec3::Y);
+        let uv = base.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO);
+        let col = base.colors.get(i).copied().unwrap_or(glam::Vec4::ZERO);
+        let ws = base.skin.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
+        let bs = base.skin.corner_bones.get(i).copied().unwrap_or([0; 4]);
+        let key = [
+            p.x.to_bits(), p.y.to_bits(), p.z.to_bits(),
+            nm.x.to_bits(), nm.y.to_bits(), nm.z.to_bits(),
+            uv.x.to_bits(), uv.y.to_bits(),
+            col.x.to_bits(), col.y.to_bits(), col.z.to_bits(), col.w.to_bits(),
+            ws[0].to_bits(), ws[1].to_bits(), ws[2].to_bits(), ws[3].to_bits(),
+            (bs[0] as u32) | ((bs[1] as u32) << 16),
+            (bs[2] as u32) | ((bs[3] as u32) << 16),
+        ];
+        let slot = match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if unique.len() >= max_unique {
+                    return ((0..n as u32).collect(), None);
+                }
+                let idx = unique.len() as u32;
+                unique.push(i as u32);
+                e.insert(idx);
+                idx
+            }
+        };
+        indices.push(slot);
+    }
+    (unique, Some(indices))
 }

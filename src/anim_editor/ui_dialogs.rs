@@ -48,12 +48,17 @@ pub enum DialogOutcome {
 /// Exact `Components/StartScreen`:
 /// - When no rig is selected: displays "Select a rig to animate..."
 /// - When a rig is selected with no clip: displays rig name, animation name field, and "Create" button.
-pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme) -> Option<String> {
+pub fn show_start_screen(
+    ui: &mut Ui,
+    state: &mut EditorState,
+    theme: &AceTheme,
+) -> Option<crate::anim_editor::ui_menus::MenuCommand> {
+    use crate::anim_editor::ui_menus::MenuCommand;
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, theme.background);
 
     use super::surfaces as form;
-    let width = (rect.width() - 28.).clamp(220., 420.);
+    let width = (rect.width() - 28.).clamp(220., 440.);
     if state.rig_cache.root_ref.is_none() {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             form::style(ui);
@@ -72,9 +77,9 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
         d.get_temp::<String>(name_id)
             .unwrap_or_else(|| DEFAULT_ANIMATION_NAME.to_string())
     });
-    let mut created: Option<String> = None;
+    let mut cmd: Option<MenuCommand> = None;
     let area =
-        egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height().min(138.)));
+        egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height().min(168.)));
     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
         form::style(ui);
         form::card(ui).show(ui, |ui| {
@@ -100,24 +105,26 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
                     .inner
                     .clicked();
                 if (clicked || enter) && !name.is_empty() {
-                    created = Some(name.to_string());
+                    cmd = Some(MenuCommand::CreateNew(name.to_string()));
                 }
             });
             ui.add_space(2.);
-            ui.horizontal(|ui| {
-                if ui.button("Import from Roblox...").clicked() {
-                    state.active_dialog = ActiveDialog::ImportFromRoblox {
-                        asset_id_text: String::new(),
-                        error: None,
-                        loading: false,
-                    };
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Import from Roblox…").clicked() {
+                    cmd = Some(MenuCommand::ImportFromRoblox);
+                }
+                if ui.button("Import FBX…").clicked() {
+                    cmd = Some(MenuCommand::ImportFbx);
+                }
+                if ui.button("Import .rbxm…").clicked() {
+                    cmd = Some(MenuCommand::ImportRbxm);
                 }
             });
         });
     });
 
     ui.ctx().data_mut(|d| d.insert_temp(name_id, clip_name));
-    created
+    cmd
 }
 
 /// Exact `Components/InactiveCover`: dimmed overlay blocking interaction.

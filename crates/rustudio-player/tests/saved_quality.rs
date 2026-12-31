@@ -4,6 +4,8 @@
 use rustudio_engine::runtime::{RunMode, Side};
 use rustudio_player::game::Game;
 
+rustudio_core::isolate_tests!();
+
 #[test]
 fn first_play_hydrates_persisted_saved_quality_level() {
     use rustudio_engine::runtime::domains::services;

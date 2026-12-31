@@ -1614,14 +1614,32 @@ pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
     }
     let agent = rustudio_account::api::agent();
     let body = serde_json::json!([{ "assetId": id, "requestId": "0", "assetFormat": format }]).to_string();
-    let mut r = agent
+    let r = agent
         .post("https://assetdelivery.roblox.com/v1/assets/batch")
         .header("Content-Type", "application/json")
         .send(body.as_str())
-        .ok()?;
-    let text = r.body_mut().read_to_string().ok()?;
-    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let loc = v.pointer("/0/location")?.as_str()?.to_string();
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok());
+    let location = |text: &str| -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        v.pointer("/0/location")?.as_str().map(str::to_string)
+    };
+    let mut loc = r.as_deref().and_then(location);
+    if loc.is_none() {
+        if let Some(session) = rustudio_core::assets::session_client()
+            .and_then(|c| Some(c.lock().ok()?.as_ref()?.session.downloader()))
+        {
+            if let Ok((200..=299, text)) = session.post_csrf_with(
+                "https://assetdelivery.roblox.com/v1/assets/batch",
+                "application/json",
+                body.as_bytes(),
+                &[],
+            ) {
+                loc = location(&text);
+            }
+        }
+    }
+    let loc = loc?;
     let mut r = agent.get(&loc).header("Accept-Encoding", "gzip").call().ok()?;
     let mut bytes = Vec::new();
     r.body_mut().with_config().limit(64 << 20).reader().read_to_end(&mut bytes).ok()?;

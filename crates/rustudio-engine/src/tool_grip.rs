@@ -5,41 +5,66 @@
 
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
-use rbx_dom_weak::{ustr, InstanceBuilder};
+use rbx_dom_weak::{ustr, InstanceBuilder, TreeOrder};
 use rustudio_core::doc::{self, Document};
 use rustudio_core::math::Xform;
 
 /// One Tool entering a character's hand in the Workspace.
 pub struct GrippedTool {
+    pub tool: Ref,
     pub hand: Ref,
     pub handle: Ref,
+    /// The grip as the side that makes it from its own rig holds it.
     pub c0: CFrame,
     pub c1: CFrame,
+    pub r15: bool,
+    /// The player whose own tool this is, coming in from its Backpack into
+    /// its character: that player's client makes the grip (REE
+    /// services/tools.rs "Who makes it").
+    pub owner: Option<Ref>,
     pub turn_off_collide: bool,
 }
 
-fn grip_c0(d: &Document, hand: Ref, r15: bool) -> CFrame {
+/// How a grip's C0 reads where it is (REE services/tools.rs `Form`): an
+/// R15 hand's RightGripAttachment's CFrame in the network's form
+/// (`network`: a rig whose copy crossed the network), and the quarter
+/// turn's last zero +0 (`plus_zero`: a grip that crossed it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub network: bool,
+    pub plus_zero: bool,
+}
+
+impl Form {
+    /// As the side that makes it from its own rig holds it.
+    pub const OWN: Form = Form { network: false, plus_zero: false };
+    /// A client's grip as its server has it, or a server's as its client has it.
+    pub const RECEIVED: Form = Form { network: true, plus_zero: true };
+}
+
+/// RightGrip's C0: an R15 hand's RightGripAttachment's CFrame, else the
+/// arm's grip point turned a quarter about X (R6 0,-1,0 whatever its
+/// attachments, R15 0,-0.2,0), its zeros signed as `form` holds them (REE
+/// loopback/character_grip "C0 0 -1 0 1 0 -0 0 0 1 0 -1 -0", received
+/// "... 0 -1 0").
+pub fn grip_c0(d: &Document, hand: Ref, r15: bool, form: Form) -> CFrame {
     let att = if r15 {
         d.find_named(hand, "RightGripAttachment").and_then(|a| match d.prop(a, "CFrame") {
-            Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+            Some(Variant::CFrame(cf)) => Some(cf),
             _ => None,
         })
     } else {
         None
     };
-    let mut c0 = att.unwrap_or(Xform {
-        pos: Vec3::new(0.0, -1.0, 0.0),
-        rot: Mat3::IDENTITY,
-    });
-    if c0.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4) {
-        // Exact -90° around X (avoids trig epsilon -4.37e-8 in cos(-pi/2)).
-        c0.rot = Mat3::from_cols(
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
+    if let Some(cf) = att {
+        return if form.network { crate::replicate::replicated_cframe(&cf, false) } else { cf };
     }
-    c0.to_cframe()
+    let last = if form.plus_zero { 0.0 } else { -0.0 };
+    Xform {
+        pos: Vec3::new(0.0, if r15 { -0.2 } else { -1.0 }, 0.0),
+        rot: Mat3::from_cols(Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(-0.0, 1.0, last)),
+    }
+    .to_cframe()
 }
 
 fn grip_c1(d: &Document, tool: Ref) -> CFrame {
@@ -60,7 +85,10 @@ fn grip_c1(d: &Document, tool: Ref) -> CFrame {
 /// This runs when equipping or when a model carrying a held Tool enters
 /// Workspace, including rigs with dead Humanoids. It does not run for
 /// handles added after equipping.
-pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> {
+///
+/// `old`: where `r` came from. A player's own tool moving from its Backpack
+/// into its character names that player (`GrippedTool::owner`).
+pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool, old: Ref) -> Vec<GrippedTool> {
     let Some(ws) = d.workspace() else { return Vec::new() };
     let mut tools: Vec<Ref> = Vec::new();
     if d.class_of(r).is_some_and(|c| doc::is_a(&c, "Tool")) {
@@ -99,11 +127,18 @@ pub fn gripped_tools(d: &Document, r: Ref, enters_ws: bool) -> Vec<GrippedTool> 
                 return None;
             }
             let turn_off_collide = matches!(d.prop(handle, "CanCollide"), Some(Variant::Bool(true)) | None);
+            let owner = (t == r && old.is_some() && d.class_of(old).is_some_and(|c| c == "Backpack"))
+                .then(|| d.dom.get_by_ref(old).map(|i| i.parent()))
+                .flatten()
+                .filter(|&p| d.class_of(p).is_some_and(|c| c == "Player") && matches!(d.prop(p, "Character"), Some(Variant::Ref(c)) if c == model));
             Some(GrippedTool {
+                tool: t,
                 hand,
                 handle,
-                c0: grip_c0(d, hand, r15),
+                c0: grip_c0(d, hand, r15, Form::OWN),
                 c1: grip_c1(d, t),
+                r15,
+                owner,
                 turn_off_collide,
             })
         })
@@ -198,8 +233,8 @@ pub fn right_grip_of(d: &Document, tool: Ref) -> Option<Ref> {
 /// ancestry path). Returns the Handles turned off.
 pub fn grip_at_load(d: &mut Document) -> Vec<Ref> {
     let Some(ws) = d.workspace() else { return Vec::new() };
-    let tools: Vec<Ref> = d.dom.descendants_of(ws).filter(|i| doc::is_a(&i.class, "Tool")).map(|i| i.referent()).collect();
-    let gripped: Vec<GrippedTool> = tools.into_iter().flat_map(|t| gripped_tools(d, t, false)).collect();
+    let tools = d.dom.find_classes(ws, TreeOrder::ByLevel, &[], |class| doc::is_a(class, "Tool"));
+    let gripped: Vec<GrippedTool> = tools.into_iter().flat_map(|t| gripped_tools(d, t, false, Ref::none())).collect();
     let mut handles = Vec::new();
     for g in gripped {
         if g.turn_off_collide {
@@ -373,7 +408,8 @@ local rg = m.RightHand:FindFirstChild("RightGrip")
 assert(rg and rg:IsA("Weld"), "missing RightGrip on equip")
 assert(rg.Part0 == m.RightHand and rg.Part1 == h, "wrong RightGrip parts")
 assert((rg.C0.Position - Vector3.new(0, -0.15, 0)).Magnitude < 1e-4, tostring(rg.C0))
-assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, -1, 0), 1e-3), tostring(rg.C0.LookVector))
+-- (the attachment's CFrame as it is: REE services/tools.rs "The grip")
+assert(rg.C0.LookVector:FuzzyEq(Vector3.new(0, 0, -1), 1e-3), tostring(rg.C0.LookVector))
 assert((rg.C1.Position - Vector3.new(0.1, 0.2, 0.3)).Magnitude < 1e-4, tostring(rg.C1))
 t.Parent = game.ServerStorage
 assert(m.RightHand:FindFirstChild("RightGrip") == nil, "RightGrip not removed on unequip")

@@ -536,18 +536,24 @@ pub fn populate_starting_tree(doc: &mut Document, side: Side) {
         populate_stats_section(doc, stats, "[session]");
         if side == Side::Client {
             if let Some(net) = find_child_by_name(doc, stats, "Network") {
-                let holder = if let Some(existing) = find_child_by_name(doc, net, "ServerStatsItem") {
-                    existing
-                } else {
-                    doc.dom.insert(
-                        net,
-                        InstanceBuilder::new("StatsItem").with_name("ServerStatsItem"),
-                    )
-                };
-                populate_stats_section(doc, holder, "[connection]");
-                populate_stats_section(doc, holder, "[client]");
+                if find_child_by_name(doc, net, "ServerStatsItem").is_none() {
+                    connection_stats_item(doc, net, side);
+                }
             }
         }
         doc.mark_tree(stats);
     }
+}
+
+/// A connection's items under the Stats' Network, made in the document only
+/// (no signals): a client's one, a server's one a player (REE
+/// tools/parity/expected/loopback/starting_replicators.txt).
+pub fn connection_stats_item(doc: &mut Document, network: Ref, side: Side) -> Ref {
+    let holder = doc.dom.insert(
+        network,
+        InstanceBuilder::new("StatsItem").with_name("ServerStatsItem"),
+    );
+    populate_stats_section(doc, holder, "[connection]");
+    populate_stats_section(doc, holder, if side == Side::Client { "[client]" } else { "[server]" });
+    holder
 }

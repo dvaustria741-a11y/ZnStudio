@@ -13,11 +13,12 @@
 //! assets::mesh_triangles), so one decomposition serves every part using the
 //! mesh: each part stretches the hull points to its Size (a stretched convex
 //! set stays convex). Decompositions run on background threads; results are
-//! kept in memory and in ~/.cache/rustudio/collision (asset ids never change,
-//! so a second run doesn't decompose again).
+//! kept in memory and, for stable asset ids, in a bounded disk cache.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use glam::Vec3;
@@ -155,41 +156,85 @@ pub fn clear_cache() {
     }
 }
 
-fn cache_file(id: &str, fidelity: u32) -> PathBuf {
+const MAX_CACHE_ENTRY: usize = 4 << 20;
+const CACHE_BUDGET: u64 = 512 << 20;
+
+fn cache_file(id: &str, fidelity: u32) -> Option<PathBuf> {
     use std::hash::{Hash, Hasher};
+    // Generated ids can be reused for different geometry in the next session.
+    if id.starts_with("rbxtemp://") {
+        return None;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (CACHE_VERSION, id, fidelity).hash(&mut h);
-    rustudio_core::assets::cache_dir()
+    Some(rustudio_core::assets::cache_dir()
         .join("collision")
-        .join(format!("{:016x}.bin", h.finish()))
+        .join(format!("{:016x}.bin", h.finish())))
 }
 
-fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
-    let b = std::fs::read(cache_file(id, fidelity)).ok()?;
-    let mut at = 0usize;
-    let mut u32_at = |b: &[u8]| -> Option<u32> {
-        let v = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
-        at += 4;
-        Some(v)
-    };
-    let n = u32_at(&b)? as usize;
+fn load_cached(path: &Path) -> Option<Vec<Vec<Vec3>>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CACHE_ENTRY as u64 || meta.len() % 4 != 0 {
+        return None;
+    }
+    let mut bytes = vec![0; meta.len() as usize];
+    file.read_exact(&mut bytes).ok()?;
+    let mut words = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+    let n = words.next()? as usize;
+    // A hull needs a count and at least three xyz triples. Check before reserving.
+    if n == 0 || n > words.len() / 10 {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let m = u32_at(&b)? as usize;
+        let m = words.next()? as usize;
+        if m < 3 || m > words.len() / 3 {
+            return None;
+        }
         let mut pts = Vec::with_capacity(m);
         for _ in 0..m {
-            let x = f32::from_bits(u32_at(&b)?);
-            let y = f32::from_bits(u32_at(&b)?);
-            let z = f32::from_bits(u32_at(&b)?);
-            pts.push(Vec3::new(x, y, z));
+            let x = f32::from_bits(words.next()?);
+            let y = f32::from_bits(words.next()?);
+            let z = f32::from_bits(words.next()?);
+            let p = Vec3::new(x, y, z);
+            if !p.is_finite() {
+                return None;
+            }
+            pts.push(p);
         }
         out.push(pts);
     }
-    Some(out)
+    (words.len() == 0).then_some(out)
 }
 
-fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
-    let mut b = Vec::new();
+// Charge at least one disk block per file. Once full, keep working in memory.
+fn disk_charge(bytes: u64) -> u64 {
+    bytes.max(1).div_ceil(4096).saturating_mul(4096)
+}
+
+fn remaining_budget(dir: &Path) -> io::Result<u64> {
+    std::fs::create_dir_all(dir)?;
+    let mut left = CACHE_BUDGET;
+    for entry in std::fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        left = left.saturating_sub(disk_charge(meta.len()));
+        if left == 0 {
+            break;
+        }
+    }
+    Ok(left)
+}
+
+fn save_cached(path: &Path, hulls: &[Vec<Vec3>], budget: &AtomicU64) {
+    let bytes = hulls.iter().fold(4, |n, h| n + 4 + 12 * h.len());
+    if bytes > MAX_CACHE_ENTRY || budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+        left.checked_sub(disk_charge(bytes as u64))
+    }).is_err() {
+        return;
+    }
+    let mut b = Vec::with_capacity(bytes);
     b.extend_from_slice(&(hulls.len() as u32).to_le_bytes());
     for h in hulls {
         b.extend_from_slice(&(h.len() as u32).to_le_bytes());
@@ -199,11 +244,12 @@ fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
             }
         }
     }
-    let path = cache_file(id, fidelity);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Ok(mut file) = std::fs::File::create_new(path) {
+        if file.write_all(&b).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
     }
-    let _ = std::fs::write(path, b);
 }
 
 /// Welds unit-box triangles into indexed vertices + faces.
@@ -231,6 +277,40 @@ fn weld_unit_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32;
 fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
     let tris = rustudio_core::assets::mesh_triangles(id)?;
     weld_unit_triangles(&tris)
+}
+
+/// Whether raw triangle-list vertex positions lie on their own convex hull
+/// (after unit-box normalization).
+pub(crate) fn is_convex_positions(positions: &[Vec3]) -> bool {
+    if positions.len() < 9 {
+        return true;
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for &p in positions {
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return false;
+    }
+    let centre = (lo + hi) * 0.5;
+    let ext = (hi - lo).max(Vec3::splat(1e-5));
+    let mut tris = Vec::with_capacity(positions.len() / 3);
+    for c in positions.chunks_exact(3) {
+        if c.iter().all(|p| p.is_finite()) {
+            tris.push([
+                (c[0] - centre) / ext,
+                (c[1] - centre) / ext,
+                (c[2] - centre) / ext,
+            ]);
+        }
+    }
+    let Some((verts, faces)) = weld_unit_triangles(&tris) else {
+        return false;
+    };
+    is_convex(&verts, &faces)
 }
 
 /// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
@@ -358,12 +438,21 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
         }
     }
-    if let Some(h) = load_cached(id, fidelity) {
+    let path = cache_file(id, fidelity);
+    if let Some(h) = path.as_deref().and_then(load_cached) {
         return Some(h);
     }
     let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
     let hulls = decompose_geometry(&verts, &faces, fidelity, id)?;
-    save_cached(id, fidelity, &hulls);
+    // Hull just copies vertices on the caller's thread. Keep disk writes and
+    // the initial directory scan on the background decomposition workers.
+    if let Some(path) = path.filter(|_| fidelity != FIDELITY_HULL) {
+        static LEFT: OnceLock<AtomicU64> = OnceLock::new();
+        let budget = LEFT.get_or_init(|| {
+            AtomicU64::new(path.parent().and_then(|dir| remaining_budget(dir).ok()).unwrap_or(0))
+        });
+        save_cached(&path, &hulls, budget);
+    }
     Some(hulls)
 }
 
@@ -522,6 +611,12 @@ pub fn shape_from_hulls(hulls: &Hulls, size: Vec3) -> Option<rp::SharedShape> {
 type UnitPieces = Arc<Vec<rapier3d::parry::shape::ConvexPolyhedron>>;
 static UNIT_PIECES_DONE: OnceLock<std::sync::RwLock<HashMap<usize, (Hulls, UnitPieces)>>> = OnceLock::new();
 
+// Parry can assert on nearly collinear input even in its fallible hull API.
+pub(crate) fn convex_piece(points: &[rp::Vector]) -> Option<rapier3d::parry::shape::ConvexPolyhedron> {
+    rustudio_core::crash::recoverable(|| rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(points))
+        .ok().flatten()
+}
+
 fn unit_pieces(hulls: &Hulls) -> UnitPieces {
     let cache = UNIT_PIECES_DONE.get_or_init(Default::default);
     let key = Arc::as_ptr(hulls) as usize;
@@ -535,7 +630,7 @@ fn unit_pieces(hulls: &Hulls) -> UnitPieces {
             .iter()
             .filter_map(|h| {
                 let pts: Vec<rp::Vector> = h.iter().map(|p| rp::Vector::new(p.x, p.y, p.z)).collect();
-                rapier3d::parry::shape::ConvexPolyhedron::from_convex_hull(&pts)
+                convex_piece(&pts)
             })
             .collect(),
     );
@@ -580,7 +675,7 @@ pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
     out
 }
 
-fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
+pub(crate) fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
     let Some(c) = s.as_convex_polyhedron() else { return s.clone() };
     let pts = c.points();
     if pts.len() <= 50 {
@@ -613,7 +708,7 @@ fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
             }
         }
     }
-    rp::SharedShape::convex_hull(&keep).unwrap_or_else(|| s.clone())
+    convex_piece(&keep).map(rp::SharedShape::new).unwrap_or_else(|| s.clone())
 }
 
 /// The mesh's own triangles stretched to a part's size (an anchored part's
@@ -689,6 +784,36 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_cache_bounds_writes_and_rejects_corrupt_entries() {
+        let dir = std::env::temp_dir().join(format!("rustudio-hulls-{}-{}", std::process::id(), rbx_dom_weak::types::Ref::new()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("one.bin");
+        let hulls = [vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]];
+        let budget = AtomicU64::new(4096);
+        assert_eq!(remaining_budget(&dir).unwrap(), CACHE_BUDGET);
+        assert!(cache_file("rbxtemp://rustudio/mesh", FIDELITY_HULL).is_none());
+        save_cached(&path, &hulls, &budget);
+        assert_eq!(load_cached(&path).unwrap(), hulls);
+        assert_eq!(remaining_budget(&dir).unwrap(), CACHE_BUDGET - 4096);
+        let second = dir.join("two.bin");
+        save_cached(&second, &hulls, &budget);
+        assert!(!second.exists());
+        let data = std::fs::read(&path).unwrap();
+        for offset in [0, 4, 8] {
+            let mut bad = data.clone();
+            bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            std::fs::write(&path, bad).unwrap();
+            assert!(load_cached(&path).is_none());
+        }
+        std::fs::write(&path, &data[..data.len() - 1]).unwrap();
+        assert!(load_cached(&path).is_none());
+        std::fs::File::create(&path).unwrap().set_len(MAX_CACHE_ENTRY as u64 + 1).unwrap();
+        assert!(load_cached(&path).is_none());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// A part's shape from the pieces made once at unit size and stretched
     /// (`shape_from_hulls`, `trimesh`) is the shape made from the stretched

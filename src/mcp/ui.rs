@@ -1178,7 +1178,7 @@ impl Editor {
             ui.add_space(6.0);
         }
         if let Some((id, allow)) = answer {
-            self.mcp_answer(id, allow);
+            self.mcp_answer(ui.ctx(), id, allow);
         }
     }
 
@@ -1246,23 +1246,35 @@ impl Editor {
         let left = 120.0 - at.elapsed().as_secs_f32();
         let live = self.live_team_create_ids().is_some();
         let mut answer = None;
-        let max_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 480.0);
-        egui::Window::new("Allow MCP Tool Call?")
+        let screen = ctx.content_rect();
+        let safe = screen.shrink(12.0);
+        let touch = rustudio_core::rustudio_settings::touch_device();
+        let max_w = (screen.width() - 24.0).clamp(260.0, 480.0);
+        let def_pos = egui::pos2(
+            (screen.center().x - max_w * 0.5).max(safe.min.x),
+            (screen.center().y - 190.0).max(safe.min.y),
+        );
+        let mut win = egui::Window::new("Allow MCP Tool Call?")
             .id(egui::Id::new("mcp_confirm"))
             .order(egui::Order::Foreground)
             .collapsible(false)
-            .resizable(!rustudio_core::rustudio_settings::touch_device())
-            .movable(!rustudio_core::rustudio_settings::touch_device())
+            .resizable(!touch)
+            .movable(!touch)
+            .constrain_to(safe)
             .default_width(max_w)
-            .max_width(ctx.content_rect().width() - 16.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .max_width(screen.width() - 16.0)
             .frame(
                 egui::Frame::window(&ctx.global_style())
                     .fill(theme::panel())
                     .inner_margin(egui::Margin::same(18))
                     .stroke(Stroke::new(1.0, theme::divider())),
-            )
-            .show(ctx, |ui| {
+            );
+        win = if touch {
+            win.anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        } else {
+            win.default_pos(def_pos)
+        };
+        win.show(ctx, |ui| {
                 ui.label(RichText::new(format!("{client} wants to run {tool}")).size(14.5).strong().color(Color32::WHITE));
                 if live {
                     ui.add_space(6.0);
@@ -1299,10 +1311,10 @@ impl Editor {
                 self.mcp.allow_all = true;
                 let ids: Vec<u64> = self.mcp.confirm.iter().map(|(_, id, _)| *id).collect();
                 for id in ids {
-                    self.mcp_answer(id, true);
+                    self.mcp_answer(ctx, id, true);
                 }
             }
-            Some(a) => self.mcp_answer(act, a == 1),
+            Some(a) => self.mcp_answer(ctx, act, a == 1),
             None => {}
         }
     }

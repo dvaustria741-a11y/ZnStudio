@@ -62,6 +62,11 @@ const COMMIT_TIMEOUT_S: f32 = 60.0;
 /// How long after the last File Sync apply (with no queue or pending commits)
 /// to still watch for async Team Create failures on instances File Sync touched.
 const LIVE_UNSYNCED_GRACE: Duration = Duration::from_secs(3);
+/// Maximum payload bytes pushed into a live Team Create place per 250 ms batch.
+const LIVE_BATCH_BYTE_BUDGET: usize = 64 * 1024;
+/// Pause dequeuing new File Sync batches while Team Create's outgoing queue
+/// already holds more than this many bytes.
+const LIVE_BACKPRESSURE_BYTES: usize = 128 * 1024;
 
 pub struct LogEntry {
     pub id: u64,
@@ -96,8 +101,10 @@ pub struct Attached {
     pub attached_at: Instant,
     /// When files last reached the place, and a summary.
     pub last_sync: Option<(Instant, String)>,
-    /// Changes on disk waiting for Play to stop.
+    /// Changes on disk waiting for Play or an active live batch queue to finish.
     pub deferred: Option<Scope>,
+    /// Why `deferred` was held back (for accurate log reporting).
+    pub deferred_from_play: bool,
     /// Argon's `syncback.ignoreGlobs`: files Two-Way Sync never writes.
     pub syncback_ignore: Vec<glob::Pattern>,
     /// Instances File Sync changed, in total.
@@ -336,9 +343,24 @@ impl FileSync {
             e.ok = ok;
         }
     }
+
+    /// Drops an in-flight live batch queue when Team Create disconnects or
+    /// enters a sync-failure state, recording the exact unsent count in
+    /// `self.error` and returning the error text for logging.
+    pub(crate) fn abort_live_queue(&mut self, reason: &str) -> Option<String> {
+        let q = self.queue.take()?;
+        let unsent = q.total.saturating_sub(q.sent);
+        let msg = format!(
+            "stopped live sync ({reason}): {unsent} of {} instance(s) were not sent to the live place",
+            q.total
+        );
+        self.error = Some(msg.clone());
+        self.push(LogLevel::Error, msg.clone(), None);
+        Some(msg)
+    }
 }
 
-/// Changes a script's file would make, for its kind.
+/// Only real script sources, not generated modules or containing model files.
 fn script_file(o: &Origin) -> Option<PathBuf> {
     let script = |k: FileKind| matches!(k, FileKind::Server | FileKind::Client | FileKind::Module);
     match o {
@@ -385,6 +407,29 @@ impl Editor {
     /// for File Sync's own rules (prompts, batches); nothing is sent.
     fn file_sync_live(&self) -> bool {
         self.live_team_create_place().is_some() || std::env::var_os("RUSTUDIO_FILE_SYNC_FAKE_LIVE").is_some_and(|v| v == "1")
+    }
+
+    /// Whether the open live Team Create session is still connected and healthy
+    /// enough to accept further batched File Sync edits.
+    fn file_sync_live_can_send(&self) -> bool {
+        self.live_team_create_healthy()
+            || std::env::var_os("RUSTUDIO_FILE_SYNC_FAKE_LIVE").is_some_and(|v| v == "1")
+    }
+
+    /// Aborts an in-flight live batch queue when Team Create disconnects or
+    /// enters a sync-failure state, so File Sync never keeps mutating a
+    /// disconnected document or falsely reports that instances were sent.
+    fn file_sync_abort_live_queue(&mut self, reason: &str) {
+        let Some(msg) = self.file_sync.abort_live_queue(reason) else { return };
+        if LogLevel::Error <= self.file_sync.settings.log_level {
+            self.error(format!("File Sync: {msg}"));
+        }
+        let live = self.file_sync_live();
+        if let Some(a) = self.file_sync.att.as_mut() {
+            a.live = live;
+            a.st.map = plan::match_map(&self.game.doc, &a.tree);
+            a.mappings = plan::mappings(&self.game.doc, &a.tree, &a.st.root);
+        }
     }
 
     /// Why nothing can be attached right now, if so.
@@ -451,6 +496,7 @@ impl Editor {
             attached_at: Instant::now(),
             last_sync: None,
             deferred: None,
+            deferred_from_play: false,
             syncback_ignore,
             applied: 0,
         });
@@ -587,18 +633,38 @@ impl Editor {
         }
         let n = p.steps.len();
         let results = plan::apply(&mut self.game.doc, p);
-        self.file_sync_applied(results, n, live);
+        self.file_sync_applied(results, n, live, true);
     }
 
-    /// The next batch of a live queue (each quarter second, from the tick).
+    /// The next batch of a live queue (each quarter second, from the tick,
+    /// gated by Team Create connection health and outgoing backlog).
     fn file_sync_send_batch(&mut self) {
+        if !self.file_sync_live_can_send() {
+            let reason = if self.file_sync_live() {
+                "Team Create reported a sync failure"
+            } else {
+                "Team Create disconnected"
+            };
+            self.file_sync_abort_live_queue(reason);
+            return;
+        }
         let Some(mut q) = self.file_sync.queue.take() else { return };
         let budget = self.file_sync.settings.live_batch.max(1);
-        let results = q.apply_batch(&mut self.game.doc, budget);
+        let results = q.apply_batch_with_bytes(&mut self.game.doc, budget, LIVE_BATCH_BYTE_BUDGET);
         let touched = std::mem::take(&mut q.touched);
+        let created_origins = std::mem::take(&mut q.created_origins);
+        let deleted_refs = std::mem::take(&mut q.deleted_refs);
         if let Some(w) = self.file_sync.live_watch.as_mut() {
             w.refs.extend(touched);
             w.last_apply = Instant::now();
+        }
+        if let Some(a) = self.file_sync.att.as_mut() {
+            for r in deleted_refs {
+                a.st.map.remove(&r);
+            }
+            for (r, o) in created_origins {
+                a.st.map.insert(r, o);
+            }
         }
         let n = results.len();
         let done = q.is_done();
@@ -606,16 +672,28 @@ impl Editor {
         if !done {
             self.file_sync.queue = Some(q);
         }
-        self.file_sync_applied(results, n, true);
+        let still_live = self.file_sync_live_can_send();
+        self.file_sync_applied(results, n, still_live, done);
         if done {
-            self.file_sync_log(LogLevel::Info, format!("sent {total} instance(s) to the live place"), None);
+            if still_live {
+                self.file_sync_log(LogLevel::Info, format!("sent {total} instance(s) to the live place"), None);
+            } else {
+                self.file_sync_log(
+                    LogLevel::Error,
+                    format!("Team Create disconnected while finishing {total} instance(s); check Output for unsynced edits"),
+                    None,
+                );
+            }
         } else {
             self.file_sync_log(LogLevel::Verbose, format!("sent {sent} of {total}"), None);
         }
     }
 
-    /// Logs what was applied and brings the map up to date.
-    fn file_sync_applied(&mut self, results: Vec<plan::Applied>, n: usize, live: bool) {
+    /// Logs what was applied and brings the map up to date. When `full_remap`
+    /// is false (intermediate batch of a live queue), `a.st.map` has already
+    /// been updated incrementally to avoid O(DOM) scans on every batch.
+    fn file_sync_applied(&mut self, results: Vec<plan::Applied>, n: usize, live: bool, full_remap: bool) {
+        let collab_drafts = live && self.live_collab_editing_enabled();
         let mut failed = 0;
         for r in results {
             let file = r.file.as_ref().and_then(|f| self.file_sync.att.as_ref().map(|a| a.rel(f)));
@@ -633,11 +711,11 @@ impl Editor {
                             w.last_apply = Instant::now();
                         }
                         match r.source_set {
-                            Some(s) => {
+                            Some(s) if collab_drafts => {
                                 self.file_sync.set_status(id, "draft: committing to the server…", None);
                                 self.file_sync.commits.push(Commit { r: s, path: r.path.clone(), log: id, sent: false, since: Instant::now(), conflict: false });
                             }
-                            None => self.file_sync.set_status(id, "sent to the server", Some(true)),
+                            _ => self.file_sync.set_status(id, "sent to the server", Some(true)),
                         }
                     }
                 }
@@ -653,12 +731,14 @@ impl Editor {
             }
         }
         if let Some(a) = self.file_sync.att.as_mut() {
-            a.st.map = plan::match_map(&self.game.doc, &a.tree);
+            if full_remap {
+                a.st.map = plan::match_map(&self.game.doc, &a.tree);
+                if a.deferred.is_none() {
+                    a.mappings = plan::mappings(&self.game.doc, &a.tree, &a.st.root);
+                }
+            }
             a.applied += n;
             a.last_sync = Some((Instant::now(), format!("{n} change(s){}", if failed > 0 { format!(", {failed} failed") } else { String::new() })));
-            if a.deferred.is_none() {
-                a.mappings = plan::mappings(&self.game.doc, &a.tree, &a.st.root);
-            }
         }
         // What File Sync did isn't an edit to write back.
         let _ = self.game.doc.marks_for(doc::Reader::Project);
@@ -736,16 +816,33 @@ impl Editor {
             self.file_sync_auto_attach();
             return;
         }
+        let now_live = self.file_sync_live();
+        if let Some(a) = self.file_sync.att.as_mut() {
+            a.live = now_live;
+        }
+        if self.file_sync.queue.is_some() && !self.file_sync_live_can_send() {
+            let reason = if now_live {
+                "Team Create reported a sync failure"
+            } else {
+                "Team Create disconnected"
+            };
+            self.file_sync_abort_live_queue(reason);
+        }
         if !playing {
             self.file_sync_write_back();
         }
-        // Only what the project maps (a project folder also holds tools,
-        // builds, captures… that change all the time).
-        let changed = self.file_sync.att.as_mut().and_then(|a| a.st.poll_disk()).and_then(|mut c| {
-            let a = self.file_sync.att.as_ref()?;
-            c.retain(|p| a.st.writable(p));
-            (!c.is_empty()).then_some(c)
-        });
+        // Pause filesystem polling while Play is active: OS watcher events stay
+        // buffered in `a.st.events` and are drained as soon as Play stops,
+        // avoiding per-frame disk I/O on the UI thread during Play.
+        let changed = if playing {
+            None
+        } else {
+            self.file_sync.att.as_mut().and_then(|a| a.st.poll_disk()).and_then(|mut c| {
+                let a = self.file_sync.att.as_ref()?;
+                c.retain(|p| a.st.writable(p));
+                (!c.is_empty()).then_some(c)
+            })
+        };
         if let Some(changed) = changed {
             let a = self.file_sync.att.as_ref().unwrap();
             let scope = if changed.contains(&a.st.file) { Scope::All } else { Scope::Paths(changed.clone()) };
@@ -756,6 +853,7 @@ impl Editor {
             self.file_sync_log(LogLevel::Verbose, format!("changed on disk: {}{}", names.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }), None);
             if playing || self.file_sync.queue.is_some() {
                 let a = self.file_sync.att.as_mut().unwrap();
+                a.deferred_from_play |= playing;
                 match a.deferred.as_mut() {
                     Some(d) => d.merge(scope),
                     None => a.deferred = Some(scope),
@@ -769,12 +867,24 @@ impl Editor {
                 self.file_sync_run(scope, false, None);
             }
         }
-        if !playing && self.file_sync.queue.as_ref().is_some_and(|q| q.last.is_none_or(|t| t.elapsed().as_millis() >= 250)) {
+        if !playing
+            && self.file_sync.queue.as_ref().is_some_and(|q| q.last.is_none_or(|t| t.elapsed().as_millis() >= 250))
+            && self.live_team_create_pending_bytes() <= LIVE_BACKPRESSURE_BYTES
+        {
             self.file_sync_send_batch();
         }
         if !playing && self.file_sync.queue.is_none() {
-            if let Some(scope) = self.file_sync.att.as_mut().and_then(|a| a.deferred.take()) {
-                self.file_sync_log(LogLevel::Info, "applying the files changed during Play", None);
+            if let Some((scope, from_play)) = self.file_sync.att.as_mut().and_then(|a| {
+                let s = a.deferred.take()?;
+                let p = std::mem::take(&mut a.deferred_from_play);
+                Some((s, p))
+            }) {
+                let msg = if from_play {
+                    "applying the files changed during Play"
+                } else {
+                    "applying the files changed while syncing"
+                };
+                self.file_sync_log(LogLevel::Info, msg, None);
                 self.file_sync_run(scope, false, None);
             }
         }
@@ -1036,5 +1146,52 @@ mod tests {
         assert!(unsynced_belongs_to_file_sync(None, Some("ServerScriptService.Server.Game.Combat"), &refs, &paths));
         assert!(unsynced_belongs_to_file_sync(None, Some("ReplicatedStorage.Shared.Rules.TombChamber"), &refs, &paths));
         assert!(unsynced_belongs_to_file_sync(None, None, &refs, &paths));
+    }
+
+    #[test]
+    fn disconnect_mid_queue_aborts_without_reporting_sent() {
+        let mut doc = rustudio_core::doc::Document::empty();
+        doc.ensure_services();
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-filesync-abort-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name": "Abort", "tree": {"$className": "DataModel", "ServerScriptService": {"$path": "src"}}}"#,
+        )
+        .unwrap();
+        for i in 0..15 {
+            std::fs::write(dir.join(format!("src/M{i}.luau")), format!("return {i}\n")).unwrap();
+        }
+        let tree = crate::mcp::project_apply::read(&dir.join("default.project.json")).unwrap().0;
+        let p = plan::plan(
+            &doc,
+            &tree,
+            &Scope::All,
+            &std::collections::HashMap::new(),
+            Opts { create_missing: true, keep_unknowns: true, code_only: false },
+        );
+        let mut q = plan::LiveQueue::new(p);
+        assert_eq!(q.total, 15);
+        // Simulate 5 items already sent, 10 remaining when Team Create disconnects.
+        let _ = q.apply_batch(&mut doc, 5);
+        let mut fs = FileSync::default();
+        fs.queue = Some(q);
+        let msg = fs.abort_live_queue("Team Create disconnected").unwrap();
+
+        assert!(fs.queue.is_none(), "queue must be cleared on disconnect");
+        assert!(msg.contains("10 of 15") && msg.contains("not sent"), "{msg}");
+        assert_eq!(fs.error.as_deref(), Some(msg.as_str()));
+        assert!(
+            !fs.log
+                .iter()
+                .any(|e| e.text.contains("sent 15 instance(s) to the live place")),
+            "must never falsely log full send after disconnect"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

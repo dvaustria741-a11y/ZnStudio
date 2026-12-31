@@ -202,8 +202,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
 /// The RbxTransport ALPN [verified: capture].
 pub const ALPN: &[u8] = b"rbx-rtcio";
 
-/// Studio 0.746 ClientHello private capability extension value (`0xff00`).
-pub const RBX_TRANSPORT_CAPABILITIES: u64 = 0x000d_d3e7_50f3_0892;
+/// Studio 0.751 ClientHello private capability extension value (`0xff00`):
+/// Studio 0.751's always-on capability bits plus the live-enabled
+/// compression/cache/ping-memory bits (22, 44, 47, 51), with retired 0.746 bits
+/// (1, 4, 16, 17, 37, 41) cleared.
+pub const RBX_TRANSPORT_CAPABILITIES: u64 = 0x000d_d9c7_50f0_0880;
 
 /// Build the TLS 1.3 `ClientConfig` for RbxTransport (certificate pinning,
 /// ALPN `rbx-rtcio`, private capability extension `0xff00`), parameterized over
@@ -224,7 +227,7 @@ pub fn build_rbx_tls_config(
         }))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    // Studio 0.746 ClientHello private capability extension (capture j3).
+    // Studio 0.751 ClientHello private capability extension.
     tls.rbx_transport_capabilities = Some(RBX_TRANSPORT_CAPABILITIES);
     Ok(tls)
 }

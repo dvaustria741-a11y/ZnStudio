@@ -225,7 +225,7 @@ fn ccursor_from_accesskit_text_position(
 
     let mut total_length = 0usize;
     for (i, row) in galley.rows.iter().enumerate() {
-        let row_chars = row.glyphs.len() + (row.ends_with_newline as usize);
+        let row_chars = row.char_count_excluding_newline().0 + (row.ends_with_newline as usize);
         let num_chunks = if row_chars == 0 {
             1
         } else {
@@ -238,7 +238,7 @@ fn ccursor_from_accesskit_text_position(
                 let column = chunk_idx * MAX_CHARS_PER_TEXT_RUN + position.character_index;
                 return Some(CCursor {
                     index: CharIndex(total_length + column),
-                    prefer_next_row: !(column == row.glyphs.len()
+                    prefer_next_row: !(column == row.char_count_excluding_newline().0
                         && !row.ends_with_newline
                         && (i + 1) < galley.rows.len()),
                 });

@@ -81,15 +81,6 @@ pub fn g9(x: f32) -> String {
     fmt_g(x as f64, 9)
 }
 
-fn fmt_num(f: f32) -> String {
-    let s = format!("{f}");
-    if s == "-0" {
-        "0".into()
-    } else {
-        s
-    }
-}
-
 fn ud<T: 'static + Clone>(v: &Value) -> Option<T> {
     if let Some(x) = vec_any::<T>(v) {
         return Some(x);
@@ -191,14 +182,16 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     }
     method!("Dot", LVector3, |a, o| Ok(Value::Number(a.dot(o.0) as f64)));
     method!("Cross", LVector3, |a, o| Ok(LVector3(a.cross(o.0)).into_value()));
-    let v3_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<Value> {
-        let a = luau_ud::<LVector3>(&args, 1, "Lerp", "Vector3")?.0;
-        let o = luau_ud::<LVector3>(&args, 2, "Lerp", "Vector3")?.0;
-        let t = luau_num_arg(lua, &args, 3, "Lerp")? as f32;
-        Ok(LVector3(Vec3::new(a.x + (o.x - a.x) * t, a.y + (o.y - a.y) * t, a.z + (o.z - a.z) * t)).into_value())
-    };
-    methods.raw_set("Lerp", lua.create_function(v3_lerp)?)?;
-    methods.raw_set("lerp", lua.create_function(v3_lerp)?)?;
+    // Dot calls name the spelling the caller retrieved, including on errors
+    // after the receiver. The namecall adapter strips it for colon calls.
+    for name in ["Lerp", "lerp"] {
+        methods.raw_set(name, lua.create_function(move |lua, args: mlua::MultiValue| -> LResult<Value> {
+            let a = luau_ud::<LVector3>(&args, 1, name, "Vector3")?.0;
+            let o = luau_ud::<LVector3>(&args, 2, name, "Vector3")?.0;
+            let t = luau_num_arg(lua, &args, 3, name)? as f32;
+            Ok(LVector3(Vec3::new(a.x + (o.x - a.x) * t, a.y + (o.y - a.y) * t, a.z + (o.z - a.z) * t)).into_value())
+        })?)?;
+    }
     method!("Abs", (), |a, ()| Ok(LVector3(a.abs()).into_value()));
     method!("Floor", (), |a, ()| Ok(LVector3(a.floor()).into_value()));
     method!("Ceil", (), |a, ()| Ok(LVector3(a.ceil()).into_value()));
@@ -231,7 +224,7 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
             None
         };
         let c = a.cross(o);
-        let mut ang = c.length().atan2(a.dot(o));
+        let mut ang = rustudio_core::crt32::atan2(c.length(), a.dot(o));
         if let Some(ax) = axis {
             if c.dot(ax) < 0.0 {
                 ang = -ang;
@@ -345,7 +338,7 @@ impl UserData for LVector2 {
                 Some(Value::Boolean(s)) => *s,
                 Some(_) => return Err(luau_arg_err(&args, 3, "Angle", "boolean")),
             };
-            let ang = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
+            let ang = rustudio_core::crt32::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
             Ok((if signed { ang } else { ang.abs() }) as f64)
         });
         m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
@@ -2425,10 +2418,6 @@ macro_rules! from_ud {
     };
 }
 
-fn fnum(x: f32) -> String {
-    fmt_num(x)
-}
-
 /// `Enum.RotationOrder` argument (EnumItem or omitted → "XYZ").
 fn rotation_order(v: Option<&Value>) -> LResult<&'static str> {
     match v {
@@ -2662,12 +2651,12 @@ impl UserData for LRay {
             let (o, d) = (this.origin, this.direction);
             Ok(format!(
                 "{{{}, {}, {}}}, {{{}, {}, {}}}",
-                fnum(o.x),
-                fnum(o.y),
-                fnum(o.z),
-                fnum(d.x),
-                fnum(d.y),
-                fnum(d.z)
+                g9(o.x),
+                g9(o.y),
+                g9(o.z),
+                g9(d.x),
+                g9(d.y),
+                g9(d.z)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRay| Ok(*this == o));
@@ -2716,12 +2705,12 @@ impl UserData for LRegion3 {
             Ok(format!(
                 "{}; {}, {}, {}",
                 c.iter()
-                    .map(|v| fnum(*v as f32))
+                    .map(|v| g9(*v as f32))
                     .collect::<Vec<_>>()
                     .join(", "),
-                fnum(s.x),
-                fnum(s.y),
-                fnum(s.z)
+                g9(s.x),
+                g9(s.y),
+                g9(s.z)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRegion3| Ok(*this == o));
@@ -2944,15 +2933,9 @@ from_ud!(LDockWidgetPluginGuiInfo, "DockWidgetPluginGuiInfo");
 
 impl UserData for LDockWidgetPluginGuiInfo {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        // (no field reads: REE proxy_values "dock-members error
+        // 'InitialEnabled' is not a valid member of DockWidgetPluginGuiInfo")
         f.add_meta_field("__type", "DockWidgetPluginGuiInfo");
-        f.add_field_method_get("InitialEnabled", |_, this| Ok(this.initial_enabled));
-        f.add_field_method_get("InitialEnabledShouldOverrideRestore", |_, this| {
-            Ok(this.initial_enabled_should_override_restore)
-        });
-        f.add_field_method_get("FloatingXSize", |_, this| Ok(this.floating_x_size as f64));
-        f.add_field_method_get("FloatingYSize", |_, this| Ok(this.floating_y_size as f64));
-        f.add_field_method_get("MinWidth", |_, this| Ok(this.min_width as f64));
-        f.add_field_method_get("MinHeight", |_, this| Ok(this.min_height as f64));
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
@@ -3031,7 +3014,28 @@ impl UserData for LFloatCurveKey {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("FloatCurveKey"));
+        // "{Linear, 0, 1, nil, nil}": the mode, then Time, Value and the tangents as %.9g (REE
+        // tools/parity/expected/values.txt `value FloatCurveKey`, table_keys.txt).
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let digits = |v: f32| {
+                if v.is_nan() {
+                    "NAN".to_string()
+                } else if v.is_infinite() {
+                    if v < 0.0 { "-INF" } else { "INF" }.to_string()
+                } else {
+                    g9(v)
+                }
+            };
+            let tangent = |v: Option<f32>| v.map_or_else(|| "nil".to_string(), digits);
+            Ok(format!(
+                "{{{}, {}, {}, {}, {}}}",
+                this.interpolation.name,
+                digits(this.time),
+                digits(this.value),
+                tangent(this.left_tangent),
+                tangent(this.right_tangent)
+            ))
+        });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LFloatCurveKey| Ok(*this == o));
     }
 }
@@ -3201,10 +3205,10 @@ impl UserData for LRect {
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!(
                 "{}, {}, {}, {}",
-                fnum(this.min.x),
-                fnum(this.min.y),
-                fnum(this.max.x),
-                fnum(this.max.y)
+                g9(this.min.x),
+                g9(this.min.y),
+                g9(this.max.x),
+                g9(this.max.y)
             ))
         });
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LRect| Ok(*this == o));
@@ -3331,8 +3335,18 @@ impl UserData for LTweenInfo {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "TweenInfo");
         f.add_field_method_get("Time", |_, this| Ok(this.time));
-        f.add_field_method_get("EasingStyle", |_, this| Ok(this.easing_style.clone()));
+        // (a TweenInfo cast from text has no valid easing: REE tween_args
+        // "EasingStyle=error Invalid value for enum EasingStyle")
+        f.add_field_method_get("EasingStyle", |_, this| {
+            if this.easing_style.name.is_empty() {
+                return Err(mlua::Error::RuntimeError("Invalid value for enum EasingStyle".into()));
+            }
+            Ok(this.easing_style.clone())
+        });
         f.add_field_method_get("EasingDirection", |_, this| {
+            if this.easing_direction.name.is_empty() {
+                return Err(mlua::Error::RuntimeError("Invalid value for enum EasingDirection".into()));
+            }
             Ok(this.easing_direction.clone())
         });
         f.add_field_method_get("RepeatCount", |_, this| Ok(this.repeat_count as f64));
@@ -5448,19 +5462,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, args: mlua::MultiValue| {
             let mut out = Vec::new();
             for v in args {
-                let name = match &v {
-                    Value::UserData(u) => {
-                        let e = u
-                            .borrow::<LEnumItem>()
-                            .map_err(|_| mlua::Error::runtime("Expected Enum.SecurityCapability"))?;
-                        if e.enum_type != "SecurityCapability" {
-                            return Err(mlua::Error::runtime("Expected Enum.SecurityCapability"));
-                        }
-                        e.name.clone()
-                    }
-                    Value::String(s) => s.to_string_lossy(),
-                    _ => return Err(mlua::Error::runtime("Expected Enum.SecurityCapability")),
-                };
+                let name = crate::runtime::domains::services::reflect::cap_name(&v)?;
                 if !out.contains(&name) {
                     out.push(name);
                 }
@@ -5472,7 +5474,14 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         "fromCurrent",
         lua.create_function(|lua, ()| {
             let bits = crate::runtime::security::current_capabilities_bits(lua);
-            Ok(crate::runtime::domains::services::reflect::LCaps::from_bits(bits))
+            let mut caps = crate::runtime::domains::services::reflect::LCaps::from_bits(bits);
+            // (an unsandboxed script holds Unassigned too, which has no bit
+            // of the wire's: REE proxy_values "capabilities-sets ...
+            // AccessOutsideWrite | Unassigned | LoadUnownedAsset ...")
+            if crate::runtime::security::thread_sandbox_caps(lua).is_none() {
+                caps.0.push("Unassigned".to_string());
+            }
+            Ok(caps)
         })?,
     )?;
     g.set("SecurityCapabilities", sc)?;
@@ -5480,48 +5489,60 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     dwpgi.set(
         "new",
         lua.create_function(|_, a: mlua::Variadic<Value>| {
+            // Arguments given are checked, nil included; those left out take
+            // their defaults (REE proxy_values "dock-arguments", "dock-state":
+            // a number truncates toward zero, -1 / NaN / nil refuse).
+            const STATE_ERR: &str = "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input";
             let dock_state = match a.first() {
-                None | Some(Value::Nil) => LEnumItem {
+                None => LEnumItem {
                     enum_type: "InitialDockState".into(),
                     name: "Right".into(),
                     value: 0,
                 },
-                Some(Value::Integer(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
-                Some(Value::Number(n)) => {
-                    LEnumItem::from_value("InitialDockState", *n as u32).ok_or_else(|| {
-                        rt_err("DockWidgetPluginGuiInfo.new first argument expects InitialDockState input")
-                    })?
-                }
+                Some(Value::Integer(n)) => u32::try_from(*n)
+                    .ok()
+                    .and_then(|n| LEnumItem::from_value("InitialDockState", n))
+                    .ok_or_else(|| rt_err(STATE_ERR))?,
+                Some(Value::Number(n)) => Some(n.trunc())
+                    .filter(|t| (0.0..=u32::MAX as f64).contains(t))
+                    .and_then(|t| LEnumItem::from_value("InitialDockState", t as u32))
+                    .ok_or_else(|| rt_err(STATE_ERR))?,
                 Some(v) => match ud::<LEnumItem>(v) {
                     Some(e) if e.enum_type == "InitialDockState" => e,
-                    _ => {
-                        return Err(rt_err(
-                            "DockWidgetPluginGuiInfo.new first argument expects InitialDockState input",
-                        ))
-                    }
+                    _ => return Err(rt_err(STATE_ERR)),
                 },
             };
-            let n = |i: usize| -> i32 {
-                let v = a.get(i).and_then(num).unwrap_or(0.0);
-                if v >= i32::MIN as f64 && v <= i32::MAX as f64 {
-                    v as i32
-                } else {
-                    i32::MIN
-                }
+            let flag = |i: usize, nth: &str, field: &str| match a.get(i) {
+                None => Ok(false),
+                Some(Value::Boolean(b)) => Ok(*b),
+                Some(_) => Err(rt_err(format!(
+                    "DockWidgetPluginGuiInfo.new {nth} arg should be a boolean for {field}."
+                ))),
             };
-            let truthy = |i: usize| !matches!(a.get(i), None | Some(Value::Nil | Value::Boolean(false)));
+            // (a size past the 32-bit range, NaN too, is its minimum:
+            // "FloatingXSize:2147483647" for 2147483647.5, "-2147483648" for 3e9)
+            let size = |i: usize, nth: &str, field: &str| -> LResult<i32> {
+                let v = match a.get(i) {
+                    None => return Ok(0),
+                    Some(Value::Integer(n)) => *n as f64,
+                    Some(Value::Number(n)) => *n,
+                    Some(_) => {
+                        return Err(rt_err(format!(
+                            "DockWidgetPluginGuiInfo.new {nth} argument expects an int for {field}."
+                        )))
+                    }
+                };
+                let t = v.trunc();
+                Ok(if (i32::MIN as f64..=i32::MAX as f64).contains(&t) { t as i32 } else { i32::MIN })
+            };
             Ok(LDockWidgetPluginGuiInfo {
                 initial_dock_state: dock_state,
-                initial_enabled: truthy(1),
-                initial_enabled_should_override_restore: truthy(2),
-                floating_x_size: n(3),
-                floating_y_size: n(4),
-                min_width: n(5),
-                min_height: n(6),
+                initial_enabled: flag(1, "second", "InitialEnabled")?,
+                initial_enabled_should_override_restore: flag(2, "third", "InitialEnabledShouldOverrideRestore")?,
+                floating_x_size: size(3, "fourth", "FloatingXSize")?,
+                floating_y_size: size(4, "fifth", "FloatingYSize")?,
+                min_width: size(5, "sixth", "MinWidth")?,
+                min_height: size(6, "seventh", "MinHeight")?,
             })
         })?,
     )?;
@@ -6287,6 +6308,10 @@ impl UserData for LSignal {
             };
             if let Some(prop) = raw.strip_prefix("Changed:") {
                 Ok(format!("Signal {prop}Changed"))
+            } else if let Some(tag) = raw.strip_prefix("TagAdded:") {
+                Ok(format!("Signal {tag}InstanceAdded"))
+            } else if let Some(tag) = raw.strip_prefix("TagRemoved:") {
+                Ok(format!("Signal {tag}InstanceRemoved"))
             } else {
                 Ok(format!("Signal {raw}"))
             }
@@ -6296,7 +6321,7 @@ impl UserData for LSignal {
 
 /// Zero-table, zero-heap-box inline tagged Luau userdata (`SIGNAL_TAG`) for all Instance signals
 /// (`part.Changed`, `part:GetPropertyChangedSignal(...)`, `RunService.Heartbeat`, `be.Event`, etc.).
-/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>()` matches via `inline_tag_aliases`.
+/// 16 bytes inline, `Copy`, zero Drop; `AnyUserData::is::<LSignal>` matches via `inline_tag_aliases`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LInstSignal {
     pub inst: rbx_dom_weak::types::Ref,
@@ -6334,6 +6359,9 @@ impl UserData for LInstSignal {
                         return crate::runtime::inst_value(lua, sig.inst);
                     }
                     if key == "__name" {
+                        if let Some(target) = crate::runtime::event_alias_target(sig.name.as_str()) {
+                            return Ok(Value::String(lua.create_string(target)?));
+                        }
                         return Ok(Value::String(lua.create_string(crate::runtime::sig_text(lua, sig.name.as_str()))?));
                     }
                     if let Ok(methods) = lua.named_registry_value::<Table>("rs_sig_methods") {
@@ -6401,6 +6429,7 @@ impl UserData for LInstSignal {
                                         let sig = p.read_unaligned();
                                         let lua = Lua::get_or_init_from_ptr(l);
                                         if sig.inst.is_some()
+                                            && crate::runtime::event_alias_target(sig.name.as_str()).is_none()
                                             && crate::runtime::connect_signal_fast(lua, l, sig.inst, sig.name, once)
                                         {
                                             return 1;
@@ -6480,6 +6509,10 @@ impl UserData for LInstSignal {
                         format!("Signal {prop}Changed")
                     } else if let Some(attr) = raw.strip_prefix("AttributeChanged:") {
                         format!("Signal {attr}AttributeChanged")
+                    } else if let Some(tag) = raw.strip_prefix("TagAdded:") {
+                        format!("Signal {tag}InstanceAdded")
+                    } else if let Some(tag) = raw.strip_prefix("TagRemoved:") {
+                        format!("Signal {tag}InstanceRemoved")
                     } else {
                         format!("Signal {raw}")
                     };
@@ -6671,6 +6704,90 @@ pub(crate) unsafe fn enum_push_cached_ustr(lua: &Lua, l: *mut mlua::ffi::lua_Sta
         }
     }
     false
+}
+
+/// Fast-path parser for `WorldRoot:BulkMoveTo`'s optional `eventMode` argument on the raw Luau stack.
+/// Returns `Some(false)` for `FireAllEvents`, `Some(true)` for `FireCFrameChanged`, or `None` to fall back.
+///
+/// # Safety
+/// `l` is a running thread of `lua` with at least 2 free stack slots.
+#[inline]
+pub(crate) unsafe fn bulk_move_mode_at(
+    lua: &Lua,
+    l: *mut mlua::ffi::lua_State,
+    idx: std::ffi::c_int,
+) -> Option<bool> {
+    use mlua::ffi;
+    unsafe {
+        match ffi::lua_type(l, idx) {
+            ffi::LUA_TNIL => Some(false),
+            ffi::LUA_TNUMBER => {
+                let iv = ffi::lua_tonumber(l, idx).floor();
+                if iv == 0.0 {
+                    Some(false)
+                } else if iv == 1.0 {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            ffi::LUA_TSTRING => {
+                let mut len = 0usize;
+                let p = ffi::lua_tolstring(l, idx, &mut len);
+                if p.is_null() {
+                    return None;
+                }
+                match std::slice::from_raw_parts(p as *const u8, len) {
+                    b"FireAllEvents" => Some(false),
+                    b"FireCFrameChanged" => Some(true),
+                    _ => None,
+                }
+            }
+            ffi::LUA_TUSERDATA => {
+                let arg_ptr = ffi::lua_topointer(l, idx);
+                let enum_type = rustudio_core::ukey!("BulkMoveMode");
+                let mut found_any = false;
+                if enum_push_cached_ustr(lua, l, enum_type, 1) {
+                    found_any = true;
+                    let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                    ffi::lua_pop(l, 1);
+                    if hit {
+                        return Some(true);
+                    }
+                }
+                if enum_push_cached_ustr(lua, l, enum_type, 0) {
+                    found_any = true;
+                    let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                    ffi::lua_pop(l, 1);
+                    if hit {
+                        return Some(false);
+                    }
+                }
+                if !found_any {
+                    // Enum.BulkMoveMode.* accessed via LEnum::index lives in rs_enum_items
+                    // but may not be registered in EnumItems yet; populate both singletons once.
+                    let _ = enum_value_of(lua, "BulkMoveMode", 0);
+                    let _ = enum_value_of(lua, "BulkMoveMode", 1);
+                    if enum_push_cached_ustr(lua, l, enum_type, 1) {
+                        let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                        ffi::lua_pop(l, 1);
+                        if hit {
+                            return Some(true);
+                        }
+                    }
+                    if enum_push_cached_ustr(lua, l, enum_type, 0) {
+                        let hit = ffi::lua_topointer(l, -1) == arg_ptr;
+                        ffi::lua_pop(l, 1);
+                        if hit {
+                            return Some(false);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

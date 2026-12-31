@@ -72,6 +72,9 @@ pub struct StudioSolver {
     /// Calls of `step` (harness skips count here, not in `ticks`).
     calls: u64,
     queue: Vec<LevelChange>,
+    /// Rate increases awaiting the last phase already integrated by a
+    /// coarse NextGen solve. These reuse the normal generation-checked queue.
+    deferred_levels: Vec<(u8, LevelChange)>,
     /// Assembly sleep (sleep.rs, SLEEP.md).
     pub sleep: super::sleep::SleepStage,
     /// Part serials (DOM order at load, then creation order) and each collider's: the
@@ -113,6 +116,7 @@ impl StudioSolver {
             ticks: 0,
             calls: 0,
             queue: Vec::new(),
+            deferred_levels: Vec::new(),
             sleep: Default::default(),
             part_serial: Default::default(),
             prim_id: Default::default(),
@@ -500,7 +504,9 @@ impl StudioSolver {
                     if no_collide.contains(&(ci.min(hi), ci.max(hi))) {
                         return false;
                     }
-                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact()) {
+                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact())
+                        || self.contacts.has_active_pair(ch, h)
+                    {
                         return false;
                     }
                     let ctx = rp::PairFilterContext {
@@ -535,9 +541,15 @@ impl StudioSolver {
                 continue;
             }
             let safe_toi = (toi - 1e-3).max(0.0);
-            let shift = delta * (safe_toi - 1.0);
-            self.bodies.pos[s] += shift;
-            self.bodies.com[s] += shift;
+            // Project out only the normal penetration past the impact plane so grazing
+            // slides preserve tangential motion, while head-on wall impacts clamp fully.
+            let remaining = delta * (1.0 - safe_toi);
+            let pen_n = remaining.dot(n);
+            if pen_n < 0.0 {
+                let shift = -n * pen_n;
+                self.bodies.pos[s] += shift;
+                self.bodies.com[s] += shift;
+            }
 
             if let (Some(c1), Some(c2)) = (world.colliders.get(hit_self), world.colliders.get(hit_other)) {
                 let (mu, e) = contact::mix(c1, c2);
@@ -551,7 +563,8 @@ impl StudioSolver {
                     let inv_m2 = other_dyn.map_or(0.0, |sl| self.bodies.inv_mass[sl as usize]);
                     let inv_sum = inv_m1 + inv_m2;
                     if inv_sum > 0.0 {
-                        let jn = -(1.0 + e) * vn / inv_sum;
+                        let e_eff = if -vn >= crate::physics::hum_body::RESTITUTION_MIN_SPEED { e } else { 0.0 };
+                        let jn = -(1.0 + e_eff) * vn / inv_sum;
                         let mut impulse = n * jn;
                         let vt = v_rel - n * vn;
                         let vt_len = vt.length();
@@ -623,6 +636,17 @@ impl StudioSolver {
         }
         let u = k as f32 / f32::from(span.level);
         Some((span.from_pos.lerp(span.to_pos, u), span.from_rot.slerp(span.to_rot, u).normalize()))
+    }
+
+    /// Turns a body's last solve with the body (a script's turn between two
+    /// solves): `shown_pose` goes on along it, turned.
+    pub fn turn_span(&mut self, b: rp::RigidBodyHandle, turn: Quat) {
+        let (i, g) = b.into_raw_parts();
+        let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) else { return };
+        if let Some(span) = p.span.as_mut() {
+            span.from_rot = (turn * span.from_rot).normalize();
+            span.to_rot = (turn * span.to_rot).normalize();
+        }
     }
 
     /// Touching pairs narrow.rs made alone (Stats.ContactsCount adds them to rapier's).
@@ -818,10 +842,17 @@ impl StudioSolver {
     /// connector, so the outcome does not depend on the split. Returns the rows.
     fn solve_islands(&mut self, h: f32, gravity: Vec3, phase: u8) -> usize {
         if self.path == SolverKind::StudioNextGen {
+            self.deferred_levels.retain(|&(last, change)| {
+                if phase != last {
+                    return true;
+                }
+                self.queue.push(change);
+                false
+            });
             let mut n = 0;
             for i in 0..self.islands.len() {
                 if self.islands.due[i] {
-                    n += self.solve_island_primal(i, h, gravity);
+                    n += self.solve_island_primal(i, h, gravity, phase);
                 }
             }
             return n;
@@ -969,11 +1000,15 @@ impl StudioSolver {
         }
     }
 
-    fn solve_island_primal(&mut self, i: usize, h: f32, gravity: Vec3) -> usize {
+    fn solve_island_primal(&mut self, i: usize, tick: f32, gravity: Vec3, phase: u8) -> usize {
+        // The scheduler visits a slower island only on its due tick. Forces,
+        // rows and pose integration must cover the whole interval on that tick.
+        let level = self.islands.level[i];
+        let h = tick * f32::from(level);
         let island = &self.islands.order[self.islands.start[i] as usize..self.islands.start[i + 1] as usize];
         self.local.set(&self.bodies, island);
         self.rows.clear();
-        external(island, &mut self.bodies, h, gravity);
+        external(island, &mut self.bodies, tick, level, gravity);
         rows::build_contact_rows_primal(i, &self.islands, &mut self.contacts, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         rows::build_joint_rows_primal(i, &self.islands, &self.joints, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         self.sys.assemble(island, &self.bodies, &self.rows, h);
@@ -984,9 +1019,38 @@ impl StudioSolver {
             let w = self.bodies.angvel[s];
             let com = self.bodies.com[s] + self.bodies.linvel[s] * h;
             let r = Quat::from_scaled_axis(w * h) * self.bodies.rot[s];
+            let pos = com - r * self.bodies.local_com[s];
+            let (idx, gen) = self.bodies.handle[s].into_raw_parts();
+            let p = &mut self.bodies.persist[idx as usize];
+            p.span = (level > 1 && self.env_phase.is_none()).then(|| SolveSpan {
+                from_pos: self.bodies.pos[s],
+                from_rot: self.bodies.rot[s],
+                to_pos: pos,
+                to_rot: r,
+                level,
+                tick: self.ticks.saturating_sub(1),
+            });
+            p.debounce = (p.debounce - i32::from(p.level)).max(0);
+            if p.level != level && !p.pending {
+                p.pending = true;
+                self.queue.push(LevelChange { idx, gen, ty: 1, level });
+            }
+            if self.cfg.max_level > 1 {
+                let slot0 = box_level(&self.bodies, s, self.bodies.linvel[s], w, &self.cfg);
+                if let Some(next) = arbiter(&mut self.bodies.persist[idx as usize], slot0, phase, &self.cfg) {
+                    let change = LevelChange { idx, gen, ty: 3, level: next };
+                    if next < level {
+                        // This solve advanced translation through all `level`
+                        // ticks. A finer solve inside it would count time twice.
+                        self.deferred_levels.push((phase + level - 1, change));
+                    } else {
+                        self.queue.push(change);
+                    }
+                }
+            }
             self.bodies.com[s] = com;
             self.bodies.rot[s] = r;
-            self.bodies.pos[s] = com - r * self.bodies.local_com[s];
+            self.bodies.pos[s] = pos;
             self.bodies.flags[s] |= flag::DIRTY;
         }
         self.local.unset(island);
@@ -1355,7 +1419,7 @@ fn enter_levels(bodies: &mut BodySet, phase: u8, cfg: &Config) {
 }
 
 /// Studio(b, out, p = cfg = 0.4) [J2]: Iw = R·I·Rᵀ; if every
-/// gs_k ≤ Iw_kk·4p the body's own Iw⁻¹ () is used, else Iw'_kk = Iw_kk +
+/// gs_k ≤ Iw_kk·4p the body's own Iw⁻¹ is used, else Iw'_kk = Iw_kk +
 /// clamp(gs_k − Iw_kk·4p, 0, Iw_kk·1000) and
 /// Iw'⁻¹ its inverse (Studio; a singular Iw' takes the diagonal's reciprocals).
 /// Returns (Iw'⁻¹, Some(Iw) when augmented).
@@ -1409,7 +1473,7 @@ fn free_velocity(b: &BodySet, s: usize, cfg: &LevelCfg, gravity: Vec3, damp: f32
     // Gravity is the force (0, −m·g, 0) seeded into body after every solve
     // (STEP §4.0, Studio); rustudio's GravityScale (the Humanoid's) scales it.
     // The Humanoid / movers' forces (rapier user force) stand for (STEP §1.4
-    // "Apply forces"); no impulse accumulator () is fed yet.
+    // "Apply forces"); no impulse accumulator is fed yet.
     let m = if im > 0.0 { 1.0 / im } else { 0.0 };
     let seed = gravity * m * b.gravity_scale[s];
     // 6: F = (F_asm + F_solver)·dt + J;  τ likewise (f32, per axis, in this order).
@@ -1743,14 +1807,21 @@ fn kinematic(bodies: &mut BodySet, h: f32) {
 }
 
 /// Next-gen path stand-in for the external forces (ITER owns it).
-fn external(island: &[u32], bodies: &mut BodySet, h: f32, gravity: Vec3) {
+fn external(island: &[u32], bodies: &mut BodySet, tick: f32, level: u8, gravity: Vec3) {
+    let h = tick * f32::from(level);
     for &s in island {
         let s = s as usize;
         if bodies.flags[s] & flag::DYNAMIC == 0 {
             continue;
         }
-        let a = gravity * bodies.gravity_scale[s] + bodies.force[s] * bodies.inv_mass[s];
-        bodies.linvel[s] += a * h;
+        // After a rate increase the first gravity impulse still spans the
+        // previous stride. Translation uses the new one (Studio 0.749 free
+        // body measurements, roblox-engine-emulator physics clock).
+        let p = &mut bodies.persist[bodies.handle[s].into_raw_parts().0 as usize];
+        let gravity_dt = tick * f32::from(level.max(p.last_stride));
+        p.last_stride = level;
+        let force = bodies.force[s] * bodies.inv_mass[s];
+        bodies.linvel[s] += gravity * bodies.gravity_scale[s] * gravity_dt + force * h;
         bodies.angvel[s] += bodies.inv_inertia_world[s] * bodies.torque[s] * h;
     }
 }

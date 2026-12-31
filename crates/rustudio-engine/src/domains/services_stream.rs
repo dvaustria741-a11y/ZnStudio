@@ -52,6 +52,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// WebSocket writes blocked this long (a peer that stopped reading) fail
 /// the connection: Error(0, "HttpError: TimedOut").
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a closed WebSocket waits for the server to end the connection
+/// (tests wait for a shorter one).
+const CLOSE_TIMEOUT: Duration =
+    if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(rustudio_core::mech::WEBSOCKET_CLOSE_TIMEOUT_S as u64) };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -274,7 +278,7 @@ pub fn send(id: u64, data: Vec<u8>) -> bool {
 }
 
 /// The script's Close: an open WebSocket sends its close frame and reports
-/// Closed when the server answers (or after 5 s); a WebSocket still
+/// Closed when the server answers (or after CLOSE_TIMEOUT); a WebSocket still
 /// connecting and a streamed HTTP response are cut at once (the worker
 /// drops its socket and ends) and Closed is reported.
 pub fn close(id: u64, kind: Kind) {
@@ -485,7 +489,7 @@ pub(super) fn ws_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) 
                 }
             }
         }
-        if closing.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
+        if closing.is_some_and(|t| t.elapsed() > CLOSE_TIMEOUT) {
             return push(id, Event::Closed);
         }
         match ws.read() {
@@ -853,7 +857,7 @@ mod tests {
         idle_server_accepting(answer).0
     }
 
-    /// `idle_server`, plus a receiver that gets () once the connection is
+    /// `idle_server`, plus a receiver that gets once the connection is
     /// accepted.
     fn idle_server_accepting(answer: &'static str) -> ((u16, Receiver<Instant>), Receiver<()>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1050,11 +1054,15 @@ mod tests {
         let url = format!("ws://127.0.0.1:{port}/close");
         let id = start(req(Kind::WebSocket, url.clone()));
         wait(id, |e| !e.is_empty());
+        let closed_at = Instant::now();
         close(id, Kind::WebSocket);
         assert!(!send(id, b"late".to_vec()), "Send after Close is refused");
         assert_eq!(got.recv_timeout(Duration::from_secs(2)).unwrap(), "close frame");
+        // The server keeps the connection, so Closed comes with the limit.
+        assert_eq!(rustudio_core::mech::WEBSOCKET_CLOSE_TIMEOUT_S, 5.0);
         let ev = wait(id, |e| !e.is_empty());
         assert_eq!(ev, vec![Event::Closed]);
+        assert!(closed_at.elapsed() >= CLOSE_TIMEOUT, "closed before the limit");
         assert!(within(2.0, || workers_for(&url) == 0), "worker still running");
         forget(id);
     }

@@ -21,7 +21,7 @@ use std::sync::mpsc;
 
 use glam::{DVec3, Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
-use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
+use rbx_dom_weak::types::{Enum, NetAssetRef, Ref, SharedString, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
 use super::csg::{self, Poly, Shape};
@@ -165,10 +165,27 @@ const COPIED: &[&str] = &[
     "BackSurface", "BottomSurface", "FrontSurface", "LeftSurface", "RightSurface", "TopSurface",
 ];
 
+/// Encoded union mesh payload: modern `SolidMeshHolder` when strictly closed
+/// 2-manifold, otherwise Studio-valid `CSGMDL` v5 (`MeshData2`)
+/// which has no manifold check so corner-touching walls don't
+/// fall back to Roblox's 1x1x1 unit cube.
+pub enum UnionMeshBlob {
+    SolidMesh(Vec<u8>),
+    MeshData2(Vec<u8>),
+}
+
+impl UnionMeshBlob {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::SolidMesh(b) | Self::MeshData2(b) => b,
+        }
+    }
+}
+
 pub struct Piece {
     pub xf: Xform,
     pub size: Vec3,
-    pub blob: Vec<u8>,
+    pub mesh: UnionMeshBlob,
     pub tris: usize,
     pub phys: PhysicalConfig,
 }
@@ -196,17 +213,35 @@ fn piece_in_str(
     if out.len() > MAX_TRIS {
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
-    let blob = csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let mesh = match rustudio_core::mesh::encode_solid_mesh_holder(&out) {
+        Ok(bytes) => UnionMeshBlob::SolidMesh(bytes),
+        Err(_) => {
+            let bytes = csg::csgmdl(&out).map_err(|_| {
+                "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string()
+            })?;
+            UnionMeshBlob::MeshData2(bytes)
+        }
+    };
     let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
     let mut positions = Vec::with_capacity(out.len() * 3);
     for (tri, _) in &out {
         positions.extend_from_slice(tri);
     }
     let phys = physics_mesh::build_physical_config_in_part_space(&positions, &[], size, collision_fidelity);
+    let pos = if centred {
+        let p = (rot.as_dmat3() * center).as_vec3();
+        Vec3::new(
+            if p.x.abs() < 1e-6 { 0.0 } else { p.x },
+            if p.y.abs() < 1e-6 { 0.0 } else { p.y },
+            if p.z.abs() < 1e-6 { 0.0 } else { p.z },
+        )
+    } else {
+        frame.pos
+    };
     Ok(Piece {
-        xf: if centred { Xform { pos: (rot.as_dmat3() * center).as_vec3(), rot } } else { frame },
+        xf: Xform { pos, rot },
         size,
-        blob,
+        mesh,
         tris: out.len(),
         phys,
     })
@@ -280,13 +315,22 @@ fn build_result_from_snapshot(
         .with_property("CFrame", Variant::CFrame(xf.to_cframe()))
         .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
         .with_property("InitialSize", Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z)))
-        .with_property("MeshData2", Variant::SharedString(SharedString::new(p.blob.clone())))
+        .with_property("FormFactor", Variant::Enum(Enum::from_u32(3)))
         .with_property("UsePartColor", Variant::Bool(false))
         .with_property("SmoothingAngle", Variant::Float32(snap.smoothing_angle))
         .with_property("TriangleCount", Variant::Int32(p.tris as i32))
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
-        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)));
+        .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)));
+    b = match &p.mesh {
+        UnionMeshBlob::SolidMesh(bytes) => {
+            b.with_property("SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes.clone())))
+        }
+        UnionMeshBlob::MeshData2(bytes) => {
+            b.with_property("MeshData2", Variant::SharedString(SharedString::new(bytes.clone())))
+        }
+    };
     for (k, v) in p.phys.dom_properties() {
         b = b.with_property(k, v);
     }
@@ -825,7 +869,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     };
     let id = format!("rbxtemp://rustudio/geometry/mesh/{n}");
-    rustudio_core::assets::register_generated(&id, p.blob.clone());
+    rustudio_core::assets::register_generated(&id, p.mesh.bytes().to_vec());
     let mut w = world(lua)?;
     let d = w.dm();
     let mut b = InstanceBuilder::new("MeshPart").with_name("MeshPart");
@@ -842,6 +886,7 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
         .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(fid.collision)))
         .with_property("RenderFidelity", Variant::Enum(Enum::from_u32(fid.render)))
         .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(fid.fluid)))
+        .with_property("FluidFidelityInternal", Variant::Enum(Enum::from_u32(fid.fluid)))
         .with_property("MeshId", Variant::ContentId(id.clone().into()))
         .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(id)));
     for (k, v) in p.phys.dom_properties() {
@@ -1159,7 +1204,17 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             if let Some(p) = built {
                 let s = p.size;
                 let sv = Variant::Vector3(rbx_dom_weak::types::Vector3::new(s.x, s.y, s.z));
-                store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(p.blob)))?;
+                match p.mesh {
+                    UnionMeshBlob::SolidMesh(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(bytes)))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(Vec::new())))?;
+                    }
+                    UnionMeshBlob::MeshData2(bytes) => {
+                        store_prop(lua, this, "SolidMeshHolder", Variant::NetAssetRef(NetAssetRef::new(Vec::new())))?;
+                        store_prop(lua, this, "MeshData2", Variant::SharedString(SharedString::new(bytes)))?;
+                    }
+                }
+                store_prop(lua, this, "FormFactor", Variant::Enum(Enum::from_u32(3)))?;
                 store_prop(lua, this, "TriangleCount", Variant::Int32(p.tris as i32))?;
                 store_prop(lua, this, "Size", sv.clone())?;
                 store_prop(lua, this, "InitialSize", sv)?;
@@ -1170,8 +1225,14 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
             Ok(MultiValue::new())
         }
         (c, "ApplyMesh") if c == "MeshPart" => {
-            let src = opt_inst(&a(0)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
-            let props: Vec<(&str, Variant)> = {
+            // A null Object passes argument conversion; ApplyMesh itself
+            // rejects it alongside instances of the wrong class.
+            let source = a(0);
+            let src = match source {
+                Value::Nil => return Err(rt_err("ApplyMesh requires an MeshPart object")),
+                _ => opt_inst(&source).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
+            };
+            let (props, editable_mesh_id): (Vec<(&str, Variant)>, Option<Variant>) = {
                 let w = world(lua)?;
                 let d = w.d();
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
@@ -1180,6 +1241,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 let mut list: Vec<(&str, Variant)> = [
                     "MeshContent",
                     "InitialSize",
+                    "MeshSize",
                     "CollisionFidelity",
                     "PhysicalConfigData",
                     "PhysicsData",
@@ -1196,11 +1258,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                     .collect();
                 // Keep MeshId populated alongside MeshContent for URI meshes
                 // (storing MeshContent alone clears legacy MeshId in store_prop),
-                // without clobbering an EditableMesh Object MeshContent.
+                // and preserve generated EditableMesh MeshIds without clobbering
+                // the Object MeshContent.
                 let is_object_content = list.iter().any(|(k, v)| {
                     *k == "MeshContent"
                         && matches!(v, Variant::Content(c) if c.as_object().is_some())
                 });
+                let mut editable_mesh_id = None;
                 if !is_object_content {
                     if let Some(v) = d.prop(src, "MeshId") {
                         if rustudio_core::doc::content_string(Some(v.clone()))
@@ -1209,11 +1273,24 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                             list.push(("MeshId", v));
                         }
                     }
+                } else if let Some(v) = d.prop(src, "MeshId") {
+                    if rustudio_core::doc::content_string(Some(v.clone()))
+                        .is_some_and(|s| s.starts_with(rustudio_core::editable_source::MESH_OBJ_PREFIX))
+                    {
+                        editable_mesh_id = Some(v);
+                    }
                 }
-                list
+                (list, editable_mesh_id)
             };
             for (k, v) in props {
                 store_prop(lua, this, k, v)?;
+            }
+            if let Some(v) = editable_mesh_id {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(this) {
+                    inst.properties.insert(rbx_dom_weak::ustr("MeshId"), v);
+                }
+                w.dm().mark_prop(this, rbx_dom_weak::ustr("MeshId"));
             }
             crate::runtime::editable::link_like(src, this);
             rustudio_render::skin::forget_lookup(this);
@@ -1242,9 +1319,10 @@ fn ops_begin(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     }
 }
 
-/// `__geo_ops_poll(id)`: returns `(false)` while the worker is still running,
-/// `(true, true, result)` on completion, or `(true, false, err)` on failure.
-fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
+/// `__geo_ops_poll(id)` / `__geo_ops_wait(id)`: returns `(false)` while the
+/// worker is still running (when `wait_sync` is false), `(true, true, result)`
+/// on completion, or `(true, false, err)` on failure.
+fn ops_poll(lua: &Lua, id: u64, wait_sync: bool) -> mlua::Result<MultiValue> {
     let outcome = {
         let mut jobs = lua.app_data_mut::<CsgJobs>().unwrap();
         let Some(job) = jobs.pending.get(&id) else {
@@ -1254,7 +1332,7 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
                 Value::String(lua.create_string("CSG job not found")?),
             ]));
         };
-        let polled = if cfg!(test) {
+        let polled = if wait_sync || cfg!(test) {
             match job.rx.recv() {
                 Ok(v) => Some(v),
                 Err(_) => Some(Err("CSG worker exited unexpectedly".into())),
@@ -1356,19 +1434,36 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     g.set(
         "__geo_ops_poll",
-        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64))?,
+        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64, false))?,
+    )?;
+    g.set(
+        "__geo_ops_wait",
+        lua.create_function(|lua, id: f64| ops_poll(lua, id as u64, true))?,
+    )?;
+    g.set(
+        "__geo_ops_sync_allowed",
+        lua.create_function(|_, ()| Ok(super::super::world::procedural_model::is_evaluating()))?,
     )?;
     lua.load(
         r#"
 local M = __rs_lua_methods
 local begin_op = __geo_ops_begin
 local poll_op = __geo_ops_poll
+local wait_op = __geo_ops_wait
+local sync_allowed = __geo_ops_sync_allowed
 for _, name in {"UnionAsync", "SubtractAsync", "IntersectAsync", "FragmentAsync", "SweepPartAsync", "BakeToMeshAsync", "GetSurfaceSlotsAsync"} do
     M[name] = function(self, ...)
         local ok, id_or_err = begin_op(name, self, ...)
         if not ok then
-            task.wait()
+            if coroutine.isyieldable() and not sync_allowed() then
+                task.wait()
+            end
             error(id_or_err, 0)
+        end
+        if sync_allowed() then
+            local _, rok, res = wait_op(id_or_err)
+            if not rok then error(res, 0) end
+            return res
         end
         if not coroutine.isyieldable() then
             error("thread is not yieldable", 0)

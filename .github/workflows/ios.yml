@@ -17,6 +17,8 @@ permissions:
   contents: read
 
 env:
+  # The same as in ci.yml: they are part of the cache key.
+  CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -26,11 +28,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust
         with:
           targets: ${{ inputs.target == 'simulator' && 'aarch64-apple-ios-sim' || 'aarch64-apple-ios' }}
-
-      - uses: Swatinem/rust-cache@v2
+          # The cache ci.yml's ios-release job saves on main.
+          shared-key: ios-release
 
       - name: Install XcodeGen
         run: brew install xcodegen

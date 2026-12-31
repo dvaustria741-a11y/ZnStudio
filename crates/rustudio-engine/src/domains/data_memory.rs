@@ -57,11 +57,20 @@ local function open(self,class,name,invisibility)
     if class=='MemoryStoreDistributedCounter' and (not localMode or typeof(self)=='Instance') then
         error('MemoryStoreDistributedCounter is not enabled.',0)
     end
+    -- A client gets no handle (REE tools/parity/expected/stores_sync.txt: GetQueue,
+    -- GetSortedMap and GetHashMap after their argument checks, no children made).
+    if not game:GetService('RunService'):IsServer() then
+        error('MemoryStoreService must be called from a Server.',0)
+    end
     if not localMode then
         if game.PlaceId==0 then error('You must publish this place to use MemoryStoreService.',0) end
         error('rustudio: session MemoryStore backend is not implemented',0)
     end
-    name=tostring(name)
+    -- (a name casts as a DataStore's does: every table is "{}", so an empty
+    -- table and an array name one map; REE server stores_sync "memory
+    -- children ok number 13", "GetDataStore table ... '{}'")
+    local t=typeof(name)
+    name=if t=='table' then '{}' elseif t=='Instance' then 'Instance' elseif t=='EnumItem' then name.Name else tostring(name)
     local namespace=class..':'..name
     if by_key[namespace] then
         local obj=by_key[namespace]
@@ -152,13 +161,16 @@ end
 for _,class in {'MemoryStoreHashMap','MemoryStoreSortedMap'} do
     local sorted=class=='MemoryStoreSortedMap'
     wrap(class,'GetAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);local r=d[k];if not r then return nil end;if sorted then return copy(r.value),r.sortKey end;return copy(r.value) end)
-    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);local value=copy(v);sortKey(sk);consume(1);task.wait();local d=data(self);local existed=d[k]~=nil;put(d,k,value,ttl,sorted and sk or nil,class);return existed end)
+    -- (the nesting check first: remote_xfer::check_nesting, REE table_depth
+    -- "sortedmap-set deepest 300", "sortedmap-update deepest 295")
+    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);__rs_nesting(v,1);local value=copy(v);sortKey(sk);consume(1);task.wait();local d=data(self);local existed=d[k]~=nil;put(d,k,value,ttl,sorted and sk or nil,class);return existed end)
     wrap(class,'RemoveAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);d[k]=nil end)
     wrap(class,'UpdateAsync',function(self,k,fn,ttl)
         key(k);expiration(ttl);if type(fn)~='function' then error('Unable to cast value to Function',0) end;consume(1);task.wait()
         while true do
             local d=data(self);local before=d[k];local ok,v,sk=pcall(fn,before and copy(before.value),before and before.sortKey);if not ok then error('TransformCallbackFailed: Failed to invoke transformation function.',0)end
             if v==nil then return nil end
+            __rs_nesting(v,6)
             consume(1);if d[k]==before then put(d,k,v,ttl,sorted and sk or nil,class);if sorted then return copy(v),sk end;return copy(v) end
         end
     end)
@@ -198,7 +210,7 @@ wrap('MemoryStoreHashMap','ListItemsAsync',function(self,n)
 end)
 wrap('MemoryStoreQueue','AddAsync',function(self,v,ttl,priority)
     expiration(ttl);priority=priority or 0;if type(priority)~='number' or priority~=priority or math.abs(priority)==math.huge then error('InvalidRequest: Invalid priority.',0) end
-    local value=copy(v);consume(1);task.wait();local d=data(self);serial+=1;local bytes=valueBytes(value);reserve(d,serial,bytes,'MemoryStoreQueue');d[serial]={value=value,bytes=bytes,priority=priority,sequence=serial,expires=now()+expiration(ttl),invisibleUntil=0}
+    __rs_nesting(v,1);local value=copy(v);consume(1);task.wait();local d=data(self);serial+=1;local bytes=valueBytes(value);reserve(d,serial,bytes,'MemoryStoreQueue');d[serial]={value=value,bytes=bytes,priority=priority,sequence=serial,expires=now()+expiration(ttl),invisibleUntil=0}
 end)
 wrap('MemoryStoreQueue','ReadAsync',function(self,n,allOrNothing,timeout)
     count(n,100);timeout=timeout or -1;if type(timeout)~='number' or timeout~=timeout or timeout< -1 then error('InvalidRequest: Invalid wait timeout.',0) end
@@ -232,7 +244,7 @@ mod tests {
     fn setup(local: bool) -> Lua {
         let lua = Lua::new();
         lua.load(r#"
-__rs_lua_methods={}; game={PlaceId=0};clock=0;task={wait=function()end}
+__rs_lua_methods={}; game={PlaceId=0,GetService=function()return {IsServer=function()return true end}end};clock=0;task={wait=function()end};function __rs_nesting()end
 function create(class)return setmetatable({ClassName=class},{__index=function(_,k)return __rs_lua_methods[k]end})end
 function register(obj,pages)obj.pages=pages end
 function now()return clock end
@@ -326,7 +338,7 @@ for i=1,998 do h:GetAsync('missing')end;assert(not pcall(h.GetAsync,h,'missing')
     fn memory_capacity_tracks_eight_day_population_peak() {
         let lua = setup(true);
         lua.load(r#"
-local people={};function game:GetService()return {GetPlayers=function()return people end}end
+local people={};function game:GetService()return {GetPlayers=function()return people end,IsServer=function()return true end}end
 for i=1,100 do people[i]=i end
 local h=service:GetHashMap('population');for i=1,4 do h:SetAsync(tostring(i),string.rep('x',32760),3888000)end
 people={};clock=1;h:SetAsync('kept','yes',3888000)

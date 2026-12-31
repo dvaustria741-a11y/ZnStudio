@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use rustudio_player::game::Game;
 
+rustudio_core::isolate_tests!();
+
 fn origin(place_id: u64, universe_id: u64) -> rustudio_account::CloudOrigin {
     rustudio_account::CloudOrigin { place_id, universe_id, ..Default::default() }
 }

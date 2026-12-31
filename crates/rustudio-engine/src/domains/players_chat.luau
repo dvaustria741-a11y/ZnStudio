@@ -6,7 +6,8 @@ local M, R = ...
 -- R: Rust helpers (players_chat.rs `install`):
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
---   load_character(player), kick(player, message), pages(inst, rows, size),
+--   load_character(player), defers(event) -> whether its handlers run deferred,
+--   kick(player, message), pages(inst, rows, size),
 --   text_source_of(channel, user_id), text_channels(root)
 
 -- Services are looked up when used (this loads before `game` exists).
@@ -216,6 +217,10 @@ local function ensure_friend_list(player, probe_uid)
 		fail("thread is not yieldable")
 	end
 	if not st.done then
+		-- (the answer is on its way however soon an offline one comes: the
+		-- asker waits at least a resumption, REE loopback
+		-- player_friends_refused "after IsFriendsWithAsync 5 passes yielded")
+		task.wait()
 		local v, err = web("friend", player.UserId, probe_uid or 1)
 		if v == nil then
 			st.err = norm_http_err(err)
@@ -365,11 +370,37 @@ M.GetFriendsInUniverseAsync = function(self)
 end
 M.GetFriendsWhoPlayedAsync = function(self) return {} end
 
--- LoadCharacter: server only; yields until the new character is added.
+-- Whether a load of `player`'s character takes the avatar's appearance: no
+-- StarterCharacter, and a description given or the player's and
+-- StarterPlayer's appearance on (REE server.luau Load).
+local function takes_appearance(player, desc)
+	local sp = svc.StarterPlayer
+	local template = sp and sp:FindFirstChild("StarterCharacter")
+	if template and template:IsA("Model") then return false end
+	if desc then return true end
+	return player.CanLoadCharacterAppearance and (sp == nil or sp.LoadCharacterAppearance)
+end
+
+-- LoadCharacter: server only; yields until the new character is added. With
+-- immediate signals the whole spawn is over by then, its handlers run and the
+-- PlayerGui reset; with deferred ones it returns before any handler (measured
+-- in Studio Play 2026-12-22).
+local next_load_seq = 0
 local function load_character(self, desc)
 	if not on_server() then fail("LoadCharacter can only be called by the backend server") end
 	if not is_a(self, "Player") then fail("Expected ':' not '.' calling member function LoadCharacter") end
 	if self.Parent == nil then fail("Player:LoadCharacter() failed because the player is no longer in the game") end
+	-- (the web unreachable: an R15 load that takes the avatar's appearance
+	-- waits for the avatar request to fail, mech.rs
+	-- NO_WEB_LOAD_APPEARANCE_FRAMES with this frame's request; REE
+	-- loopback/character_appearance_offline "load: returned after 118 to 126 frames")
+	local _, frames = R.no_web()
+	local sp = svc.StarterPlayer
+	if frames and desc == nil and takes_appearance(self, nil)
+		and not (sp and sp.GameSettingsAvatar == Enum.GameAvatarType.R6) then
+		for _ = 1, frames - 1 do task.wait() end
+		if self.Parent == nil then return end
+	end
 	local done = false
 	local conn
 	conn = self.CharacterAdded:Connect(function(char)
@@ -385,12 +416,34 @@ local function load_character(self, desc)
 			end
 		end
 	end)
-	R.load_character(self)
-	local t0 = os.clock()
-	while not done do
-		task.wait()
+	next_load_seq += 1
+	local my_seq = next_load_seq
+	R.load_character(self, my_seq)
+	if side() == "Run" then
 		-- A Run (F8) session has no character pipeline.
-		if side() == "Run" and os.clock() - t0 > 5 then conn:Disconnect(); return end
+		local t0 = os.clock()
+		while not done do
+			task.wait()
+			if os.clock() - t0 > 5 then conn:Disconnect(); return end
+		end
+		return
+	end
+	-- (it returns as the character spawns, at the end of this frame: the
+	-- caller reads it where it was put; REE loopback/character_load "no
+	-- appearance: true, waits no frame", character_r15 "root at 0.000 103.010")
+	if not done then
+		if R.defers("CharacterAdded") then
+			self.CharacterAdded:Wait()
+		else
+			-- Wait for our own sequence so a nested LoadCharacter() from a
+			-- CharacterAdded / CharacterRemoving handler isn't woken by the
+			-- outer respawn finishing on the current frame.
+			local spawned = __rs_new_signal(self, "__rs_character_loaded")
+			while true do
+				local seq = spawned:Wait()
+				if seq == my_seq or seq == nil or self.Parent == nil then break end
+			end
+		end
 	end
 end
 M.LoadCharacter = function(self) load_character(self) end
@@ -615,6 +668,11 @@ M.GetCharacterAppearanceInfoAsync = function(self, uid)
 	return R.call_players(self, "GetCharacterAppearanceInfoAsync", uid)
 end
 M.GetHumanoidDescriptionFromUserId = function(self, uid)
+	local wait = R.no_web()
+	if wait then
+		task.wait(wait)
+		fail("Players:GetHumanoidDescriptionFromUserId() failed because HTTP unknown error (HttpError: ConnectFail)")
+	end
 	await_prefetch(R.prefetch_user(uid, true))
 	return R.call_players(self, "GetHumanoidDescriptionFromUserId", uid)
 end
@@ -1185,6 +1243,10 @@ M.SendAsync = function(self, text, metadata)
 			id = msg_id,
 			target_uid = 0,
 		})
+		-- Matches Studio: the call hadn't returned 20 s after a command was
+		-- sent. Nothing keeps the thread, so it's collected as any other that
+		-- yields for good.
+		coroutine.yield()
 		return m
 	end
 
@@ -1730,20 +1792,163 @@ local function client_setup(dt)
 	return ui ~= nil or pending_whisper ~= nil or not client_ready or (not ui and not expchat_target_synced)
 end
 
+-- Players whose PlayerGui a spawn filled are tracked by Ref in Rust
+-- (`R.gui_spawned` / `R.mark_gui_spawned`) so Luau GC of an unreferenced
+-- Player userdata cannot forget the initial spawn.
+
+-- A server script's Character write (players_chat.rs character_write): the
+-- old character is destroyed a second on, as a departed player's is, unless
+-- Workspace.PlayerCharacterDestroyBehavior is Disabled (REE
+-- loopback/character_write "destroyed: M1 1.0").
+-- A kicked player with no client of the session: Parent, Character and
+-- GetPlayers stay as they were; at the first frame that starts more than a
+-- second after the call its connection closes, and it leaves at the next
+-- frame (REE services/players.rs kick, network_step: 62 frames at 60 Hz). A
+-- second Kick changes nothing.
+local kicking = setmetatable({}, { __mode = "k" })
+function __rs_kick_leave(player)
+	if kicking[player] then return end
+	kicking[player] = true
+	local called = time()
+	task.spawn(function()
+		local beat = game:GetService("RunService").Heartbeat
+		repeat beat:Wait() until time() - called > 1
+		beat:Wait()
+		if player.Parent ~= nil then
+			pcall(function() player.Parent = nil end)
+		end
+	end)
+end
+
+-- A player that left: destroyed five seconds on (REE services/players.rs
+-- PLAYER_LIFETIME; Disabled keeps it).
+function __rs_player_retire(player)
+	local ok, behavior = pcall(function() return workspace.PlayerCharacterDestroyBehavior end)
+	if ok and behavior == Enum.PlayerCharacterDestroyBehavior.Disabled then return end
+	task.delay(5, function()
+		pcall(player.Destroy, player)
+	end)
+end
+
+function __rs_character_retire(character)
+	local ok, behavior = pcall(function() return workspace.PlayerCharacterDestroyBehavior end)
+	if ok and behavior == Enum.PlayerCharacterDestroyBehavior.Disabled then return end
+	task.delay(1, function()
+		pcall(character.Destroy, character)
+	end)
+end
+
+-- Its new Backpack: the old one destroyed, a new one holding copies of
+-- StarterPack's children, then of the player's StarterGear's (REE
+-- services/players.rs respawn_backpack).
+function __rs_respawn_backpack(player)
+	local old = player:FindFirstChildOfClass("Backpack")
+	if old then old:Destroy() end
+	local pack = R.create("Backpack")
+	pack.Name = "Backpack"
+	for _, source in { game:FindService("StarterPack"), player:FindFirstChildOfClass("StarterGear") } do
+		for _, child in source:GetChildren() do
+			local copy = child:Clone()
+			if copy then copy.Parent = pack end
+		end
+	end
+	pack.Parent = player
+end
+
+-- Its PlayerGui, the new character in the DataModel: the guis that reset
+-- on spawn destroyed, the last first, then StarterGui's copied in again in
+-- its order; the player's first spawn copies all of StarterGui's. Any gui
+-- but a LayerCollector whose ResetOnSpawn is false resets (REE
+-- services/players.rs reset_player_gui). With StarterGui's
+-- ResetPlayerGuiOnSpawn off, only the first spawn does anything (measured in
+-- Studio Play 2026-12-22).
+function __rs_spawn_player_gui(player)
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	if not gui then return end
+	local function resets(x)
+		return not (x:IsA("LayerCollector") and not x.ResetOnSpawn)
+	end
+	local starter = game:FindService("StarterGui")
+	local first = not R.gui_spawned(player)
+	R.mark_gui_spawned(player)
+	if not first and starter and not starter.ResetPlayerGuiOnSpawn then return end
+	if not first then
+		local kids = gui:GetChildren()
+		for i = #kids, 1, -1 do
+			if resets(kids[i]) then kids[i]:Destroy() end
+		end
+	end
+	if starter then
+		for _, child in starter:GetChildren() do
+			if first or resets(child) then
+				local copy = child:Clone()
+				if copy then copy.Parent = gui end
+			end
+		end
+	end
+end
+
+-- Whether a spawn has already filled this player's PlayerGui. After a
+-- character a script set, a loaded one is not the player's first (play.rs).
+function __rs_player_gui_spawned(player)
+	return R.gui_spawned(player)
+end
+
+-- When a script sets a Character that isn't in the DataModel yet, the
+-- PlayerGui resets once it is parented (measured in Studio Play 2026-12-22).
+function __rs_player_gui_waits(player, character)
+	local waiting
+	waiting = character.AncestryChanged:Connect(function()
+		if not character:IsDescendantOf(game) then return end
+		waiting:Disconnect()
+		if player.Character == character then __rs_spawn_player_gui(player) end
+	end)
+end
+
 -- The engine queues this after constructing an avatar and dispatching server
 -- CharacterAdded. Assigning Player.Character in Luau does not load an appearance.
 function __rs_character_appearance_loaded(player, character)
+	R.mark_gui_spawned(player)
 	if player.Character ~= character then return end
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid and not humanoid:FindFirstChildOfClass("HumanoidDescription") then
+		-- (a load without the appearance has no description and fires no
+		-- CharacterAppearanceLoaded: REE loopback/character_load "no
+		-- appearance events")
+		if not takes_appearance(player, nil) then
+			R.appearance_loaded(player)
+			return
+		end
 		local ok, description = pcall(function()
-			local sp = svc.StarterPlayer
-			if not player.CanLoadCharacterAppearance or (sp and not sp.LoadCharacterAppearance) then
-				return R.create("HumanoidDescription")
+			if R.no_web() then
+				-- (the web unreachable: a blank description in the classic
+				-- colours, as the character's body; REE server.luau R.AppearanceOf)
+				local d = R.create("HumanoidDescription")
+				if humanoid.RigType == Enum.HumanoidRigType.R15 then
+					local yellow, blue, green = Color3.fromRGB(245, 205, 48), Color3.fromRGB(13, 105, 172), Color3.fromRGB(164, 189, 71)
+					d.HeadColor, d.LeftArmColor, d.RightArmColor = yellow, yellow, yellow
+					d.TorsoColor = blue
+					d.LeftLegColor, d.RightLegColor = green, green
+				end
+				return d
 			end
 			return svc.Players:GetHumanoidDescriptionFromUserIdAsync(player.CharacterAppearanceId)
 		end)
 		if ok and description and player.Character == character then
+			-- (R15's scale values before it, in the order a server makes
+			-- them: REE rigs.luau Dress)
+			if humanoid.RigType == Enum.HumanoidRigType.R15 then
+				for _, pair in { { "BodyTypeScale", "BodyTypeScale" }, { "BodyProportionScale", "ProportionScale" },
+					{ "BodyWidthScale", "WidthScale" }, { "BodyHeightScale", "HeightScale" },
+					{ "BodyDepthScale", "DepthScale" }, { "HeadScale", "HeadScale" } } do
+					if humanoid:FindFirstChild(pair[1]) == nil then
+						local v = R.create("NumberValue")
+						v.Name = pair[1]
+						v.Value = description[pair[2]]
+						v.Parent = humanoid
+					end
+				end
+			end
 			description.Name = "HumanoidDescription"
 			description.Parent = humanoid
 		end

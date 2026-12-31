@@ -1,19 +1,41 @@
 //! Local files and explicit ID fallbacks. Never feed them to the inventory,
 //! delivery or permission APIs. Only a confirmed selection enters the pool.
-use super::{natural_cmp, Action, AssetKind, AssetManager, Scope, SortBy, SortDir, ViewMode};
+use super::{
+    contains_ascii_ci, natural_cmp, Action, AssetKind, AssetManager, Scope, SortBy, SortDir,
+    ViewMode,
+};
 use crate::app::{Editor, Tab};
 use egui::{Color32, Rect, Vec2};
+use rbx_dom_weak::types::Variant;
 use rustudio_account::{cloud::UploadedAsset, CloudApi, Endpoints};
 use rustudio_core::{
-    doc::Document,
-    local_assets::{self, Kind, LocalAsset, NativeMesh, Upload},
+    doc::{Document, Mark},
+    local_assets::{self, Kind, LocalAsset, NativeMesh, PreparedMesh, Upload},
+    mesh,
+    time::{Duration, Instant},
 };
+
+const LOCAL_RESCAN: Duration = Duration::from_secs(1);
 use rustudio_engine::theme;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc::{channel, Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{channel, Receiver, Sender, TryRecvError},
+        Arc,
+    },
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+const UPLOAD_CONCURRENCY: usize = 8;
+const PACK_MAX_TRIS: usize = 32_000;
+const PACK_MAX_MESHES: usize = 32;
+const PACK_MAX_BYTES: usize = 5_500_000;
+/// Roblox's GLB importer clamps any scene whose bounding extent exceeds 2048
+/// studs, which would shrink every other mesh in the same pack. Keep oversized
+/// meshes (or packs whose combined span would exceed this) in separate uploads.
+const PACK_MAX_EXTENT: f32 = 2000.0;
 
 // Save As can change the base of every relative path without editing a property.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +43,7 @@ pub(super) struct Stamp {
     document: u64,
     revision: u64,
     folder: Option<PathBuf>,
+    journal: u64,
 }
 
 impl Stamp {
@@ -29,20 +52,84 @@ impl Stamp {
             && self.revision == doc.place_revision
             && self.folder.as_deref() == doc.path.as_deref().and_then(|p| p.parent())
     }
+
+    fn same_doc_and_folder(&self, doc: &Document) -> bool {
+        self.document == doc.id
+            && self.folder.as_deref() == doc.path.as_deref().and_then(|p| p.parent())
+    }
+}
+
+fn local_marks_need_rescan(doc: &Document, since_journal: u64) -> bool {
+    let Some(marks) = doc.marks_since(since_journal) else {
+        return true;
+    };
+    for &mark in marks {
+        match mark {
+            Mark::Tree(_) => return true,
+            Mark::Prop(r, prop) => {
+                let pname = prop.as_str();
+                if matches!(pname, "Size" | "size" | "Source") {
+                    return true;
+                }
+                let val = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&prop));
+                match val {
+                    None | Some(Variant::Content(_) | Variant::ContentId(_) | Variant::String(_)) => {
+                        return true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LocalScanDone {
+    gen: u64,
+    stamp: Stamp,
+    rows: Vec<LocalAsset>,
+    warnings: Vec<local_assets::PublishWarning>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalVisibleKey {
+    rows_gen: u64,
+    query: String,
+    filters: Vec<&'static str>,
+    sort_by: SortBy,
+    sort_dir: SortDir,
+}
+
+#[derive(Default)]
+struct LocalVisibleCache {
+    key: Option<LocalVisibleKey>,
+    indices: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Local {
     pub(super) stamp: Option<Stamp>,
     pub(super) rows: Vec<LocalAsset>,
+    rows_gen: u64,
+    pub(super) warnings: Vec<local_assets::PublishWarning>,
     pub(super) filters: Vec<&'static str>,
     pub(super) sort_by: SortBy,
     pub(super) sort_dir: SortDir,
+    visible_cache: LocalVisibleCache,
+    last_scanned: Option<Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_gen: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    scan_rx: Option<Receiver<LocalScanDone>>,
     focused: Option<usize>,
     selected: HashSet<usize>,
     anchor: Option<usize>,
     playing: bool,
     batch: Option<Batch>,
+    // Detached receivers from cancelled/interrupted batches so late receipts
+    // from already-in-flight uploads still land in `known` and `recent_uploads`.
+    orphaned: Vec<OrphanedBatch>,
     // Preserve confirmed IDs for Undo and delayed Decal resolution within this session.
     known: HashMap<(Option<u64>, Kind, String), Published>,
     errors: HashMap<String, String>,
@@ -50,15 +137,18 @@ pub(super) struct Local {
 }
 
 /// Retain the parent receipt even when the child is still processing.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Published {
     asset_id: u64,
     target: Option<u64>,
     native_mesh: Option<NativeMesh>,
+    pack_node: Option<String>,
+    uploaded_initial_size: Option<[f32; 3]>,
+    original_mesh_extent: Option<[f32; 3]>,
 }
 
 impl Published {
-    fn new(kind: Kind, created: UploadedAsset, file: &Upload) -> Self {
+    fn new(kind: Kind, created: UploadedAsset, file: &Upload, original_mesh_extent: Option<[f32; 3]>) -> Self {
         let target = match kind {
             Kind::Image => created.image_asset_id,
             Kind::Mesh => None,
@@ -68,14 +158,36 @@ impl Published {
             asset_id: created.asset_id,
             target,
             native_mesh: file.native_mesh(),
+            pack_node: None,
+            uploaded_initial_size: None,
+            original_mesh_extent,
         }
     }
 
     fn resolve_mesh(&mut self, bytes: &[u8]) {
-        self.target = match self.native_mesh {
-            Some(original) => original.matches(bytes).then_some(self.asset_id),
-            None => local_assets::model_mesh_id(bytes, self.asset_id),
-        };
+        match (&self.native_mesh, &self.pack_node) {
+            (Some(original), _) => {
+                self.target = original.matches(bytes).then_some(self.asset_id);
+            }
+            (None, Some(node)) => {
+                if let Some(info) = local_assets::model_mesh_infos(bytes, self.asset_id)
+                    .and_then(|map| map.get(node).copied())
+                {
+                    self.target = Some(info.id);
+                    self.uploaded_initial_size = info.initial_size;
+                } else {
+                    self.target = None;
+                }
+            }
+            (None, None) => {
+                if let Some(info) = local_assets::model_mesh_info(bytes, self.asset_id) {
+                    self.target = Some(info.id);
+                    self.uploaded_initial_size = info.initial_size;
+                } else {
+                    self.target = None;
+                }
+            }
+        }
     }
 }
 
@@ -88,11 +200,50 @@ fn create_error(file: &Upload, error: String) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn download_model_with_retry(
+    api: &CloudApi,
+    asset_id: u64,
+    cancel: Option<&AtomicBool>,
+    mut try_resolve: impl FnMut(&[u8]) -> bool,
+) {
+    #[cfg(test)]
+    let delays: &[u64] = &[];
+    #[cfg(not(test))]
+    let delays: &[u64] = &[150, 350, 750, 1500];
+    for attempt in 0..=delays.len() {
+        if let Ok((bytes, _)) = api.download(asset_id, None) {
+            if try_resolve(&bytes) {
+                return;
+            }
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return;
+        }
+        if let Some(&ms) = delays.get(attempt) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn publish(
     api: &CloudApi,
     row: &LocalAsset,
     group: Option<u64>,
     prior: Option<Published>,
+) -> Result<Published, String> {
+    publish_with_cancel(api, row, group, prior, None, None, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_with_cancel(
+    api: &CloudApi,
+    row: &LocalAsset,
+    group: Option<u64>,
+    prior: Option<Published>,
+    prepared: Option<Upload>,
+    original_mesh_extent: Option<[f32; 3]>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Published, String> {
     let kind = row.kind.clone()?;
     if !row.current() {
@@ -101,24 +252,490 @@ fn publish(
     let mut result = match prior {
         Some(saved) => saved,
         None => {
-            let file = Upload::prepare(row, crate::mesh_export::local_mesh_glb)?;
+            let (file, orig_ext) = match prepared {
+                Some(file) => (file, original_mesh_extent),
+                None if kind == Kind::Mesh => match Upload::prepare_mesh(row)? {
+                    PreparedMesh::Native(upload) => (upload, None),
+                    PreparedMesh::Static(m) => {
+                        let ext = (m.max - m.min).to_array();
+                        (Upload::packed_mesh_glb(crate::mesh_export::local_mesh_glb(&m)?), Some(ext))
+                    }
+                },
+                None => (Upload::prepare(row, crate::mesh_export::local_mesh_glb)?, None),
+            };
             let created = api
                 .upload_asset_ex_once(&file.request(&row.name, group))
                 .map_err(|e| create_error(&file, e.0))?;
-            Published::new(kind, created, &file)
+            Published::new(kind, created, &file, orig_ext)
         }
     };
     if result.target.is_none() {
         let id = result.asset_id;
         if kind == Kind::Mesh {
-            if let Ok((bytes, _)) = api.download(id, None) {
-                result.resolve_mesh(&bytes);
-            }
-        } else if kind == Kind::Image && prior.is_some() {
-            result.target = api.resolve_decal_image_id(id);
+            download_model_with_retry(api, id, cancel, |bytes| {
+                result.resolve_mesh(bytes);
+                result.target.is_some()
+            });
+        } else if kind == Kind::Image {
+            download_model_with_retry(api, id, cancel, |bytes| {
+                result.target = local_assets::decal_image_id(bytes, id);
+                result.target.is_some()
+            });
         }
     }
     Ok(result)
+}
+
+/// Resolve one reviewed input on the detached Auto Setup snapshot only.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn publish_setup_dependency<'a>(
+    api: &CloudApi,
+    row: &'a LocalAsset,
+    group: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<local_assets::ResolvedAsset<'a>, String> {
+    let result = publish_with_cancel(api, row, group, None, None, None, Some(cancel))?;
+    Ok(local_assets::ResolvedAsset {
+        asset: row,
+        id: result.target.ok_or_else(|| format!(
+            "Roblox created asset {} but its contents could not be verified. Check Creator Dashboard before retrying.",
+            result.asset_id
+        ))?,
+        uploaded_initial_size: result.uploaded_initial_size,
+        original_mesh_extent: result.original_mesh_extent,
+    })
+}
+
+/// First-fit decreasing bin packing of static single-LOD meshes into GLB packs
+/// that stay comfortably under Roblox's scene triangle, mesh count, extent, and
+/// single-part upload size limits.
+fn plan_mesh_packs(meshes: Vec<(usize, mesh::MeshData)>) -> Vec<Vec<(usize, mesh::MeshData)>> {
+    struct Bin {
+        tris: usize,
+        bytes: usize,
+        min: glam::Vec3,
+        max: glam::Vec3,
+        entries: Vec<(usize, mesh::MeshData)>,
+    }
+    let mut sorted: Vec<_> = meshes
+        .into_iter()
+        .map(|(idx, m)| {
+            let tris = m.positions.len() / 3;
+            let bytes = crate::mesh_export::estimated_local_mesh_glb_bytes(&m);
+            (idx, m, tris, bytes)
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut oversized: Vec<Vec<(usize, mesh::MeshData)>> = Vec::new();
+    for (idx, m, tris, bytes) in sorted {
+        let own_extent = (m.max - m.min).max_element();
+        if !own_extent.is_finite() || own_extent > PACK_MAX_EXTENT {
+            // Keep oversized meshes solo so Roblox's 2048-stud scene clamp
+            // never shrinks unrelated smaller meshes in the same pack.
+            oversized.push(vec![(idx, m)]);
+            continue;
+        }
+        if let Some(bin) = bins.iter_mut().find(|b| {
+            let next_min = b.min.min(m.min);
+            let next_max = b.max.max(m.max);
+            b.tris + tris <= PACK_MAX_TRIS
+                && b.entries.len() + 1 <= PACK_MAX_MESHES
+                && b.bytes + bytes <= PACK_MAX_BYTES
+                && (next_max - next_min).max_element() <= PACK_MAX_EXTENT
+        }) {
+            bin.tris += tris;
+            bin.bytes += bytes;
+            bin.min = bin.min.min(m.min);
+            bin.max = bin.max.max(m.max);
+            bin.entries.push((idx, m));
+        } else {
+            let (min, max) = (m.min, m.max);
+            bins.push(Bin {
+                tris,
+                bytes,
+                min,
+                max,
+                entries: vec![(idx, m)],
+            });
+        }
+    }
+    let mut out: Vec<_> = bins.into_iter().map(|b| b.entries).collect();
+    out.extend(oversized);
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum UploadJob {
+    Single {
+        idx: usize,
+        prepared: Option<Upload>,
+        original_mesh_extent: Option<[f32; 3]>,
+        /// Delivery-only retry (no POST to Roblox).
+        prior_only: bool,
+    },
+    MeshPack {
+        pack_num: usize,
+        entries: Vec<(usize, mesh::MeshData)>,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadJob {
+    fn indices(&self) -> Vec<usize> {
+        match self {
+            Self::Single { idx, .. } => vec![*idx],
+            Self::MeshPack { entries, .. } => entries.iter().map(|(i, _)| *i).collect(),
+        }
+    }
+
+    fn posts_to_roblox(&self) -> bool {
+        !matches!(self, Self::Single { prior_only: true, .. })
+    }
+}
+
+enum BatchEvent {
+    Planned {
+        upload_jobs: usize,
+        pack_count: usize,
+        packed_meshes: usize,
+    },
+    Started(Vec<usize>),
+    ItemDone {
+        idx: usize,
+        result: Result<Published, String>,
+    },
+    PackDone {
+        asset_id: Option<u64>,
+        display_name: String,
+        items: Vec<(usize, Result<Published, String>)>,
+    },
+    Finished,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn execute_mesh_pack(
+    api: &CloudApi,
+    items: &[LocalAsset],
+    group: Option<u64>,
+    pack_num: usize,
+    entries: Vec<(usize, mesh::MeshData)>,
+    cancel: &AtomicBool,
+) -> BatchEvent {
+    let display_name = format!("Mesh Pack {pack_num}");
+    let mut results: Vec<(usize, Result<Published, String>)> = Vec::with_capacity(entries.len());
+    let mut live: Vec<(usize, String, mesh::MeshData)> = Vec::with_capacity(entries.len());
+    for (idx, mesh_data) in entries {
+        if !items[idx].current() {
+            results.push((idx, Err("File changed. Refresh Local Assets and review it again.".into())));
+        } else {
+            let node = format!("m{}", live.len());
+            live.push((idx, node, mesh_data));
+        }
+    }
+    if live.is_empty() {
+        return BatchEvent::PackDone {
+            asset_id: None,
+            display_name,
+            items: results,
+        };
+    }
+    if live.len() == 1 {
+        let (idx, _, mesh_data) = live.pop().unwrap();
+        let orig_ext = (mesh_data.max - mesh_data.min).to_array();
+        let res = match crate::mesh_export::local_mesh_glb(&mesh_data) {
+            Ok(glb) => publish_with_cancel(
+                api,
+                &items[idx],
+                group,
+                None,
+                Some(Upload::packed_mesh_glb(glb)),
+                Some(orig_ext),
+                Some(cancel),
+            ),
+            Err(e) => Err(e),
+        };
+        if results.is_empty() {
+            return BatchEvent::ItemDone { idx, result: res };
+        }
+        let asset_id = res.as_ref().ok().map(|p| p.asset_id);
+        let name = items[idx].name.clone();
+        results.push((idx, res));
+        return BatchEvent::PackDone {
+            asset_id,
+            display_name: name,
+            items: results,
+        };
+    }
+
+    let refs: Vec<(&str, &mesh::MeshData)> = live.iter().map(|(_, n, m)| (n.as_str(), m)).collect();
+    let glb = match crate::mesh_export::local_mesh_pack_glb(&refs) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            for (idx, _, _) in live {
+                results.push((idx, Err(e.clone())));
+            }
+            return BatchEvent::PackDone {
+                asset_id: None,
+                display_name,
+                items: results,
+            };
+        }
+    };
+    let upload = Upload::packed_mesh_glb(glb);
+    let created = match api.upload_asset_ex_once(&upload.request(&display_name, group)) {
+        Ok(created) => created,
+        Err(e) => {
+            let msg = create_error(&upload, e.0);
+            for (idx, _, _) in live {
+                results.push((idx, Err(msg.clone())));
+            }
+            return BatchEvent::PackDone {
+                asset_id: None,
+                display_name,
+                items: results,
+            };
+        }
+    };
+
+    let mut map: HashMap<String, local_assets::ResolvedMesh> = HashMap::new();
+    let expected = live.len();
+    download_model_with_retry(api, created.asset_id, Some(cancel), |bytes| {
+        if let Some(parsed) = local_assets::model_mesh_infos(bytes, created.asset_id) {
+            let complete = live.iter().all(|(_, node, _)| parsed.contains_key(node));
+            map = parsed;
+            return complete || (!map.is_empty() && map.len() >= expected);
+        }
+        false
+    });
+
+    for (idx, node, mesh_data) in live {
+        let info = map.get(&node).copied();
+        results.push((
+            idx,
+            Ok(Published {
+                asset_id: created.asset_id,
+                target: info.map(|i| i.id),
+                native_mesh: None,
+                pack_node: Some(node),
+                uploaded_initial_size: info.and_then(|i| i.initial_size),
+                original_mesh_extent: Some((mesh_data.max - mesh_data.min).to_array()),
+            }),
+        ));
+    }
+    BatchEvent::PackDone {
+        asset_id: Some(created.asset_id),
+        display_name,
+        items: results,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_upload_batch(
+    session: rustudio_account::Session,
+    endpoints: Endpoints,
+    items: Vec<LocalAsset>,
+    priors: Vec<Option<Published>>,
+    group: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<BatchEvent>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+) {
+    let send = |ev: BatchEvent| {
+        let _ = tx.send(ev);
+        notify();
+    };
+
+    let mut jobs: Vec<UploadJob> = Vec::new();
+    let mut static_meshes: Vec<(usize, mesh::MeshData)> = Vec::new();
+    for (idx, row) in items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            send(BatchEvent::Finished);
+            return;
+        }
+        let prior = priors.get(idx).and_then(Clone::clone);
+        if prior.is_some() {
+            jobs.push(UploadJob::Single {
+                idx,
+                prepared: None,
+                original_mesh_extent: None,
+                prior_only: true,
+            });
+            continue;
+        }
+        match &row.kind {
+            Ok(Kind::Mesh) => match Upload::prepare_mesh(row) {
+                Ok(PreparedMesh::Native(upload)) => {
+                    jobs.push(UploadJob::Single {
+                        idx,
+                        prepared: Some(upload),
+                        original_mesh_extent: None,
+                        prior_only: false,
+                    });
+                }
+                Ok(PreparedMesh::Static(mesh_data)) => {
+                    match crate::mesh_export::validate_local_static_mesh(&mesh_data) {
+                        Ok(()) => static_meshes.push((idx, mesh_data)),
+                        Err(err) => send(BatchEvent::ItemDone { idx, result: Err(err) }),
+                    }
+                }
+                Err(err) => send(BatchEvent::ItemDone { idx, result: Err(err) }),
+            },
+            Ok(Kind::Image | Kind::Audio) => {
+                jobs.push(UploadJob::Single {
+                    idx,
+                    prepared: None,
+                    original_mesh_extent: None,
+                    prior_only: false,
+                });
+            }
+            Err(err) => send(BatchEvent::ItemDone {
+                idx,
+                result: Err(err.clone()),
+            }),
+        }
+    }
+
+    let mut pack_count = 0usize;
+    let mut packed_meshes = 0usize;
+    for bin in plan_mesh_packs(static_meshes) {
+        if bin.len() == 1 {
+            let (idx, mesh_data) = bin.into_iter().next().unwrap();
+            let orig_ext = (mesh_data.max - mesh_data.min).to_array();
+            match crate::mesh_export::local_mesh_glb(&mesh_data) {
+                Ok(glb) => jobs.push(UploadJob::Single {
+                    idx,
+                    prepared: Some(Upload::packed_mesh_glb(glb)),
+                    original_mesh_extent: Some(orig_ext),
+                    prior_only: false,
+                }),
+                Err(err) => send(BatchEvent::ItemDone { idx, result: Err(err) }),
+            }
+        } else {
+            pack_count += 1;
+            packed_meshes += bin.len();
+            jobs.push(UploadJob::MeshPack {
+                pack_num: pack_count,
+                entries: bin,
+            });
+        }
+    }
+
+    if jobs.is_empty() || cancel.load(Ordering::Relaxed) {
+        send(BatchEvent::Finished);
+        return;
+    }
+
+    send(BatchEvent::Planned {
+        upload_jobs: jobs.len(),
+        pack_count,
+        packed_meshes,
+    });
+
+    // Warm the CSRF token on one POST job before fanning out so concurrent
+    // workers don't all hit a 403 CSRF challenge at the same time.
+    let items = Arc::new(items);
+    let priors = Arc::new(priors);
+    let run_job = move |api: &CloudApi, job: UploadJob, items: &[LocalAsset], priors: &[Option<Published>], cancel: &AtomicBool, tx: &Sender<BatchEvent>, notify: &Arc<dyn Fn() + Send + Sync>| {
+        let _ = tx.send(BatchEvent::Started(job.indices()));
+        notify();
+        let ev = match job {
+            UploadJob::Single {
+                idx,
+                prepared,
+                original_mesh_extent,
+                ..
+            } => {
+                let prior = priors.get(idx).and_then(Clone::clone);
+                let result = publish_with_cancel(
+                    api,
+                    &items[idx],
+                    group,
+                    prior,
+                    prepared,
+                    original_mesh_extent,
+                    Some(cancel),
+                );
+                BatchEvent::ItemDone { idx, result }
+            }
+            UploadJob::MeshPack { pack_num, entries } => {
+                execute_mesh_pack(api, items, group, pack_num, entries, cancel)
+            }
+        };
+        let _ = tx.send(ev);
+        notify();
+    };
+
+    if !session.csrf_token_held() && jobs.len() > 1 {
+        if let Some(pos) = jobs.iter().position(UploadJob::posts_to_roblox) {
+            let first = jobs.remove(pos);
+            let api = CloudApi::new(session.downloader(), endpoints.clone(), None);
+            run_job(&api, first, &items, &priors, &cancel, &tx, &notify);
+            if cancel.load(Ordering::Relaxed) {
+                send(BatchEvent::Finished);
+                return;
+            }
+        }
+    }
+
+    if jobs.is_empty() {
+        send(BatchEvent::Finished);
+        return;
+    }
+
+    let workers = UPLOAD_CONCURRENCY.min(jobs.len());
+    let queue: Arc<std::sync::Mutex<std::collections::VecDeque<UploadJob>>> =
+        Arc::new(std::sync::Mutex::new(jobs.into()));
+    let next_worker = AtomicUsize::new(0);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let id = next_worker.fetch_add(1, Ordering::Relaxed);
+        let sess = session.downloader();
+        let ep = endpoints.clone();
+        let queue = queue.clone();
+        let items = items.clone();
+        let priors = priors.clone();
+        let cancel = cancel.clone();
+        let tx = tx.clone();
+        let notify = notify.clone();
+        if let Ok(h) = std::thread::Builder::new()
+            .name(format!("local-upload-{id}"))
+            .spawn(move || {
+                let api = CloudApi::new(sess, ep, None);
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(job) = queue.lock().unwrap().pop_front() else {
+                        break;
+                    };
+                    run_job(&api, job, &items, &priors, &cancel, &tx, &notify);
+                }
+            })
+        {
+            handles.push(h);
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    send(BatchEvent::Finished);
+}
+
+struct OrphanedBatch {
+    account: u64,
+    group: Option<u64>,
+    items: Vec<LocalAsset>,
+    rx: Receiver<BatchEvent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedItem {
+    idx: usize,
+    id: u64,
+    uploaded_initial_size: Option<[f32; 3]>,
+    original_mesh_extent: Option<[f32; 3]>,
 }
 
 struct Batch {
@@ -127,9 +744,15 @@ struct Batch {
     group: Option<u64>,
     items: Vec<LocalAsset>,
     confirmed: bool,
-    next: usize,
-    pending: Option<Receiver<Result<Published, String>>>,
-    resolved: Vec<(usize, u64)>,
+    started: bool,
+    cancel: Arc<AtomicBool>,
+    rx: Option<Receiver<BatchEvent>>,
+    in_flight: HashSet<usize>,
+    completed: usize,
+    resolved: Vec<ResolvedItem>,
+    upload_jobs: Option<usize>,
+    pack_count: usize,
+    packed_meshes: usize,
 }
 
 impl Local {
@@ -141,18 +764,17 @@ impl Local {
         self.selected.clear();
     }
 
-    pub(super) fn refresh(&mut self, doc: &Document, playing: bool) {
-        self.playing = playing;
-        if playing || self.stamp.as_ref().is_some_and(|s| s.matches(doc)) {
-            return;
-        }
-        let folder = doc.path.as_deref().and_then(|p| p.parent());
-        self.rows = local_assets::scan_in(&doc.save_snapshot_async(), folder);
-        self.stamp = Some(Stamp {
-            document: doc.id,
-            revision: doc.place_revision,
-            folder: folder.map(PathBuf::from),
-        });
+    fn apply_scan_results(
+        &mut self,
+        stamp: Stamp,
+        rows: Vec<LocalAsset>,
+        warnings: Vec<local_assets::PublishWarning>,
+    ) {
+        self.rows = rows;
+        self.rows_gen = self.rows_gen.wrapping_add(1);
+        self.warnings = warnings;
+        self.stamp = Some(stamp);
+        self.last_scanned = Some(Instant::now());
         self.selected.clear();
         self.focused = None;
         self.anchor = None;
@@ -161,9 +783,174 @@ impl Local {
         self.errors.retain(|k, _| keys.contains(k.as_str()));
     }
 
+    pub(super) fn invalidate(&mut self) {
+        self.stamp = None;
+        self.last_scanned = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan_rx = None;
+            self.scan_gen = self.scan_gen.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn is_scanning(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan_rx.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(rx) = self.scan_rx.take() else {
+                return false;
+            };
+            match rx.try_recv() {
+                Ok(done) => {
+                    if done.gen == self.scan_gen {
+                        self.apply_scan_results(done.stamp, done.rows, done.warnings);
+                        return true;
+                    }
+                    false
+                }
+                Err(TryRecvError::Empty) => {
+                    self.scan_rx = Some(rx);
+                    false
+                }
+                Err(TryRecvError::Disconnected) => false,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(super) fn refresh(&mut self, doc: &Document, playing: bool) {
+        self.playing = playing;
+        if playing {
+            return;
+        }
+        if let Some(stamp) = self.stamp.as_mut() {
+            if stamp.matches(doc) {
+                return;
+            }
+            if stamp.same_doc_and_folder(doc) && !local_marks_need_rescan(doc, stamp.journal) {
+                stamp.revision = doc.place_revision;
+                stamp.journal = doc.journal_end();
+                return;
+            }
+        }
+        let folder = doc.path.as_deref().and_then(|p| p.parent());
+        let snap = doc.save_snapshot_async();
+        let rows = local_assets::scan_in(&snap, folder);
+        let warnings = local_assets::publish_warnings(&snap);
+        let stamp = Stamp {
+            document: doc.id,
+            revision: doc.place_revision,
+            folder: folder.map(PathBuf::from),
+            journal: doc.journal_end(),
+        };
+        self.apply_scan_results(stamp, rows, warnings);
+    }
+
+    /// Non-blocking refresh for UI frames: journal-filtered, debounced, and
+    /// offloaded to a background worker on native platforms.
+    pub(super) fn refresh_async(&mut self, doc: &Document, playing: bool, ctx: &egui::Context) {
+        self.playing = playing;
+        self.poll();
+        if playing {
+            return;
+        }
+        if let Some(stamp) = self.stamp.as_mut() {
+            if stamp.matches(doc) {
+                return;
+            }
+            if stamp.same_doc_and_folder(doc) && !local_marks_need_rescan(doc, stamp.journal) {
+                stamp.revision = doc.place_revision;
+                stamp.journal = doc.journal_end();
+                return;
+            }
+            if stamp.same_doc_and_folder(doc)
+                && self.last_scanned.is_some_and(|t| t.elapsed() < LOCAL_RESCAN)
+            {
+                return;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.scan_rx.is_some() {
+                return;
+            }
+            let folder = doc.path.as_deref().and_then(|p| p.parent()).map(PathBuf::from);
+            if self.stamp.as_ref().is_some_and(|s| !s.same_doc_and_folder(doc)) {
+                self.rows.clear();
+                self.warnings.clear();
+                self.rows_gen = self.rows_gen.wrapping_add(1);
+                self.selected.clear();
+                self.focused = None;
+                self.anchor = None;
+            }
+            let snap = doc.save_snapshot_async();
+            let stamp = Stamp {
+                document: doc.id,
+                revision: doc.place_revision,
+                folder: folder.clone(),
+                journal: doc.journal_end(),
+            };
+            self.scan_gen = self.scan_gen.wrapping_add(1);
+            let gen = self.scan_gen;
+            let (tx, rx) = channel();
+            self.scan_rx = Some(rx);
+            let repaint_ctx = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("local-asset-scan".into())
+                .spawn(move || {
+                    let rows = local_assets::scan_in(&snap, folder.as_deref());
+                    let warnings = local_assets::publish_warnings(&snap);
+                    drop(snap);
+                    let _ = tx.send(LocalScanDone {
+                        gen,
+                        stamp,
+                        rows,
+                        warnings,
+                    });
+                    repaint_ctx.request_repaint();
+                });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.refresh(doc, playing);
+        }
+    }
+
     pub(super) fn status(&self, count: usize, signed_in: bool) -> String {
         if let Some(b) = self.batch.as_ref().filter(|b| b.confirmed) {
-            return format!("Uploading {} of {}…", b.next + 1, b.items.len());
+            if b.upload_jobs.is_none() {
+                return format!("Preparing {} uploads…", b.items.len());
+            }
+            if b.pack_count > 0 {
+                return format!(
+                    "Uploading {} of {} ({} active · {} mesh packs)…",
+                    b.completed,
+                    b.items.len(),
+                    b.in_flight.len(),
+                    b.pack_count
+                );
+            }
+            return format!(
+                "Uploading {} of {} ({} active)…",
+                b.completed,
+                b.items.len(),
+                b.in_flight.len()
+            );
         }
         if self.playing {
             return "Stop Play to manage local assets.".into();
@@ -189,6 +976,16 @@ impl Local {
     }
 
     fn visible(&mut self, query: &str) -> Vec<usize> {
+        let hit = self.visible_cache.key.as_ref().is_some_and(|k| {
+            k.rows_gen == self.rows_gen
+                && k.query == query
+                && k.filters == self.filters
+                && k.sort_by == self.sort_by
+                && k.sort_dir == self.sort_dir
+        });
+        if hit {
+            return self.visible_cache.indices.clone();
+        }
         let mut visible: Vec<_> = self
             .rows
             .iter()
@@ -196,9 +993,9 @@ impl Local {
             .filter(|(_, r)| {
                 (self.filters.is_empty() || self.filters.contains(&label(r)))
                     && (query.is_empty()
-                        || r.name.to_lowercase().contains(query)
-                        || label(r).to_lowercase().contains(query)
-                        || r.source.to_lowercase().contains(query))
+                        || contains_ascii_ci(&r.name, query)
+                        || contains_ascii_ci(label(r), query)
+                        || contains_ascii_ci(&r.source, query))
             })
             .map(|(i, _)| i)
             .collect();
@@ -221,6 +1018,14 @@ impl Local {
                 ord
             }
         });
+        self.visible_cache.key = Some(LocalVisibleKey {
+            rows_gen: self.rows_gen,
+            query: query.to_string(),
+            filters: self.filters.clone(),
+            sort_by: self.sort_by,
+            sort_dir: self.sort_dir,
+        });
+        self.visible_cache.indices = visible.clone();
         visible
     }
 
@@ -264,9 +1069,15 @@ impl Local {
                 group: None,
                 items,
                 confirmed: false,
-                next: 0,
-                pending: None,
+                started: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx: None,
+                in_flight: HashSet::new(),
+                completed: 0,
                 resolved: vec![],
+                upload_jobs: None,
+                pack_count: 0,
+                packed_meshes: 0,
             });
         }
     }
@@ -284,6 +1095,7 @@ impl Editor {
     }
 
     pub(super) fn local_upload_tick(&mut self, ctx: &egui::Context) {
+        self.asset_manager.drain_orphaned_uploads();
         let Some(mut batch) = self.asset_manager.local.batch.take() else {
             return;
         };
@@ -334,7 +1146,7 @@ impl Editor {
                     });
                 ui.separator();
                 if batch.items.iter().any(|row| row.kind == Ok(Kind::Mesh)) {
-                    ui.label("Static meshes use the mesh ID inside a Model. Skinned and multi-LOD meshes require original Roblox Asset Delivery files. Textures upload separately.");
+                    ui.label("Static meshes are packed into Model uploads and use their inner mesh IDs. Skinned and multi-LOD meshes require original Roblox Asset Delivery files. Textures upload separately.");
                 }
                 ui.label("Successful uploads replace all matching uses in this place. Undo restores local references. It cannot delete assets on Roblox.");
                 ui.label("Review experience permissions separately.");
@@ -356,84 +1168,264 @@ impl Editor {
             }
         }
 
-        let group = batch.group;
-        if let Some(rx) = &batch.pending {
-            let result = match rx.try_recv() {
-                Ok(r) => r,
-                Err(TryRecvError::Disconnected) => Err("Upload outcome unknown. Check your inventory.".into()),
-                Err(TryRecvError::Empty) => {
-                    local.batch = Some(batch);
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                    return;
-                }
-            };
-            batch.pending = None;
-            if manager.user_id == batch.account {
-                manager.finish_local_item(&mut batch, result);
+        if !batch.started {
+            if !current {
+                self.warn("Upload stopped because the place or account changed. No assets were uploaded.");
+                return;
             }
-            batch.next += 1;
+            let Some(session) = manager.session.as_ref().filter(|s| s.profile.id == batch.account) else {
+                self.warn("Sign in again before uploading.");
+                return;
+            };
+            let group = batch.group;
+            let items = batch.items.clone();
+            let priors: Vec<Option<Published>> = items
+                .iter()
+                .map(|row| {
+                    row.kind
+                        .as_ref()
+                        .ok()
+                        .and_then(|kind| local.known.get(&(group, *kind, row.key().into())).cloned())
+                })
+                .collect();
+            let (tx, rx) = channel();
+            let cancel = batch.cancel.clone();
+            let repaint_ctx = ctx.clone();
+            batch.rx = Some(rx);
+            batch.started = true;
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let sess = session.downloader();
+                let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint_ctx.request_repaint());
+                let _ = std::thread::Builder::new()
+                    .name("local-upload-coord".into())
+                    .spawn(move || {
+                        run_upload_batch(sess, Endpoints::default(), items, priors, group, cancel, tx, notify);
+                    });
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
+                manager.pool.spawn_web(move |_| async move {
+                    let _ = tx.send(BatchEvent::Planned {
+                        upload_jobs: items.len(),
+                        pack_count: 0,
+                        packed_meshes: 0,
+                    });
+                    repaint_ctx.request_repaint();
+                    for (idx, row) in items.iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let _ = tx.send(BatchEvent::Started(vec![idx]));
+                        repaint_ctx.request_repaint();
+                        let prior = priors[idx].clone();
+                        let result = async {
+                            let kind = row.kind.clone()?;
+                            if !row.current() {
+                                return Err("File changed. Refresh Local Assets and review it again.".into());
+                            }
+                            let mut saved = match prior {
+                                Some(saved) => saved,
+                                None => {
+                                    let (file, orig_ext) = if kind == Kind::Mesh {
+                                        match Upload::prepare_mesh(row)? {
+                                            PreparedMesh::Native(upload) => (upload, None),
+                                            PreparedMesh::Static(m) => {
+                                                let ext = (m.max - m.min).to_array();
+                                                (
+                                                    Upload::packed_mesh_glb(crate::mesh_export::local_mesh_glb(&m)?),
+                                                    Some(ext),
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        (Upload::prepare(row, crate::mesh_export::local_mesh_glb)?, None)
+                                    };
+                                    let created = api
+                                        .upload_asset_ex_once_async(&file.request(&row.name, group))
+                                        .await
+                                        .map_err(|e| create_error(&file, e.0))?;
+                                    Published::new(kind, created, &file, orig_ext)
+                                }
+                            };
+                            if saved.target.is_none() {
+                                let id = saved.asset_id;
+                                if kind == Kind::Mesh {
+                                    if let Ok((bytes, _)) = api.download_place_async(id, None).await {
+                                        saved.resolve_mesh(&bytes);
+                                    }
+                                } else if kind == Kind::Image {
+                                    if let Ok((bytes, _)) = api.download_place_async(id, None).await {
+                                        saved.target = local_assets::decal_image_id(&bytes, id);
+                                    }
+                                    if saved.target.is_none() {
+                                        saved.target = api.resolve_decal_image_id_async(id).await;
+                                    }
+                                }
+                            }
+                            Ok(saved)
+                        }
+                        .await;
+                        let _ = tx.send(BatchEvent::ItemDone { idx, result });
+                        repaint_ctx.request_repaint();
+                    }
+                    let _ = tx.send(BatchEvent::Finished);
+                    repaint_ctx.request_repaint();
+                    None
+                });
+            }
+            local.batch = Some(batch);
+            ctx.request_repaint();
+            return;
         }
+
+        let mut finished = false;
+        let mut disconnected = false;
+        if let Some(rx) = batch.rx.take() {
+            loop {
+                match rx.try_recv() {
+                    Ok(BatchEvent::Planned {
+                        upload_jobs,
+                        pack_count,
+                        packed_meshes,
+                    }) => {
+                        batch.upload_jobs = Some(upload_jobs);
+                        batch.pack_count = pack_count;
+                        batch.packed_meshes = packed_meshes;
+                    }
+                    Ok(BatchEvent::Started(indices)) => {
+                        batch.in_flight.extend(indices);
+                    }
+                    Ok(BatchEvent::ItemDone { idx, result }) => {
+                        batch.in_flight.remove(&idx);
+                        batch.completed += 1;
+                        if manager.user_id == batch.account {
+                            manager.finish_local_item_at(&mut batch, idx, result, true);
+                        }
+                    }
+                    Ok(BatchEvent::PackDone {
+                        asset_id,
+                        display_name,
+                        items,
+                    }) => {
+                        if manager.user_id == batch.account {
+                            if let Some(id) = asset_id {
+                                manager.record_upload(
+                                    id,
+                                    display_name.clone(),
+                                    String::new(),
+                                    AssetKind::Model,
+                                    batch.group,
+                                );
+                                manager
+                                    .log
+                                    .push((false, format!("{display_name} · Roblox asset {id}")));
+                            }
+                        }
+                        for (idx, result) in items {
+                            batch.in_flight.remove(&idx);
+                            batch.completed += 1;
+                            if manager.user_id == batch.account {
+                                manager.finish_local_item_at(&mut batch, idx, result, false);
+                            }
+                        }
+                    }
+                    Ok(BatchEvent::Finished) => {
+                        finished = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => {
+                        batch.rx = Some(rx);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let cancelled = batch.cancel.load(Ordering::Relaxed);
         if !current {
+            batch.cancel.store(true, Ordering::Relaxed);
+            if let Some(rx) = batch.rx.take() {
+                manager.local.orphaned.push(OrphanedBatch {
+                    account: batch.account,
+                    group: batch.group,
+                    items: batch.items,
+                    rx,
+                });
+            }
             self.warn("Upload stopped because the place or account changed. Check Roblox for completed uploads. No references were replaced.");
             return;
         }
-        if batch.next == batch.items.len() {
-            let resolved: Vec<_> = batch.resolved.iter().map(|&(i, id)| (&batch.items[i], id)).collect();
-            let count = local_assets::apply(&mut self.game.doc, &resolved);
-            let failed = batch.items.len() - resolved.iter().filter(|(row, _)| row.current()).count();
-            if failed > 0 {
-                manager.local.stamp = None;
+        if cancelled {
+            let active = batch.in_flight.len();
+            if let Some(rx) = batch.rx.take() {
+                manager.local.orphaned.push(OrphanedBatch {
+                    account: batch.account,
+                    group: batch.group,
+                    items: batch.items.clone(),
+                    rx,
+                });
+            }
+            batch.resolved.sort_by_key(|r| r.idx);
+            let resolved: Vec<_> = batch
+                .resolved
+                .iter()
+                .map(|r| local_assets::ResolvedAsset {
+                    asset: &batch.items[r.idx],
+                    id: r.id,
+                    uploaded_initial_size: r.uploaded_initial_size,
+                    original_mesh_extent: r.original_mesh_extent,
+                })
+                .collect();
+            let count = local_assets::apply_resolved(&mut self.game.doc, &resolved);
+            manager.local.invalidate();
+            let active_note = if active > 0 {
+                format!(" {active} active upload(s) may still finish on Roblox and will be remembered for reuse.")
+            } else {
+                String::new()
+            };
+            if count > 0 {
+                self.info(format!(
+                    "Upload cancelled. Updated {count} local references from completed uploads.{active_note}"
+                ));
+            } else {
+                self.info(format!(
+                    "Upload cancelled. No local references were replaced.{active_note}"
+                ));
+            }
+            return;
+        }
+        if finished || disconnected {
+            batch.resolved.sort_by_key(|r| r.idx);
+            let resolved: Vec<_> = batch
+                .resolved
+                .iter()
+                .map(|r| local_assets::ResolvedAsset {
+                    asset: &batch.items[r.idx],
+                    id: r.id,
+                    uploaded_initial_size: r.uploaded_initial_size,
+                    original_mesh_extent: r.original_mesh_extent,
+                })
+                .collect();
+            let count = local_assets::apply_resolved(&mut self.game.doc, &resolved);
+            let failed = batch.items.len().saturating_sub(
+                resolved.iter().filter(|r| r.asset.current()).count(),
+            );
+            if failed > 0 || disconnected {
+                manager.local.invalidate();
             }
             self.info(format!("Updated {count} local references. {failed} assets remain unresolved. Review Asset Permissions before publishing."));
             return;
         }
-        let Some(session) = manager.session.as_ref().filter(|s| s.profile.id == batch.account) else {
-            self.warn("Sign in again before uploading.");
-            return;
-        };
-        let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-        let row = batch.items[batch.next].clone();
-        let Ok(kind) = row.kind else { return };
-        let prior = manager.local.known.get(&(group, kind, row.key().into())).copied();
-        let (tx, rx) = channel();
-        batch.pending = Some(rx);
+
         manager.local.batch = Some(batch);
-        #[cfg(not(target_arch = "wasm32"))]
-        manager.pool.spawn(move |_| {
-            let _ = tx.send(publish(&api, &row, group, prior));
-            None
-        });
-        #[cfg(target_arch = "wasm32")]
-        manager.pool.spawn_web(move |_| async move {
-            let result = async {
-                let mut saved = match prior {
-                    Some(saved) => saved,
-                    None => {
-                        let file = Upload::prepare(&row, crate::mesh_export::local_mesh_glb)?;
-                        let created = api
-                            .upload_asset_ex_once_async(&file.request(&row.name, group))
-                            .await
-                            .map_err(|e| create_error(&file, e.0))?;
-                        Published::new(kind, created, &file)
-                    }
-                };
-                if saved.target.is_none() {
-                    let id = saved.asset_id;
-                    if kind == Kind::Mesh {
-                        if let Ok((bytes, _)) = api.download_place_async(id, None).await {
-                            saved.resolve_mesh(&bytes);
-                        }
-                    } else if kind == Kind::Image && prior.is_some() {
-                        saved.target = api.resolve_decal_image_id_async(id).await;
-                    }
-                }
-                Ok(saved)
-            }
-            .await;
-            let _ = tx.send(result);
-            None
-        });
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(80));
     }
 }
 
@@ -511,8 +1503,60 @@ fn thumbnail(row: &LocalAsset) -> Option<egui::ColorImage> {
 }
 
 impl AssetManager {
-    fn finish_local_item(&mut self, batch: &mut Batch, result: Result<Published, String>) {
-        let row = &batch.items[batch.next];
+    fn drain_orphaned_uploads(&mut self) {
+        let mut orphaned = std::mem::take(&mut self.local.orphaned);
+        orphaned.retain(|orphan| loop {
+            match orphan.rx.try_recv() {
+                Ok(BatchEvent::ItemDone { idx, result }) => {
+                    if self.user_id == orphan.account {
+                        if let Ok(upload) = result {
+                            if let Some(row) = orphan.items.get(idx) {
+                                if let Ok(source_kind) = row.kind {
+                                    let kind = match source_kind {
+                                        Kind::Image => AssetKind::Image,
+                                        Kind::Audio => AssetKind::Audio,
+                                        Kind::Mesh if upload.native_mesh.is_some() => AssetKind::MeshPart,
+                                        Kind::Mesh => AssetKind::Model,
+                                    };
+                                    self.record_upload(upload.asset_id, row.name.clone(), String::new(), kind, orphan.group);
+                                    self.local.known.insert((orphan.group, source_kind, row.key().into()), upload);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(BatchEvent::PackDone { asset_id, display_name, items }) => {
+                    if self.user_id == orphan.account {
+                        if let Some(id) = asset_id {
+                            self.record_upload(id, display_name, String::new(), AssetKind::Model, orphan.group);
+                        }
+                        for (idx, result) in items {
+                            if let Ok(upload) = result {
+                                if let Some(row) = orphan.items.get(idx) {
+                                    if let Ok(source_kind) = row.kind {
+                                        self.local.known.insert((orphan.group, source_kind, row.key().into()), upload);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(BatchEvent::Planned { .. } | BatchEvent::Started(_)) => {}
+                Ok(BatchEvent::Finished) | Err(TryRecvError::Disconnected) => break false,
+                Err(TryRecvError::Empty) => break true,
+            }
+        });
+        self.local.orphaned = orphaned;
+    }
+
+    fn finish_local_item_at(
+        &mut self,
+        batch: &mut Batch,
+        idx: usize,
+        result: Result<Published, String>,
+        record_asset: bool,
+    ) {
+        let row = &batch.items[idx];
         let upload = match result {
             Err(error) => {
                 self.log.push((true, format!("{} · {error}", row.name)));
@@ -529,7 +1573,12 @@ impl AssetManager {
             Kind::Mesh => AssetKind::Model,
         };
         if let Some(id) = upload.target {
-            batch.resolved.push((batch.next, id));
+            batch.resolved.push(ResolvedItem {
+                idx,
+                id,
+                uploaded_initial_size: upload.uploaded_initial_size,
+                original_mesh_extent: upload.original_mesh_extent,
+            });
             self.local.errors.remove(row.key());
         } else {
             let reason = if upload.native_mesh.is_some() {
@@ -541,9 +1590,11 @@ impl AssetManager {
             };
             self.local.errors.insert(row.key().into(), reason);
         }
-        self.record_upload(upload.asset_id, row.name.clone(), String::new(), kind, batch.group);
-        self.log
-            .push((false, format!("{} · Roblox asset {}", row.name, upload.asset_id)));
+        if record_asset {
+            self.record_upload(upload.asset_id, row.name.clone(), String::new(), kind, batch.group);
+            self.log
+                .push((false, format!("{} · Roblox asset {}", row.name, upload.asset_id)));
+        }
         self.local
             .known
             .insert((batch.group, source_kind, row.key().into()), upload);
@@ -577,10 +1628,17 @@ impl AssetManager {
             if ui.button("Select Usages").clicked() {
                 self.actions.push(Action::SelectInstances(row.usages.clone()));
             }
-            for &id in &row.usages {
+            const MAX_DETAIL_USAGES: usize = 20;
+            for &id in row.usages.iter().take(MAX_DETAIL_USAGES) {
                 if ui.link((dctx.instance_name)(id)).clicked() {
                     self.actions.push(Action::SelectInstances(vec![id]));
                 }
+            }
+            if row.usages.len() > MAX_DETAIL_USAGES {
+                ui.weak(format!(
+                    "… and {} more (click Select Usages to select all)",
+                    row.usages.len() - MAX_DETAIL_USAGES
+                ));
             }
         });
     }
@@ -598,6 +1656,53 @@ impl AssetManager {
         }
         let query = self.query.trim().to_lowercase();
         let visible = local.visible(&query);
+        if !local.warnings.is_empty() {
+            egui::Frame::group(ui.style())
+                .fill(theme::panel_dark())
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.colored_label(
+                        theme::warn(),
+                        format!(
+                            "Roblox publish warnings ({}):",
+                            local.warnings.len()
+                        ),
+                    );
+                    for w in local.warnings.iter().take(4) {
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    egui::RichText::new(&w.message)
+                                        .size(11.)
+                                        .color(theme::warn()),
+                                )
+                                .wrap()
+                                .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Click to select instance")
+                            .clicked()
+                        {
+                            self.actions.push(Action::SelectInstances(vec![w.instance]));
+                        }
+                    }
+                    if local.warnings.len() > 4 {
+                        ui.weak(format!(
+                            "… and {} more (also logged on Save/Publish to Roblox).",
+                            local.warnings.len() - 4
+                        ));
+                    }
+                });
+            ui.add_space(4.);
+        }
+        if local.rows.is_empty() && local.is_scanning() {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.3).max(16.));
+                ui.spinner();
+                ui.add_space(6.);
+                ui.weak("Scanning local assets…");
+            });
+            return;
+        }
         if local.rows.is_empty() && rect.height() < 155. {
             ui.label("No local assets in this place.");
             ui.label("Choose Import, then Insert Locally.");
@@ -615,6 +1720,7 @@ impl AssetManager {
             return;
         }
         let selected: Vec<_> = visible.iter().copied().filter(|i| local.selected.contains(i)).collect();
+        let uploading = local.batch.as_ref().is_some_and(|b| b.confirmed);
         let enabled = self.signed_in && local.batch.is_none();
         let total = visible.iter().filter(|&&i| local.rows[i].kind.is_ok()).count();
         let compact = footer.width() < 540.;
@@ -623,6 +1729,21 @@ impl AssetManager {
             bottom.small(&status);
         }
         bottom.horizontal(|ui| {
+            if uploading {
+                if !compact {
+                    ui.add_sized(
+                        [(ui.available_width() - 90.).max(60.), 22.],
+                        egui::Label::new(egui::RichText::new(&status).size(11.).color(theme::text_dim())).truncate(),
+                    );
+                }
+                if ui.button("Cancel").clicked() {
+                    if let Some(b) = local.batch.as_ref() {
+                        b.cancel.store(true, Ordering::Relaxed);
+                        ui.ctx().request_repaint();
+                    }
+                }
+                return;
+            }
             if !compact {
                 ui.add_sized(
                     [ui.available_width() - 350., 22.],
@@ -672,6 +1793,18 @@ impl AssetManager {
             ui.label("No local assets match this search or filter.");
             return;
         }
+        let uploading_keys: HashSet<String> = local
+            .batch
+            .as_ref()
+            .filter(|b| b.confirmed)
+            .map(|b| b.in_flight.iter().map(|&idx| b.items[idx].key().to_owned()).collect())
+            .unwrap_or_default();
+        let uploaded_keys: HashSet<String> = local
+            .batch
+            .as_ref()
+            .filter(|b| b.confirmed)
+            .map(|b| b.resolved.iter().map(|r| b.items[r.idx].key().to_owned()).collect())
+            .unwrap_or_default();
         let mut select = None;
         let mut individual = None;
         let grid = self.persist.view == ViewMode::Grid;
@@ -815,12 +1948,10 @@ impl AssetManager {
                             }
                         } else if err.is_some() {
                             "Check upload"
-                        } else if local
-                            .batch
-                            .as_ref()
-                            .is_some_and(|b| b.confirmed && b.items[b.next].key() == row.key())
-                        {
+                        } else if uploading_keys.contains(row.key()) {
                             "Uploading…"
+                        } else if uploaded_keys.contains(row.key()) {
+                            "Uploaded"
                         } else {
                             "Local"
                         };
@@ -899,6 +2030,14 @@ impl AssetManager {
                         response.context_menu(|ui| {
                             if ui.add_enabled(can && enabled, egui::Button::new("Upload…")).clicked() {
                                 individual = Some(i);
+                                ui.close();
+                            }
+                            let link = row.source.trim();
+                            if !link.is_empty() && ui.button("Copy Asset Link").clicked() {
+                                self.actions.push(Action::CopyText(
+                                    link.to_owned(),
+                                    format!("Copied {link}"),
+                                ));
                                 ui.close();
                             }
                             if ui.button("Select Usages").clicked() {
@@ -1140,18 +2279,18 @@ mod tests {
         let row = batch.items[0].clone();
         assert_eq!(row.usages.len(), 2);
         let first = publish(&api, &row, batch.group, None).unwrap();
-        manager.finish_local_item(&mut batch, Ok(first));
+        manager.finish_local_item_at(&mut batch, 0, Ok(first), true);
         assert!(batch.resolved.is_empty());
-        let saved = manager.local.known[&(batch.group, Kind::Mesh, row.key().into())];
+        let saved = manager.local.known[&(batch.group, Kind::Mesh, row.key().into())].clone();
         for altered in [native_fixture(false, true), native_fixture(true, false)] {
             *delivery.lock().unwrap() = altered;
-            assert!(publish(&api, &row, batch.group, Some(saved)).unwrap().target.is_none());
+            assert!(publish(&api, &row, batch.group, Some(saved.clone())).unwrap().target.is_none());
         }
         assert_eq!(row.bytes().unwrap().as_slice(), compressed);
         *delivery.lock().unwrap() = compressed;
         let retry = publish(&api, &row, batch.group, Some(saved)).unwrap();
-        manager.finish_local_item(&mut batch, Ok(retry));
-        assert_eq!(batch.resolved, [(0, 802)]);
+        manager.finish_local_item_at(&mut batch, 0, Ok(retry), true);
+        assert_eq!(batch.resolved.iter().map(|r| (r.idx, r.id)).collect::<Vec<_>>(), [(0, 802)]);
         assert_eq!(manager.persist.recent_uploads[0].kind, AssetKind::MeshPart);
         assert_eq!(server.requests().iter().filter(|r| r.method != "GET").count(), 1);
         assert_eq!(local_assets::apply(&mut doc, &[(&row, 802)]), 2);
@@ -1250,14 +2389,14 @@ mod tests {
         );
         let first = publish(&api, row, None, None).unwrap();
         assert_eq!(first.target, None);
-        manager.finish_local_item(&mut batch, Ok(first));
+        manager.finish_local_item_at(&mut batch, 0, Ok(first), true);
         assert!(batch.resolved.is_empty());
         let row = &batch.items[0];
-        let saved = manager.local.known[&(None, Kind::Mesh, row.key().into())];
+        let saved = manager.local.known[&(None, Kind::Mesh, row.key().into())].clone();
         available.store(true, Ordering::SeqCst);
         let retry = publish(&api, row, None, Some(saved)).unwrap();
-        manager.finish_local_item(&mut batch, Ok(retry));
-        assert_eq!(batch.resolved, [(0, 801)]);
+        manager.finish_local_item_at(&mut batch, 0, Ok(retry), true);
+        assert_eq!(batch.resolved.iter().map(|r| (r.idx, r.id)).collect::<Vec<_>>(), [(0, 801)]);
         assert_eq!(server.requests().iter().filter(|r| r.method != "GET").count(), 1);
         assert_eq!(local_assets::apply(&mut doc, &[(&batch.items[0], 801)]), 1);
         for xml in [true, false] {
@@ -1384,6 +2523,81 @@ mod tests {
     }
 
     #[test]
+    fn local_asset_context_menu_copies_asset_link() {
+        let (_doc, mut manager) = fixture();
+        manager.persist.scope = Scope::Local;
+        let expected_uri = manager.local.rows[0].source.clone();
+        assert!(!expected_uri.trim().is_empty());
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(520.0, 420.0));
+        let footer = egui::Rect::from_min_size(egui::pos2(0.0, 420.0), egui::vec2(520.0, 32.0));
+        let draw = |manager: &mut AssetManager, input: egui::RawInput| {
+            let mut out = ctx.run_ui(input, |ui| {
+                manager.draw_local(ui, rect, footer);
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        // Frame 1: locate the first rendered local asset row by its name text.
+        let first_name = manager.local.rows[0].name.clone();
+        let out0 = draw(&mut manager, egui::RawInput::default());
+        let mut row_pos = None;
+        for clipped in &out0.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == first_name {
+                    row_pos = Some(t.pos + t.galley.size() * 0.5);
+                    break;
+                }
+            }
+        }
+        let row_pos = row_pos.expect("first local asset row should be painted");
+
+        // Right-click the row to open its context menu.
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(row_pos));
+            input.events.push(egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = draw(&mut manager, input);
+        }
+
+        // Find and click "Copy Asset Link" in the open context menu.
+        let out_menu = draw(&mut manager, egui::RawInput::default());
+        let mut copy_pos = None;
+        for clipped in &out_menu.shapes {
+            if let egui::epaint::Shape::Text(t) = &clipped.shape {
+                if t.galley.text() == "Copy Asset Link" {
+                    copy_pos = Some(t.pos + t.galley.size() * 0.5);
+                    break;
+                }
+            }
+        }
+        let pos = copy_pos.expect("Copy Asset Link should appear in Local Assets context menu");
+        for pressed in [true, false] {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = draw(&mut manager, input);
+        }
+        let copied = manager.actions.iter().any(|a| {
+            matches!(a, Action::CopyText(uri, _) if uri == &expected_uri)
+        });
+        assert!(copied, "expected Action::CopyText({expected_uri:?}), got {:?}", manager.actions);
+    }
+
+    #[test]
     fn partial_batch_keeps_failures_and_pending_decals_local() {
         let (mut doc, mut manager) = fixture();
         manager.local.review(&[0, 1, 2, 3], 17);
@@ -1395,25 +2609,397 @@ mod tests {
                 asset_id,
                 target: (asset_id == 90).then_some(asset_id),
                 native_mesh: None,
+                pack_node: None,
+                uploaded_initial_size: None,
+                original_mesh_extent: None,
             })
         };
-        manager.finish_local_item(&mut batch, done(90));
-        batch.next += 1;
-        manager.finish_local_item(&mut batch, done(91));
-        batch.next += 1;
-        manager.finish_local_item(&mut batch, Err("mock refusal".into()));
-        assert_eq!(batch.resolved, [(0, 90)]);
+        manager.finish_local_item_at(&mut batch, 0, done(90), true);
+        manager.finish_local_item_at(&mut batch, 1, done(91), true);
+        manager.finish_local_item_at(&mut batch, 2, Err("mock refusal".into()), true);
+        assert_eq!(batch.resolved.iter().map(|r| (r.idx, r.id)).collect::<Vec<_>>(), [(0, 90)]);
         assert_eq!(manager.local.errors.len(), 2);
         let image = &batch.items[1];
         let key = image.key().to_owned();
         assert_eq!(manager.local.known[&(Some(7), Kind::Image, key.clone())].asset_id, 91);
         assert!(!manager.local.known.contains_key(&(None, Kind::Image, key)));
-        let resolved: Vec<_> = batch.resolved.iter().map(|&(i, id)| (&batch.items[i], id)).collect();
+        let resolved: Vec<_> = batch.resolved.iter().map(|r| (&batch.items[r.idx], r.id)).collect();
         assert_eq!(local_assets::apply(&mut doc, &resolved), 1);
         assert_eq!(local_assets::scan(&doc.save_snapshot_async()).len(), 3);
         doc.undo();
         assert_eq!(local_assets::scan(&doc.save_snapshot_async()).len(), 4);
         manager.local.account_changed();
         assert!(manager.local.known.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn static_meshes_pack_into_single_glb_upload_and_retry_reuses_model() {
+        use rustudio_account::{
+            mock::{MockReply, MockServer},
+            Cookie, Profile, Session,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let mut doc = Document::new_place();
+        for (name, obj) in [
+            ("alpha.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".as_slice()),
+            ("beta.obj", b"v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n".as_slice()),
+            ("gamma.obj", b"v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n".as_slice()),
+        ] {
+            let dom = import_local_bytes(name, obj, None, TargetKind::Workspace).unwrap();
+            doc.try_paste_dom(dom, doc.default_parent(), "Mesh");
+        }
+        let mut manager = AssetManager::default();
+        manager.user_id = 17;
+        manager.local.refresh(&doc, false);
+        assert_eq!(manager.local.rows.len(), 3);
+        manager.local.review(&[0, 1, 2], 17);
+        let mut batch = manager.local.batch.take().unwrap();
+
+        let base = Arc::new(Mutex::new(String::new()));
+        let address = base.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = ready.clone();
+        let server = MockServer::start(Arc::new(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/apis/assets/user-auth/v1/assets") => {
+                let body = String::from_utf8_lossy(&r.body);
+                assert!(body.contains("mesh.glb") && body.contains("glTF") && body.contains("Mesh Pack 1"));
+                MockReply::json(200, r#"{"done":true,"response":{"assetId":"900"}}"#)
+            }
+            ("GET", "/assetdelivery/v2/assetId/900") => MockReply::json(
+                200,
+                &format!(
+                    r#"{{"locations":[{{"location":"{}/cdn/pack"}}]}}"#,
+                    address.lock().unwrap()
+                ),
+            ),
+            ("GET", "/cdn/pack") => MockReply {
+                status: 200,
+                headers: vec![],
+                body: if !ready_flag.load(Ordering::SeqCst) {
+                    b"processing".to_vec()
+                } else {
+                    br#"<roblox version="4"><Item class="Model">
+                        <Item class="MeshPart"><Properties><string name="Name">m0</string><Content name="MeshId"><url>rbxassetid://901</url></Content></Properties></Item>
+                        <Item class="MeshPart"><Properties><string name="Name">m1</string><Content name="MeshId"><url>rbxassetid://902</url></Content></Properties></Item>
+                        <Item class="MeshPart"><Properties><string name="Name">m2</string><Content name="MeshId"><url>rbxassetid://903</url></Content></Properties></Item>
+                    </Item></roblox>"#.to_vec()
+                },
+            },
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+        *base.lock().unwrap() = server.base.clone();
+
+        let session = Session::unchecked(
+            Cookie::new("mock-pack").unwrap(),
+            Profile {
+                id: 17,
+                name: "demo".into(),
+                display_name: "Demo".into(),
+            },
+        );
+        let (tx, rx) = channel();
+        run_upload_batch(
+            session.downloader(),
+            Endpoints::mock(&server.base),
+            batch.items.clone(),
+            vec![None; 3],
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            Arc::new(|| {}),
+        );
+
+        let mut pack_count = 0;
+        for ev in rx {
+            match ev {
+                BatchEvent::Planned { pack_count: pc, packed_meshes, .. } => {
+                    pack_count = pc;
+                    assert_eq!(packed_meshes, 3);
+                }
+                BatchEvent::PackDone { asset_id, items, .. } => {
+                    assert_eq!(asset_id, Some(900));
+                    for (idx, res) in items {
+                        manager.finish_local_item_at(&mut batch, idx, res, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(pack_count, 1);
+        assert!(batch.resolved.is_empty());
+        assert_eq!(server.requests().iter().filter(|r| r.method == "POST").count(), 1);
+
+        // Retry with saved receipts: should resolve all 3 via GET without a second POST.
+        ready.store(true, Ordering::SeqCst);
+        let priors: Vec<Option<Published>> = batch
+            .items
+            .iter()
+            .map(|row| manager.local.known.get(&(None, Kind::Mesh, row.key().into())).cloned())
+            .collect();
+        assert!(priors.iter().all(Option::is_some));
+        let (tx2, rx2) = channel();
+        run_upload_batch(
+            session,
+            Endpoints::mock(&server.base),
+            batch.items.clone(),
+            priors,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx2,
+            Arc::new(|| {}),
+        );
+        for ev in rx2 {
+            if let BatchEvent::ItemDone { idx, result } = ev {
+                manager.finish_local_item_at(&mut batch, idx, result, true);
+            }
+        }
+        batch.resolved.sort_by_key(|r| r.idx);
+        assert_eq!(
+            batch.resolved.iter().map(|r| (r.idx, r.id)).collect::<Vec<_>>(),
+            [(0, 901), (1, 902), (2, 903)]
+        );
+        assert_eq!(server.requests().iter().filter(|r| r.method == "POST").count(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_batch_stops_queued_uploads() {
+        use rustudio_account::{
+            mock::{MockReply, MockServer},
+            Cookie, Profile, Session,
+        };
+        use std::sync::Arc;
+
+        let mut doc = Document::new_place();
+        for i in 0..16 {
+            let wav = format!("RIFF1234WAVE{i:04}");
+            let dom = import_local_bytes(&format!("clip_{i}.wav"), wav.as_bytes(), None, TargetKind::Workspace).unwrap();
+            doc.try_paste_dom(dom, doc.default_parent(), "Audio");
+        }
+        let rows = local_assets::scan(&doc.save_snapshot_async());
+        assert_eq!(rows.len(), 16);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_first = cancel.clone();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_srv = posts.clone();
+        let server = MockServer::start(Arc::new(move |r| match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/apis/assets/user-auth/v1/assets") => {
+                let n = posts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                cancel_on_first.store(true, Ordering::Relaxed);
+                MockReply::json(200, &format!(r#"{{"done":true,"response":{{"assetId":"{}"}}}}"#, 1000 + n))
+            }
+            _ => MockReply::json(404, "{}"),
+        }))
+        .unwrap();
+
+        let session = Session::unchecked(
+            Cookie::new("mock-cancel").unwrap(),
+            Profile {
+                id: 17,
+                name: "demo".into(),
+                display_name: "Demo".into(),
+            },
+        );
+        let (tx, rx) = channel();
+        run_upload_batch(
+            session,
+            Endpoints::mock(&server.base),
+            rows,
+            vec![None; 16],
+            None,
+            cancel,
+            tx,
+            Arc::new(|| {}),
+        );
+        let events: Vec<_> = rx.into_iter().collect();
+        assert!(matches!(events.last(), Some(BatchEvent::Finished)));
+        // CSRF warm-up runs 1 job first and triggers cancel before workers fan out,
+        // so only 1 of the 16 assets is ever POSTed.
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn model_mesh_ids_rejects_duplicate_names() {
+        let xml = br#"<roblox version="4"><Item class="Model">
+            <Item class="MeshPart"><Properties><string name="Name">m0</string><Content name="MeshId"><url>rbxassetid://101</url></Content></Properties></Item>
+            <Item class="MeshPart"><Properties><string name="Name">m1</string><Content name="MeshId"><url>rbxassetid://102</url></Content></Properties></Item>
+            <Item class="MeshPart"><Properties><string name="Name">m1</string><Content name="MeshId"><url>rbxassetid://103</url></Content></Properties></Item>
+        </Item></roblox>"#;
+        let ids = local_assets::model_mesh_ids(xml, 100).unwrap();
+        assert_eq!(ids.get("m0"), Some(&101));
+        assert_eq!(ids.get("m1"), None);
+    }
+
+    #[test]
+    fn local_mesh_glb_preserves_stud_scale_and_packs_isolate_oversized_meshes() {
+        use glam::{Vec2, Vec3, Vec4};
+        let make_tri = |size: f32| mesh::MeshData {
+            positions: vec![Vec3::new(0., 0., 0.), Vec3::new(size, 0., 0.), Vec3::new(0., size, size * 0.5)],
+            normals: vec![Vec3::new(0.6, 0.0, 0.8); 3],
+            uvs: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+            colors: vec![Vec4::new(0.5, 0.6, 0.7, 1.0); 3],
+            min: Vec3::ZERO,
+            max: Vec3::new(size, size, size * 0.5),
+            skin: None,
+            projection_tags: vec![],
+            colors_tint: false,
+        };
+        let m10 = make_tri(10.0);
+        let glb = crate::mesh_export::local_mesh_glb(&m10).unwrap();
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let bin_off = 20 + jlen + 8;
+        // 1:1 stud scale, pre-rotated 180° around Y: min=(-10, 0, -5), max=(0, 10, 0)
+        let min = json["accessors"][0]["min"].as_array().unwrap();
+        let max = json["accessors"][0]["max"].as_array().unwrap();
+        assert!((min[0].as_f64().unwrap() + 10.0).abs() < 1e-4, "expected min.x=-10, got {min:?}");
+        assert!((min[2].as_f64().unwrap() + 5.0).abs() < 1e-4, "expected min.z=-5, got {min:?}");
+        assert!((max[1].as_f64().unwrap() - 10.0).abs() < 1e-4, "expected max.y=10, got {max:?}");
+        // Normal pre-rotated 180° around Y: (-0.6, 0.0, -0.8)
+        let n_bv = json["accessors"][1]["bufferView"].as_u64().unwrap() as usize;
+        let n_off = bin_off + json["bufferViews"][n_bv]["byteOffset"].as_u64().unwrap() as usize;
+        let nx = f32::from_le_bytes(glb[n_off..n_off + 4].try_into().unwrap());
+        let nz = f32::from_le_bytes(glb[n_off + 8..n_off + 12].try_into().unwrap());
+        assert!((nx + 0.6).abs() < 1e-4 && (nz + 0.8).abs() < 1e-4, "got normal ({nx}, {nz})");
+        // Raw sRGB vertex color (not gamma-darkened by srgb_linear)
+        let c_bv = json["accessors"][3]["bufferView"].as_u64().unwrap() as usize;
+        let c_off = bin_off + json["bufferViews"][c_bv]["byteOffset"].as_u64().unwrap() as usize;
+        let cr = f32::from_le_bytes(glb[c_off..c_off + 4].try_into().unwrap());
+        assert!((cr - 0.5).abs() < 1e-4, "expected raw sRGB 0.5, got {cr}");
+
+        // Oversized mesh (> 2000 studs) must not share a pack with normal meshes.
+        let bins = plan_mesh_packs(vec![(0, make_tri(10.0)), (1, make_tri(3000.0)), (2, make_tri(20.0))]);
+        assert_eq!(bins.len(), 2);
+        assert!(bins.iter().any(|b| b.len() == 2 && b.iter().all(|(i, _)| *i != 1)));
+        assert!(bins.iter().any(|b| b.len() == 1 && b[0].0 == 1));
+    }
+
+    #[test]
+    fn apply_resolved_syncs_initial_size_for_clamped_meshes_and_undoes_cleanly() {
+        use rbx_dom_weak::ustr;
+        let mut doc = Document::new_place();
+        let dom = import_local_bytes(
+            "sky.obj",
+            b"v -2000 -400 -1000\nv 2000 -400 -1000\nv 0 400 1000\nf 1 2 3\n",
+            None,
+            TargetKind::Workspace,
+        )
+        .unwrap();
+        doc.try_paste_dom(dom, doc.default_parent(), "Mesh");
+        let rows = local_assets::scan(&doc.save_snapshot_async());
+        assert_eq!(rows.len(), 1);
+        let part_ref = rows[0].usages[0];
+        let orig_init = doc.dom.get_by_ref(part_ref).unwrap().properties.get(&ustr("InitialSize")).cloned();
+        assert!(orig_init.is_some());
+
+        let updated = local_assets::apply_resolved(
+            &mut doc,
+            &[local_assets::ResolvedAsset {
+                asset: &rows[0],
+                id: 555,
+                uploaded_initial_size: Some([2000.0, 400.0, 1000.0]),
+                original_mesh_extent: Some([4000.0, 800.0, 2000.0]),
+            }],
+        );
+        assert_eq!(updated, 1);
+        let new_init = doc.dom.get_by_ref(part_ref).unwrap().properties.get(&ustr("InitialSize")).cloned();
+        let Some(rbx_dom_weak::types::Variant::Vector3(orig_v)) = orig_init.clone() else { panic!() };
+        let Some(rbx_dom_weak::types::Variant::Vector3(new_v)) = new_init else { panic!() };
+        assert!((new_v.x - orig_v.x * 0.5).abs() < 1e-3);
+        assert!((new_v.y - orig_v.y * 0.5).abs() < 1e-3);
+        assert!((new_v.z - orig_v.z * 0.5).abs() < 1e-3);
+
+        doc.undo();
+        assert_eq!(
+            doc.dom.get_by_ref(part_ref).unwrap().properties.get(&ustr("InitialSize")).cloned(),
+            orig_init
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "Set RUSTUDIO_LIVE_UPLOAD_IN and RUSTUDIO_LIVE_UPLOAD_OUT to run a live Roblox upload check"]
+    fn live_place_upload_round_trip() {
+        let src = std::env::var_os("RUSTUDIO_LIVE_UPLOAD_IN").expect("RUSTUDIO_LIVE_UPLOAD_IN");
+        let dst = std::env::var_os("RUSTUDIO_LIVE_UPLOAD_OUT").expect("RUSTUDIO_LIVE_UPLOAD_OUT");
+        let (cookie, _) = rustudio_account::session::load_cookie(true)
+            .expect("load_cookie")
+            .expect("no saved Roblox cookie");
+        let session = rustudio_account::Session::validate(cookie).expect("validate session");
+        let user_id = session.profile.id;
+        let mut doc = Document::open(std::path::Path::new(&src)).expect("open place");
+        let mut manager = AssetManager::default();
+        manager.user_id = user_id;
+        manager.local.refresh(&doc, false);
+        let all: Vec<usize> = (0..manager.local.rows.len()).collect();
+        manager.local.review(&all, user_id);
+        let mut batch = manager.local.batch.take().expect("batch");
+        eprintln!("Starting live upload of {} local assets...", batch.items.len());
+        let t0 = std::time::Instant::now();
+        let (tx, rx) = channel();
+        run_upload_batch(
+            session,
+            Endpoints::default(),
+            batch.items.clone(),
+            vec![None; batch.items.len()],
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            Arc::new(|| {}),
+        );
+        for ev in rx {
+            match ev {
+                BatchEvent::Planned { upload_jobs, pack_count, packed_meshes } => {
+                    eprintln!("Planned: {upload_jobs} jobs ({pack_count} mesh packs covering {packed_meshes} meshes)");
+                }
+                BatchEvent::ItemDone { idx, result } => {
+                    if let Err(ref e) = result {
+                        eprintln!("Item {idx} ({}) failed: {e}", batch.items[idx].name);
+                    }
+                    manager.finish_local_item_at(&mut batch, idx, result, true);
+                }
+                BatchEvent::PackDone { asset_id, display_name, items } => {
+                    eprintln!("Pack {display_name} -> {:?} ({} items)", asset_id, items.len());
+                    for (idx, res) in items {
+                        if let Err(ref e) = res {
+                            eprintln!("  Pack item {idx} ({}) failed: {e}", batch.items[idx].name);
+                        }
+                        manager.finish_local_item_at(&mut batch, idx, res, false);
+                    }
+                }
+                BatchEvent::Started(_) | BatchEvent::Finished => {}
+            }
+        }
+        batch.resolved.sort_by_key(|r| r.idx);
+        let resolved: Vec<_> = batch
+            .resolved
+            .iter()
+            .map(|r| local_assets::ResolvedAsset {
+                asset: &batch.items[r.idx],
+                id: r.id,
+                uploaded_initial_size: r.uploaded_initial_size,
+                original_mesh_extent: r.original_mesh_extent,
+            })
+            .collect();
+        let updated = local_assets::apply_resolved(&mut doc, &resolved);
+        let remaining = local_assets::scan_in(&doc.save_snapshot_async(), doc.path.as_deref().and_then(|p| p.parent()));
+        eprintln!(
+            "Done in {:.1}s: {}/{} resolved, {updated} refs updated, {} local remaining, {} errors",
+            t0.elapsed().as_secs_f32(),
+            resolved.len(),
+            batch.items.len(),
+            remaining.len(),
+            manager.local.errors.len()
+        );
+        for (k, e) in &manager.local.errors {
+            eprintln!("  ERR {k}: {e}");
+        }
+        let encoded = doc.encode_all(false).expect("encode rbxl");
+        std::fs::write(&dst, encoded).expect("write output rbxl");
+        assert!(remaining.is_empty(), "{} local assets remained unresolved", remaining.len());
     }
 }

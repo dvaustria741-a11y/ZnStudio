@@ -613,6 +613,9 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     // Compact left-aligned tabs by default; single docked tool panels override
     // this per leaf to keep Studio's full-width centred title bar.
     s.tab_bar.fill_tab_bar = false;
+    s.tab_bar.show_scroll_bar_on_overflow = false;
+    s.tab_bar.show_overflow_menu = true;
+    s.tab.buttons_on_active_only = true;
     s.tab.spacing = 2.0;
     s.tab.active.bg_fill = active_tab();
     s.tab.active.text_color = text();
@@ -653,11 +656,18 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
         s.overlay.overlay_type = egui_dock::OverlayType::HighlightedAreas;
         s.overlay.feel.center_drop_coverage = 0.56;
         s.overlay.feel.window_drop_coverage = 0.56;
+    } else {
+        // Any positive extra width also enables egui_dock's wide center touch target.
+        s.separator.extra_interact_width = 0.0;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();
     s.separator.color_dragged = select();
     s.overlay.selection_color = accent().gamma_multiply(0.4);
+    // Keep floating dock frames solid while dragging (no fading to 10% opacity
+    // or 200ms post-drag linger).
+    s.overlay.surface_fade_opacity = 1.0;
+    s.overlay.feel.fade_hold_time = 0.0;
     s
 }
 

@@ -82,11 +82,14 @@ local function options_metadata(options)
     return nil
 end
 
-local function validate_value(value, is_ordered)
+-- `height`: the stack slot the value sits at (remote_xfer::check_nesting:
+-- 1 for SetAsync, 6 for an UpdateAsync callback's result).
+local function validate_value(value, is_ordered, height)
     if value == nil then error("Argument 2 missing or nil", 0) end
     if is_ordered and (type(value) ~= "number" or value % 1 ~= 0 or math.abs(value) == math.huge) then
         error("103: double is not allowed in data stores.", 0)
     end
+    __rs_nesting(value, height)
     local function valid(v, seen)
         local t = type(v)
         if t == "string" then
@@ -235,7 +238,7 @@ function DataStore:GetAsync(key)
 end
 
 function DataStore:SetAsync(key, value, ids, options)
-    validate_value(value, self.ordered)
+    validate_value(value, self.ordered, 1)
     if self.ordered then
         local os_tbl = ord_store(self, true)
         os_tbl[tostring(key)] = value
@@ -288,7 +291,7 @@ function DataStore:UpdateAsync(key, fn)
         local current = os_tbl and copy(os_tbl[k]) or nil
         local new = fn(current)
         if new ~= nil then
-            validate_value(new, true)
+            validate_value(new, true, 6)
             ord_store(self, true)[k] = new
             persist()
             notify(self, key, new)
@@ -301,7 +304,7 @@ function DataStore:UpdateAsync(key, fn)
     local old_info = rec and key_info(rec) or nil
     local new, ids, metadata = fn(current, old_info)
     if new == nil then return nil end
-    validate_value(new, false)
+    validate_value(new, false, 6)
     if rec then
         if ids == nil then ids = rec.ids end
         if metadata == nil then metadata = rec.metadata end

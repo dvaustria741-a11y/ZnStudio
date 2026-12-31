@@ -1221,6 +1221,28 @@ impl ContactStore {
     pub fn external_touching(&self) -> usize {
         self.slots.iter().filter(|m| m.stamp != 0 && m.external && m.touching).count()
     }
+
+    /// Whether collider pair `(c1, c2)` already has an active touching manifold
+    /// this tick (including external pairs that bypass parry manifolds).
+    pub fn has_active_pair(&self, c1: rp::ColliderHandle, c2: rp::ColliderHandle) -> bool {
+        let (i1, i2) = (cidx(c1), cidx(c2));
+        for key in [
+            ManifoldKey { c1: i1, c2: i2, sub1: 0, sub2: 0 },
+            ManifoldKey { c1: i2, c2: i1, sub1: 0, sub2: 0 },
+        ] {
+            if let Some(&slot) = self.map.get(&key) {
+                let st = &self.slots[slot as usize];
+                if st.touching
+                    && st.list_tick == self.tick
+                    && ((st.col1 == Some(c1) && st.col2 == Some(c2))
+                        || (st.col1 == Some(c2) && st.col2 == Some(c1)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The order new connectors of one manifold update are created in (their keys).

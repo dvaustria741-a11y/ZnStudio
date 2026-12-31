@@ -12,6 +12,7 @@ use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 
 use rustudio_core::apply_budget::ApplyBudget;
 use rustudio_core::doc::Document;
+use crate::runtime::domains::media::playback;
 use crate::runtime::{RemoteMsg, RepOp, Runtime};
 use crate::replicate_streaming::{self, Streaming};
 
@@ -19,7 +20,14 @@ use crate::replicate_streaming::{self, Streaming};
 mod peer;
 pub use peer::Departure;
 
-pub use crate::replicate_streaming::{pauses_at_join, sample_stream_pressure, StreamRequest};
+#[path = "replicate_arrival.rs"]
+mod arrival;
+pub use arrival::{place_arrives, services_of};
+
+pub use crate::replicate_streaming::{
+    enabled as streaming_enabled, pauses_at_join, sample_stream_pressure, SharedStreamingIndex,
+    StreamRequest, StreamingIndex,
+};
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
@@ -49,12 +57,18 @@ pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
 /// server Camera would be unknown there anyway; a client works its
 /// Player.Team out from TeamColor and Neutral). [verified: API dump tags
 /// Workspace.CurrentCamera, ViewportFrame.CurrentCamera and Player.Team
-/// NotReplicated]
+/// NotReplicated] A joint's Transform stays on the side that wrote it: each
+/// side's Animator poses its own rigs (REE src/loopback/replicate.rs
+/// NOT_REPLICATED; tools/parity/expected/loopback/animation_replication.txt
+/// "E RigS Motor6D transform identity true").
 const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[
     ("Workspace", "CurrentCamera"),
     ("ViewportFrame", "CurrentCamera"),
     ("Player", "Team"),
     ("BasePart", "LocalTransparencyModifier"),
+    ("Motor6D", "Transform"),
+    ("AnimationConstraint", "Transform"),
+    ("Bone", "Transform"),
 ];
 
 /// Services whose children replicate from server to client (adapted from
@@ -85,6 +99,11 @@ const REPLICATED_SERVICES: &[&str] = &[
     // in the server's CSGDictionaryService reached the client's]
     "CSGDictionaryService",
 ];
+
+/// Whether a service's children replicate from server to client.
+pub fn replicated_service(class: &str) -> bool {
+    REPLICATED_SERVICES.contains(&class)
+}
 
 fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
     NOT_REPLICATED_PROPS
@@ -213,9 +232,28 @@ pub fn replicated_cframe(cf: &rbx_dom_weak::types::CFrame, attribute: bool) -> r
 }
 
 /// Applies wire encoding to a property `Variant` (CFrames and Attributes).
-fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
+/// A CFrame is then stored as the client stores one a script writes there:
+/// an Attachment's orthonormalized from its axes, a part's and a joint's
+/// past their tolerances (REE src/loopback/wire.rs portable_property;
+/// tools/parity/expected/loopback/cframe_wire.txt "Attachment").
+fn wire_prop_variant(class: &str, prop: &str, v: Variant) -> Variant {
     match v {
-        Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, false)),
+        Variant::CFrame(cf) => {
+            use rustudio_core::math::{cf32, Xform};
+            let cf = replicated_cframe(&cf, false);
+            let stored = if prop != "CFrame" && !matches!(prop, "C0" | "C1") {
+                None
+            } else if prop == "CFrame" && rustudio_core::doc::is_a(class, "Attachment") {
+                Some(cf32::stored_attachment(Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::IDENTITY }, Xform::from_cframe(&cf)))
+            } else if prop == "CFrame" && rustudio_core::doc::is_a(class, "BasePart") {
+                Some(cf32::stored_part(Xform::from_cframe(&cf)))
+            } else if prop != "CFrame" && rustudio_core::doc::is_a(class, "JointInstance") {
+                Some(cf32::stored_joint(Xform::from_cframe(&cf)))
+            } else {
+                None
+            };
+            Variant::CFrame(stored.map_or(cf, |x| x.to_cframe()))
+        }
         Variant::OptionalCFrame(Some(cf)) => Variant::OptionalCFrame(Some(replicated_cframe(&cf, false))),
         Variant::Attributes(mut attrs) => {
             let mut updates: Vec<(String, Variant)> = Vec::new();
@@ -233,25 +271,16 @@ fn wire_prop_variant(_class: &str, _prop: &str, v: Variant) -> Variant {
     }
 }
 
-/// Flushes IEEE-754 subnormal floats to signed zero (matching Roblox wire encoding).
-#[inline]
-fn flush_sub_f64(x: f64) -> f64 {
-    if x != 0.0 && x.abs() < f64::MIN_POSITIVE { 0.0_f64.copysign(x) } else { x }
-}
-
+/// Studio rounds underflows on the wire to signed zero.
 #[inline]
 fn flush_sub_f32(x: f32) -> f32 {
     if x != 0.0 && x.abs() < f32::MIN_POSITIVE { 0.0_f32.copysign(x) } else { x }
 }
 
-/// Applies Roblox wire encoding to `Xfer` remote arguments in place (CFrames,
-/// subnormal floats, nested tables).
+/// Applies Roblox wire encoding to remote arguments in place.
 pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
     for a in args.iter_mut() {
         match a {
-            crate::runtime::Xfer::Num(n) => {
-                *n = flush_sub_f64(*n);
-            }
             crate::runtime::Xfer::V3(v) => {
                 v.x = flush_sub_f32(v.x);
                 v.y = flush_sub_f32(v.y);
@@ -336,20 +365,53 @@ pub struct RepMap {
     /// returning them to a replicated parent reuses the same client Instance.
     hidden: rustc_hash::FxHashMap<Ref, Ref>,
     hidden_client: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Previously shared instances referenced by remotes after a deletion.
+    /// These ids are not in the active maps that pin instances during GC.
+    retired: rustudio_core::RefMap,
+    retired_client: rustudio_core::RefMap,
+    /// Reliable calls already in flight may target a newly detached remote.
+    detached_events: rustudio_core::RefMap,
+    /// The server remotes with calls sent this frame, not yet delivered
+    /// (set before each replication pass): a destroy of their copies only
+    /// takes them out of the tree (`RepOp::Destroy` in `apply_op`).
+    pub calls_in_flight: Vec<Ref>,
+    /// Copies the client knows found below a new tree as it was copied:
+    /// each comes back under its parent's copy once the tree is in place
+    /// (`copy_subtree`, `restore_hidden`).
+    reentering: Vec<(Ref, Ref)>,
+    /// What each server destroy took below its instance, with the parents
+    /// and in its lists' order (`World::destroyed_trees`).
+    pub destroyed_trees: rustc_hash::FxHashMap<Ref, Vec<(Ref, Ref)>>,
     streaming: Option<Streaming>,
     host_stream: Option<Box<peer::Host>>,
     guest_stream: Option<Box<peer::Guest>>,
-    /// Server changes not yet applied to the client, oldest first.
+    /// Live server changes not yet applied to the client, oldest first.
+    /// Always drains ahead of Workspace streaming arrivals so character motion,
+    /// property edits, and reliable remotes never suffer head-of-line blocking.
     queue: VecDeque<Pending>,
-    /// Ops enqueued so far (each op's sequence number).
+    /// Urgent Workspace streaming arrivals (`StreamingMinRadius`, active
+    /// `RequestStreamAroundAsync` calls, `GameplayPaused` recovery, persistent
+    /// models), drained after `queue` and ahead of background `stream_queue`.
+    stream_urgent: VecDeque<Pending>,
+    /// Background `StreamingTargetRadius` Workspace streaming arrivals, drained
+    /// within a tight per-tick streaming budget and paused under peer backpressure.
+    stream_queue: VecDeque<Pending>,
+    /// Ops enqueued so far across all lanes (monotonic sequence number).
     seq: u64,
     /// Prop / Attr / Tag / CFrame ops waiting in the queue (a newer one adds
     /// nothing: the value is read from the server when the op is applied).
     queued_props: rustc_hash::FxHashSet<(Ref, RepKey)>,
-    /// Streaming arrival refs already waiting in `queue` (prevents repeated
-    /// `update_streaming` steps from re-enqueuing tens of thousands of
-    /// duplicate `RepOp::Parent` ops while the backlog drains).
+    /// Streaming arrival refs already waiting in `stream_urgent` / `stream_queue`
+    /// (prevents repeated `update_streaming` steps from re-enqueuing duplicates).
     queued_arrivals: rustc_hash::FxHashSet<Ref>,
+    /// Pause area already promoted from `stream_queue` into `stream_urgent`.
+    promoted_pause_area: Option<([i32; 3], [i32; 3])>,
+    /// True when the local in-process peer has unread `HostMsg::Update`s queued,
+    /// pausing background `stream_queue` arrivals until the guest catches up.
+    streaming_backpressure: bool,
+    /// True on a Guest `RepMap` attached to a `StreamingEnabled` mirror so
+    /// passive Workspace subtrees take `arrive()`'s direct-insertion fast path.
+    guest_direct_streaming: bool,
     /// Server → client reliable remote calls waiting for the replication sent
     /// before them (and any simulated server→client lag).
     held: VecDeque<(u64, f64, RemoteMsg)>,
@@ -369,6 +431,9 @@ pub struct RepMap {
     pending_refs: rustc_hash::FxHashMap<Ref, Vec<(Ref, String)>>,
     /// Targets that arrived since the last flush of `pending_refs`.
     arrived: Vec<Ref>,
+    /// Client ObjectValues by the client copy their Value names: a copy the
+    /// server's destroy takes leaves them reading nil (`forget_value_refs`).
+    value_refs: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// Client Animator track slots that changed (crate::anim_replicate).
     anim_dirty: Vec<(Ref, usize)>,
     /// Server parts whose client copy the hand-over buffer moves (play.rs
@@ -398,6 +463,10 @@ pub struct RepMap {
     stitch_client: HashMap<crate::stitch::StitchKey, (Ref, u64)>,
     stitch_client_deferred: Vec<(Ref, crate::stitch::StitchKey)>,
     stitch_server: HashMap<Ref, crate::stitch::StitchKey>,
+    /// The server's model whose Humanoid came into the Workspace while it was
+    /// this player's Character ("CharacterEntered"), until the client has it
+    /// there too and its camera follows (`follow_entered`).
+    entered_character: Option<Ref>,
 }
 
 /// One unit of replication work.
@@ -410,8 +479,17 @@ struct Pending {
     kind: PendingKind,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueLane {
+    Live,
+    StreamUrgent,
+    StreamNormal,
+}
+
 enum PendingKind {
     Op(RepOp),
+    /// Background or min-radius Workspace streaming arrival for server ref `r`.
+    StreamArrive(Ref),
     /// A big new subtree arriving in pieces: the server children of `s`
     /// from index `next` on are still to come (Studio streams new
     /// instances over several packets, parents first).
@@ -450,13 +528,66 @@ impl RepMap {
         }
     }
 
+    /// Pauses background `StreamingTargetRadius` arrivals while an in-process
+    /// local guest already has unread `HostMsg::Update` packets in flight.
+    pub fn set_streaming_backpressure(&mut self, congested: bool) {
+        self.streaming_backpressure = congested;
+    }
+
+    pub fn streaming_backpressure(&self) -> bool {
+        self.streaming_backpressure
+    }
+
+    /// Enables `arrive()`'s passive Workspace direct-insertion fast path on a
+    /// Guest `RepMap` whose server place uses `StreamingEnabled`.
+    pub fn set_guest_direct_streaming(&mut self, on: bool) {
+        self.guest_direct_streaming = on;
+    }
+
+    pub fn guest_direct_streaming(&self) -> bool {
+        self.guest_direct_streaming
+    }
+
+    fn lane(&self, lane: QueueLane) -> &VecDeque<Pending> {
+        match lane {
+            QueueLane::Live => &self.queue,
+            QueueLane::StreamUrgent => &self.stream_urgent,
+            QueueLane::StreamNormal => &self.stream_queue,
+        }
+    }
+
+    fn lane_mut(&mut self, lane: QueueLane) -> &mut VecDeque<Pending> {
+        match lane {
+            QueueLane::Live => &mut self.queue,
+            QueueLane::StreamUrgent => &mut self.stream_urgent,
+            QueueLane::StreamNormal => &mut self.stream_queue,
+        }
+    }
+
     pub fn streaming_collider_revision(&self) -> Option<u64> {
         self.streaming.as_ref().map(|s| s.collider_revision)
     }
 
-    pub fn unstreamed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
-        self.streaming.iter().flat_map(Streaming::part_refs)
-            .filter(|r| !self.s2c.contains_key(r))
+    pub fn streaming_index(&self) -> Option<SharedStreamingIndex> {
+        self.streaming.as_ref().map(Streaming::shared_index)
+    }
+
+    pub fn unstreamed_parts(&self) -> Vec<Ref> {
+        self.streaming
+            .as_ref()
+            .map(|s| s.unstreamed_parts(&self.s2c))
+            .unwrap_or_default()
+    }
+
+    pub fn clear_unstreamed_deltas(&mut self) {
+        if let Some(state) = &mut self.streaming {
+            state.clear_unstreamed_deltas();
+        }
+    }
+
+    pub fn take_streaming_visibility_updates(&mut self) -> Option<(u64, bool, Vec<(Ref, bool)>)> {
+        let state = self.streaming.as_mut()?;
+        Some(state.take_unstreamed_updates(&self.s2c))
     }
 
     pub fn gameplay_paused(&self) -> bool {
@@ -464,6 +595,16 @@ impl RepMap {
     }
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
+        for c in freed {
+            if let Some(s) = self.retired_client.remove(c) {
+                self.retired.remove(&s);
+                self.detached_events.remove(&s);
+            }
+            if let Some(s) = self.hidden_client.remove(c) {
+                self.hidden.remove(&s);
+                self.detached_events.remove(&s);
+            }
+        }
         if let Some(guest) = &mut self.guest_stream {
             guest.forget(freed);
         }
@@ -474,6 +615,27 @@ impl RepMap {
                 }
             }
         }
+    }
+
+    pub fn forget_collected_server(&mut self, freed: &[Ref]) {
+        for s in freed {
+            if let Some(c) = self.retired.remove(s) {
+                self.retired_client.remove(&c);
+                self.detached_events.remove(s);
+            }
+        }
+    }
+
+    pub fn remote_client_ref(&self, s: Ref) -> Option<Ref> {
+        self.s2c.get(&s).or_else(|| self.retired.get(&s)).copied()
+    }
+
+    pub fn remote_server_ref(&self, c: Ref) -> Option<Ref> {
+        self.c2s.get(&c).or_else(|| self.retired_client.get(&c)).copied()
+    }
+
+    pub fn reliable_event_target(&self, s: Ref) -> Option<Ref> {
+        self.s2c.get(&s).or_else(|| self.detached_events.get(&s)).copied()
     }
 
     fn allowed(&self, r: Ref) -> bool {
@@ -581,7 +743,21 @@ impl RepMap {
             || !self.stitch_server.is_empty()
     }
 
+    /// Pairs a client's own instance with the server's copy made of it
+    /// before that copy enters the server's tree (a player's RightGrip,
+    /// which its client makes: runtime.rs `grip_arrived`), so that client
+    /// is sent no copy and takes the server's later changes to its own (REE
+    /// loopback/replicate.rs `adopt`). A client that no longer has its own
+    /// takes nothing.
+    pub fn adopt(&mut self, s: Ref, c: Ref) {
+        self.link(s, c);
+    }
+
     fn link(&mut self, s: Ref, c: Ref) {
+        self.link_with_index(s, c, None);
+    }
+
+    fn link_with_index(&mut self, s: Ref, c: Ref, stream_idx: Option<&StreamingIndex>) {
         self.revision += 1;
         if let Some(host) = &mut self.host_stream {
             host.held.remove(&c);
@@ -589,21 +765,32 @@ impl RepMap {
         self.s2c.insert(s, c);
         self.c2s.insert(c, s);
         if let Some(state) = &mut self.streaming {
-            state.part_mapping_changed(s);
+            match stream_idx {
+                Some(idx) => {
+                    state.part_mapping_changed_with_index(idx, s);
+                    state.on_mapped_with_index(idx, s);
+                }
+                None => {
+                    state.part_mapping_changed(s);
+                    state.on_mapped(s);
+                }
+            }
         }
         if self.pending_refs.contains_key(&s) {
             self.arrived.push(s);
         }
     }
 
-    fn unlink_client(&mut self, c: Ref) {
+    fn unlink_client(&mut self, c: Ref) -> Option<Ref> {
         self.revision += 1;
-        if let Some(s) = self.c2s.remove(&c) {
+        let server = self.c2s.remove(&c);
+        if let Some(s) = server {
             self.s2c.remove(&s);
             if let Some(state) = &mut self.streaming {
                 state.part_mapping_changed(s);
             }
         }
+        server
     }
 
     /// Sets symmetric simulated one-way network latency in seconds (RTT / 2).
@@ -635,6 +822,7 @@ impl RepMap {
     /// starts at its first apply with something queued, as Roblox steps on
     /// the packets already received.
     pub fn begin_frame(&mut self, dt: f64) {
+        self.detached_events.clear();
         if dt.is_finite() && dt > 0.0 {
             self.sim_time += dt;
         }
@@ -651,7 +839,8 @@ impl RepMap {
         self.frame_items = 0;
     }
 
-    /// This frame's step's allowance, starting the step if it hasn't.
+    /// This frame's step's allowance for live replication ops, starting the step
+    /// if it hasn't.
     fn frame_limit(&mut self) -> Duration {
         if let Some(dt) = self.frame_dt.take() {
             let oldest = self.queue.front().map_or(Duration::ZERO, |p| p.at.elapsed());
@@ -665,9 +854,106 @@ impl RepMap {
         self.frame_budget.or(self.frame_allowance).unwrap_or(Duration::MAX)
     }
 
-    /// Whether server changes are still waiting to reach the client.
+    /// Per-tick time budget for Workspace streaming arrival lanes.
+    /// Urgent (`StreamingMinRadius` / `GameplayPaused`) gets slightly more
+    /// headroom so pauses clear immediately; background target-radius streaming
+    /// stays tightly capped so a single server tick never floods the local
+    /// client, physics, or render snapshot.
+    fn stream_limit(&mut self, urgent: bool) -> Duration {
+        if let Some(explicit) = self.frame_budget {
+            return explicit;
+        }
+        let base = self.frame_limit();
+        #[cfg(target_arch = "wasm32")]
+        let cap = Duration::from_micros(if urgent { 3500 } else { 3000 });
+        #[cfg(not(target_arch = "wasm32"))]
+        let cap = Duration::from_micros(if urgent { 6000 } else { 3500 });
+        base.min(cap)
+    }
+
+    /// Total server changes (live + streaming arrivals) waiting to reach the client.
     pub fn backlog(&self) -> usize {
+        self.queue.len() + self.stream_urgent.len() + self.stream_queue.len()
+    }
+
+    /// Number of queued live (non-streaming) replication ops.
+    pub fn live_backlog(&self) -> usize {
         self.queue.len()
+    }
+
+    /// Number of queued Workspace streaming arrivals (urgent + background).
+    pub fn stream_backlog(&self) -> usize {
+        self.stream_urgent.len() + self.stream_queue.len()
+    }
+
+    fn enqueue_stream_arrivals(&mut self, urgent: Vec<Ref>, normal: Vec<Ref>) {
+        if urgent.is_empty() && normal.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let deliver_at = if self.s2c_lag_s > 0.0 {
+            self.sim_time + self.s2c_lag_s
+        } else {
+            0.0
+        };
+        for r in urgent {
+            if self.queued_arrivals.insert(r) {
+                self.seq += 1;
+                self.stream_urgent.push_back(Pending {
+                    seq: self.seq,
+                    at: now,
+                    deliver_at,
+                    kind: PendingKind::StreamArrive(r),
+                });
+            }
+        }
+        for r in normal {
+            if self.queued_arrivals.insert(r) {
+                self.seq += 1;
+                self.stream_queue.push_back(Pending {
+                    seq: self.seq,
+                    at: now,
+                    deliver_at,
+                    kind: PendingKind::StreamArrive(r),
+                });
+            }
+        }
+    }
+
+    /// Promotes any already-queued background `stream_queue` arrivals that fall
+    /// inside the current `GameplayPaused` required `pause_area` (plus their
+    /// unmapped ancestor chain) to `stream_urgent` so `GameplayPaused` clears
+    /// immediately instead of waiting behind stale target-radius arrivals.
+    fn promote_pause_arrivals(&mut self, server: &Document) {
+        let Some(state) = self.streaming.as_ref() else {
+            return;
+        };
+        if !state.paused || self.stream_queue.is_empty() {
+            return;
+        }
+        let area = state.pause_area();
+        if self.promoted_pause_area == area && !self.stream_urgent.is_empty() {
+            return;
+        }
+        self.promoted_pause_area = area;
+        let missing = state.collect_pause_missing(server, &self.s2c);
+        if missing.is_empty() {
+            return;
+        }
+        let mut remaining = VecDeque::with_capacity(self.stream_queue.len());
+        while let Some(item) = self.stream_queue.pop_front() {
+            let is_urgent = match &item.kind {
+                PendingKind::StreamArrive(r) => missing.contains(r),
+                PendingKind::Attach { s, .. } => missing.contains(s),
+                PendingKind::Op(_) => false,
+            };
+            if is_urgent {
+                self.stream_urgent.push_back(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        self.stream_queue = remaining;
     }
 
     fn enqueue(&mut self, ops: Vec<RepOp>) {
@@ -698,7 +984,8 @@ impl RepMap {
 
     /// The client → server remote calls that may cross now (delayed by
     /// `c2s_lag_s` when simulated network latency is enabled).
-    pub fn gate_client_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+    pub fn gate_client_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        order_remote_batch(&mut msgs);
         if self.c2s_lag_s <= 0.0 && self.c2s_held.is_empty() {
             return msgs;
         }
@@ -720,12 +1007,13 @@ impl RepMap {
     /// until the replication sent before them has been applied (and any
     /// simulated `s2c_lag_s`); `UnreliableRemoteEvent` calls obey `s2c_lag_s`
     /// without stalling behind reliable replication backlog.
-    pub fn gate_remotes(&mut self, msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+    pub fn gate_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
         if self.s2c_lag_s <= 0.0
             && self.queue.is_empty()
             && self.held.is_empty()
             && self.unreliable_s2c_held.is_empty()
         {
+            order_remote_batch(&mut msgs);
             return msgs;
         }
         let deliver_at = if self.s2c_lag_s > 0.0 {
@@ -742,19 +1030,28 @@ impl RepMap {
         }
         let first_waiting = self.queue.front().map(|p| p.seq);
         let mut out = Vec::new();
-        while let Some((at, _)) = self.unreliable_s2c_held.front() {
-            if *at > self.sim_time + 1e-9 {
-                break;
-            }
-            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
-        }
         while let Some((seq, at, _)) = self.held.front() {
             if first_waiting.is_some_and(|w| w <= *seq) || *at > self.sim_time + 1e-9 {
                 break;
             }
             out.push(self.held.pop_front().unwrap().2);
         }
+        while let Some((at, _)) = self.unreliable_s2c_held.front() {
+            if *at > self.sim_time + 1e-9 {
+                break;
+            }
+            out.push(self.unreliable_s2c_held.pop_front().unwrap().1);
+        }
         out
+    }
+}
+
+/// Studio delivers a frame's reliable calls in send order before the
+/// unreliable tail. No ordering across separate packets is implied.
+fn order_remote_batch(msgs: &mut [RemoteMsg]) {
+    let unreliable = |m: &RemoteMsg| matches!(m.kind, crate::runtime::RemoteKind::UnreliableEvent);
+    if let Some(first) = msgs.iter().position(unreliable) {
+        msgs[first..].sort_by_key(unreliable);
     }
 }
 
@@ -762,6 +1059,12 @@ impl RepMap {
 /// per-player container filtering).
 pub fn replicated(server: &Document, r: Ref) -> bool {
     replicated_for(server, r, None)
+}
+
+/// Whether a server instance is in the replicated containers as a joining
+/// client takes them (ReplicatedFirst too), for any player.
+pub fn in_containers(server: &Document, r: Ref) -> bool {
+    replicated_for_opts(server, r, None, true)
 }
 
 /// Whether a server instance is replicated to the client owning `for_player`
@@ -848,6 +1151,18 @@ fn builder_of(dom: &WeakDom, r: Ref, streaming: bool) -> Option<InstanceBuilder>
     }
     Some(InstanceBuilder::empty().with_class(i.class).with_name(i.name.clone()).with_prop_map(props))
 }
+
+/// A client's own instance of the server's `service`, without what is in it.
+/// A server-only one never replicates, so nothing of it is told: no
+/// attribute, tag or property.
+fn service_of(server: &WeakDom, service: Ref) -> Option<InstanceBuilder> {
+    let i = server.get_by_ref(service)?;
+    if SERVER_ONLY.contains(&i.class.as_str()) {
+        return Some(InstanceBuilder::new(i.class).with_name(i.name.clone()));
+    }
+    builder_of(server, service, false)
+}
+
 /// Copies a server subtree into the client DOM (parent `parent`, may be
 /// none), recording the pairs. Returns the client root of the copy.
 fn copy_subtree(
@@ -858,11 +1173,21 @@ fn copy_subtree(
     map: &mut RepMap,
     created: &mut Vec<Ref>,
 ) -> Option<Ref> {
-    let c = copy_one(src, r, dst, parent, map, created)?;
+    copy_subtree_with_index(src, r, dst, parent, map, created, None)
+}
+
+fn copy_subtree_with_index(
+    src: &WeakDom,
+    r: Ref,
+    dst: &mut WeakDom,
+    parent: Ref,
+    map: &mut RepMap,
+    created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
+) -> Option<Ref> {
+    let c = copy_one_with_index(src, r, dst, parent, map, created, stream_idx)?;
     // A stack, children pushed last-first: each parent gets its children in
-    // the server's order (Roblox's GetChildren is the file's order; Place B
-    // Newer's Fast Travel list, LayoutOrder ties, read upside down when the
-    // client got them reversed).
+    // the server's order.
     let mut queue: Vec<(Ref, Ref)> = src
         .get_by_ref(r)?
         .children()
@@ -871,7 +1196,11 @@ fn copy_subtree(
         .map(|k| (*k, c))
         .collect();
     while let Some((s, cp)) = queue.pop() {
-        let Some(cc) = copy_one(src, s, dst, cp, map, created) else {
+        if !map.hidden.is_empty() && map.hidden.contains_key(&s) {
+            map.reentering.push((s, cp));
+            continue;
+        }
+        let Some(cc) = copy_one_with_index(src, s, dst, cp, map, created, stream_idx) else {
             continue;
         };
         if let Some(i) = src.get_by_ref(s) {
@@ -881,12 +1210,19 @@ fn copy_subtree(
     Some(c)
 }
 
-fn copy_one(
+fn copy_one_with_index(
     src: &WeakDom, r: Ref, dst: &mut WeakDom, parent: Ref, map: &mut RepMap,
     created: &mut Vec<Ref>,
+    stream_idx: Option<&StreamingIndex>,
 ) -> Option<Ref> {
-    if map.streaming() && (!map.allowed(r) || map.s2c.contains_key(&r)) {
-        return None;
+    if let Some(st) = map.streaming.as_ref() {
+        let allowed = match stream_idx {
+            Some(idx) => st.allowed_with_index(idx, r),
+            None => st.allowed(r),
+        };
+        if !allowed || map.s2c.contains_key(&r) {
+            return None;
+        }
     }
     let i = src.get_by_ref(r)?;
     if NEVER_REPLICATED.contains(&i.class.as_str()) || is_other_player_private(src, r, map.for_player) {
@@ -904,7 +1240,12 @@ fn copy_one(
             // need their own independent arrival later.
             let parked = map.streaming.as_ref().and_then(|s| s.parked_client.get(&child).copied())
                 .or_else(|| map.guest_stream.as_ref()?.wire(child));
-            if parked.is_some_and(|sr| !map.allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
+            let allowed = |sr| match (map.streaming.as_ref(), stream_idx) {
+                (Some(st), Some(idx)) => st.allowed_with_index(idx, sr),
+                (Some(st), None) => st.allowed(sr),
+                (None, _) => true,
+            };
+            if parked.is_some_and(|sr| !allowed(sr) || src.get_by_ref(sr).is_none_or(|i| i.parent() != r)) {
                 dst.transfer_within(child, Ref::none());
             }
         }
@@ -916,7 +1257,7 @@ fn copy_one(
     } else {
         dst.insert(parent, builder_of(src, r, map.streaming())?)
     };
-    map.link(r, c);
+    map.link_with_index(r, c, stream_idx);
     if i.class == "ViewportFrame" {
         if let (Some(mirror), Some(copy)) = (camera_mirror(src, r), dst.get_by_ref_mut(c)) {
             copy.properties.extend(mirror);
@@ -924,33 +1265,49 @@ fn copy_one(
     }
     created.push(c);
     if i.class == "Animator" {
-        if let Some(ci) = dst.get_by_ref_mut(c) {
-            let for_player = map.for_player;
-            let mut drop_keys: Vec<Ustr> = Vec::new();
-            for key in ci.properties.keys().copied() {
-                let s = key.as_str();
-                if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
-                    drop_keys.push(key);
-                } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
-                    if crate::anim_replicate::slot_origin(src, r, slot)
-                        .is_some_and(|origin| for_player == Some(origin))
-                    {
-                        drop_keys.push(key);
-                    }
+        if let Some(ci) = dst.get_by_ref(c) {
+            let (drop_keys, slots) = animator_fixup(src, r, &ci.properties, map.for_player);
+            if let Some(ci) = dst.get_by_ref_mut(c) {
+                for key in drop_keys {
+                    ci.properties.remove(&key);
                 }
             }
-            for key in drop_keys {
-                ci.properties.remove(&key);
-            }
-            for slot in 0..crate::anim_replicate::SLOTS {
-                let id_key = ustr(&format!("AnimationId{slot}"));
-                if matches!(ci.properties.get(&id_key), Some(Variant::String(s)) if !s.is_empty()) {
-                    map.anim_dirty.push((c, slot));
-                }
-            }
+            map.anim_dirty.extend(slots.into_iter().map(|slot| (c, slot)));
         }
     }
     Some(c)
+}
+
+/// An Animator copy's slot properties that stay on the server (the slot
+/// origins, and slots this player itself originated) and the slots whose
+/// AnimationId the client must start playing.
+fn animator_fixup(
+    src: &WeakDom,
+    r: Ref,
+    props: &rbx_dom_weak::PropMap,
+    for_player: Option<Ref>,
+) -> (Vec<Ustr>, Vec<usize>) {
+    let mut drop_keys: Vec<Ustr> = Vec::new();
+    for key in props.keys().copied() {
+        let s = key.as_str();
+        if crate::anim_replicate::is_slot_origin_prop(s).is_some() {
+            drop_keys.push(key);
+        } else if let Some(slot) = crate::anim_replicate::is_slot_prop(s) {
+            if crate::anim_replicate::slot_origin(src, r, slot)
+                .is_some_and(|origin| for_player == Some(origin))
+            {
+                drop_keys.push(key);
+            }
+        }
+    }
+    let slots = (0..crate::anim_replicate::SLOTS)
+        .filter(|slot| {
+            let id_key = ustr(&format!("AnimationId{slot}"));
+            !drop_keys.contains(&id_key)
+                && matches!(props.get(&id_key), Some(Variant::String(s)) if !s.is_empty())
+        })
+        .collect();
+    (drop_keys, slots)
 }
 
 /// A ViewportFrame's `CameraCFrame` and `CameraFieldOfView` (radians), the
@@ -1024,6 +1381,37 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
             i.properties.insert(k, Variant::Ref(t));
         }
     }
+    // (an attribute holding an instance: `attribute_ref`)
+    for c in created {
+        let Some(i) = dst.get_by_ref_mut(*c) else { continue };
+        let key = ustr("Attributes");
+        let Some(Variant::Attributes(a)) = i.properties.get(&key) else { continue };
+        if !a.iter().any(|(_, v)| matches!(v, Variant::Ref(_))) {
+            continue;
+        }
+        let mut a = a.clone();
+        let refs: Vec<(String, Ref)> = a
+            .iter()
+            .filter_map(|(k, v)| match v {
+                Variant::Ref(t) => Some((k.clone(), *t)),
+                _ => None,
+            })
+            .collect();
+        for (k, t) in refs {
+            a.insert(k, attribute_ref(map, t));
+        }
+        i.properties.insert(key, Variant::Attributes(a));
+    }
+}
+
+/// An attribute holding an instance (read as an InstanceHandle) arrives as
+/// the client's copy of it, else as none: one the client lacks (server-only,
+/// parentless, made after) is never filled in later (REE
+/// tools/parity/expected/loopback/remote_instance_handles.txt "attribute
+/// JoinedHolder Shared InstanceHandle(Shared in Workspace)", "Loose
+/// InstanceHandle(nil)").
+fn attribute_ref(map: &RepMap, t: Ref) -> Variant {
+    Variant::Ref(map.s2c.get(&t).copied().unwrap_or_else(Ref::none))
 }
 
 fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepMap) -> Variant {
@@ -1033,22 +1421,167 @@ fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepM
             if ct.is_none() && t.is_some() && replicated_for(server, t, map.for_player) {
                 map.pending_refs.entry(t).or_default().push((c, name.to_string()));
             }
+            if ct.is_some() && name == "Value" {
+                let holders = map.value_refs.entry(ct).or_default();
+                if !holders.contains(&c) {
+                    holders.push(c);
+                }
+            }
             Variant::Ref(ct)
         }
         other => other,
     }
 }
 
+/// The copies a server's destroy takes that the client moved out of the
+/// tree go back to their server places first, between their server
+/// siblings (their old parent hearing them leave), so the client's destroy
+/// takes them in the server's order with the rest (REE tools/parity/
+/// known-loopback.json replication_client_moved "direct events: Direct
+/// Destroying, KeptDirect Destroying, ..."). Returns the client subtree the
+/// destroy takes.
+fn gather_moved(client: &Runtime, map: &RepMap, below: &[(Ref, Ref)], mut subtree: Vec<Ref>) -> Vec<Ref> {
+    let inside: rustc_hash::FxHashSet<Ref> = subtree.iter().copied().collect();
+    let mut moved: Vec<(Ref, Ref)> = Vec::new();
+    for &(s, sp) in below {
+        let (Some(&d), Some(&dp)) = (map.s2c.get(&s), map.s2c.get(&sp)) else { continue };
+        if !inside.contains(&d) && (inside.contains(&dp) || moved.iter().any(|m| m.0 == dp)) {
+            moved.push((d, dp));
+        }
+    }
+    if moved.is_empty() {
+        return subtree;
+    }
+    let mut parents: Vec<Ref> = Vec::new();
+    for &(d, dp) in &moved {
+        let old = client.world_mut().and_then(|w| w.d().dom.get_by_ref(d).map(|i| i.parent()));
+        let Some(old) = old else { continue };
+        if old == dp {
+            continue;
+        }
+        if old.is_some() {
+            let gone: Vec<Ref> = client.world_mut().map(|w| w.d().dom.descendants_of(d).map(|i| i.referent()).collect()).unwrap_or_default();
+            let ancestors: Vec<Ref> = client
+                .world_mut()
+                .map(|w| w.d().dom.ancestors_of(old).map(|i| i.referent()).collect())
+                .unwrap_or_default();
+            for a in ancestors {
+                for &g in &gone {
+                    client.fire(a, "DescendantRemoving", vec![client.inst(g)]);
+                }
+            }
+            client.fire(old, "ChildRemoved", vec![client.inst(d)]);
+        }
+        if let Some(mut w) = client.world_mut() {
+            w.dm().dom.transfer_within(d, dp);
+            subtree.extend(w.d().dom.descendants_of(d).map(|i| i.referent()));
+        }
+        if !parents.contains(&dp) {
+            parents.push(dp);
+        }
+    }
+    // (each touched list in the server's order, the client's own after)
+    for dp in parents {
+        let Some(sp) = map.c2s.get(&dp).copied() else { continue };
+        let Some(mut w) = client.world_mut() else { continue };
+        let Some(kids) = w.d().dom.get_by_ref(dp).map(|i| i.children().to_vec()) else { continue };
+        let mut order: Vec<Ref> = below
+            .iter()
+            .filter(|&&(_, p)| p == sp)
+            .filter_map(|&(s, _)| map.s2c.get(&s).copied())
+            .filter(|d| kids.contains(d))
+            .collect();
+        let rest: Vec<Ref> = kids.iter().copied().filter(|k| !order.contains(k)).collect();
+        order.extend(rest);
+        for &k in kids.iter().rev() {
+            w.dm().dom.transfer_within(k, Ref::none());
+        }
+        for k in order {
+            w.dm().dom.transfer_within(k, dp);
+        }
+        w.dm().mark_tree(dp);
+    }
+    subtree
+}
+
+/// A client's ObjectValue reads nil once the server destroys the instance
+/// it points at, with no Changed (the server's own keeps the destroyed
+/// instance: REE tools/parity/known-loopback.json replicated_values
+/// "client: rewritten ObjDoomed").
+fn forget_value_refs(client: &Runtime, map: &mut RepMap, gone: &[Ref]) {
+    if map.value_refs.is_empty() {
+        return;
+    }
+    let Some(mut w) = client.world_mut() else { return };
+    let key = ustr("Value");
+    for d in gone {
+        for holder in map.value_refs.remove(d).unwrap_or_default() {
+            if let Some(i) = w.dm().dom.get_by_ref_mut(holder) {
+                if i.properties.get(&key) == Some(&Variant::Ref(*d)) {
+                    i.properties.insert(key, Variant::Ref(Ref::none()));
+                }
+            }
+        }
+    }
+}
+
 /// Sets the Ref properties that were waiting for instances that arrived.
-fn flush_refs(client: &Runtime, map: &mut RepMap) {
+fn flush_refs(server: &Document, client: &Runtime, map: &mut RepMap) {
     while let Some(s) = map.arrived.pop() {
         let Some(waiting) = map.pending_refs.remove(&s) else { continue };
         let Some(ct) = map.s2c.get(&s).copied() else { continue };
         for (c, name) in waiting {
-            if map.c2s.contains_key(&c) {
-                client.apply_prop_arrived(c, &name, Variant::Ref(ct));
+            let Some(&owner) = map.c2s.get(&c) else { continue };
+            if name == LATE_CHARACTER {
+                // (one that was replaced while it waited changes nothing)
+                if matches!(server.prop(owner, "Character"), Some(Variant::Ref(now)) if now == s) {
+                    client.apply_sound_event(c, "CharacterWrite");
+                    note_stale_gui(server, client, map, c);
+                    client.apply_prop_arrived(c, "Character", Variant::Ref(ct));
+                }
+                continue;
             }
+            client.apply_prop_arrived(c, &name, Variant::Ref(ct));
         }
+    }
+}
+
+/// A joining client's lists in the order their children came into the
+/// server's replicated containers (`ranks`, `World::note_rep_rank`): a list
+/// the server reordered (out of a long one, its last child took the taken
+/// one's place) comes in as it was filled. A child without a rank (there
+/// from the start, made by the engine, the client's own) comes right after
+/// the child before it (REE src/loopback/replicate.rs `rank_children`;
+/// loopback/child_order "ready").
+pub fn join_order(ranks: &rustc_hash::FxHashMap<Ref, u64>, server: &Document, client: &mut Document, map: &RepMap) {
+    let parents: rustc_hash::FxHashSet<Ref> =
+        ranks.keys().filter_map(|&r| server.dom.get_by_ref(r)).map(|i| i.parent()).collect();
+    let mut keyed: Vec<(u64, Ref)> = Vec::new();
+    for sp in parents {
+        let Some(&cp) = map.s2c.get(&sp) else { continue };
+        let Some(kids) = client.dom.get_by_ref(cp).map(|i| i.children()) else { continue };
+        keyed.clear();
+        let (mut key, mut sorted) = (0, true);
+        for &c in kids {
+            if let Some(&rank) = map.c2s.get(&c).and_then(|s| ranks.get(s)) {
+                sorted &= rank > key;
+                key = rank;
+            }
+            keyed.push((key, c));
+        }
+        if sorted {
+            continue;
+        }
+        keyed.sort_by_key(|&(k, _)| k);
+        // (all out from the last, so no removal moves another, then back in order)
+        let kids = kids.to_vec();
+        for &c in kids.iter().rev() {
+            client.dom.transfer_within(c, Ref::none());
+        }
+        for &(_, c) in &keyed {
+            client.dom.transfer_within(c, cp);
+        }
+        client.mark_tree(cp);
     }
 }
 
@@ -1068,21 +1601,182 @@ pub fn initial_client_for(
     title: String,
     for_player: Option<Ref>,
 ) -> (Document, RepMap) {
-    initial_copy(server, title, for_player, replicate_streaming::enabled(server))
+    initial_client_for_with_index(server, title, for_player, None)
 }
 
-/// This source has already passed the host's per-player streaming filter.
-/// Build the usual ref map without running a second interest calculation.
-pub fn initial_streamed_client(server: &Document, player: Ref) -> (Document, RepMap) {
-    initial_copy(server, server.title.clone(), Some(player), false)
+/// Like [`initial_client_for`], reusing an already-built server-shared
+/// [`StreamingIndex`] when `StreamingEnabled` is active.
+pub fn initial_client_for_with_index(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
+    initial_copy(
+        server,
+        title,
+        for_player,
+        replicate_streaming::enabled(server),
+        shared_index,
+    )
 }
 
-fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, streaming: bool) -> (Document, RepMap) {
+/// A guest's starting client DataModel from its host-filtered `mirror`,
+/// sharing the mirror's instances instead of copying them: the client DOM is
+/// a copy-on-write clone in which every replicated instance keeps its mirror
+/// ref (`s2c` and `c2s` are identities), so property maps stay shared until
+/// either side writes one. The mirror has already passed the host's
+/// per-player and streaming filters. What a client never takes is still
+/// removed here (never-replicated classes, other players' private
+/// containers, non-replicated properties, refs to instances it lacks), and
+/// the client makes its own CurrentCamera and NetworkClient.
+pub fn initial_streamed_client_cow(mirror: &mut Document, player: Ref) -> (Document, RepMap) {
+    mirror.dom.share_properties();
+    let mut dom = mirror.dom.clone();
+    let mut map = RepMap::default();
+    map.for_player = Some(player);
+    map.guest_direct_streaming = replicate_streaming::enabled(mirror);
+    map.s2c.reserve(dom.len());
+    map.c2s.reserve(dom.len());
+
+    let not_replicated_keys: Vec<Ustr> = {
+        let mut keys: Vec<Ustr> = NOT_REPLICATED_PROPS.iter().map(|(_, p)| ustr(p)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
+    let mut removed_roots: Vec<Ref> = Vec::new();
+    let mut strip: Vec<(Ref, Ustr)> = Vec::new();
+    let mut with_refs: Vec<Ref> = Vec::new();
+    let mut animators: Vec<Ref> = Vec::new();
+    let root = dom.root_ref();
+    let mut stack = vec![root];
+    while let Some(r) = stack.pop() {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let class = i.class.as_str();
+        if NEVER_REPLICATED.contains(&class) || is_other_player_private(&dom, r, Some(player)) {
+            removed_roots.push(r);
+            continue;
+        }
+        map.s2c.insert(r, r);
+        map.c2s.insert(r, r);
+        for key in &not_replicated_keys {
+            if i.properties.get(key).is_some() && is_not_replicated_prop(class, key.as_str()) {
+                strip.push((r, *key));
+            }
+        }
+        if i.properties.has_non_none_ref()
+            || matches!(i.properties.get(&ustr("Attributes")), Some(Variant::Attributes(_)))
+        {
+            with_refs.push(r);
+        }
+        if class == "Animator" {
+            animators.push(r);
+        }
+        // Match `initial_copy`: keep server-only and non-replicated service
+        // shells linked, but never inherit their children (e.g. a host
+        // proxy's CoreGui stand-ins or ServerStorage / ServerScriptService).
+        if i.parent() == root && (SERVER_ONLY.contains(&class) || !REPLICATED_SERVICES.contains(&class)) {
+            removed_roots.extend(i.children().iter().copied());
+            continue;
+        }
+        stack.extend(i.children().iter().rev().copied());
+    }
+    for r in removed_roots {
+        dom.destroy(r);
+    }
+    for (r, key) in strip {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.remove(&key);
+        }
+    }
+    // A ref to an instance this client lacks reads nil, as on any arrival.
+    let attributes_key = ustr("Attributes");
+    for r in with_refs {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let mut dangling: Vec<Ustr> = Vec::new();
+        for (k, v) in i.properties.iter() {
+            if let Variant::Ref(t) = v {
+                if t.is_some() && !map.s2c.contains_key(t) {
+                    dangling.push(*k);
+                }
+            }
+        }
+        let attrs = match i.properties.get(&attributes_key) {
+            Some(Variant::Attributes(a))
+                if a.iter().any(|(_, v)| matches!(v, Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t))) =>
+            {
+                let mut a = a.clone();
+                let names: Vec<String> = a
+                    .iter()
+                    .filter_map(|(n, v)| match v {
+                        Variant::Ref(t) if t.is_some() && !map.s2c.contains_key(t) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                for name in names {
+                    a.insert(name, Variant::Ref(Ref::none()));
+                }
+                Some(a)
+            }
+            _ => None,
+        };
+        if dangling.is_empty() && attrs.is_none() {
+            continue;
+        }
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            for k in dangling {
+                i.properties.insert(k, Variant::Ref(Ref::none()));
+            }
+            if let Some(a) = attrs {
+                i.properties.insert(attributes_key, Variant::Attributes(a));
+            }
+        }
+    }
+    for r in animators {
+        let Some(i) = dom.get_by_ref(r) else { continue };
+        let (drop_keys, slots) = animator_fixup(&mirror.dom, r, &i.properties, Some(player));
+        if !drop_keys.is_empty() {
+            if let Some(i) = dom.get_by_ref_mut(r) {
+                for key in drop_keys {
+                    i.properties.remove(&key);
+                }
+            }
+        }
+        map.anim_dirty.extend(slots.into_iter().map(|slot| (r, slot)));
+    }
+    map.revision += 1;
+    let mut doc = Document::from_play_dom(dom, mirror.title.clone());
+    doc.ensure_current_camera();
+    let root = doc.dom.root_ref();
+    if doc.find_child(root, "NetworkClient").is_none() {
+        let nc = doc
+            .dom
+            .insert(root, InstanceBuilder::new("NetworkClient").with_name("NetworkClient"));
+        doc.mark_tree(nc);
+    }
+    doc.revision += 1;
+    (doc, map)
+}
+
+fn initial_copy(
+    server: &Document,
+    title: String,
+    for_player: Option<Ref>,
+    streaming: bool,
+    shared_index: Option<SharedStreamingIndex>,
+) -> (Document, RepMap) {
     let mut map = RepMap::default();
     map.for_player = for_player;
     if streaming {
-        map.streaming = Some(Streaming::new(server));
+        let state = match shared_index {
+            Some(index) => Streaming::with_index(index, server),
+            None => Streaming::new(server),
+        };
+        map.streaming = Some(state);
     }
+    let idx_handle = map.streaming_index();
+    let idx_guard = idx_handle.as_ref().map(|i| i.lock().unwrap());
     let sroot = server.dom.root();
     let root_b = InstanceBuilder::empty()
         .with_class(sroot.class)
@@ -1098,7 +1792,7 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
         created.reserve(est);
     }
     let croot = dom.root_ref();
-    map.link(sroot.referent(), croot);
+    map.link_with_index(sroot.referent(), croot, idx_guard.as_deref());
     for child in sroot.children().to_vec() {
         let class = server
             .dom
@@ -1106,14 +1800,23 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
             .map(|i| i.class.to_string())
             .unwrap_or_default();
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
-            if let Some(b) = builder_of(&server.dom, child, false) {
+            if let Some(b) = service_of(&server.dom, child) {
                 let c = dom.insert(croot, b);
-                map.link(child, c);
+                map.link_with_index(child, c, idx_guard.as_deref());
             }
         } else {
-            copy_subtree(&server.dom, child, &mut dom, croot, &mut map, &mut created);
+            copy_subtree_with_index(
+                &server.dom,
+                child,
+                &mut dom,
+                croot,
+                &mut map,
+                &mut created,
+                idx_guard.as_deref(),
+            );
         }
     }
+    drop(idx_guard);
     let source = map.streaming().then_some(server);
     remap_refs(source, &mut dom, &created, &mut map);
     let mut doc = Document::from_play_dom(dom, title);
@@ -1137,11 +1840,60 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
     (doc, map)
 }
 
+/// Pairs the services the server's starting tree made after the client's
+/// copy (`populate_starting_tree` runs for both sides once it is made) whose
+/// children replicate: the client's own service of the class when it has
+/// one, else a copy. What the server then puts in them reaches the client
+/// (REE tools/parity/expected/loopback/replicated_services.txt: a Folder in
+/// the server's Chat, TestService... arrives).
+pub fn pair_starting_services(server: &Document, client: &mut Document, map: &mut RepMap) {
+    let sroot = server.dom.root_ref();
+    let croot = client.dom.root_ref();
+    let Some(children) = server.dom.get_by_ref(sroot).map(|i| i.children().to_vec()) else {
+        return;
+    };
+    let mut created = Vec::new();
+    for s in children {
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
+        let Some(class) = server.class_of(s) else { continue };
+        if !REPLICATED_SERVICES.contains(&class.as_str()) {
+            continue;
+        }
+        let own = client.dom.get_by_ref(croot).and_then(|i| {
+            i.children().iter().copied().find(|&c| client.dom.get_by_ref(c).is_some_and(|ci| ci.class == class.as_str()))
+        });
+        match own {
+            Some(c) if !map.c2s.contains_key(&c) => map.link(s, c),
+            Some(_) => {}
+            None => {
+                if let Some(c) = copy_subtree(&server.dom, s, &mut client.dom, croot, map, &mut created) {
+                    client.mark_tree(c);
+                }
+            }
+        }
+    }
+    remap_refs(None, &mut client.dom, &created, map);
+}
+
 /// Updates Workspace interest before the normal ordered replication drain.
 pub fn update_streaming(
     server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
     physics: Option<&rustudio_physics::physics::Physics>,
+    ops: &mut Vec<RepOp>, requests: Vec<StreamRequest>,
+) {
+    update_streaming_batched(server, client, map, player, physics, ops, requests, None);
+}
+
+/// Like [`update_streaming`], accepting a server-tick `batch_id` so the shared
+/// [`StreamingIndex`] processes each tick's `ops` at most once across all peers.
+#[allow(clippy::too_many_arguments)]
+pub fn update_streaming_batched(
+    server: &Document, client: &Runtime, map: &mut RepMap, player: Ref,
+    physics: Option<&rustudio_physics::physics::Physics>,
     ops: &mut Vec<RepOp>, mut requests: Vec<StreamRequest>,
+    batch_id: Option<u64>,
 ) {
     let Some(state) = &mut map.streaming else { return };
     let Some(mut world) = client.world_mut() else { return };
@@ -1153,7 +1905,7 @@ pub fn update_streaming(
     state.player = player;
     {
         let _sc = rustudio_core::bench::scope("rep_str_chg");
-        state.changed(server, ops);
+        state.changed_batched(server, batch_id, ops);
     }
     let changed = {
         let _sc = rustudio_core::bench::scope("rep_str_step");
@@ -1186,15 +1938,14 @@ pub fn update_streaming(
                 park(client, map, c);
             }
         }
-        let arrivals = {
+        let (urgent, normal) = {
             let _sc = rustudio_core::bench::scope("rep_str_arr");
-            map.streaming.as_ref().unwrap().arrivals_unseen(&map.s2c, &map.queued_arrivals)
+            map.streaming
+                .as_mut()
+                .unwrap()
+                .take_arrivals_unseen(server, &map.s2c, &map.queued_arrivals)
         };
-        for r in arrivals {
-            if map.queued_arrivals.insert(r) {
-                ops.push(RepOp::Parent(r));
-            }
-        }
+        map.enqueue_stream_arrivals(urgent, normal);
     }
     if let Some(stand_in) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
@@ -1243,8 +1994,33 @@ fn park_mapping(map: &mut RepMap, c: Ref) {
 
 pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
     let Some(state) = &mut map.streaming else { return };
-    let first_waiting = map.queue.front().map(|p| p.seq);
-    if state.finish_delivery(map.seq, first_waiting, &map.s2c) {
+    let first_waiting = [
+        map.queue.front().map(|p| p.seq),
+        map.stream_urgent.front().map(|p| p.seq),
+        map.stream_queue.front().map(|p| p.seq),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    let player = state.player;
+    let was_paused = state.paused;
+    if was_paused {
+        state.refresh_pause_after_delivery(server, &map.s2c);
+    }
+    let now_paused = state.paused;
+    let persistent_ready = state.finish_delivery(map.seq, first_waiting, &map.s2c);
+    if was_paused && !now_paused {
+        if let Some(&c) = map.s2c.get(&player) {
+            let value = Variant::Bool(false);
+            let changed = client
+                .world_mut()
+                .is_some_and(|w| w.d().prop(c, "GameplayPaused").unwrap_or(Variant::Bool(false)) != value);
+            if changed {
+                client.apply_prop(c, "GameplayPaused", value);
+            }
+        }
+    }
+    if persistent_ready {
         if let Some(ws) = server.workspace().and_then(|w| map.s2c.get(&w).copied()) {
             if let Some(mut w) = client.world_mut() {
                 if let Some(peer) = &mut w.play_peer {
@@ -1256,6 +2032,53 @@ pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
     }
 }
 
+/// What a character spawn leaves in PlayerGui: a LayerCollector (ScreenGui,
+/// BillboardGui, SurfaceGui) with ResetOnSpawn false. Everything else there
+/// goes (measured in Studio Play, a script's Folder too).
+pub fn kept_on_spawn(d: &Document, r: Ref) -> bool {
+    d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "LayerCollector"))
+        && matches!(d.prop(r, "ResetOnSpawn"), Some(Variant::Bool(false)))
+}
+
+/// StarterGui.ResetPlayerGuiOnSpawn. While it's off, only a player's first
+/// spawn fills the PlayerGui. Later ones remove nothing from it and copy
+/// nothing into it, on either side [measured in Studio Play 2026-12-22].
+pub fn resets_player_gui(d: &Document) -> bool {
+    !d.find_child(d.dom.root_ref(), "StarterGui")
+        .is_some_and(|sg| matches!(d.prop(sg, "ResetPlayerGuiOnSpawn"), Some(Variant::Bool(false))))
+}
+
+/// The children of client `player`'s PlayerGui that its next reset removes:
+/// everything a spawn doesn't keep, except what the server's PlayerGui also
+/// holds. The server has reset its own by then, so those are the new copies
+/// from StarterGui.
+pub fn stale_player_gui(server: &Document, client: &Document, map: &RepMap, player: Ref) -> Vec<Ref> {
+    let Some(gui) = client.find_child(player, "PlayerGui") else { return Vec::new() };
+    let server_gui = map.c2s.get(&gui).copied();
+    let children = client.dom.get_by_ref(gui).map(|i| i.children().to_vec()).unwrap_or_default();
+    children
+        .into_iter()
+        .filter(|&c| {
+            let on_server = map.c2s.get(&c).and_then(|s| server.dom.get_by_ref(*s)).map(|i| i.parent());
+            !kept_on_spawn(client, c) && (on_server.is_none() || on_server != server_gui)
+        })
+        .collect()
+}
+
+/// Tells client `player`'s runtime what to remove when its next Character
+/// arrives (`Runtime::apply_prop`).
+fn note_stale_gui(server: &Document, client: &Runtime, map: &RepMap, player: Ref) {
+    if let Some(mut w) = client.world_mut() {
+        if w.local_player() == Some(player) {
+            w.stale_gui = stale_player_gui(server, w.d(), map, player);
+        }
+    }
+}
+
+/// The name `RepMap::pending_refs` has for a Player.Character set by a script
+/// while its model hasn't reached the client.
+const LATE_CHARACTER: &str = "Character (written)";
+
 /// Applies server changes to the client, all of them now (engine steps
 /// that read the client copy right after, like a character spawn). The
 /// client runtime must be entered (its World holds the client document) so
@@ -1263,14 +2086,14 @@ pub fn finish_streaming(server: &Document, client: &Runtime, map: &mut RepMap) {
 /// instances created.
 pub fn apply(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
-    drain(server, client, map, false, false)
+    drain(server, client, map, false, false, true)
 }
 
 /// Applies `ops` immediately ahead of any buffered streaming backlog, then
-/// appends `deferred` streaming arrivals to the backlog for budgeted delivery.
-/// Used when interactive Play spawns a character or resets PlayerGui while
-/// `StreamingEnabled` has thousands of workspace parts queued: the character
-/// arrives in <2 ms instead of blocking the frame to drain the entire map.
+/// appends `deferred` streaming arrivals to the streaming lane for budgeted
+/// delivery. Used when interactive Play spawns a character or resets PlayerGui
+/// while `StreamingEnabled` has thousands of workspace parts queued: the
+/// character arrives in <2 ms instead of blocking the frame to drain the map.
 pub fn apply_immediate_with_deferred(
     server: &Document,
     client: &Runtime,
@@ -1279,36 +2102,179 @@ pub fn apply_immediate_with_deferred(
     deferred: Vec<RepOp>,
 ) -> Vec<Ref> {
     let saved_queue = std::mem::take(&mut map.queue);
-    let created = apply(server, client, map, ops);
+    map.enqueue(ops);
+    let created = drain(server, client, map, false, false, false);
     map.queue = saved_queue;
     if !deferred.is_empty() {
-        map.enqueue(deferred);
+        let mut stream_refs = Vec::new();
+        let mut live_ops = Vec::new();
+        for op in deferred {
+            match op {
+                RepOp::Parent(r) => stream_refs.push(r),
+                other => live_ops.push(other),
+            }
+        }
+        if !stream_refs.is_empty() {
+            map.enqueue_stream_arrivals(Vec::new(), stream_refs);
+        }
+        if !live_ops.is_empty() {
+            map.enqueue(live_ops);
+        }
     }
     created
 }
 
 /// Applies server changes within this frame's budget (`RepMap::begin_frame`),
-/// as Studio's ProcessPacketsJob does: what doesn't fit waits for the next
-/// frame, in order. Fixed-step runs (no wall clock) apply everything.
+/// draining live simulation ops first and spending remaining streaming budget
+/// on urgent (`StreamingMinRadius` / `GameplayPaused`) then background
+/// (`StreamingTargetRadius`) Workspace streaming arrivals.
 pub fn apply_budgeted(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<RepOp>) -> Vec<Ref> {
     map.enqueue(ops);
     let realtime = client.world_mut().is_some_and(|w| w.realtime);
     let respect_lag = map.s2c_lag_s > 0.0;
-    drain(server, client, map, realtime && map.budgeting, respect_lag)
+    drain(server, client, map, realtime && map.budgeting, respect_lag, true)
 }
 
-fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, respect_lag: bool) -> Vec<Ref> {
+fn drain(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    budgeted: bool,
+    respect_lag: bool,
+    include_streams: bool,
+) -> Vec<Ref> {
     let mut created = Vec::new();
-    if map.queue.is_empty() {
+    let has_streams = include_streams && (!map.stream_urgent.is_empty() || !map.stream_queue.is_empty());
+    if map.queue.is_empty() && !has_streams {
         return created;
     }
     let start = Instant::now();
-    let limit = if budgeted { map.frame_limit() } else { Duration::MAX };
     let used = map.frame_used;
+    let mut seen_props = rustc_hash::FxHashSet::default();
+
+    // 1. Live simulation lane: always drains first with zero head-of-line
+    //    blocking behind Workspace streaming arrivals.
+    if !map.queue.is_empty() {
+        let live_limit = if budgeted { map.frame_limit() } else { Duration::MAX };
+        drain_live_lane(
+            server,
+            client,
+            map,
+            budgeted,
+            respect_lag,
+            start,
+            used,
+            live_limit,
+            &mut seen_props,
+            &mut created,
+        );
+    }
+
+    // 2. Streaming lanes: urgent (`StreamingMinRadius` / `GameplayPaused` /
+    //    active `RequestStreamAroundAsync` / persistent) first, then background
+    //    `StreamingTargetRadius` arrivals.
+    if include_streams && (!map.stream_urgent.is_empty() || !map.stream_queue.is_empty()) {
+        if map.gameplay_paused() && !map.stream_queue.is_empty() {
+            map.promote_pause_arrivals(server);
+        }
+        if !map.stream_urgent.is_empty() {
+            let urgent_limit = if budgeted { map.stream_limit(true) } else { Duration::MAX };
+            drain_stream_lane(
+                server,
+                client,
+                map,
+                QueueLane::StreamUrgent,
+                budgeted,
+                respect_lag,
+                start,
+                used,
+                urgent_limit,
+                true,
+                &mut created,
+            );
+        }
+        if !map.stream_queue.is_empty() && !(budgeted && map.streaming_backpressure) {
+            let bg_limit = if budgeted { map.stream_limit(false) } else { Duration::MAX };
+            drain_stream_lane(
+                server,
+                client,
+                map,
+                QueueLane::StreamNormal,
+                budgeted,
+                respect_lag,
+                start,
+                used,
+                bg_limit,
+                false,
+                &mut created,
+            );
+        }
+    }
+
+    follow_entered(server, client, map);
+
+    let elapsed = start.elapsed();
+    map.frame_used += elapsed;
+    let is_proxy = client.world_mut().is_some_and(|w| w.play_peer.is_some());
+    if is_proxy {
+        // Host-side peer proxy only mirrors hidden Animator slot properties to
+        // feed `Publisher::collect`; the Guest runs `anim_replicate::sync` and
+        // steps its own AnimationTracks.
+        map.anim_dirty.clear();
+    } else {
+        crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    }
+    seat_occupants(client, &created);
+    note_server_humanoids(client, &created);
+    // (a `CharacterWrite` belongs to this batch's Character change. Left
+    // behind, it would fire CharacterAdded again for the next loaded character.
+    // An immediate batch keeps those whose change is still in the queue.)
+    if include_streams && map.queue.is_empty() {
+        if let Some(mut w) = client.world_mut() {
+            w.character_writes.clear();
+        }
+    }
+    created
+}
+
+/// Moves the client's camera to `RepMap::entered_character` once the client has
+/// it. That can be several frames later, for example in a model that is still
+/// streaming in. One that is no longer the Character is dropped.
+///
+/// Runs before each op, for the one before it. An op can run handlers
+/// (Immediate signals), and a subject that CharacterAdded sets has to stay.
+fn follow_entered(server: &Document, client: &Runtime, map: &mut RepMap) {
+    let (Some(s), Some(player)) = (map.entered_character, map.for_player) else { return };
+    if server.prop(player, "Character") != Some(Variant::Ref(s)) {
+        map.entered_character = None;
+        return;
+    }
+    // (the client's Character is still to come)
+    if map.queued_props.contains(&(player, RepKey::Prop(ustr("Character")))) {
+        return;
+    }
+    let Some(&c) = map.s2c.get(&s) else { return };
+    if crate::runtime::domains::world::camera::character_entered(&client.lua, c).unwrap_or(true) {
+        map.entered_character = None;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_live_lane(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    budgeted: bool,
+    respect_lag: bool,
+    start: Instant,
+    used: Duration,
+    limit: Duration,
+    seen_props: &mut rustc_hash::FxHashSet<(Ref, RepKey)>,
+    created: &mut Vec<Ref>,
+) {
     // At least one piece a frame, as Studio's job always takes a packet.
     // On wasm32, also cap items per frame so browsers with coarsened timers
-    // (e.g. Firefox privacy.resistFingerprinting's 16.67 ms clock step) cannot
-    // overrun a 4 ms budget into 20–90 ms stalls.
+    // cannot overrun a 4 ms budget into 20–90 ms stalls.
     let over = |map: &RepMap| {
         if !budgeted || map.frame_items == 0 {
             return false;
@@ -1319,7 +2285,6 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         }
         used + start.elapsed() >= limit
     };
-    let mut seen_props = rustc_hash::FxHashSet::default();
     let cframe = ustr("CFrame");
     while let Some(p) = map.queue.front() {
         if respect_lag && p.deliver_at > map.sim_time + 1e-9 {
@@ -1395,16 +2360,18 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
             rustudio_core::bench::add("rep_moved_parts", 0.0, u64::from(map.frame_items - before));
             continue;
         }
+        follow_entered(server, client, map);
         let p = map.queue.pop_front().unwrap();
         map.frame_items += 1;
         let _sc = rustudio_core::bench::scope(match &p.kind {
-            PendingKind::Op(RepOp::Parent(_)) => "rep_parent",
+            PendingKind::Op(RepOp::Parent(_) | RepOp::ParentTo(..)) | PendingKind::StreamArrive(_) => "rep_parent",
             PendingKind::Op(RepOp::Destroy(_)) => "rep_destroy",
             PendingKind::Op(_) => "rep_prop",
             PendingKind::Attach { .. } => "rep_attach",
         });
         let traced = rustudio_core::load_trace::on().then(|| (Instant::now(), match &p.kind {
-            PendingKind::Op(RepOp::Parent(r) | RepOp::Destroy(r)) => *r,
+            PendingKind::Op(RepOp::Parent(r) | RepOp::ParentTo(r, ..) | RepOp::Destroy(r))
+            | PendingKind::StreamArrive(r) => *r,
             PendingKind::Attach { s, .. } => *s,
             _ => Ref::none(),
         }));
@@ -1420,15 +2387,19 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                     RepOp::Tag(r, t) => {
                         map.queued_props.remove(&(*r, RepKey::Tag(ustr(t))));
                     }
-                    RepOp::Parent(r) => {
+                    RepOp::Parent(r) | RepOp::ParentTo(r, ..) | RepOp::Destroy(r) => {
                         map.queued_arrivals.remove(r);
                     }
                     _ => {}
                 }
-                apply_op(server, client, map, op, p.seq, budgeted, &mut seen_props, &mut created);
+                apply_op(server, client, map, op, p.seq, budgeted, QueueLane::Live, seen_props, created);
+            }
+            PendingKind::StreamArrive(r) => {
+                map.queued_arrivals.remove(&r);
+                apply_stream_arrival(server, client, map, r, p.seq, budgeted, QueueLane::Live, created);
             }
             PendingKind::Attach { s, next } => {
-                attach(server, client, map, s, next, p.seq, &over, &mut created);
+                attach(server, client, map, s, next, p.seq, QueueLane::Live, &over, created);
             }
         }
         // RUSTUDIO_LOAD_TRACE: which instance a slow structural op was.
@@ -1441,14 +2412,106 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                 server.dom.descendants_of(r).count().saturating_sub(1),
             ));
         }
-        flush_refs(client, map);
+        flush_refs(server, client, map);
     }
-    let elapsed = start.elapsed();
-    map.frame_used += elapsed;
-    crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
-    seat_occupants(client, &created);
-    note_server_humanoids(client, &created);
-    created
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_stream_lane(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    lane: QueueLane,
+    budgeted: bool,
+    respect_lag: bool,
+    start: Instant,
+    used: Duration,
+    limit: Duration,
+    guarantee_one_urgent: bool,
+    created: &mut Vec<Ref>,
+) {
+    let mut lane_work = 0u32;
+    let explicit_zero = map.frame_budget == Some(Duration::ZERO);
+    let over_lane = |map: &RepMap, lane_work: u32| {
+        if !budgeted {
+            return false;
+        }
+        if map.frame_items == 0 {
+            return false;
+        }
+        if guarantee_one_urgent && lane_work == 0 && !explicit_zero {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if map.frame_items >= 16 {
+            return true;
+        }
+        used + start.elapsed() >= limit
+    };
+    while let Some(p) = map.lane(lane).front() {
+        if respect_lag && p.deliver_at > map.sim_time + 1e-9 {
+            break;
+        }
+        if over_lane(map, lane_work) {
+            break;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if budgeted && !created.is_empty() && created.len() >= 24 {
+            break;
+        }
+        follow_entered(server, client, map);
+        let p = map.lane_mut(lane).pop_front().unwrap();
+        match p.kind {
+            PendingKind::StreamArrive(r) => {
+                map.queued_arrivals.remove(&r);
+                // Skip no-op arrivals (already mapped by a live op, destroyed,
+                // or streamed back out) without consuming the tick's budget.
+                if map.s2c.contains_key(&r) || !map.allowed(r) || server.dom.get_by_ref(r).is_none() {
+                    continue;
+                }
+                map.frame_items += 1;
+                lane_work += 1;
+                let _sc = rustudio_core::bench::scope("rep_parent");
+                apply_stream_arrival(server, client, map, r, p.seq, budgeted, lane, created);
+            }
+            PendingKind::Attach { s, next } => {
+                map.frame_items += 1;
+                lane_work += 1;
+                let _sc = rustudio_core::bench::scope("rep_attach");
+                let over = |m: &RepMap| over_lane(m, lane_work);
+                attach(server, client, map, s, next, p.seq, lane, &over, created);
+            }
+            PendingKind::Op(_) => unreachable!("live ops never enter streaming lanes"),
+        }
+        flush_refs(server, client, map);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stream_arrival(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    seq: u64,
+    budgeted: bool,
+    lane: QueueLane,
+    created: &mut Vec<Ref>,
+) {
+    if !map.allowed(r) || map.s2c.contains_key(&r) {
+        return;
+    }
+    let Some(inst) = server.dom.get_by_ref(r) else {
+        return;
+    };
+    let sp = inst.parent();
+    if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+        return;
+    }
+    let Some(cp) = map.s2c.get(&sp).copied() else {
+        return;
+    };
+    arrive(server, client, map, r, cp, !budgeted, seq, lane, created);
 }
 
 /// A SeatWeld arriving under a Seat / VehicleSeat seats its humanoid on this
@@ -1517,11 +2580,16 @@ fn arrive(
     cp: Ref,
     whole: bool,
     seq: u64,
+    lane: QueueLane,
     created: &mut Vec<Ref>,
 ) -> bool {
+    // (a copy the client knows, coming back: `restore_hidden`)
+    if map.hidden.contains_key(&r) && restore_hidden(server, client, map, r, cp, seq, lane, created) {
+        return true;
+    }
     // Server Authority: the client already made this instance in a
     // simulation callback (stitch.rs); the two become one.
-    if stitch_arrive(server, client, map, r, cp, seq) {
+    if stitch_arrive(server, client, map, r, cp, seq, lane) {
         return true;
     }
     // The client made its own PlayerGui as it joined (Roblox: the join's
@@ -1538,7 +2606,7 @@ fn arrive(
     });
     if let Some(c) = own {
         map.link(r, c);
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
         return true;
     }
     // Reconcile a replicated RightGrip Weld with any unmapped local RightGrip
@@ -1578,7 +2646,8 @@ fn arrive(
         }
         return true;
     }
-    let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
+    let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r))
+        || atomic_player_subtree(server, r);
     let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r))
         || map.guest_stream.as_ref().is_some_and(|g| g.contains(r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
@@ -1588,23 +2657,21 @@ fn arrive(
         let Some(mut w) = client.world_mut() else {
             return false;
         };
-        // A fresh leaf BasePart under Workspace (or a Folder/Model inside it)
-        // has no client instance for existing joints or scripts to reference yet.
-        // Put it directly under `cp` and fire the same parent signals after
+        // A fresh passive BasePart (with optional visual/data leaf children)
+        // or small passive Folder/Model under Workspace has no client scripts,
+        // tools, joints, sounds, humanoids, or custom collision groups. Put it
+        // directly under `cp` and fire the exact same hierarchy signals after
         // remapping its properties, avoiding full set_parent_opts overhead.
         let direct_parent = w.d().workspace().is_some_and(|ws| {
             cp == ws
                 || (w.d().dom.get_by_ref(cp).is_some_and(|p| matches!(p.class.as_str(), "Folder" | "Model"))
                     && w.d().is_ancestor(ws, cp))
         });
-        let direct = map.streaming()
+        let direct = (map.streaming() || map.guest_direct_streaming)
             && !parked
+            && !big
             && direct_parent
-            && server.dom.get_by_ref(r).is_some_and(|instance| {
-                instance.children().is_empty()
-                    && instance.class != "Terrain"
-                    && rustudio_core::doc::is_a(&instance.class, "BasePart")
-            });
+            && is_passive_stream_subtree(&server.dom, r);
         let copy = {
             let _sc = rustudio_core::bench::scope("rep_arr_copy");
             if big {
@@ -1627,6 +2694,15 @@ fn arrive(
         w.structure_changed = true;
         if let Some(c) = copy.filter(|_| direct) {
             w.dm().mark_tree(c);
+            // Direct insertion bypasses the normal reparent hook; register
+            // every newly inserted BasePart in the spatial grid.
+            for &part in new_refs {
+                if w.d().dom.get_by_ref(part).is_some_and(|i| {
+                    i.class != "Terrain" && rustudio_core::doc::is_a(&i.class, "BasePart")
+                }) {
+                    crate::spatial_grid::on_streamed_leaf(&client.lua, w.d(), part);
+                }
+            }
         }
         // A new instance: class, name, parent and every property.
         let bytes: u64 = new_refs
@@ -1638,16 +2714,158 @@ fn arrive(
         (copy, direct)
     };
     if let Some(c) = copy {
+        // Clear any stale playback state for freshly arrived copies before
+        // parenting hooks or later Prop/Event ops in the same batch run.
+        playback::copies_arrived(&client.lua, &created[first_created..]);
         if attached {
             let _sc = rustudio_core::bench::scope("rep_arr_notify");
-            client.notify_parent(c, Ref::none(), cp, vec![c]);
+            let descendants = created[first_created..].to_vec();
+            client.notify_parent(c, Ref::none(), cp, descendants);
         } else {
             let _sc = rustudio_core::bench::scope("rep_arr_parent");
             client.apply_parent_replicated(c, cp);
         }
     }
+    for (s, parent) in std::mem::take(&mut map.reentering) {
+        restore_hidden(server, client, map, s, parent, seq, lane, created);
+    }
     if big {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+    }
+    true
+}
+
+/// Player UI (`PlayerGui`), tools (`Backpack`/`StarterGear`/`Tool`), and a
+/// player's `Character` model must arrive whole rather than split mid-subtree
+/// across budgeted frames: client scripts (`WaitForChild("AppUI")`,
+/// `CharacterAdded`, `StarterCharacterScripts`) immediately index descendants
+/// as soon as the root enters `PlayerGui` or `Workspace`.
+fn atomic_player_subtree(server: &Document, r: Ref) -> bool {
+    let Some(inst) = server.dom.get_by_ref(r) else {
+        return false;
+    };
+    if rustudio_core::doc::is_a(&inst.class, "Tool")
+        || matches!(inst.class.as_str(), "PlayerGui" | "Backpack" | "StarterGear")
+    {
+        return true;
+    }
+    let mut cur = inst.parent();
+    while let Some(p) = server.dom.get_by_ref(cur) {
+        if matches!(p.class.as_str(), "PlayerGui" | "Backpack" | "StarterGear") {
+            return true;
+        }
+        cur = p.parent();
+    }
+    if inst.class == "Model" {
+        let root = server.dom.root_ref();
+        if let Some(players) = server.find_child(root, "Players") {
+            if let Some(pi) = server.dom.get_by_ref(players) {
+                let key = ustr("Character");
+                for &child in pi.children() {
+                    if let Some(p) = server.dom.get_by_ref(child) {
+                        if p.class == "Player" && p.properties.get(&key) == Some(&Variant::Ref(r)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `r` in `dom` is a provably passive streamed subtree (BasePart with
+/// purely visual/value leaf children, or a small Folder/Model of them) that
+/// needs none of `set_parent_opts`'s tool, joint, weld, script, sound, or
+/// custom-collision-group hooks when inserted directly under Workspace.
+fn is_passive_stream_subtree(dom: &rbx_dom_weak::WeakDom, r: Ref) -> bool {
+    const MAX_DIRECT_NODES: usize = 64;
+    let cg_key = ustr("CollisionGroup");
+    let has_custom_cg = |inst: &rbx_dom_weak::Instance| {
+        matches!(
+            inst.properties.get(&cg_key),
+            Some(Variant::String(s)) if !s.is_empty() && s != rustudio_core::collision_groups::DEFAULT
+        )
+    };
+    let is_passive_leaf = |class: &str| {
+        matches!(
+            class,
+            "SurfaceAppearance"
+                | "Decal"
+                | "Texture"
+                | "SpecialMesh"
+                | "BlockMesh"
+                | "CylinderMesh"
+                | "Attachment"
+                | "PointLight"
+                | "SpotLight"
+                | "SurfaceLight"
+                | "SelectionBox"
+                | "Highlight"
+                | "StringValue"
+                | "IntValue"
+                | "NumberValue"
+                | "BoolValue"
+                | "Color3Value"
+                | "Vector3Value"
+                | "BrickColorValue"
+                | "CFrameValue"
+                | "ObjectValue"
+        )
+    };
+    let Some(root) = dom.get_by_ref(r) else { return false };
+    let root_cls = root.class.as_str();
+    let root_is_part = root_cls != "Terrain" && rustudio_core::doc::is_a(root_cls, "BasePart");
+    if root_is_part {
+        if has_custom_cg(root) {
+            return false;
+        }
+        if root.children().is_empty() {
+            return true;
+        }
+        if root.children().len() >= MAX_DIRECT_NODES {
+            return false;
+        }
+        return root.children().iter().all(|&ch| {
+            dom.get_by_ref(ch)
+                .is_some_and(|ci| ci.children().is_empty() && is_passive_leaf(ci.class.as_str()))
+        });
+    }
+    if !matches!(root_cls, "Folder" | "Model") {
+        return false;
+    }
+    let mut stack = vec![r];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > MAX_DIRECT_NODES {
+            return false;
+        }
+        let Some(inst) = dom.get_by_ref(cur) else { return false };
+        let cls = inst.class.as_str();
+        if matches!(cls, "Folder" | "Model") {
+            stack.extend_from_slice(inst.children());
+        } else if cls != "Terrain" && rustudio_core::doc::is_a(cls, "BasePart") {
+            if has_custom_cg(inst) {
+                return false;
+            }
+            for &ch in inst.children() {
+                visited += 1;
+                if visited > MAX_DIRECT_NODES {
+                    return false;
+                }
+                if !dom
+                    .get_by_ref(ch)
+                    .is_some_and(|ci| ci.children().is_empty() && is_passive_leaf(ci.class.as_str()))
+                {
+                    return false;
+                }
+            }
+        } else if inst.children().is_empty() && is_passive_leaf(cls) {
+            continue;
+        } else {
+            return false;
+        }
     }
     true
 }
@@ -1659,7 +2877,15 @@ fn arrive(
 /// parented under `cp`, its children paired by key as they arrive (an
 /// Attach), and no longer "client made" for prediction. The client keeps
 /// its own object (Studio 0.749).
-fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, cp: Ref, seq: u64) -> bool {
+fn stitch_arrive(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    cp: Ref,
+    seq: u64,
+    lane: QueueLane,
+) -> bool {
     if map.stitch_server.is_empty() {
         return false;
     }
@@ -1772,7 +2998,7 @@ fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, 
         w.predicted.client_made.remove(&c);
     }
     if !inst.children().is_empty() {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
 }
@@ -1788,6 +3014,7 @@ fn attach(
     s: Ref,
     next: usize,
     seq: u64,
+    lane: QueueLane,
     over: &dyn Fn(&RepMap) -> bool,
     created: &mut Vec<Ref>,
 ) {
@@ -1819,22 +3046,22 @@ fn attach(
         }
         did = true;
         map.frame_items += 1;
-        let len = map.queue.len();
-        arrive(server, client, map, sc, cs, false, seq, created);
-        if map.queue.len() > len {
+        let len = map.lane(lane).len();
+        arrive(server, client, map, sc, cs, false, seq, lane, created);
+        if map.lane(lane).len() > len {
             // `sc` streams in pieces first; the rest of `s` comes after it.
-            let piece = map.queue.pop_front();
+            let piece = map.lane_mut(lane).pop_front();
             if k < kids.len() {
-                map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+                map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
             }
             if let Some(piece) = piece {
-                map.queue.push_front(piece);
+                map.lane_mut(lane).push_front(piece);
             }
             return;
         }
     }
     if k < kids.len() {
-        map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
+        map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s, next: k } });
     }
 }
 
@@ -1846,6 +3073,7 @@ fn apply_op(
     op: RepOp,
     seq: u64,
     budgeted: bool,
+    lane: QueueLane,
     seen_props: &mut rustc_hash::FxHashSet<(Ref, RepKey)>,
     created: &mut Vec<Ref>,
 ) {
@@ -1892,6 +3120,17 @@ fn apply_op(
             };
             let v = wire_prop_variant(&class_str, &name, v);
             crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
+            // A rule's tables (style_wire.rs): stored without Changed, then
+            // the client's style tables follow them.
+            if class_str == "StyleRule" && crate::runtime::domains::style_wire::is_table(&name) {
+                if let Some(mut w) = client.world_mut() {
+                    if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
+                        i.properties.insert(ustr(&name), v);
+                    }
+                }
+                crate::runtime::domains::gui_input::style_rule_arrived(&client.lua, c);
+                return;
+            }
             // An Animator's track slot: stored without Changed (hidden,
             // NotScriptable), then the client's own tracks follow it.
             if crate::anim_replicate::is_slot_origin_prop(&name).is_some()
@@ -1942,7 +3181,37 @@ fn apply_op(
                     return;
                 }
             }
+            if name == "Character" && client.world_mut().is_some_and(|w| w.character_writes.contains(&c)) {
+                // A script's new Character that the client doesn't have yet,
+                // because it was set before it was parented. The client keeps
+                // the old one until the model arrives, then gets
+                // CharacterRemoving and CharacterAdded together [measured in
+                // Studio Play 2026-12-22].
+                if let Variant::Ref(t) = v {
+                    if t.is_some() && !map.s2c.contains_key(&t) {
+                        map.pending_refs.entry(t).or_default().push((c, LATE_CHARACTER.to_string()));
+                        if let Some(mut w) = client.world_mut() {
+                            w.character_writes.remove(&c);
+                        }
+                        return;
+                    }
+                }
+                note_stale_gui(server, client, map, c);
+            }
             let v = remap_value(server, c, &name, v, map);
+            // (a value naming what the client lacks reads nil there: rewritten
+            // from one it lacks to another, it changes nothing; REE loopback/
+            // replicated_values "existing heard 28 changes", no ObjServerOnly)
+            if let Variant::Ref(t) = v {
+                let same = client.world_mut().is_some_and(|w| match w.d().prop(c, &name) {
+                    Some(Variant::Ref(cur)) => cur == t,
+                    None => t.is_none(),
+                    _ => false,
+                });
+                if same {
+                    return;
+                }
+            }
             client.apply_prop(c, &name, v);
         }
         RepOp::Attr(r, name) => {
@@ -1961,6 +3230,7 @@ fn apply_op(
             let val = match inst.properties.get(&ustr("Attributes")) {
                 Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned().map(|v| match v {
                     Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(&cf, true)),
+                    Variant::Ref(t) => attribute_ref(map, t),
                     other => other,
                 }),
                 _ => None,
@@ -2002,9 +3272,41 @@ fn apply_op(
             }
         }
         RepOp::Persistence(_, _, _) | RepOp::ReplicationFocus(_, _, _) => {}
+        RepOp::Particles(r, call) => {
+            // (a networked guest gets this from its replica,
+            // PlayPeer::particles. For a client in this process the viewport
+            // shows the server's own particles, `effects::FrameIn::server`.)
+            if let (Some(c), Some(mut w)) = (map.s2c.get(&r).copied(), client.world_mut()) {
+                if w.play_peer.is_some() && replicated_for_opts(server, r, map.for_player, !map.joined) {
+                    w.record(RepOp::Particles(c, call));
+                }
+            }
+        }
+        RepOp::Event(model, "CharacterEntered") => {
+            // (not another player's, or one that a script has replaced since)
+            if map.for_player.is_some_and(|p| server.prop(p, "Character") == Some(Variant::Ref(model))) {
+                map.entered_character = Some(model);
+            }
+        }
+        RepOp::Event(r, name) => {
+            if !replicated_for_opts(server, r, map.for_player, !map.joined) {
+                return;
+            }
+            if let Some(c) = map.s2c.get(&r).copied() {
+                crate::runtime::domains::services::perf::net(true, false, 6 + name.len() as u64);
+                if matches!(name, playback::PLAY | playback::STOP) {
+                    let at = match server.prop(r, "TimePosition") {
+                        Some(Variant::Float64(t)) => t,
+                        _ => 0.0,
+                    };
+                    client.apply_playback(c, name, at);
+                    return;
+                }
+                client.apply_sound_event(c, name);
+            }
+        }
         RepOp::Destroy(r) => {
             if let Some(state) = &mut map.streaming {
-                state.persistence.remove(&r);
                 if let Some(c) = state.parked.remove(&r) {
                     let subtree = client.world_mut().map(|mut w| w.dm().subtree(c)).unwrap_or_default();
                     if let Some(host) = &mut map.host_stream {
@@ -2025,106 +3327,61 @@ fn apply_op(
                 }
             }
             // One DeleteInstance item, however big the subtree; the client
-            // only takes its copy out of the tree (Parent nil): no Destroy,
-            // so no Destroying, no parent lock, connections stay, and the
-            // copy keeps its children [verified: matches Roblox].
-            // A CollectionService removed handler that waits for a child of
-            // a deleted model finds it (a game's vehicle handler waited
-            // forever on `car:WaitForChild("Info")` for every car removed).
+            // takes its copy: one in the tree is destroyed as Destroy does
+            // (Destroying, then each descendant's, the descendants detached:
+            // REE tools/parity/expected/loopback/replication_hierarchy.txt
+            // "destroyed"); one the client already holds out of the tree keeps
+            // its Parent nil and what is in it (replication_client_moved.txt).
+            // A remote call the server sent before the destroy goes first in
+            // Roblox's one stream (remote_missing.txt "client got doomed"); here
+            // the calls go after the frame's replication, so a copy with one
+            // still to come is only taken out of the tree, its connections kept
+            // for the call.
+            let below = map.destroyed_trees.remove(&r);
             if let Some(hc) = map.hidden.remove(&r) {
                 map.hidden_client.remove(&hc);
+                map.retired.insert(r, hc);
+                map.retired_client.insert(hc, r);
             }
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
             crate::runtime::domains::services::perf::net(true, false, 10);
-            let subtree: Vec<Ref> = client
+            let mut subtree: Vec<Ref> = client
                 .world_mut()
                 .map(|mut w| w.dm().subtree(c))
                 .unwrap_or_default();
-            client.apply_parent(c, Ref::none());
+            let in_tree = client
+                .world_mut()
+                .is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.parent().is_some()));
+            let called = |s: Ref| map.calls_in_flight.contains(&s) || map.held.iter().any(|h| h.2.inst == s);
+            if in_tree && !subtree.iter().any(|d| map.c2s.get(d).is_some_and(|&s| called(s))) {
+                if let Some(below) = below {
+                    subtree = gather_moved(client, map, &below, subtree);
+                }
+                client.apply_destroy(c);
+                forget_value_refs(client, map, &subtree);
+            } else {
+                client.apply_parent(c, Ref::none());
+            }
             for d in subtree {
-                map.unlink_client(d);
+                if let Some(s) = map.unlink_client(d) {
+                    map.retired.insert(s, d);
+                    map.retired_client.insert(d, s);
+                    if server.class_of(s).is_some_and(|k| k == "RemoteEvent") {
+                        map.detached_events.insert(s, d);
+                    }
+                }
                 if let Some(s) = map.hidden_client.remove(&d) {
                     map.hidden.remove(&s);
                 }
             }
         }
         RepOp::Parent(r) => {
-            let sp = server
-                .dom
-                .get_by_ref(r)
-                .map(|i| i.parent())
-                .unwrap_or_else(Ref::none);
-            if !map.allowed(r) {
-                if let Some(&c) = map.s2c.get(&r) {
-                    park(client, map, c);
-                } else {
-                    detach_moved_parked(client, map, r, sp);
-                }
-                return;
-            }
-            let visible = server.dom.get_by_ref(r).is_some()
-                && replicated_for_opts(server, r, map.for_player, !map.joined);
-            let cp = map.s2c.get(&sp).copied();
-            match (visible, map.s2c.get(&r).copied(), cp) {
-                (true, Some(c), Some(cp)) => {
-                    let _sc = rustudio_core::bench::scope("rep_reparent");
-                    crate::runtime::domains::services::perf::net(true, false, 10);
-                    client.apply_parent_replicated(c, cp)
-                }
-                (true, None, Some(cp)) => {
-                    // Top-level DataModel service lazily created on server: link to
-                    // existing client service of the same class if already present.
-                    if sp == server.dom.root_ref() {
-                        if let Some(cls) = server.class_of(r) {
-                            let existing = client.world_mut().and_then(|w| {
-                                let d = w.d();
-                                d.find_child(d.dom.root_ref(), &cls)
-                            });
-                            if let Some(existing_c) = existing {
-                                map.link(r, existing_c);
-                                if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
-                                    map.queue.push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    // Previously hidden instance returning to a replicated parent:
-                    // reuse the same client instance and reconcile its state.
-                    if restore_hidden(server, client, map, r, cp, seq, created) {
-                        return;
-                    }
-                    // New to the client: copy it (unparented), then parent it
-                    // so events fire. A big one streams over in pieces.
-                    arrive(server, client, map, r, cp, !budgeted, seq, created);
-                }
-                (_, Some(c), _) => {
-                    // Left the replicated tree (unparented, moved to ServerStorage,
-                    // or moved into another player's PlayerGui). Keep the hidden
-                    // mapping if the server instance still exists so returning it
-                    // reuses the same client instance.
-                    let alive = server.dom.get_by_ref(r).is_some();
-                    client.apply_parent(c, Ref::none());
-                    let subtree: Vec<Ref> = client
-                        .world_mut()
-                        .map(|mut w| w.dm().subtree(c))
-                        .unwrap_or_default();
-                    for d in subtree {
-                        let s_ref = map.c2s.get(&d).copied();
-                        map.unlink_client(d);
-                        if alive {
-                            if let Some(sr) = s_ref {
-                                map.hidden.insert(sr, d);
-                                map.hidden_client.insert(d, sr);
-                            }
-                        }
-                    }
-                }
-                (_, None, _) => detach_moved_parked(client, map, r, sp),
-            }
+            let sp = server.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or_else(Ref::none);
+            apply_parent_op(server, client, map, r, sp, None, seq, budgeted, lane, created);
         }
+        RepOp::ParentTo(r, p, inside) => apply_parent_op(server, client, map, r, p, Some(inside), seq, budgeted, lane, created),
     }
 }
 
@@ -2147,9 +3404,179 @@ fn detach_moved_parked(client: &Runtime, map: &mut RepMap, r: Ref, parent: Ref) 
     }
 }
 
-/// Restores a previously hidden server instance `r` back under client parent
-/// `cp`, reusing its existing client copy, reconciling any server-side changes
-/// made while hidden, and reparenting it into `cp`.
+/// A server instance's move under `sp`: `moved` is a script's move (whether
+/// it put the instance in the replicated containers), each arriving in
+/// order (REE loopback/replication_same_frame_moves); None, the place the
+/// server has it in now.
+#[allow(clippy::too_many_arguments)]
+fn apply_parent_op(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    r: Ref,
+    sp: Ref,
+    moved: Option<bool>,
+    seq: u64,
+    budgeted: bool,
+    lane: QueueLane,
+    created: &mut Vec<Ref>,
+) {
+    if !map.allowed(r) {
+        if let Some(&c) = map.s2c.get(&r) {
+            park(client, map, c);
+        } else {
+            detach_moved_parked(client, map, r, sp);
+        }
+        return;
+    }
+    let now = server.dom.get_by_ref(r).map(|i| i.parent());
+    let visible = now.is_some()
+        && match moved {
+            // (as the server has it now)
+            None => replicated_for_opts(server, r, map.for_player, !map.joined),
+            // (where this move put it: a later move in the frame
+            // arrives after it)
+            Some(inside) => {
+                inside
+                    && if now == Some(sp) {
+                        replicated_for_opts(server, r, map.for_player, !map.joined)
+                    } else {
+                        server.class_of(r).is_some_and(|k| !NEVER_REPLICATED.contains(&k.as_str()))
+                            && replicated_for_opts(server, sp, map.for_player, !map.joined)
+                    }
+            }
+        };
+    let cp = map.s2c.get(&sp).copied();
+    match (visible, map.s2c.get(&r).copied(), cp) {
+        // (an adopted copy whose client instance is gone: `RepMap::adopt`)
+        (true, Some(c), Some(_)) if client.world_mut().is_some_and(|w| !w.d().exists(c)) => {}
+        (true, Some(c), Some(cp)) => {
+            if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.parent() == cp)) {
+                return;
+            }
+            let _sc = rustudio_core::bench::scope("rep_reparent");
+            crate::runtime::domains::services::perf::net(true, false, 10);
+            client.apply_parent_replicated(c, cp)
+        }
+        (true, None, Some(cp)) => {
+            // (the server's copy of the client's own grip: its client takes
+            // it as the one it made, REE services/tools.rs `grip_arrived`)
+            if let Some(c) = own_grip(server, client, map, r, cp) {
+                map.link(r, c);
+                return;
+            }
+            // Top-level DataModel service lazily created on server: link to
+            // existing client service of the same class if already present.
+            if sp == server.dom.root_ref() {
+                if let Some(cls) = server.class_of(r) {
+                    let existing = client.world_mut().and_then(|w| {
+                        let d = w.d();
+                        d.find_child(d.dom.root_ref(), &cls)
+                    });
+                    if let Some(existing_c) = existing {
+                        map.link(r, existing_c);
+                        crate::runtime::domains::services::note_replicated_service(&client.lua, existing_c);
+                        if REPLICATED_SERVICES.contains(&cls.as_str()) && (!map.joined || cls != "ReplicatedFirst") {
+                            map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
+                        }
+                        return;
+                    }
+                }
+            }
+            // Previously hidden instance returning to a replicated parent:
+            // reuse the same client instance and reconcile its state.
+            if restore_hidden(server, client, map, r, cp, seq, lane, created) {
+                return;
+            }
+            // (a service whose children never replicate comes alone)
+            if sp == server.dom.root_ref()
+                && server.class_of(r).is_some_and(|k| !REPLICATED_SERVICES.contains(&k.as_str()))
+            {
+                let copy = client.world_mut().and_then(|mut w| {
+                    let b = builder_of(&server.dom, r, false)?;
+                    let c = w.dm().dom.insert(Ref::none(), b);
+                    w.structure_changed = true;
+                    Some(c)
+                });
+                if let Some(c) = copy {
+                    map.link(r, c);
+                    created.push(c);
+                    playback::copies_arrived(&client.lua, &[c]);
+                    client.apply_parent_replicated(c, cp);
+                    crate::runtime::domains::services::note_replicated_service(&client.lua, c);
+                }
+                return;
+            }
+            // New to the client: copy it (unparented), then parent it
+            // so events fire. A big one streams over in pieces.
+            arrive(server, client, map, r, cp, !budgeted, seq, lane, created);
+            if sp == server.dom.root_ref() {
+                if let Some(&c) = map.s2c.get(&r) {
+                    crate::runtime::domains::services::note_replicated_service(&client.lua, c);
+                }
+            }
+        }
+        (_, Some(c), _) => {
+            // Left the replicated tree (unparented, moved to ServerStorage,
+            // or moved into another player's PlayerGui). Keep the hidden
+            // mapping if the server instance still exists so returning it
+            // reuses the same client instance.
+            let alive = server.dom.get_by_ref(r).is_some();
+            client.apply_parent(c, Ref::none());
+            let subtree: Vec<Ref> = client
+                .world_mut()
+                .map(|mut w| w.dm().subtree(c))
+                .unwrap_or_default();
+            for d in subtree {
+                if let Some(sr) = map.unlink_client(d) {
+                    if server.class_of(sr).is_some_and(|k| k == "RemoteEvent") {
+                        map.detached_events.insert(sr, d);
+                    }
+                    if alive {
+                        map.hidden.insert(sr, d);
+                        map.hidden_client.insert(d, sr);
+                    }
+                }
+            }
+        }
+        (_, None, _) => detach_moved_parked(client, map, r, sp),
+    }
+}
+
+/// The client's own RightGrip that the server's new grip `r` arriving under
+/// `cp` is a copy of: a Weld of that name in `cp` holding the same handle,
+/// which the client made itself (no server instance is paired with it).
+fn own_grip(server: &Document, client: &Runtime, map: &RepMap, r: Ref, cp: Ref) -> Option<Ref> {
+    let si = server.dom.get_by_ref(r)?;
+    if si.name != "RightGrip" || !rustudio_core::doc::is_a(&si.class, "Weld") {
+        return None;
+    }
+    let Some(Variant::Ref(handle)) = si.properties.get(&ustr("Part1")) else { return None };
+    let handle = *map.s2c.get(handle)?;
+    let w = client.world_mut()?;
+    let d = w.d();
+    d.dom.get_by_ref(cp)?.children().iter().copied().find(|&c| {
+        !map.c2s.contains_key(&c)
+            && d.dom.get_by_ref(c).is_some_and(|i| {
+                i.name == "RightGrip"
+                    && rustudio_core::doc::is_a(&i.class, "Weld")
+                    && matches!(i.properties.get(&ustr("Part1")), Some(Variant::Ref(p)) if *p == handle)
+            })
+    })
+}
+
+/// An instance the client has a copy of coming back into the containers
+/// under `cp`, in the frame it left or later: the client takes the tree as
+/// one it knows. Each instance from the top, in GetDescendants' order: its
+/// copy's children leave it, it takes the server's values (a write made
+/// while it was away heard before AncestryChanged: REE loopback/
+/// clients_private "log value written,ancestry ReplicatedStorage"), it
+/// enters under its parent, then its children as the server has them now
+/// do the same in turn; one the client has no copy of (made while it was
+/// out) arrives in its place, one the server took out meanwhile stays out,
+/// and one moved elsewhere in the tree enters there (REE src/loopback/
+/// replicate.rs `re_enter`; loopback/replication_reentry_tree).
+#[allow(clippy::too_many_arguments)]
 fn restore_hidden(
     server: &Document,
     client: &Runtime,
@@ -2157,36 +3584,77 @@ fn restore_hidden(
     r: Ref,
     cp: Ref,
     seq: u64,
+    lane: QueueLane,
     created: &mut Vec<Ref>,
 ) -> bool {
-    let Some(c) = map.hidden.remove(&r) else {
+    let Some(&c) = map.hidden.get(&r) else {
         return false;
     };
-    map.hidden_client.remove(&c);
-    let exists = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some());
-    if !exists {
+    let exists = |client: &Runtime, c: Ref| client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some());
+    if !exists(client, c) {
+        map.hidden.remove(&r);
+        map.hidden_client.remove(&c);
         return false;
     }
-    let mut pairs: Vec<(Ref, Ref)> = vec![(r, c)];
-    map.link(r, c);
+    // (every copy coming back is paired first, so the values that name
+    // another of them find it)
     let mut stack = vec![r];
     while let Some(sr) = stack.pop() {
-        if let Some(si) = server.dom.get_by_ref(sr) {
-            for &child_s in si.children() {
-                if let Some(child_c) = map.hidden.remove(&child_s) {
-                    map.hidden_client.remove(&child_c);
-                    if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(child_c).is_some()) {
-                        map.link(child_s, child_c);
-                        pairs.push((child_s, child_c));
-                        stack.push(child_s);
-                    }
-                }
+        if let Some(cr) = map.hidden.remove(&sr) {
+            map.hidden_client.remove(&cr);
+            if !exists(client, cr) {
+                continue;
             }
+            map.link(sr, cr);
+        } else if sr != r && !map.s2c.contains_key(&sr) {
+            continue;
+        }
+        if let Some(si) = server.dom.get_by_ref(sr) {
+            stack.extend(si.children().iter().copied());
         }
     }
+    let mut stack = vec![(r, cp)];
+    while let Some((sr, pc)) = stack.pop() {
+        let Some(cr) = map.s2c.get(&sr).copied() else {
+            if replicated_for(server, sr, map.for_player) {
+                arrive(server, client, map, sr, pc, true, seq, lane, created);
+            }
+            continue;
+        };
+        // its copy's children (the server's copies) leave it
+        let kids: Vec<Ref> = client
+            .world_mut()
+            .and_then(|w| w.d().dom.get_by_ref(cr).map(|i| i.children().to_vec()))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|k| map.c2s.contains_key(k) || map.hidden_client.contains_key(k))
+            .collect();
+        for k in kids {
+            client.apply_parent(k, Ref::none());
+        }
+        take_values(server, client, map, sr, cr, sr == r);
+        playback::copies_arrived(&client.lua, &[cr]);
+        client.apply_parent_replicated(cr, pc);
+        if let Some(si) = server.dom.get_by_ref(sr) {
+            stack.extend(
+                si.children()
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|ch| replicated_for(server, *ch, map.for_player))
+                    .map(|ch| (ch, cr)),
+            );
+        }
+    }
+    true
+}
+
+/// The server's values of `sr` on its returning copy `cr` (`restore_hidden`).
+fn take_values(server: &Document, client: &Runtime, map: &mut RepMap, sr: Ref, cr: Ref, top: bool) {
     let attrs_key = ustr("Attributes");
     let tags_key = ustr("Tags");
-    if let Some(si) = server.dom.get_by_ref(r) {
+    let Some(si) = server.dom.get_by_ref(sr) else { return };
+    if top {
         if let Some(Variant::Attributes(sa)) = si.properties.get(&attrs_key) {
             let mut enc = sa.clone();
             let mut updates: Vec<(String, Variant)> = Vec::new();
@@ -2199,62 +3667,48 @@ fn restore_hidden(
                 enc.insert(k, v);
             }
             if let Some(mut w) = client.world_mut() {
-                if let Some(ci) = w.dm().dom.get_by_ref_mut(c) {
+                if let Some(ci) = w.dm().dom.get_by_ref_mut(cr) {
                     ci.properties.insert(attrs_key, Variant::Attributes(enc));
                 }
             }
         }
     }
-    client.apply_parent_replicated(c, cp);
-    for (sr, cr) in pairs {
-        let Some(si) = server.dom.get_by_ref(sr) else { continue };
-        let cls = si.class.as_str();
-        if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).is_some_and(|ci| ci.name != si.name)) {
-            client.apply_name(cr, &si.name);
+    let cls = si.class.as_str();
+    if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).is_some_and(|ci| ci.name != si.name)) {
+        client.apply_name(cr, &si.name);
+    }
+    let props: Vec<(Ustr, Variant)> = si
+        .properties
+        .iter()
+        .filter(|(k, _)| **k != attrs_key && **k != tags_key && !is_not_replicated_prop(cls, k.as_str()))
+        .map(|(k, v)| (*k, wire_prop_variant(cls, k.as_str(), v.clone())))
+        .collect();
+    for (k, v) in props {
+        let v = remap_value(server, cr, k.as_str(), v, map);
+        let same = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&k)) == Some(&v));
+        if !same {
+            client.apply_prop(cr, k.as_str(), v);
         }
-        let props: Vec<(Ustr, Variant)> = si
-            .properties
-            .iter()
-            .filter(|(k, _)| **k != attrs_key && **k != tags_key && !is_not_replicated_prop(cls, k.as_str()))
-            .map(|(k, v)| (*k, wire_prop_variant(cls, k.as_str(), v.clone())))
-            .collect();
-        for (k, v) in props {
-            let v = remap_value(server, cr, k.as_str(), v, map);
-            let same = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&k)) == Some(&v));
-            if !same {
-                client.apply_prop(cr, k.as_str(), v);
-            }
-        }
-        if sr != r {
-            if let Some(Variant::Attributes(sa)) = si.properties.get(&attrs_key) {
-                for (k, v) in sa.iter() {
-                    let enc = match v {
-                        Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, true)),
-                        other => other.clone(),
-                    };
-                    let same = client.world_mut().is_some_and(|w| {
-                        matches!(
-                            w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&attrs_key)),
-                            Some(Variant::Attributes(ca)) if ca.get(k.as_str()) == Some(&enc)
-                        )
-                    });
-                    if !same {
-                        client.apply_attr(cr, k, Some(enc));
-                    }
+    }
+    if !top {
+        if let Some(Variant::Attributes(sa)) = si.properties.get(&attrs_key) {
+            for (k, v) in sa.iter() {
+                let enc = match v {
+                    Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, true)),
+                    other => other.clone(),
+                };
+                let same = client.world_mut().is_some_and(|w| {
+                    matches!(
+                        w.d().dom.get_by_ref(cr).and_then(|ci| ci.properties.get(&attrs_key)),
+                        Some(Variant::Attributes(ca)) if ca.get(k.as_str()) == Some(&enc)
+                    )
+                });
+                if !same {
+                    client.apply_attr(cr, k, Some(enc));
                 }
             }
         }
-        let new_children: Vec<Ref> = si
-            .children()
-            .iter()
-            .copied()
-            .filter(|ch| !map.s2c.contains_key(ch) && replicated_for(server, *ch, map.for_player))
-            .collect();
-        for ch in new_children {
-            arrive(server, client, map, ch, cr, true, seq, created);
-        }
     }
-    true
 }
 
 #[cfg(test)]
@@ -2262,6 +3716,155 @@ mod tests {
     use super::*;
 
     use crate::runtime::{RunMode, Side, World};
+
+    #[test]
+    fn cow_guest_client_shares_instances_and_strips_what_a_client_never_takes() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let other = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Other"));
+        let other_gui = mirror.dom.insert(other, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let own_gui = mirror.dom.insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let server_cam = mirror.dom.insert(ws, InstanceBuilder::new("Camera").with_name("ServerCam"));
+        let parts: Vec<Ref> = (0..32)
+            .map(|i| {
+                mirror.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part").with_property(
+                        "CFrame",
+                        CFrame::new(Vector3::new(i as f32, 0.0, 0.0), CFrame::identity().orientation),
+                    ),
+                )
+            })
+            .collect();
+        let hidden_part = parts[0];
+        mirror
+            .dom
+            .get_by_ref_mut(hidden_part)
+            .unwrap()
+            .properties
+            .insert(ustr("LocalTransparencyModifier"), Variant::Float32(0.5));
+        let value = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue")
+                .with_property("Value", Variant::Ref(Ref::new())),
+        );
+        let to_part = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(parts[1])),
+        );
+        let to_cam = mirror.dom.insert(
+            ws,
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(server_cam)),
+        );
+        mirror
+            .dom
+            .get_by_ref_mut(ws)
+            .unwrap()
+            .properties
+            .insert(ustr("CurrentCamera"), Variant::Ref(server_cam));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+        assert_ne!(client.id, mirror.id);
+        // Identity pairs for everything the client takes.
+        for r in [root, ws, players, player, own_gui, other, value, to_part, to_cam] {
+            assert_eq!(map.s2c.get(&r), Some(&r));
+            assert_eq!(map.c2s.get(&r), Some(&r));
+            assert!(client.dom.get_by_ref(r).is_some());
+        }
+        // Never-replicated and other players' private containers are gone.
+        for r in [server_cam, other_gui] {
+            assert!(!map.s2c.contains_key(&r));
+            assert!(client.dom.get_by_ref(r).is_none());
+            assert!(mirror.dom.get_by_ref(r).is_some(), "the mirror keeps its own");
+        }
+        // The client's own CurrentCamera, never the server's.
+        let cam = match client.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) => c,
+            other => panic!("client camera {other:?}"),
+        };
+        assert!(cam.is_some() && cam != server_cam && client.exists(cam) && !map.c2s.contains_key(&cam));
+        assert!(client.find_child(client.dom.root_ref(), "NetworkClient").is_some());
+        // Non-replicated properties and dangling refs.
+        let props = |d: &Document, r: Ref| d.dom.get_by_ref(r).unwrap().properties.clone();
+        assert!(props(&client, hidden_part).get(&ustr("LocalTransparencyModifier")).is_none());
+        assert!(props(&mirror, hidden_part).get(&ustr("LocalTransparencyModifier")).is_some());
+        assert_eq!(client.prop(value, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_cam, "Value"), Some(Variant::Ref(Ref::none())));
+        assert_eq!(client.prop(to_part, "Value"), Some(Variant::Ref(parts[1])));
+        // Untouched instances keep sharing the mirror's property storage.
+        for &p in &parts[1..] {
+            let a = &mirror.dom.get_by_ref(p).unwrap().properties;
+            let b = &client.dom.get_by_ref(p).unwrap().properties;
+            assert!(a.ptr_eq(b), "part properties were copied");
+        }
+    }
+
+    #[test]
+    fn cow_guest_client_strips_non_replicated_service_children() {
+        let mut mirror = Document::new_place();
+        mirror.ensure_services();
+        let root = mirror.dom.root_ref();
+        let ws = mirror.workspace().unwrap();
+        let rs = mirror.find_child(root, "ReplicatedStorage").unwrap();
+        let players = mirror.find_child(root, "Players").unwrap();
+        let player = mirror.dom.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let ws_part = mirror.dom.insert(ws, InstanceBuilder::new("Part").with_name("Floor"));
+        let rs_folder = mirror.dom.insert(rs, InstanceBuilder::new("Folder").with_name("Shared"));
+
+        // Non-replicated & server-only services holding children that must not
+        // leak from a host proxy into a guest DataModel.
+        let core_gui = mirror
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| mirror.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let standin_rg = mirror.dom.insert(
+            core_gui,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("RobloxGui")
+                .with_property("DisplayOrder", Variant::Int32(100000)),
+        );
+        let standin_child = mirror
+            .dom
+            .insert(standin_rg, InstanceBuilder::new("Frame").with_name("ControlFrame"));
+        let server_storage = mirror.find_child(root, "ServerStorage").unwrap();
+        let secret_item = mirror
+            .dom
+            .insert(server_storage, InstanceBuilder::new("Folder").with_name("Secret"));
+        let sss = mirror.find_child(root, "ServerScriptService").unwrap();
+        let server_script = mirror
+            .dom
+            .insert(sss, InstanceBuilder::new("Script").with_name("ServerMain"));
+
+        let (client, map) = initial_streamed_client_cow(&mut mirror, player);
+
+        // Empty service shells stay present and linked.
+        for svc in [core_gui, server_storage, sss] {
+            assert_eq!(map.s2c.get(&svc), Some(&svc));
+            assert_eq!(map.c2s.get(&svc), Some(&svc));
+            assert!(client.dom.get_by_ref(svc).is_some());
+            assert!(
+                client.dom.get_by_ref(svc).unwrap().children().is_empty(),
+                "non-replicated service children must be stripped"
+            );
+        }
+        // Children of CoreGui / ServerStorage / ServerScriptService are stripped.
+        for leaked in [standin_rg, standin_child, secret_item, server_script] {
+            assert!(!map.s2c.contains_key(&leaked));
+            assert!(!map.c2s.contains_key(&leaked));
+            assert!(client.dom.get_by_ref(leaked).is_none());
+            assert!(mirror.dom.get_by_ref(leaked).is_some(), "mirror keeps its own");
+        }
+        // Replicated services keep their children.
+        for kept in [ws_part, rs_folder] {
+            assert_eq!(map.s2c.get(&kept), Some(&kept));
+            assert!(client.dom.get_by_ref(kept).is_some());
+        }
+    }
+
 
     /// A server and a client runtime over a fresh place, as Play pairs them.
     fn pair() -> (Runtime, Runtime, RepMap) {
@@ -2296,6 +3899,144 @@ mod tests {
         }
         drop(w);
         c.dispatch();
+    }
+
+    /// A server's AudioPlayer is heard where the server is: Play and Stop, a
+    /// TimePosition and an asset set later, a replay of one that ended, and a
+    /// client that joins in the middle. The client's own Play stays its own.
+    #[test]
+    fn a_servers_audio_player_plays_on_its_clients() {
+        use crate::runtime::domains::media::tests_store_tone;
+        for (id, secs) in [("9900013001", 2.0), ("9900013002", 0.2)] {
+            tests_store_tone(&format!("rbxassetid://{id}"), secs);
+        }
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, server: &str| {
+            s.lua.load(server).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+            }
+        };
+        let near = |rt: &Runtime, want: f64| {
+            let (on, at): (bool, f64) = rt.lua.load("local p = workspace.P return p.IsPlaying, p.TimePosition").eval().unwrap();
+            assert!(on && (at - want).abs() < 0.06, "playing {on} at {at}, wanted {want}");
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.P.IsPlaying").eval::<bool>().unwrap();
+        run(3, "p = Instance.new('AudioPlayer') p.Name = 'P' p.Asset = 'rbxassetid://9900013001' p.Parent = workspace");
+        assert!(!playing(&c));
+        c.lua.load("starts = 0 workspace.P:GetPropertyChangedSignal('IsPlaying'):Connect(function() if workspace.P.IsPlaying then starts += 1 end end)").exec().unwrap();
+        run(12, "p:Play()");
+        near(&c, 0.2);
+        run(3, "p:Play()");
+        near(&c, 0.25);
+        assert_eq!(c.lua.load("return starts").eval::<i32>().unwrap(), 1, "one Play starts it once");
+        run(3, "p.TimePosition = 1.5");
+        near(&c, 1.55);
+        run(3, "p:Stop()");
+        assert!(!playing(&c));
+        run(3, "p:Play()");
+        near(&c, 1.6);
+        // A client that joins now starts there too.
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        late.step(1.0 / 60.0);
+        near(&late, 1.6);
+        // Its own Play and Stop don't reach the server or the others.
+        late.lua.load("workspace.P:Stop()").exec().unwrap();
+        run(2, "");
+        near(&s, 1.65);
+        near(&c, 1.65);
+        // A new asset replaces the loaded one, and plays again after its end
+        // though the client's copy hasn't heard its last samples.
+        run(2, "p:Stop() p.TimePosition = 0 p.Asset = 'rbxassetid://9900013002'");
+        assert!((c.lua.load("return workspace.P.TimeLength").eval::<f64>().unwrap() - 0.2).abs() < 1e-6);
+        run(3, "p:Play()");
+        c.lua.load("workspace.P.TimePosition = 0").exec().unwrap();
+        s.lua.load("p.Ended:Once(function() p:Play() end)").exec().unwrap();
+        run(14, "");
+        near(&s, 0.07);
+        near(&c, 0.07);
+    }
+
+    /// The same for an AudioTextToSpeech, which each side has spoken itself.
+    #[test]
+    fn a_servers_text_to_speech_plays_on_its_clients() {
+        use crate::speech::tests::{spoken, Signed};
+        let server = rustudio_account::mock::MockServer::start(std::sync::Arc::new(|_| spoken())).unwrap();
+        let _signed = Signed::at(Some(&server));
+        let (s, c, mut map) = pair();
+        let mut run = |frames: usize, code: &str| {
+            s.lua.load(code).exec().unwrap();
+            for _ in 0..frames {
+                s.step(1.0 / 60.0);
+                sync(&s, &c, &mut map, false);
+                c.step(1.0 / 60.0);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let playing = |rt: &Runtime| rt.lua.load("return workspace.T.IsPlaying").eval::<bool>().unwrap();
+        run(3, "t = Instance.new('AudioTextToSpeech') t.Name = 'T' t.Text = 'Hello' t.Looping = true t.Parent = workspace");
+        assert!(!playing(&c));
+        run(60, "t:Play()");
+        assert!(playing(&s) && playing(&c));
+        assert!(c.lua.load("return workspace.T.TimeLength == 0.5").eval::<bool>().unwrap());
+        let (doc, _) = initial_client(s.world_mut().unwrap().d(), "late".into());
+        let late = Runtime::new().unwrap();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        late.enter(w);
+        late.bind_globals().unwrap();
+        assert!(playing(&late), "a client that joins now plays it too");
+        run(3, "t:Pause()");
+        assert!(!playing(&s) && !playing(&c));
+        run(3, "t.TimePosition = 0.25");
+        assert_eq!(c.lua.load("return workspace.T.TimePosition").eval::<f64>().unwrap(), 0.25);
+    }
+
+    #[test]
+    fn retired_remote_arguments_are_weak_and_not_active_routes() {
+        let (s, c, mut map) = pair();
+        s.lua.load("local item = Instance.new('Folder', workspace); item.Name = 'SharedItem'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let sr = {
+            let w = s.world_mut().unwrap();
+            w.d().find_named(w.d().dom.root_ref(), "SharedItem").unwrap()
+        };
+        let cr = map.s2c[&sr];
+        s.lua.load("workspace.SharedItem:Destroy()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert!(!map.s2c.contains_key(&sr) && !map.c2s.contains_key(&cr));
+        assert_eq!(map.remote_server_ref(cr), Some(sr));
+        assert_eq!(map.remote_client_ref(sr), Some(cr));
+        map.forget_collected_client(&[cr]);
+        assert_eq!(map.remote_server_ref(cr), None);
+        assert_eq!(map.remote_client_ref(sr), None);
+    }
+
+    #[test]
+    fn frame_remote_channels_keep_send_order_within_each_channel() {
+        use crate::runtime::RemoteKind::{Event, UnreliableEvent};
+        let mut map = RepMap::default();
+        let msgs: Vec<_> = [UnreliableEvent, Event, UnreliableEvent, Event].into_iter()
+            .map(|kind| RemoteMsg { inst: Ref::new(), target: None, kind, args: Vec::new() }).collect();
+        let expected = [msgs[1].inst, msgs[3].inst, msgs[0].inst, msgs[2].inst];
+        for batch in [map.gate_remotes(msgs.clone()), map.gate_client_remotes(msgs)] {
+            assert!(batch.iter().map(|m| m.inst).eq(expected));
+        }
+    }
+
+    #[test]
+    fn replicated_service_children_are_visible_to_find_service() {
+        let (s, c, mut map) = pair();
+        s.lua.load("Instance.new('Folder', game:GetService('LocalizationService')).Name = 'Ready'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.lua.load("assert(game:FindService('LocalizationService'):FindFirstChild('Ready'))").exec().unwrap();
     }
 
     /// A SeatWeld the server adds under a VehicleSeat fills the client's
@@ -2536,6 +4277,38 @@ mod tests {
     }
 
     #[test]
+    fn streamed_leaves_enter_an_already_queried_grid() {
+        let (server, client, mut map, player) = streaming_probe("grid");
+        client.lua.load("workspace:Raycast(Vector3.zero, Vector3.yAxis)").exec().unwrap();
+        server.lua.load(r#"
+            for i = 1, 5 do
+                local p = Instance.new("Part")
+                p.Name = "Panel" .. i
+                p.Anchored = true
+                p.Size = Vector3.new(2, 6, 2)
+                p.Position = Vector3.new(i * 4, 10, 0)
+                p.Parent = workspace
+            end
+        "#).exec().unwrap();
+        stream_at(&server, &client, &mut map, player, 1.0);
+        client.lua.load(r#"
+            local panels = {}
+            for i = 1, 5 do panels[i] = workspace["Panel" .. i] end
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Include
+            local origin, direction = Vector3.new(12, 10, 3), -3 * Vector3.zAxis
+            params.FilterDescendantsInstances = {panels[3]}
+            local direct = workspace:Raycast(origin, direction, params)
+            assert(direct and direct.Instance == panels[3])
+            params.FilterDescendantsInstances = panels
+            local hit = workspace:Raycast(origin, direction, params)
+            assert(hit and hit.Instance == direct.Instance and hit.Normal == Vector3.zAxis)
+            local nearby = workspace:GetPartBoundsInBox(panels[3].CFrame, Vector3.one)
+            assert(table.find(nearby, panels[3]))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn fresh_streamed_leaf_has_parent_and_properties_when_signaled() {
         let (server, client, mut map, player) = streaming_probe("grid");
         client.lua.load(r#"
@@ -2557,7 +4330,8 @@ mod tests {
         "#).exec().unwrap();
         stream_at(&server, &client, &mut map, player, 1.0);
         let events: String = client.lua.load("return table.concat(_G.leafEvents, ',')").eval().unwrap();
-        assert_eq!(events, "child:true:true,descendant:true:true");
+        // DescendantAdded is queued before ChildAdded (Studio, REE hierarchy).
+        assert_eq!(events, "descendant:true:true,child:true:true");
     }
 
     #[test]
@@ -2677,7 +4451,8 @@ mod tests {
         let sw = s.world_mut().unwrap();
         let source = sw.d();
         let (local, local_map) = initial_client(source, "local".into());
-        let (remote, remote_map) = initial_streamed_client(source, player);
+        let mut mirror = Document::from_play_dom(source.dom.clone(), "remote".into());
+        let (remote, remote_map) = initial_streamed_client_cow(&mut mirror, player);
         assert!(local_map.streaming() && !remote_map.streaming());
         let count = |d: &Document| Voxels::from_dom(&d.dom).unwrap().unwrap().count();
         assert!(count(source) > 0);
@@ -3068,9 +4843,10 @@ mod tests {
     }
 
     /// A server Destroy reaches the client as one op (Studio's
-    /// DeleteInstance item), and the client only unparents its copy:
-    /// no Destroying, the copy keeps its descendants and isn't locked, and
-    /// a CollectionService removed handler still finds its children.
+    /// DeleteInstance item), and the client destroys its copy: Destroying,
+    /// the descendants detached and locked (REE
+    /// tools/parity/expected/loopback/replication_hierarchy.txt "destroyed"),
+    /// while a CollectionService removed handler still finds its children.
     #[test]
     fn destroy_replicates_as_one_op() {
         let (s, c, mut map) = pair();
@@ -3099,7 +4875,7 @@ mod tests {
             return table.concat(_G.log, ',') .. '|' .. tostring(_G.m.Parent) .. '|' .. tostring(p.Parent) ..\n\
             '|' .. #_G.m:GetChildren() .. '|' .. #p:GetChildren() .. '|' ..\n\
             tostring(pcall(function() p.Parent = workspace end))").eval::<String>().map(|x| vec![x]).unwrap();
-        assert_eq!(out[0], "removed:true|nil|Map|300|1|true");
+        assert_eq!(out[0], "destroying,removed:true|nil|nil|0|0|false");
         let w = c.world_mut().unwrap();
         assert!(w.d().find_named(w.d().workspace().unwrap(), "Map").is_none());
         assert_eq!(map.c2s.len(), map.s2c.len());
@@ -3172,6 +4948,217 @@ mod tests {
             return 'ok ' .. #_G.seen").eval().unwrap();
         assert_eq!(order, "ok 2461");
         let _ = sn;
+    }
+
+    /// Large PlayerGui ScreenGuis (e.g. a 2,600-instance AppUI cloned on
+    /// `Player.Character = model`) and Player.Character models must arrive
+    /// whole even under a tight realtime budget so client `WaitForChild`
+    /// listeners never observe a half-replicated UI or rig.
+    #[test]
+    fn player_gui_and_character_subtrees_arrive_atomically_when_budgeted() {
+        let (s, c, mut map) = pair();
+        let player_ref = {
+            let mut w = s.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+            let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            w.record(RepOp::Parent(p));
+            w.record(RepOp::Parent(pg));
+            p
+        };
+        map.for_player = Some(player_ref);
+        sync(&s, &c, &mut map, false);
+
+        s.lua
+            .load(
+                r#"
+                local p = game:GetService("Players").P1
+                local pg = p.PlayerGui
+                local app = Instance.new("ScreenGui")
+                app.Name = "AppUI"
+                local left = Instance.new("Frame")
+                left.Name = "Left"
+                for i = 1, 200 do
+                    local f = Instance.new("Frame")
+                    f.Name = "Item" .. i
+                    f.Parent = left
+                end
+                local scroll = Instance.new("ScrollingFrame")
+                scroll.Name = "Scroll"
+                scroll.Parent = left
+                left.Parent = app
+                local loadout = Instance.new("Frame")
+                loadout.Name = "Loadout"
+                loadout.Parent = app
+                app.Parent = pg
+
+                local ch = Instance.new("Model")
+                ch.Name = "P1"
+                for i = 1, 200 do
+                    local a = Instance.new("Attachment")
+                    a.Name = "Att" .. i
+                    a.Parent = ch
+                end
+                local tail = Instance.new("Part")
+                tail.Name = "TailPart"
+                tail.Parent = ch
+                ch.Parent = workspace
+                p.Character = ch
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let o = ops(&s);
+        let mut first = Some(o);
+        let (mut saw_app, mut saw_char) = (false, false);
+        for _ in 0..2_000 {
+            {
+                let w = s.world_mut().unwrap();
+                map.begin_frame(1.0 / 60.0);
+                map.frame_budget = Some(Duration::ZERO);
+                apply_budgeted(w.d(), &c, &mut map, first.take().unwrap_or_default());
+            }
+            c.dispatch();
+            let (app_present, app_complete, char_present, char_complete): (bool, bool, bool, bool) = c
+                .lua
+                .load(
+                    r#"
+                    local pg = game:GetService("Players").P1.PlayerGui
+                    local app = pg:FindFirstChild("AppUI")
+                    local app_ok = app ~= nil
+                        and app:FindFirstChild("Left") ~= nil
+                        and app.Left:FindFirstChild("Scroll") ~= nil
+                        and app:FindFirstChild("Loadout") ~= nil
+                    local ch = workspace:FindFirstChild("P1")
+                    local ch_ok = ch ~= nil and ch:FindFirstChild("TailPart") ~= nil
+                    return app ~= nil, app_ok, ch ~= nil, ch_ok
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert!(!app_present || app_complete, "AppUI arrived half-built under budgeted replication");
+            assert!(!char_present || char_complete, "Player.Character arrived half-built under budgeted replication");
+            saw_app |= app_complete;
+            saw_char |= char_complete;
+            if saw_app && saw_char && map.backlog() == 0 {
+                break;
+            }
+        }
+        assert!(saw_app, "AppUI never arrived");
+        assert!(saw_char, "Player.Character never arrived");
+    }
+
+    /// The camera is on a character a script sets by the time a client script
+    /// can see it, also when its arrival used up the frame's budget, or it
+    /// came in a folder that takes several frames.
+    #[test]
+    fn camera_follows_a_character_in_the_frame_it_arrives() {
+        camera_follows_on_arrival("m.Parent = workspace");
+        camera_follows_on_arrival(
+            "local f = Instance.new('Folder') m.Parent = f
+            for i = 1, 600 do Instance.new('Folder').Parent = f end
+            f.Parent = workspace",
+        );
+    }
+
+    /// A subject that a CharacterAdded handler sets stays, also when a later
+    /// change in the same batch runs the handler (Immediate signals).
+    #[test]
+    fn camera_keeps_the_subject_a_character_added_handler_sets() {
+        let (s, c, mut map) = pair_with_player();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Doomed'").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.world_mut().unwrap().signal_mode = crate::runtime::signal_timing::SignalMode::Immediate;
+        c.lua
+            .load(
+                "workspace.Doomed.AncestryChanged:Connect(function() end)
+                game:GetService('Players').LocalPlayer.CharacterAdded:Connect(function(m)
+                    _G.seen = workspace.CurrentCamera.CameraSubject == m.Humanoid
+                    workspace.CurrentCamera.CameraSubject = workspace.Pointer
+                end)",
+            )
+            .exec()
+            .unwrap();
+        s.lua
+            .load(
+                "local m = Instance.new('Model') Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                m.Parent = workspace
+                workspace.Doomed:Destroy()",
+            )
+            .exec()
+            .unwrap();
+        sync(&s, &c, &mut map, false);
+        let (seen, subject): (Option<bool>, String) =
+            c.lua.load("return _G.seen, tostring(workspace.CurrentCamera.CameraSubject)").eval().unwrap();
+        assert_eq!((seen, subject.as_str()), (Some(true), "Pointer"));
+    }
+
+    /// `pair`, with a Part "Pointer" and the client's own Player "P1".
+    fn pair_with_player() -> (Runtime, Runtime, RepMap) {
+        let (s, c, mut map) = pair();
+        s.lua.load("Instance.new('Part', workspace).Name = 'Pointer'").exec().unwrap();
+        let player = {
+            let mut w = s.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+            w.record(RepOp::Parent(p));
+            p
+        };
+        map.for_player = Some(player);
+        sync(&s, &c, &mut map, false);
+        {
+            let mut w = c.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            d.set_prop_live(players, ustr("LocalPlayer"), Variant::Ref(map.s2c[&player]));
+        }
+        (s, c, map)
+    }
+
+    fn camera_follows_on_arrival(parenting: &str) {
+        let (s, c, mut map) = pair_with_player();
+        c.lua
+            .load("local cam = workspace.CurrentCamera cam.CameraSubject = workspace.Pointer cam.CameraType = Enum.CameraType.Custom")
+            .exec()
+            .unwrap();
+        s.lua
+            .load(format!(
+                "local m = Instance.new('Model')
+                for i = 1, 40 do Instance.new('Part').Parent = m end
+                Instance.new('Humanoid').Parent = m
+                game:GetService('Players').P1.Character = m
+                {parenting}",
+            ))
+            .exec()
+            .unwrap();
+        let mut first = Some(ops(&s));
+        for _ in 0..100 {
+            {
+                let w = s.world_mut().unwrap();
+                map.begin_frame(1.0 / 60.0);
+                map.frame_budget = Some(Duration::ZERO);
+                apply_budgeted(w.d(), &c, &mut map, first.take().unwrap_or_default());
+            }
+            c.dispatch();
+            let arrived: bool = c
+                .lua
+                .load(
+                    "local m = game:GetService('Players').LocalPlayer.Character
+                    local subject = workspace.CurrentCamera.CameraSubject
+                    assert(not m or subject == m.Humanoid, 'the camera is still on ' .. tostring(subject))
+                    return m ~= nil",
+                )
+                .eval()
+                .unwrap();
+            if arrived {
+                return;
+            }
+        }
+        panic!("the character never arrived");
     }
 
     #[test]
@@ -3998,5 +5985,201 @@ mod tests {
         sync(&s, &c, &mut map, false);
         assert_eq!(c.lua.load("return #workspace.Big.Value").eval::<i64>().unwrap(), 1_000_000);
         assert_eq!(perf::thread_bytes(true, false) - before, 1_000_008);
+    }
+
+    /// Live simulation ops (`RepOp::Moved`, property writes, and reliable
+    /// `RemoteEvent`s) must deliver on tick 1 without head-of-line blocking
+    /// behind thousands of queued Workspace streaming arrivals.
+    #[test]
+    fn live_moves_and_remotes_bypass_queued_streaming_arrivals() {
+        let (s, c, mut map, player) = streaming_probe("default");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+
+        // Seed 5,000 Workspace parts inside StreamingTargetRadius=1024 (beyond MinRadius=64).
+        let (hrp, remote) = {
+            let mut sw = s.world_mut().unwrap();
+            let ws = sw.d().workspace().unwrap();
+            sw.dm().set_prop_live(ws, ustr("StreamingTargetRadius"), Variant::Int32(1024));
+            sw.record(RepOp::Prop(ws, "StreamingTargetRadius".into()));
+            let rs = sw.d().find_child(sw.d().dom.root_ref(), "ReplicatedStorage").unwrap();
+            let remote = sw.dm().dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Ping"));
+            sw.dm().mark_tree(remote);
+            sw.record(RepOp::Parent(remote));
+            let hrp = sw.d().find_named(ws, "HumanoidRootPart").unwrap();
+            let mut created_parts = Vec::with_capacity(5000);
+            for i in 0..5000 {
+                let x = 256.0 + (i % 50) as f32 * 8.0;
+                let z = (i / 50) as f32 * 4.0;
+                let p = sw.dm().dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Track{i}"))
+                        .with_property("Anchored", true)
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, 0.0, z),
+                                rbx_dom_weak::types::CFrame::identity().orientation,
+                            )),
+                        ),
+                );
+                created_parts.push(p);
+            }
+            for p in created_parts {
+                sw.record(RepOp::Parent(p));
+            }
+            (hrp, remote)
+        };
+        // Replicate the RemoteEvent + register the 5,000 parts in StreamingIndex,
+        // leaving them queued in `stream_queue` by budgeting to 1 ms.
+        c.world_mut().unwrap().realtime = true;
+        c.world_mut().unwrap().time = 0.6;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_millis(1));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut initial_ops = vec![RepOp::Parent(remote)];
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut initial_ops, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, initial_ops);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        // Enqueue the 5,000 parts directly into the streaming index & stream_queue.
+        {
+            let mut changes = ops(&s);
+            let sw = s.world_mut().unwrap();
+            let mut parent_only = Vec::new();
+            std::mem::swap(&mut changes, &mut parent_only);
+            // Index the new parts in StreamingIndex without pushing them as live ops.
+            map.streaming.as_mut().unwrap().changed(sw.d(), &parent_only);
+            c.world_mut().unwrap().time = 0.8;
+            map.begin_frame(1.0 / 60.0);
+            map.frame_budget = Some(Duration::from_micros(500));
+            let mut empty = Vec::new();
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut empty, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, empty);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(
+            map.stream_backlog() > 1000,
+            "expected >1000 streaming arrivals queued, got {}",
+            map.stream_backlog()
+        );
+
+        // Next tick: move the character (`RepOp::Moved`) AND send a reliable RemoteEvent.
+        // Both must reach the client on tick 1 even though >1000 streaming arrivals remain queued!
+        let new_cf = rbx_dom_weak::types::CFrame::new(
+            rbx_dom_weak::types::Vector3::new(12.0, 55.0, 0.0),
+            rbx_dom_weak::types::CFrame::identity().orientation,
+        );
+        {
+            let mut sw = s.world_mut().unwrap();
+            sw.dm().set_prop_live(hrp, ustr("CFrame"), Variant::CFrame(new_cf));
+        }
+        c.world_mut().unwrap().time = 0.82;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_micros(500));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut live = vec![RepOp::Moved(hrp)];
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut live, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, live);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        let gated = map.gate_remotes(vec![RemoteMsg {
+            inst: remote,
+            target: Some(player),
+            kind: crate::runtime::RemoteKind::Event,
+            args: Vec::new(),
+        }]);
+        assert_eq!(gated.len(), 1, "reliable RemoteEvent must not stall behind streaming backlog");
+        assert_eq!(map.live_backlog(), 0, "live RepOp::Moved must drain on tick 1");
+        assert!(map.stream_backlog() > 500, "background streaming arrivals remain budgeted");
+        let client_x = c
+            .lua
+            .load("return workspace.Character.HumanoidRootPart.Position.X")
+            .eval::<f64>()
+            .unwrap();
+        assert!((client_x - 12.0).abs() < 0.05, "character move must apply on tick 1, got x={client_x}");
+    }
+
+    /// When `GameplayPaused` triggers after jumping into a new cell while
+    /// thousands of stale `StreamingTargetRadius` arrivals sit in `stream_queue`,
+    /// promoting `StreamingMinRadius` parts to `stream_urgent` clears
+    /// `GameplayPaused` immediately without draining stale target-radius parts first.
+    #[test]
+    fn min_radius_promotion_clears_gameplay_paused_ahead_of_stale_target_radius() {
+        let (s, c, mut map, player) = streaming_probe("opportunistic");
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(0, 55, 0)").exec().unwrap();
+        stream_at(&s, &c, &mut map, player, 0.1);
+        stream_at(&s, &c, &mut map, player, 0.4);
+        assert!(!map.gameplay_paused());
+
+        // Populate 3,000 distant target-radius parts around x=256..556 (inside TargetRadius=1024,
+        // beyond MinRadius=64) and one min-radius part at x=768 (`Ring768`).
+        let mut stale_parts = Vec::with_capacity(3000);
+        {
+            let mut sw = s.world_mut().unwrap();
+            let ws = sw.d().workspace().unwrap();
+            sw.dm().set_prop_live(ws, ustr("StreamingTargetRadius"), Variant::Int32(1024));
+            stale_parts.push(RepOp::Prop(ws, "StreamingTargetRadius".into()));
+            for i in 0..3000 {
+                let x = 256.0 + (i % 30) as f32 * 10.0;
+                let z = (i / 30) as f32 * 4.0;
+                let p = sw.dm().dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("Stale{i}"))
+                        .with_property("Anchored", true)
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                                rbx_dom_weak::types::Vector3::new(x, 0.0, z),
+                                rbx_dom_weak::types::CFrame::identity().orientation,
+                            )),
+                        ),
+                );
+                stale_parts.push(RepOp::Parent(p));
+            }
+            map.streaming.as_mut().unwrap().changed(sw.d(), &stale_parts);
+        }
+        // Step at x=0 with tiny budget so the 3,000 stale parts (and Ring768!) pile into `stream_queue`.
+        c.world_mut().unwrap().realtime = true;
+        c.world_mut().unwrap().time = 0.6;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = Some(Duration::from_micros(200));
+        {
+            let sw = s.world_mut().unwrap();
+            let mut empty = Vec::new();
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut empty, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, empty);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(map.stream_backlog() > 2000, "expected >2000 stale parts queued");
+
+        // Jump the character to x=768 where `Ring768` is in `StreamingMinRadius`.
+        s.lua.load("workspace.Character.HumanoidRootPart.Position = Vector3.new(768, 55, 0)").exec().unwrap();
+        let live_ops = ops(&s);
+        c.world_mut().unwrap().time = 0.8;
+        map.begin_frame(1.0 / 60.0);
+        map.frame_budget = None; // Use normal desktop streaming limits (urgent=6ms, bg=3.5ms).
+        {
+            let sw = s.world_mut().unwrap();
+            let mut live = live_ops;
+            update_streaming(sw.d(), &c, &mut map, player, None, &mut live, Vec::new());
+            apply_budgeted(sw.d(), &c, &mut map, live);
+            finish_streaming(sw.d(), &c, &mut map);
+        }
+        assert!(
+            !map.gameplay_paused(),
+            "GameplayPaused must clear immediately on the tick min-radius parts are promoted"
+        );
+        c.lua.load("assert(workspace:FindFirstChild('Ring768') and not game.Players.Tester.GameplayPaused)").exec().unwrap();
+        assert!(
+            map.stream_backlog() > 500,
+            "stale target-radius parts should still remain budgeted in stream_queue (got {})",
+            map.stream_backlog()
+        );
     }
 }

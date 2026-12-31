@@ -34,6 +34,29 @@ pub fn property(
 /// that only this client had sent.
 pub type SharedSent = std::collections::HashMap<[u8; 16], Vec<u8>>;
 
+/// Hashes of shared strings already received inline from the server on this
+/// connection, eligible for compact `<hash> 0x01` client → server echoes.
+pub type SharedReceived = std::collections::HashSet<[u8; 16]>;
+
+/// Maximum Team Create client payload size for a single shared string (96 MB).
+pub const MAX_SHARED_STRING_BYTES: usize = 96_000_000;
+
+/// Target maximum payload size for a coalesced `0x83` replication packet
+/// (1200-byte QUIC MTU minus 200 bytes of framing headroom).
+pub const ADJUSTED_MTU: usize = 1000;
+
+/// Minimum `0x83` packet size before attempting `0xa9` LZ4 compression.
+pub const COMPRESS_MIN_BYTES: usize = 256;
+
+/// Maximum `0x83` packet size eligible for `0xa9` LZ4 compression.
+///
+/// Team Create servers reject any `0xa9` frame whose uncompressed length reaches
+/// 10,000 bytes, closing the session with disconnect code `0x104` ("Error while
+/// receiving data"). Capping at 9,900 bytes keeps every outgoing `0xa9` frame
+/// strictly below the server limit while larger `0x83` packets (such as large
+/// script diff operations) go out uncompressed.
+pub const COMPRESS_MAX_BYTES: usize = 9_900;
+
 /// [`property`], with this connection's [`SharedSent`].
 pub fn property_with(
     schema: &Schema,
@@ -42,6 +65,19 @@ pub fn property_with(
     name: &str,
     value: &PropValue,
     sent: &mut SharedSent,
+) -> Result<Vec<u8>, String> {
+    property_with_received(schema, id, class, name, value, sent, None)
+}
+
+/// [`property_with`], optionally echoing server-known shared string hashes.
+pub fn property_with_received(
+    schema: &Schema,
+    id: u64,
+    class: &str,
+    name: &str,
+    value: &PropValue,
+    sent: &mut SharedSent,
+    received: Option<&SharedReceived>,
 ) -> Result<Vec<u8>, String> {
     // The wire renames apply per class (a Part's Color is Color3uint8, a
     // light's is Color; a Part's Size is size, a GUI's is Size): the renamed
@@ -61,10 +97,10 @@ pub fn property_with(
     let mut out = vec![0x83, 3];
     put_reference(&mut out, id);
     out.extend_from_slice(&global.to_le_bytes());
-    out.push(0); // Client-origin version byte (verified against Studio c2s).
+    out.push(0); // Client-origin unversioned flag byte.
     let value = prepare_value(ty, &collision_group_wire(name, value))?;
     encode_value(&mut out, schema, ty, &value, true)?;
-    append_shared(&mut out, &value, sent);
+    append_shared(&mut out, &value, sent, received);
     out.push(0); // End of item list.
     Ok(out)
 }
@@ -158,6 +194,7 @@ pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
         ("Model", "Scale") => return "ScaleFactor",
         ("TrussPart", "Style") => return "style",
         ("Humanoid", "Health") => return "Health_XML",
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => return "value",
         ("Sound", "PlaybackSpeed") => return "Pitch",
         ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
         ("WeldConstraint", "Part0") => return "Part0Internal",
@@ -201,19 +238,34 @@ fn prepare_value(ty: u8, value: &PropValue) -> Result<PropValue, String> {
         _=>None,
     };
     if let Some(bytes)=bytes {
+        if bytes.len() > MAX_SHARED_STRING_BYTES {
+            return Err(format!(
+                "Shared string payload ({} bytes) exceeds maximum limit ({MAX_SHARED_STRING_BYTES} bytes)",
+                bytes.len()
+            ));
+        }
         let mut hash=[0;16];let mut state=blake2::Blake2bVar::new(16).map_err(|_| "shared hash size")?;
         state.update(bytes);state.finalize_variable(&mut hash).map_err(|_| "shared hash output")?;
         Ok(PropValue::CachedSharedString {hash,bytes:bytes.to_vec()})
     } else {Ok(value.clone())}
 }
 
-fn append_shared(out: &mut Vec<u8>, value: &PropValue, sent: &mut SharedSent) {
+fn append_shared(
+    out: &mut Vec<u8>,
+    value: &PropValue,
+    sent: &mut SharedSent,
+    received: Option<&SharedReceived>,
+) {
     if let PropValue::CachedSharedString { hash, bytes } = value {
         if !sent.contains_key(hash) {
             sent.insert(*hash, bytes.clone());
             out.extend_from_slice(hash);
-            out.push(0);
-            put_varstr(out, bytes);
+            if received.is_some_and(|r| r.contains(hash)) {
+                out.push(1);
+            } else {
+                out.push(0);
+                put_varstr(out, bytes);
+            }
         }
     }
 }
@@ -526,7 +578,7 @@ pub fn create(
     parent: u64,
     props: &[(String, PropValue)],
 ) -> Result<Vec<u8>, String> {
-    let (frame, skipped) = new_object(schema, id, class, parent, props, &mut SharedSent::default(), true)?;
+    let (frame, skipped) = new_object(schema, id, class, parent, props, &mut SharedSent::default(), None, true)?;
     match skipped.into_iter().next() {
         Some((_, reason)) => Err(reason),
         None => Ok(frame),
@@ -559,7 +611,20 @@ pub fn create_partial_with(
     props: &[(String, PropValue)],
     sent: &mut SharedSent,
 ) -> Result<(Vec<u8>, Skipped), String> {
-    new_object(schema, id, class, parent, props, sent, false)
+    new_object(schema, id, class, parent, props, sent, None, false)
+}
+
+/// [`create_partial_with`], optionally echoing server-known shared string hashes.
+pub fn create_partial_with_received(
+    schema: &Schema,
+    id: u64,
+    class: &str,
+    parent: u64,
+    props: &[(String, PropValue)],
+    sent: &mut SharedSent,
+    received: Option<&SharedReceived>,
+) -> Result<(Vec<u8>, Skipped), String> {
+    new_object(schema, id, class, parent, props, sent, received, false)
 }
 
 /// The NewObjectItem; `references`: whether Ref-typed properties go in it
@@ -571,8 +636,14 @@ fn new_object(
     parent: u64,
     props: &[(String, PropValue)],
     sent: &mut SharedSent,
+    received: Option<&SharedReceived>,
     references: bool,
 ) -> Result<(Vec<u8>, Skipped), String> {
+    if !rustudio_core::doc::is_creatable_class(class) {
+        return Err(format!(
+            "Class {class} is not creatable and cannot be sent as a replicated instance"
+        ));
+    }
     let (ci, cls) = schema
         .classes
         .iter()
@@ -636,7 +707,7 @@ fn new_object(
         .filter(|(_, _, ty, _)| first(*ty))
         .chain(encoded.iter().filter(|(_, _, ty, _)| !first(*ty)))
     {
-        append_shared(&mut out,value,sent);
+        append_shared(&mut out, value, sent, received);
     }
     put_reference(&mut out, parent);
     out.push(0);
@@ -651,7 +722,9 @@ pub fn delete(id: u64) -> Vec<u8> {
 }
 
 /// `0x15 ChangeAttributeItem` incremental attribute update (`value_bytes` empty
-/// or `[0x01]` removes the attribute; `cloud_edit` appends the version byte).
+/// or `[0x01]` removes the attribute; `cloud_edit` appends a `0x00`
+/// client-origin unversioned flag byte — `0x01` would indicate a following
+/// signed-varint version number).
 pub fn change_attribute(id: u64, name: &str, value_bytes: &[u8], cloud_edit: bool) -> Vec<u8> {
     let mut out = vec![0x83, 0x15];
     put_reference(&mut out, id);
@@ -660,10 +733,209 @@ pub fn change_attribute(id: u64, name: &str, value_bytes: &[u8], cloud_edit: boo
     put_varint(&mut out, value_bytes.len() as u64);
     out.extend_from_slice(value_bytes);
     if cloud_edit {
-        out.push(1);
+        out.push(0);
     }
     out.push(0);
     out
+}
+
+/// Coalesces consecutive single-item `0x83 ... 0x00` replication frames into
+/// multi-item packets sized to the adjusted transport MTU (`ADJUSTED_MTU`),
+/// preserving strict causal ordering across non-`0x83` packets (such as `0x8d`
+/// terrain packets).
+pub struct ItemPacketizer {
+    max_packet_bytes: usize,
+    current: Vec<u8>,
+}
+
+impl Default for ItemPacketizer {
+    fn default() -> Self {
+        Self::new(ADJUSTED_MTU)
+    }
+}
+
+impl ItemPacketizer {
+    pub fn new(max_packet_bytes: usize) -> Self {
+        let cap = max_packet_bytes.max(64);
+        Self {
+            max_packet_bytes: cap,
+            current: Vec::with_capacity(cap + 16),
+        }
+    }
+
+    /// Appends one encoded packet. Consecutive `0x83 ... 0x00` item packets are
+    /// merged into a single `0x83` stream up to `max_packet_bytes`; non-`0x83`
+    /// packets flush any buffered `0x83` items first so ordering is preserved.
+    pub fn push(&mut self, frame: Vec<u8>, out: &mut Vec<Vec<u8>>) {
+        let is_data_item = frame.len() >= 3
+            && frame[0] == crate::replicator::packet_id::DATA
+            && frame[frame.len() - 1] == 0x00;
+        if !is_data_item {
+            self.flush(out);
+            out.push(frame);
+            return;
+        }
+        let body = &frame[1..frame.len() - 1];
+        if !self.current.is_empty() && self.current.len() + body.len() + 1 > self.max_packet_bytes {
+            self.flush(out);
+        }
+        if self.current.is_empty() {
+            self.current.push(crate::replicator::packet_id::DATA);
+        }
+        self.current.extend_from_slice(body);
+        if self.current.len() + 1 >= self.max_packet_bytes {
+            self.flush(out);
+        }
+    }
+
+    /// Flushes any buffered `0x83` items as a single `0x00`-terminated packet.
+    pub fn flush(&mut self, out: &mut Vec<Vec<u8>>) {
+        if self.current.len() > 1 {
+            self.current.push(0x00);
+            let pkt = std::mem::replace(
+                &mut self.current,
+                Vec::with_capacity(self.max_packet_bytes + 16),
+            );
+            out.push(pkt);
+        } else {
+            self.current.clear();
+        }
+    }
+}
+
+/// Pure-Rust raw LZ4 block compressor compatible with `replicator::lz4_block`.
+pub fn compress_lz4_block(src: &[u8]) -> Vec<u8> {
+    const MIN_MATCH: usize = 4;
+    const MFLIMIT: usize = 12;
+    const LAST_LITERALS: usize = 5;
+    const HASH_LOG: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_LOG;
+    const MAX_DISTANCE: usize = 65_535;
+
+    let mut out = Vec::with_capacity(src.len().saturating_add(src.len() / 255 + 16));
+    let len = src.len();
+    if len < MFLIMIT {
+        write_lz4_literals(&mut out, src, true);
+        return out;
+    }
+
+    let mut table = [0u32; HASH_SIZE];
+    let match_limit = len - LAST_LITERALS;
+    let mf_limit = len - MFLIMIT;
+    let mut anchor = 0usize;
+    let mut ip = 0usize;
+
+    let hash4 = |pos: usize| -> usize {
+        let v = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+        ((v.wrapping_mul(2_654_435_761)) >> (32 - HASH_LOG)) as usize
+    };
+
+    table[hash4(0)] = 0;
+    ip += 1;
+
+    while ip <= mf_limit {
+        let mut step = 1usize;
+        let mut search_match_nb = 64usize;
+        let mut matched = None;
+        while ip <= mf_limit {
+            let h = hash4(ip);
+            let candidate = table[h] as usize;
+            table[h] = ip as u32;
+            if ip > candidate
+                && ip - candidate <= MAX_DISTANCE
+                && src[candidate..candidate + 4] == src[ip..ip + 4]
+            {
+                matched = Some(candidate);
+                break;
+            }
+            ip += step;
+            search_match_nb += 1;
+            step = search_match_nb >> 6;
+        }
+        let Some(mut candidate) = matched else {
+            break;
+        };
+
+        // Extend match backwards where possible.
+        while ip > anchor && candidate > 0 && src[ip - 1] == src[candidate - 1] {
+            ip -= 1;
+            candidate -= 1;
+        }
+
+        let lit_len = ip - anchor;
+        let offset = (ip - candidate) as u16;
+
+        // Extend match forwards.
+        let mut match_end = ip + MIN_MATCH;
+        let mut cand_end = candidate + MIN_MATCH;
+        while match_end < match_limit && src[match_end] == src[cand_end] {
+            match_end += 1;
+            cand_end += 1;
+        }
+        let match_len = match_end - ip - MIN_MATCH;
+
+        let tok_lit = lit_len.min(15) as u8;
+        let tok_match = match_len.min(15) as u8;
+        out.push((tok_lit << 4) | tok_match);
+        if lit_len >= 15 {
+            write_lz4_extra_len(&mut out, lit_len - 15);
+        }
+        out.extend_from_slice(&src[anchor..ip]);
+        out.extend_from_slice(&offset.to_le_bytes());
+        if match_len >= 15 {
+            write_lz4_extra_len(&mut out, match_len - 15);
+        }
+
+        ip = match_end;
+        anchor = ip;
+        if ip > mf_limit {
+            break;
+        }
+        table[hash4(ip - 2)] = (ip - 2) as u32;
+    }
+
+    write_lz4_literals(&mut out, &src[anchor..], true);
+    out
+}
+
+fn write_lz4_extra_len(out: &mut Vec<u8>, mut rem: usize) {
+    while rem >= 255 {
+        out.push(255);
+        rem -= 255;
+    }
+    out.push(rem as u8);
+}
+
+fn write_lz4_literals(out: &mut Vec<u8>, lits: &[u8], final_run: bool) {
+    if lits.is_empty() && !final_run {
+        return;
+    }
+    let lit_len = lits.len();
+    let tok = (lit_len.min(15) as u8) << 4;
+    out.push(tok);
+    if lit_len >= 15 {
+        write_lz4_extra_len(out, lit_len - 15);
+    }
+    out.extend_from_slice(lits);
+}
+
+/// Wraps an outgoing `0x83` replication packet in a `0xa9` LZ4-compressed
+/// frame (`0xa9 + varint(uncompressed_len) + raw LZ4 block`) when compression
+/// reduces the wire length. Returns `None` if the packet is outside the size
+/// bounds, not a `0x83` packet, or does not shrink.
+pub fn compress_packet(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() < COMPRESS_MIN_BYTES
+        || packet.len() > COMPRESS_MAX_BYTES
+        || packet.first() != Some(&crate::replicator::packet_id::DATA)
+    {
+        return None;
+    }
+    let compressed = compress_lz4_block(packet);
+    let mut out = Vec::with_capacity(1 + 5 + compressed.len());
+    out.push(crate::replicator::packet_id::COMPRESSED);
+    put_varint(&mut out, packet.len() as u64);
+    out.extend_from_slice(&compressed);
+    (out.len() < packet.len()).then_some(out)
 }
 
 /// `0x1c StreamQuotaItem` dynamic streaming instance-allowance replenishment.
@@ -2022,17 +2294,26 @@ mod tests {
         assert_eq!(quota[1], 0x1c);
         assert_eq!(*quota.last().unwrap(), 0x00);
 
-        let attr = change_attribute(7, "TeamTag", &[0x01, 0x02], true);
+        let attr = change_attribute(7, "TeamTag", &[0x02, 0x01, 0x00, 0x00, 0x00, b'a'], true);
         assert_eq!(attr[0], 0x83);
         assert_eq!(attr[1], 0x15);
-        assert_eq!(*attr.last().unwrap(), 0x00);
+        // Client-origin unversioned attribute update ends with [0x00 (unversioned), 0x00 (end)].
+        assert_eq!(&attr[attr.len() - 2..], &[0x00, 0x00]);
+        let mut dec = Decoder::new();
+        let ops = dec.decode_frame(attr[0], &attr[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::ChangeAttribute { id: 7, name, value }]
+                if name == "TeamTag" && value == &[0x02, 0x01, 0x00, 0x00, 0x00, b'a']
+        ));
     }
 
     #[test]
     fn create_partial_skips_0x45_instance_refs() {
         let schema = Schema {
             classes: vec![SchemaClass {
-                name: "Constraint".into(),
+                name: "RigidConstraint".into(),
                 props: vec![
                     SchemaProp { name: "Attachment0".into(), ty: 0x45 },
                     SchemaProp { name: "Name".into(), ty: 0x02 },
@@ -2046,7 +2327,7 @@ mod tests {
             ("Name".to_string(), PropValue::String("Weld".into())),
             ("Attachment0".to_string(), PropValue::Ref(Some(99))),
         ];
-        let (frame, skipped) = create_partial(&schema, 12, "Constraint", 1, &props).unwrap();
+        let (frame, skipped) = create_partial(&schema, 12, "RigidConstraint", 1, &props).unwrap();
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert_eq!(skipped[0].0, "Attachment0");
 
@@ -2058,7 +2339,7 @@ mod tests {
         assert_eq!(got, &vec![("Name".into(), PropValue::String("Weld".into()))]);
 
         // Full `create` (game client) still allows 0x45 references.
-        let full = create(&schema, 12, "Constraint", 1, &props).unwrap();
+        let full = create(&schema, 12, "RigidConstraint", 1, &props).unwrap();
         let mut dec2 = Decoder::new();
         dec2.schema = Some(schema);
         let ops2 = dec2.decode_frame(full[0], &full[1..]);
@@ -2181,5 +2462,286 @@ mod tests {
             assert_eq!(decoded[1].origin, [16 * 300, -32, 48]);
             assert!(decoded[1].runs.is_empty());
         }
+    }
+
+    #[test]
+    fn non_creatable_and_service_classes_are_rejected_even_when_in_schema() {
+        let schema = Schema {
+            classes: vec![
+                SchemaClass {
+                    name: "Packages".into(),
+                    props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                    events: vec![],
+                },
+                SchemaClass {
+                    name: "Workspace".into(),
+                    props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                    events: vec![],
+                },
+                SchemaClass {
+                    name: "DataModel".into(),
+                    props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                    events: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+        for bad in ["Packages", "Workspace", "DataModel"] {
+            let err = create_partial(&schema, 7, bad, 1, &[("Name".into(), PropValue::String(bad.into()))])
+                .unwrap_err();
+            assert!(err.contains("not creatable"), "{bad}: {err}");
+            assert!(create(&schema, 7, bad, 1, &[]).is_err(), "{bad}");
+        }
+    }
+
+    /// A class newer than the reflection database is written when the server
+    /// lists it, and refused when it does not.
+    #[test]
+    fn create_writes_a_class_newer_than_the_database_the_server_lists() {
+        let schema = |class: &str| Schema {
+            classes: vec![SchemaClass {
+                name: class.into(),
+                props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"));
+        let props = [("Name".to_string(), PropValue::String("Blocker".into()))];
+        assert!(create(&schema("NavigationModifier"), 7, "NavigationModifier", 1, &props).is_ok());
+        let err = create(&schema("Folder"), 7, "NavigationModifier", 1, &props).unwrap_err();
+        assert!(err.contains("not replicated by this server"), "{err}");
+    }
+
+    #[test]
+    fn new_object_round_trips_group2_content_id_and_group1_content_together() {
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "Decal".into(),
+                props: vec![
+                    SchemaProp { name: "Name".into(), ty: 0x31 },
+                    SchemaProp { name: "LegacyUrl".into(), ty: 0x21 },
+                    SchemaProp { name: "TextureContent".into(), ty: 0x3d },
+                ],
+                events: vec![],
+            }],
+            content_prefixes: vec![String::new(), "rbxassetid://".into()],
+            ..Default::default()
+        };
+        let props = vec![
+            ("Name".into(), PropValue::String("Logo".into())),
+            ("LegacyUrl".into(), PropValue::String("rbxassetid://123456".into())),
+            ("TextureContent".into(), PropValue::String("rbxassetid://789012".into())),
+        ];
+        let frame = create(&schema, 42, "Decal", 1, &props).unwrap();
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!("{ops:?}") };
+        assert!(got.contains(&("Name".into(), PropValue::String("Logo".into()))), "{got:?}");
+        assert!(
+            got.contains(&("LegacyUrl".into(), PropValue::String("rbxassetid://123456".into()))),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&("TextureContent".into(), PropValue::String("rbxassetid://789012".into()))),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn item_packetizer_coalesces_splits_at_mtu_and_preserves_order_across_terrain() {
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "Folder".into(),
+                props: vec![SchemaProp { name: "Name".into(), ty: 0x31 }],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        let mut pack = ItemPacketizer::new(128);
+        let mut out = Vec::new();
+        for i in 1..=20u64 {
+            let f = create(
+                &schema,
+                (5u64 << 32) | i,
+                "Folder",
+                1,
+                &[("Name".into(), PropValue::String(format!("F{i}")))],
+            )
+            .unwrap();
+            pack.push(f, &mut out);
+        }
+        // Interleave a non-0x83 packet (0x8d terrain): must flush buffered 0x83 items first.
+        let terrain_pkt = vec![0x8d, 0x01, 0x02, 0x03];
+        pack.push(terrain_pkt.clone(), &mut out);
+        pack.push(delete((5u64 << 32) | 1), &mut out);
+        pack.flush(&mut out);
+
+        assert!(out.len() < 15, "expected coalescing, got {} packets", out.len());
+        let terrain_pos = out.iter().position(|p| p == &terrain_pkt).unwrap();
+        assert!(terrain_pos > 0 && terrain_pos + 1 == out.len() - 1);
+
+        // Decode every coalesced 0x83 packet in order and verify all 20 creates + 1 delete arrive.
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let mut creates = Vec::new();
+        let mut deletes = Vec::new();
+        for pkt in &out {
+            if pkt[0] == 0x83 {
+                assert!(pkt.len() <= 128, "small items must stay within MTU: {}", pkt.len());
+                for op in dec.decode_frame(pkt[0], &pkt[1..]) {
+                    match op {
+                        RepOp::NewInstance { id, .. } => creates.push(id),
+                        RepOp::DeleteInstance { id } => deletes.push(id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert_eq!(creates.len(), 20);
+        assert_eq!(deletes, vec![(5u64 << 32) | 1]);
+    }
+
+    #[test]
+    fn compress_packet_lz4_round_trips_luau_scripts_and_skips_incompressible() {
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "ModuleScript".into(),
+                props: vec![
+                    SchemaProp { name: "Name".into(), ty: 0x31 },
+                    SchemaProp { name: "Source".into(), ty: 0x06 },
+                ],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        let src = "local function compute(a, b)\n\treturn a + b * 2\nend\n".repeat(40);
+        let raw = create(
+            &schema,
+            100,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Math".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+        )
+        .unwrap();
+        let comp = compress_packet(&raw).expect("repetitive Luau packet should compress");
+        assert_eq!(comp[0], crate::replicator::packet_id::COMPRESSED);
+        assert!(comp.len() * 3 < raw.len(), "raw={} comp={}", raw.len(), comp.len());
+
+        let decompressed = crate::replicator::decompress_packet(&comp[1..]).unwrap();
+        assert_eq!(decompressed, raw);
+
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let ops = dec.decode_frame(comp[0], &comp[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::NewInstance { id: 100, props, .. }]
+                if props.iter().any(|(n, v)| n == "Source"
+                    && matches!(v, PropValue::CachedSharedString { bytes, .. } if bytes == src.as_bytes()))
+        ));
+
+        // Too-small packets and non-0x83 packets are not compressed.
+        assert!(compress_packet(&[0x83, 1, 1, 2, 0, 0, 0, 0]).is_none());
+        assert!(compress_packet(&vec![0x8d; 1024]).is_none());
+
+        // Pseudo-random incompressible payload returns None instead of expanding.
+        let mut noisy = Vec::with_capacity(512);
+        noisy.push(0x83);
+        let mut x: u32 = 0x1234_5678;
+        for _ in 0..511 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            noisy.push((x & 0xff) as u8);
+        }
+        assert!(compress_packet(&noisy).is_none());
+
+        // Packets at or above the 10,000-byte server decompression limit must
+        // stay uncompressed so Team Create never rejects them with 0x104.
+        let mut at_cap = vec![b'a'; COMPRESS_MAX_BYTES];
+        at_cap[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&at_cap).is_some());
+
+        let mut over_cap = vec![b'a'; COMPRESS_MAX_BYTES + 1];
+        over_cap[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&over_cap).is_none());
+
+        let mut large_atomic_op = vec![b'a'; 25_508];
+        large_atomic_op[0] = crate::replicator::packet_id::DATA;
+        assert!(compress_packet(&large_atomic_op).is_none());
+    }
+
+    #[test]
+    fn shared_string_echo_uses_compact_marker_when_server_already_sent_hash() {
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "ModuleScript".into(),
+                props: vec![
+                    SchemaProp { name: "Name".into(), ty: 0x31 },
+                    SchemaProp { name: "Source".into(), ty: 0x06 },
+                ],
+                events: vec![],
+            }],
+            ..Default::default()
+        };
+        let src = "return 'shared module source body'\n".repeat(20);
+        let mut server_sent = SharedSent::default();
+        let (server_frame, _) = create_partial_with(
+            &schema,
+            10,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Orig".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+            &mut server_sent,
+        )
+        .unwrap();
+
+        let received = std::sync::Arc::new(std::sync::Mutex::new(SharedReceived::default()));
+        let mut client_dec = Decoder::new();
+        client_dec.schema = Some(schema.clone());
+        client_dec.set_received_shared(received.clone());
+        let _ = client_dec.decode_frame(server_frame[0], &server_frame[1..]);
+        assert_eq!(received.lock().unwrap().len(), 1);
+
+        let mut client_sent = SharedSent::default();
+        let recv_guard = received.lock().unwrap();
+        let (echo_frame, _) = create_partial_with_received(
+            &schema,
+            11,
+            "ModuleScript",
+            1,
+            &[
+                ("Name".into(), PropValue::String("Copy".into())),
+                ("Source".into(), PropValue::String(src.clone())),
+            ],
+            &mut client_sent,
+            Some(&recv_guard),
+        )
+        .unwrap();
+        assert!(echo_frame.len() + 500 < server_frame.len());
+
+        // Server decoder (with server_sent attached) resolves the client's 0x01 echo marker.
+        let mut server_dec = Decoder::new();
+        server_dec.schema = Some(schema);
+        server_dec.set_sent_shared(std::sync::Arc::new(std::sync::Mutex::new(server_sent)));
+        let ops = server_dec.decode_frame(echo_frame[0], &echo_frame[1..]);
+        assert!(server_dec.errors.is_empty(), "{:?}", server_dec.errors);
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::NewInstance { id: 11, props, .. }]
+                if props.iter().any(|(n, v)| n == "Source"
+                    && matches!(v, PropValue::CachedSharedString { bytes, .. } if bytes == src.as_bytes()))
+        ));
     }
 }

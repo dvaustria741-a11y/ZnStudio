@@ -15,7 +15,7 @@ use crate::toolbox::insert::Target;
 use rustudio_account::VersionType;
 
 use super::ui::DrawCtx;
-use super::{Action, ImportModal, Scope};
+use super::{Action, ImportModal, Scope, EXPERIENCE_SCAN_SLICE};
 
 impl Editor {
     /// Per-frame tick (runs whether the Asset Manager tab is open or hidden).
@@ -52,7 +52,9 @@ impl Editor {
 
         self.asset_permission_tick(ctx);
         self.local_upload_tick(ctx);
+        self.reupload_animations_tick(ctx);
         let polled = self.asset_manager.poll();
+        let local_polled = self.asset_manager.local.poll();
         let thumbs_dirty = self.asset_manager.thumbs.tick(ctx);
 
         // Keep audio preview state synced with Toolbox's audio player.
@@ -67,18 +69,14 @@ impl Editor {
             }
         }
 
-        // Scan the active document for In-Experience assets when revision changes
-        // (skip during Play so a live game changing `doc.revision` every frame
-        // doesn't trigger a full-DOM asset walk every second on the UI thread).
-        if !self.game.is_playing()
-            && self.ui.panels_open.contains("Asset Manager")
-            && self.asset_manager.persist.scope != Scope::Local
+        // Repaint while background tasks, scans, or thumbnails are loading.
+        if polled
+            || local_polled
+            || thumbs_dirty
+            || self.asset_manager.is_experience_scanning()
+            || self.asset_manager.local.is_scanning()
+            || self.asset_manager.pool.busy.load(Ordering::Relaxed) > 0
         {
-            self.asset_manager.scan_document(&self.game.doc);
-        }
-
-        // Repaint while background tasks or thumbnails are loading.
-        if polled || thumbs_dirty || self.asset_manager.pool.busy.load(Ordering::Relaxed) > 0 {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -87,10 +85,22 @@ impl Editor {
 
     /// Draws the Asset Manager dock panel.
     pub fn asset_manager_ui(&mut self, ui: &mut egui::Ui) {
+        let playing = self.game.is_playing();
         if self.asset_manager.persist.scope == Scope::Local {
-            self.asset_manager.local.refresh(&self.game.doc, self.game.is_playing());
-        } else {
-            self.asset_manager.scan_document(&self.game.doc);
+            self.asset_manager
+                .local
+                .refresh_async(&self.game.doc, playing, ui.ctx());
+        } else if !playing
+            && (self.asset_manager.persist.scope == Scope::Experience
+                || self.asset_manager.is_experience_scanning()
+                || self.asset_manager.experience_needs_initial_scan(&self.game.doc))
+        {
+            if self
+                .asset_manager
+                .step_experience_scan(&self.game.doc, Some(EXPERIENCE_SCAN_SLICE))
+            {
+                ui.ctx().request_repaint();
+            }
         }
 
         let project_name = self
@@ -140,16 +150,6 @@ impl Editor {
             .filter(|p| *p > 0)
             .or_else(|| self.live_team_create_root_place_id());
 
-        // Register visible entries into toolbox's asset map so ToolboxDrag works
-        // seamlessly with the 3D Viewport and Explorer drop targets!
-        let vis = self.asset_manager.visible_entries();
-        for e in &vis {
-            self.toolbox
-                .assets
-                .entry(e.id)
-                .or_insert_with(|| e.to_toolbox_asset());
-        }
-
         let doc_ref = &self.game.doc;
         let name_fn = |r| {
             doc_ref
@@ -171,6 +171,12 @@ impl Editor {
         let actions = std::mem::take(&mut self.asset_manager.actions);
         for action in actions {
             match action {
+                Action::RegisterDragAsset(entry) => {
+                    self.toolbox
+                        .assets
+                        .entry(entry.id)
+                        .or_insert_with(|| entry.to_toolbox_asset());
+                }
                 Action::Insert { entry, into_selection } => {
                     self.toolbox.assets.insert(entry.id, entry.to_toolbox_asset());
                     let target = if into_selection {
@@ -213,6 +219,7 @@ impl Editor {
                     self.info(msg);
                 }
                 Action::ReviewPermissions => self.review_asset_permissions(),
+                Action::ReuploadAnimations => self.open_reupload_animations_place(),
                 Action::OpenImportDialog => {
                     self.asset_manager_open_import();
                 }
@@ -311,7 +318,7 @@ impl Editor {
             .and_then(|s| s.to_str())
             .unwrap_or("asset");
         let base_dir = if in_memory.is_some() { None } else { path.parent() };
-        let dom = rustudio_core::asset_import::import_local_bytes_with_siblings(
+        let dom = crate::ugc::glb::import_bytes(
             name, bytes, base_dir, companions, target,
         )?;
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
@@ -463,7 +470,7 @@ impl Editor {
     /// Picks the default upload destination group: explicit Group scope, else
     /// `None` for explicit My Inventory scope, else the open experience's group
     /// when editing a group-owned cloud place.
-    fn asset_manager_default_upload_group(&self) -> Option<u64> {
+    pub(super) fn asset_manager_default_upload_group(&self) -> Option<u64> {
         match self.asset_manager.persist.scope {
             Scope::Group { group_id, .. } => Some(group_id),
             Scope::MyInventory { .. } => None,

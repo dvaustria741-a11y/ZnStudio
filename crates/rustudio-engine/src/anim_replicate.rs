@@ -50,7 +50,12 @@ struct Snap {
     priority: u16,
     /// Play restart counter (24-bit) so calling Play() on an already-playing
     /// track restarts the mirrored track and fires AnimationPlayed again.
+    /// A TimePosition write bumps it too.
     play_gen: u32,
+    /// Plays alone (8-bit, in the metadata's spare byte): a play_gen change
+    /// with the same count is a TimePosition write, which moves the copy's
+    /// time and fires no AnimationPlayed.
+    plays: u8,
 }
 
 /// Server side: the tracks in each Animator's slots, what was sent, and which
@@ -60,10 +65,12 @@ struct Published {
     slots: HashMap<Ref, Vec<Option<(Ref, Snap, Option<Ref>)>>>,
 }
 
-/// Client side: the local track running each replicated slot.
+/// Client side: the local track running each replicated slot, and the one
+/// copy of each (Animator, asset) the slots of that asset drive.
 #[derive(Default)]
 struct Mirrored {
     slots: HashMap<(Ref, usize), (Value, Snap)>,
+    copies: HashMap<(Ref, String), Value>,
     helper: Option<Function>,
 }
 
@@ -77,6 +84,8 @@ struct ClientMirrored {
 #[derive(Default)]
 struct ClientTracks {
     slots: HashMap<Ref, (Value, Snap)>,
+    /// The one copy of each asset (key) the client's tracks of it drive.
+    copies: HashMap<String, Value>,
     rate: parameters::GraphRate,
 }
 
@@ -94,6 +103,9 @@ pub struct ClientTrackSnap {
     pub looped: bool,
     pub priority: u16,
     pub play_gen: u32,
+    /// Plays alone (`Snap::plays`).
+    #[serde(default)]
+    pub plays: u8,
     #[serde(default, skip_serializing_if = "GraphParams::is_empty")]
     pub graph: GraphParams,
 }
@@ -150,10 +162,10 @@ fn weight(at: f64, target: f32, fade: f32) -> Variant {
     Variant::BinaryString(BinaryString::from(b))
 }
 
-fn metadata(priority: u16, looped: bool) -> Variant {
+fn metadata(priority: u16, looped: bool, plays: u8) -> Variant {
     let mut b = priority.to_le_bytes().to_vec();
     b.push(looped as u8);
-    b.push(0);
+    b.push(plays);
     Variant::BinaryString(BinaryString::from(b))
 }
 
@@ -230,6 +242,7 @@ pub fn publish(lua: &Lua) {
                 looped: t.looped,
                 priority: t.priority as u16,
                 play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+                plays: t.plays as u8,
             };
             match slots.iter().position(|s| s.as_ref().is_some_and(|s| s.0 == t.track)) {
                 Some(i) => fresh[i] = Some((t.track, snap, t.time, t.origin_player)),
@@ -276,7 +289,7 @@ pub fn publish(lua: &Lua) {
                         Variant::Ref(origin.unwrap_or_else(Ref::none)),
                     ));
                     writes.push((owner, format!("AnimationId{i}"), Variant::String(snap.id.clone())));
-                    writes.push((owner, format!("AnimTrackMetadata{i}"), metadata(snap.priority, snap.looped)));
+                    writes.push((owner, format!("AnimTrackMetadata{i}"), metadata(snap.priority, snap.looped, snap.plays)));
                     writes.push((owner, format!("AnimTrackWeight{i}"), weight(now, snap.target, snap.fade)));
                     writes.push((owner, format!("AnimTrackPlayState{i}"), play_state(*time, snap.speed, snap.playing, snap.play_gen)));
                     slots[i] = Some((*track, snap.clone(), *origin));
@@ -429,6 +442,7 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
                 looped: md.get(2).is_some_and(|b| *b != 0),
                 priority: md.get(0..2).map(|b| u16::from_le_bytes([b[0], b[1]])).unwrap_or(0),
                 play_gen: gen_from_ps(&ps),
+                plays: md.get(3).copied().unwrap_or(0),
             },
             f64_at(&ps, 0),
         )
@@ -446,11 +460,24 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
     // server-played carry or emote animation) still mirror onto the client.
     let predicted = crate::runtime::world(lua).is_ok_and(|w| w.authority.server && w.predicted.on.contains(&animator));
     let skip_predicted = predicted && !snap.id.is_empty() && anim_tracks::has_local_track(lua, animator, &snap.id);
+    // Every slot of one asset drives the one copy of it here, made by the
+    // first Play and kept while the Animator is: AnimationPlayed fires at each
+    // Play, a stop of either stops it, the copy takes each change as a
+    // script's call (REE src/animation/mod.rs receive; tools/parity/expected/
+    // loopback/animation_replication.txt "A RigM ... tracks 1", "played 2
+    // again 1", "C RigM ... stopped 2 ended 1").
+    let driven_elsewhere = |id: &str| {
+        let key = anim_tracks::anim_id_key(id);
+        lua.app_data_ref::<Mirrored>().is_some_and(|m| {
+            m.slots.iter().any(|((a, i), (_, s))| *a == animator && *i != slot && s.playing && anim_tracks::anim_id_key(&s.id) == key)
+        })
+    };
     if snap.id.is_empty() || skip_predicted {
-        // The track ended on the server (faded out) or is played locally: end ours.
+        // The track ended on the server (faded out) or is played locally: end
+        // ours, unless another slot of its asset still plays it.
         if let Some((track, s)) = old {
-            if s.playing {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+            if s.playing && !driven_elsewhere(&s.id) && anim_tracks::is_playing(lua, &track) {
+                anim_tracks::copy_stop(lua, &track, 0.0)?;
             }
         }
         return Ok(());
@@ -459,30 +486,53 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         Some((track, s)) if s.id == snap.id => (track, Some(s)),
         other => {
             if let Some((track, s)) = other {
-                call("stop", &track, &Snap { fade: 0.0, ..s })?;
+                if s.playing && !driven_elsewhere(&s.id) && anim_tracks::is_playing(lua, &track) {
+                    anim_tracks::copy_stop(lua, &track, 0.0)?;
+                }
             }
-            let t = call("load", &Value::Nil, &snap)?;
-            anim_tracks::mark_mirrored(lua, &t);
+            let key = (animator, anim_tracks::anim_id_key(&snap.id).to_string());
+            let kept = lua.app_data_ref::<Mirrored>().and_then(|m| m.copies.get(&key).cloned());
+            let t = match kept {
+                Some(t) => t,
+                None => {
+                    let t = call("load", &Value::Nil, &snap)?;
+                    anim_tracks::mark_mirrored(lua, &t);
+                    if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
+                        m.copies.insert(key, t.clone());
+                    }
+                    t
+                }
+            };
             (t, None)
         }
     };
     apply_parameters(lua, &track, &snap, prev.as_ref())?;
     let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
-    if let Some(p) = &prev {
-        if p.looped != snap.looped || p.priority != snap.priority {
+    match &prev {
+        Some(p) => {
+            if p.looped != snap.looped {
+                call("looped", &track, &snap)?;
+            }
+            if p.priority != snap.priority {
+                call("priority", &track, &snap)?;
+            }
+        }
+        // (a Play carries the Looped and Priority, which the copy takes first)
+        None if snap.playing => {
             call("meta", &track, &snap)?;
         }
+        None => {}
     }
     match (prev_playing, snap.playing) {
         (false, true) => {
             call("play", &track, &snap)?;
         }
         (true, false) => {
-            call("stop", &track, &snap)?;
+            anim_tracks::copy_stop(lua, &track, f64::from(snap.fade))?;
         }
         (true, true) => {
             let p = prev.as_ref().expect("prev");
-            if p.play_gen != snap.play_gen {
+            if p.plays != snap.plays {
                 call("play", &track, &snap)?;
             } else {
                 if p.speed != snap.speed {
@@ -490,6 +540,10 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
                 }
                 if p.target != snap.target || p.fade != snap.fade {
                     call("weight", &track, &snap)?;
+                }
+                // (a TimePosition write: the copy's time moves, no Play)
+                if p.play_gen != snap.play_gen {
+                    call("time", &track, &snap)?;
                 }
             }
         }
@@ -611,6 +665,7 @@ pub fn owner_updates(lua: &Lua, animators: &std::collections::HashSet<Ref>, sent
             looped: t.looped,
             priority: t.priority.min(u32::from(u16::MAX)) as u16,
             play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+            plays: t.plays as u8,
         };
         let key = (t.owner, id);
         if now.get(&key).is_none_or(|(s, _)| !s.playing) {
@@ -803,6 +858,9 @@ mod tests {
             local wire = Instance.new("ObjectValue", output); wire.Name = "Pose"; wire.Value = source
             a.AnimationId = provider:RegisterAnimationClip(g)
             local t = animator:LoadAnimation(a)
+            -- (on a busy computer the first clip can use up the load budget
+            -- of this step: the graph then loads in the next one)
+            animator:StepAnimations(0)
             apply(t, "rbxtemp://clip/999")
             assert(t:GetParameter("Rate") == 1)
             defer(t, a.AnimationId)
@@ -922,6 +980,7 @@ pub fn collect_client_tracks(lua: &Lua, animator: Ref) -> Vec<ClientTrackSnap> {
             looped: t.looped,
             priority: t.priority as u16,
             play_gen: (t.play_gen & 0x00FF_FFFF) as u32,
+            plays: t.plays as u8,
         });
         if out.len() >= SLOTS {
             break;
@@ -979,7 +1038,7 @@ fn sync_from_client_inner(
     tracks: &[ClientTrackSnap],
 ) -> mlua::Result<()> {
     let me = crate::runtime::inst_value(lua, server_animator)?;
-    let ClientTracks { slots: mut existing, mut rate } = lua
+    let ClientTracks { slots: mut existing, mut copies, mut rate } = lua
         .app_data_mut::<ClientMirrored>()
         .and_then(|mut m| m.by_animator.remove(&server_animator))
         .unwrap_or_default();
@@ -998,17 +1057,28 @@ fn sync_from_client_inner(
             looped: ct.looped,
             priority: ct.priority,
             play_gen: ct.play_gen,
+            plays: ct.plays,
         };
+        // (the client's tracks of one asset drive one copy, as a server's
+        // drive one on its clients: sync_slot)
         let (track, prev) = match existing.remove(&ct.track) {
             Some((track, s)) if s.id == snap.id => (track, Some(s)),
             other => {
                 if let Some((track, s)) = other {
-                    if s.playing {
-                        call("stop", &track, &Snap { fade: 0.0, ..s }, 0.0)?;
+                    if s.playing && anim_tracks::is_playing(lua, &track) {
+                        anim_tracks::copy_stop(lua, &track, 0.0)?;
                     }
                 }
-                let t = call("load", &Value::Nil, &snap, ct.time)?;
-                anim_tracks::mark_mirrored_from_client(lua, &t, from_player);
+                let key = anim_tracks::anim_id_key(&snap.id).to_string();
+                let t = match copies.get(&key) {
+                    Some(t) => t.clone(),
+                    None => {
+                        let t = call("load", &Value::Nil, &snap, ct.time)?;
+                        anim_tracks::mark_mirrored_from_client(lua, &t, from_player);
+                        copies.insert(key, t.clone());
+                        t
+                    }
+                };
                 (t, None)
             }
         };
@@ -1020,21 +1090,30 @@ fn sync_from_client_inner(
         }
         apply_parameters(lua, &track, &snap, prev.as_ref())?;
         let prev_playing = prev.as_ref().is_some_and(|p| p.playing);
-        if let Some(p) = &prev {
-            if p.looped != snap.looped || p.priority != snap.priority {
+        match &prev {
+            Some(p) => {
+                if p.looped != snap.looped {
+                    call("looped", &track, &snap, ct.time)?;
+                }
+                if p.priority != snap.priority {
+                    call("priority", &track, &snap, ct.time)?;
+                }
+            }
+            None if snap.playing => {
                 call("meta", &track, &snap, ct.time)?;
             }
+            None => {}
         }
         match (prev_playing, snap.playing) {
             (false, true) => {
                 call("play", &track, &snap, ct.time)?;
             }
             (true, false) => {
-                call("stop", &track, &snap, ct.time)?;
+                anim_tracks::copy_stop(lua, &track, f64::from(snap.fade))?;
             }
             (true, true) => {
                 let p = prev.as_ref().expect("prev");
-                if p.play_gen != snap.play_gen {
+                if p.plays != snap.plays {
                     call("play", &track, &snap, ct.time)?;
                 } else {
                     if p.speed != snap.speed {
@@ -1043,21 +1122,27 @@ fn sync_from_client_inner(
                     if p.target != snap.target || p.fade != snap.fade {
                         call("weight", &track, &snap, ct.time)?;
                     }
+                    if p.play_gen != snap.play_gen {
+                        call("time", &track, &snap, ct.time)?;
+                    }
                 }
             }
             (false, false) => {}
         }
         next.insert(ct.track, (track, snap));
     }
-    // End tracks that are no longer active on the client.
+    // End tracks that are no longer active on the client (unless another of
+    // the client's tracks of its asset still plays the copy).
     for (_, (track, s)) in existing {
-        if s.playing {
-            call("stop", &track, &Snap { fade: 0.0, ..s }, 0.0)?;
+        let key = anim_tracks::anim_id_key(&s.id);
+        let driven = next.values().any(|(_, n)| n.playing && anim_tracks::anim_id_key(&n.id) == key);
+        if s.playing && !driven && anim_tracks::is_playing(lua, &track) {
+            anim_tracks::copy_stop(lua, &track, 0.0)?;
         }
     }
-    if !next.is_empty() {
+    if !next.is_empty() || !copies.is_empty() {
         if let Some(mut m) = lua.app_data_mut::<ClientMirrored>() {
-            m.by_animator.insert(server_animator, ClientTracks { slots: next, rate });
+            m.by_animator.insert(server_animator, ClientTracks { slots: next, copies, rate });
         }
     }
     Ok(())

@@ -106,8 +106,19 @@ pub fn install() {
                 .unwrap_or_default();
             crate::diagnostics::panic_at(&loc);
             let bt = Backtrace::force_capture();
+            #[cfg(unix)]
+            let native = {
+                let ips = native_bt::capture(48);
+                if ips.is_empty() {
+                    String::new()
+                } else {
+                    format!("native frames:\n{}\n", native_bt::format_frames(&ips))
+                }
+            };
+            #[cfg(not(unix))]
+            let native = String::new();
             let body = format!(
-                "{}panic in thread '{name}' at {loc}:\n{msg}\n\nbacktrace:\n{bt}\n",
+                "{}panic in thread '{name}' at {loc}:\n{msg}\n\n{native}backtrace:\n{bt}\n",
                 header("panic")
             );
             if let Some(p) = write_report(&body) {
@@ -243,6 +254,150 @@ fn sig_name(sig: libc::c_int) -> &'static [u8] {
 }
 
 #[cfg(unix)]
+mod native_bt {
+    use std::ffi::{CStr, c_int, c_void};
+    use std::fmt::Write as _;
+
+    #[repr(C)]
+    struct UnwindContext(c_void);
+
+    type TraceFn = extern "C" fn(*mut UnwindContext, *mut c_void) -> c_int;
+
+    const URC_NO_REASON: c_int = 0;
+    const URC_END_OF_STACK: c_int = 5;
+
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(trace: TraceFn, arg: *mut c_void) -> c_int;
+    }
+
+    #[cfg(target_arch = "arm")]
+    unsafe fn unwind_get_ip(ctx: *mut UnwindContext) -> usize {
+        unsafe extern "C" {
+            fn _Unwind_VRS_Get(
+                ctx: *mut UnwindContext,
+                regclass: c_int,
+                regno: u32,
+                representation: c_int,
+                valuep: *mut c_void,
+            ) -> c_int;
+        }
+        let mut val: u32 = 0;
+        let _ = unsafe { _Unwind_VRS_Get(ctx, 0, 15, 0, (&mut val as *mut u32).cast()) };
+        (val & !1) as usize
+    }
+
+    #[cfg(not(target_arch = "arm"))]
+    unsafe fn unwind_get_ip(ctx: *mut UnwindContext) -> usize {
+        unsafe extern "C" {
+            fn _Unwind_GetIP(ctx: *mut UnwindContext) -> usize;
+        }
+        unsafe { _Unwind_GetIP(ctx) }
+    }
+
+    struct State {
+        ips: Vec<usize>,
+        max: usize,
+    }
+
+    extern "C" fn trace_cb(ctx: *mut UnwindContext, arg: *mut c_void) -> c_int {
+        let state = unsafe { &mut *arg.cast::<State>() };
+        if state.ips.len() >= state.max {
+            return URC_END_OF_STACK;
+        }
+        let ip = unsafe { unwind_get_ip(ctx) };
+        if ip == 0 {
+            return URC_END_OF_STACK;
+        }
+        state.ips.push(ip);
+        URC_NO_REASON
+    }
+
+    pub fn capture(max: usize) -> Vec<usize> {
+        let mut state = State {
+            ips: Vec::with_capacity(max.min(64)),
+            max,
+        };
+        unsafe {
+            _Unwind_Backtrace(trace_cb, (&mut state as *mut State).cast());
+        }
+        state.ips
+    }
+
+    pub fn format_frames(ips: &[usize]) -> String {
+        let mut out = String::new();
+        for (i, &ip) in ips.iter().enumerate() {
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            let ok = unsafe { libc::dladdr(ip as *const c_void, &mut info) } != 0;
+            if ok {
+                let fname = if info.dli_fname.is_null() {
+                    None
+                } else {
+                    Some(unsafe { CStr::from_ptr(info.dli_fname) }.to_string_lossy())
+                };
+                let lib = fname
+                    .as_deref()
+                    .and_then(|s| s.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("<unknown>");
+                let rel = ip.saturating_sub(info.dli_fbase as usize);
+                if !info.dli_sname.is_null() {
+                    let sym = unsafe { CStr::from_ptr(info.dli_sname) }.to_string_lossy();
+                    let sym_off = ip.saturating_sub(info.dli_saddr as usize);
+                    let _ = writeln!(out, "  {i}: {lib}+0x{rel:x} ({sym}+0x{sym_off:x}) [0x{ip:x}]");
+                } else {
+                    let _ = writeln!(out, "  {i}: {lib}+0x{rel:x} [0x{ip:x}]");
+                }
+            } else {
+                let _ = writeln!(out, "  {i}: <unmapped> [0x{ip:x}]");
+            }
+        }
+        out
+    }
+
+    pub fn current_thread_name() -> String {
+        let mut buf = [0u8; 64];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            if libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr(), 0, 0, 0) == 0 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    return String::from_utf8_lossy(&buf[..len]).into_owned();
+                }
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        unsafe {
+            if libc::pthread_getname_np(libc::pthread_self(), buf.as_mut_ptr().cast(), buf.len()) == 0 {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    return String::from_utf8_lossy(&buf[..len]).into_owned();
+                }
+            }
+        }
+        "<unnamed>".to_string()
+    }
+
+    pub unsafe fn format_siginfo(info: *const libc::siginfo_t) -> String {
+        if info.is_null() {
+            return String::new();
+        }
+        let code = unsafe { (*info).si_code };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let addr = unsafe { (*info).si_addr() as usize };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let addr = unsafe { (*info).si_addr as usize };
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        )))]
+        let addr = 0usize;
+        format!("fault: si_code={code} addr=0x{addr:x}\n")
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
     // SAFETY: async-signal-safe calls (open/write/close/alarm/sigaction) for
     // the note; the backtrace after it is best effort under a 5 s alarm, so
@@ -260,7 +415,15 @@ extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut 
                     w(b"\n\n");
                     libc::alarm(5);
                     // Not async-signal-safe; we are dying anyway.
-                    let body = format!("{}backtrace:\n{}\n", header("signal"), Backtrace::force_capture());
+                    let thread = native_bt::current_thread_name();
+                    let fault = native_bt::format_siginfo(info);
+                    let ips = native_bt::capture(48);
+                    let native = native_bt::format_frames(&ips);
+                    let body = format!(
+                        "{}thread: {thread}\n{fault}native frames:\n{native}\nbacktrace:\n{}\n",
+                        header("signal"),
+                        Backtrace::force_capture()
+                    );
                     w(body.as_bytes());
                     libc::close(fd);
                     libc::alarm(0);
@@ -390,4 +553,28 @@ pub fn unseen_reports() -> Vec<String> {
         }
     }
     lines
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::native_bt;
+
+    #[test]
+    fn native_backtrace_formats_module_relative_offsets() {
+        let ips = native_bt::capture(16);
+        assert!(!ips.is_empty(), "expected at least one native frame");
+        let text = native_bt::format_frames(&ips);
+        assert!(
+            text.contains("+0x"),
+            "expected dladdr module+0xoffset in native frames:\n{text}"
+        );
+        for line in text.lines() {
+            // Ensure directory paths were stripped to module basenames.
+            let module = line.split_whitespace().nth(1).unwrap_or("");
+            assert!(
+                !module.contains('/'),
+                "module name should be basename only, got {module:?} in {line:?}"
+            );
+        }
+    }
 }

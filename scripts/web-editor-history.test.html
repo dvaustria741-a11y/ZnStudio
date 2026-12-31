@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Script editor history regression</title>
+<script src="../web/script-editor.js"></script>
+<script>
+window.addEventListener("load", () => {
+  const editor = window.__rswScriptDom;
+  const ta = document.querySelector("#rsw-script-overlay textarea");
+  function check(ok, what) {
+    if (!ok) throw new Error(document.title = "FAIL " + what);
+  }
+  editor.sync({visible:true, scriptId:"test", textVersion:1, w:620, h:180,
+    text:"local n = 1", diagSig:"", diags:[]});
+  check(document.querySelector('[aria-label="Undo"]') &&
+    document.querySelector('[aria-label="Redo"]'), "visible history controls");
+
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  const original = ta.value;
+  check(document.execCommand("insertText", false, "!") && ta.value !== original,
+    "native edit creates undo entry");
+  const edited = ta.value;
+  document.querySelector(".rsw-se-undo").click();
+  check(ta.value === original, "undo button restores prior text");
+  document.querySelector(".rsw-se-redo").click();
+  check(ta.value === edited, "redo button restores edited text");
+
+  // A second script can have identical text and its own, empty undo history.
+  function switchTo(scriptId, text) {
+    editor.sync({visible:true, scriptId, textVersion:1, w:620, h:180,
+      text, diagSig:"", diags:[]});
+  }
+  switchTo("copy", edited);
+  document.querySelector(".rsw-se-undo").click();
+  check(ta.value === edited, "undo stays in the current script");
+  ta.setSelectionRange(edited.length, edited.length);
+  check(document.execCommand("insertText", false, "?"), "edit second script");
+  editor.execCommand("undo");
+  check(ta.value === edited, "second script can undo its own edit");
+  switchTo("third", edited);
+  editor.execCommand("redo");
+  check(ta.value === edited, "redo stays in the current script");
+  ta.select();
+  check(document.execCommand("delete") && ta.value === "", "delete all");
+  switchTo("empty", "");
+  editor.execCommand("undo");
+  check(ta.value === "", "empty scripts do not inherit history");
+
+  const longText = Array.from({length:80}, (_,i)=>`local line${i} = ${i}`).join("\n");
+  editor.sync({visible:true, scriptId:"test", textVersion:2, w:620, h:180,
+    text:longText, diagSig:"", diags:[]});
+  check(ta.scrollHeight > ta.clientHeight, "long text remains scrollable");
+  ta.scrollTop = ta.scrollHeight;
+  check(ta.scrollTop > 0, "overflow text can be reached");
+  document.title = "PASS";
+});
+</script>

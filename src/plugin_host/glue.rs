@@ -18,7 +18,7 @@ impl Editor {
     /// against `self.builtin_tools` (loading persisted Built-in Suite prefs in
     /// interactive runs).
     pub fn init_native_plugin_suite(&mut self) {
-        if self.harness.plain() && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+        if self.harness.plain() && !rustudio_core::deterministic() {
             self.plugins
                 .native_mut()
                 .attach_prefs_file(super::native::SuitePrefs::default_path());
@@ -94,9 +94,12 @@ impl Editor {
     }
 
     fn native_play_side_label(&self) -> Option<&'static str> {
-        self.game.play.as_ref().map(|p| match p.showing {
-            rustudio_engine::runtime::Side::Server => "Server",
-            rustudio_engine::runtime::Side::Client => "Client",
+        if !self.game.is_playing() {
+            return None;
+        }
+        Some(match self.game.focused_play_client() {
+            Some(_) => "Client",
+            None => "Server",
         })
     }
 
@@ -111,6 +114,10 @@ impl Editor {
     pub fn sync_native_builtins(&mut self) {
         use super::builtin_suite;
         use crate::app::{Tab, Tool};
+        // A playtest runs no plugins: no native builtin is loaded.
+        if self.harness.run.playtest_only {
+            return;
+        }
         let draggers_was_loaded = self.native_tool_loaded(builtin_suite::DRAGGERS_ID);
         let mut reqs = Vec::new();
         let is_playing = self.game.is_playing();
@@ -141,12 +148,13 @@ impl Editor {
         if !self.native_tool_loaded(builtin_suite::RIG_BUILDER_ID) {
             self.chars.open = false;
         }
+        let edit_tool = *self.edit_tool_mut();
         if !self.native_tool_loaded(builtin_suite::DRAGGERS_ID) {
-            if matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate) {
-                self.tool = Tool::None;
+            if matches!(edit_tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate) {
+                self.set_edit_tool(Tool::None);
             }
-        } else if !draggers_was_loaded && self.tool == Tool::None && self.plugins.active_plugin().is_none() {
-            self.tool = Tool::Select;
+        } else if !draggers_was_loaded && edit_tool == Tool::None && self.plugins.active_plugin().is_none() {
+            self.set_edit_tool(Tool::Select);
         }
         self.sync_native_plugin_widgets();
     }
@@ -293,8 +301,8 @@ impl Editor {
         self.command_eval_seq = self.command_eval_seq.wrapping_add(1);
         let id = (1u64 << 62) | self.command_eval_seq;
 
-        if let Some(side) = self.game.play.as_ref().map(|p| p.showing) {
-            match self.game.mcp_eval_start(side, code, id) {
+        if let Some(side) = self.game.command_target() {
+            match self.game.command_start(side, code, id) {
                 Ok(()) => {
                     self.command_evals.push((Some(side), id));
                 }
@@ -361,7 +369,7 @@ impl Editor {
                             .unwrap_or_else(|e| Some(serde_json::json!({ "ok": false, "error": e })))
                     }
                 }
-                Some(s) => self.game.mcp_eval_poll(s, id),
+                Some(s) => self.game.command_poll(s, id),
             };
             match outcome {
                 Some(val) => {
@@ -386,11 +394,15 @@ impl Editor {
         let is_playing = self.game.is_playing();
         let play_side = self.native_play_side_label();
         let interactive = self.harness.plain();
+        let mut assist_logs: Vec<String> = Vec::new();
         for hosted in self.plugins.native_mut().loaded_mut() {
             if !hosted.meta.has_bottom_bar {
                 continue;
             }
             let mut r = Vec::new();
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                bar.set_account(self.game.account.active_id(), self.game.account.shared_client());
+            }
             let mut ctx = NativeHostCtx {
                 doc: &mut self.game.doc,
                 cam: &mut self.game.cam,
@@ -400,12 +412,18 @@ impl Editor {
                 requests: &mut r,
             };
             hosted.plugin.render_bottom_bar(ui, &mut ctx);
+            if let Some(bar) = hosted.plugin.as_any_mut().downcast_mut::<crate::command_bar::CommandBarPlugin>() {
+                assist_logs.extend(bar.take_assist_logs());
+            }
             if !r.is_empty() {
                 all_reqs.push((hosted.meta.id.to_string(), r));
             }
         }
         for (pid, r) in all_reqs {
             self.apply_native_plugin_requests(Some(&pid), r);
+        }
+        for msg in assist_logs {
+            self.warn(msg);
         }
     }
 
@@ -623,6 +641,43 @@ impl Editor {
             hosted.plugin.render_widget(ui, &mut ctx);
         }
         self.apply_native_plugin_requests(Some(native_id), reqs);
+    }
+
+    /// Advances Animation Editor / Clip Editor+ playback while its mobile UI
+    /// drawer is hidden by the eye button for clean showcase viewing.
+    pub(crate) fn step_hidden_anim_playback(&mut self, native_id: &str, dt: f32) -> bool {
+        let mut reqs = Vec::new();
+        let is_playing = self.game.is_playing();
+        let play_side = self.native_play_side_label();
+        let interactive = self.harness.plain();
+        let mut active = false;
+        if let Some(hosted) = self.plugins.native_mut().find_mut(native_id) {
+            if let Some(anim) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::anim_editor::host::AnimationEditorPlugin>()
+            {
+                active = anim.advance_headless_playback(&mut self.game.doc, dt);
+            } else if let Some(bee) = hosted
+                .plugin
+                .as_any_mut()
+                .downcast_mut::<crate::bee_animate::host::BeeAnimatePlugin>()
+            {
+                let mut ctx = NativeHostCtx {
+                    doc: &mut self.game.doc,
+                    cam: &mut self.game.cam,
+                    is_playing,
+                    play_side,
+                    interactive,
+                    requests: &mut reqs,
+                };
+                active = bee.advance_headless_playback(&mut ctx, dt);
+            }
+        }
+        if !reqs.is_empty() {
+            self.apply_native_plugin_requests(Some(native_id), reqs);
+        }
+        active
     }
 
     /// Routes a completed file dialog back to the modular native plugin that
@@ -927,7 +982,11 @@ impl Editor {
     }
 
     fn edit_audio_with_previews(&mut self, sounds: Vec<rbx_dom_weak::types::Ref>) {
-        if self.game.play.is_some() || self.place_loading() {
+        if self.place_loading() {
+            return;
+        }
+        if self.game.play.is_some() {
+            self.game.edit_audio_tick(Vec::new(), Vec::new(), None);
             return;
         }
         let (mut cmds, seeks, listener) = self.plugins.take_edit_audio_requests();
@@ -1035,14 +1094,14 @@ impl Editor {
                     let native_draggers = self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID);
                     match tool.as_str() {
                         "Select" | "Move" | "Scale" | "Rotate" if !native_draggers => {
-                            self.tool = Tool::None;
+                            self.set_edit_tool(Tool::None);
                         }
-                        "Select" => self.tool = Tool::Select,
-                        "Move" => self.tool = Tool::Move,
-                        "Scale" => self.tool = Tool::Scale,
-                        "Rotate" => self.tool = Tool::Rotate,
-                        "Transform" => self.tool = Tool::Transform,
-                        "None" => self.tool = Tool::None,
+                        "Select" => self.set_edit_tool(Tool::Select),
+                        "Move" => self.set_edit_tool(Tool::Move),
+                        "Scale" => self.set_edit_tool(Tool::Scale),
+                        "Rotate" => self.set_edit_tool(Tool::Rotate),
+                        "Transform" => self.set_edit_tool(Tool::Transform),
+                        "None" => self.set_edit_tool(Tool::None),
                         "Group" => self.run_action("group"),
                         "Ungroup" => self.run_action("ungroup"),
                         _ => {}

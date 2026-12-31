@@ -1,5 +1,4 @@
-//! Roblox Studio's Experience Settings (Game Settings) dialog
-//! API client:
+//! Experience Settings (Game Settings) dialog:
 //! - Layout: left category sidebar (`190px` wide, `40px` entries, `3px` blue
 //!   selection indicator, dirty/error dots), right scrollable form body with
 //!   Studio two-column rows & inline validation, sticky `52px` footer with
@@ -19,13 +18,15 @@
 //!      w/ AMP ID-verification status, and Local Secrets table + Edit Secret
 //!      sub-view in Studio's exact `StudioService.Secrets` JSON format).
 //!   5. **Monetization** (Paid Access + marketplace tax calculator, Private
-//!      Servers + active server/subscription counts, Rewarded Ads, Developer
-//!      Products list + Create/Edit, Badges list).
+//!      Servers + active server/subscription counts & disable confirmation,
+//!      Rewarded Ads, Game Passes CRUD, Developer Products CRUD, Experience
+//!      Subscriptions overview, and Badges Create/Edit).
 //!   6. **World** (Offline-capable local `Workspace.Gravity` w/ Studio presets,
 //!      `StarterPlayer` WalkSpeed / JumpHeight / JumpPower / MaxSlopeAngle /
 //!      AutoJump, and Avatar Type R15 / R6 / Player Choice).
 //!   7. **Additional Settings** (Studio 0.748's `CreatorHubPage` deep links).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -35,10 +36,15 @@ use rustudio_core::ios_dialog as rfd;
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::game_settings::ExperienceBadge;
 use rustudio_account::game_settings::{
-    creator_hub, format_genre_slug, ConfigurationPatch, DeveloperProduct, ExperienceThumbnail,
-    GameSettingsSnapshot, MeshTextureAmpStatus, Playability, LEGACY_GENRES, PLAYABLE_DEVICES,
+    creator_hub, format_genre_slug, ConfigurationPatch, CreateDevProductRequest,
+    CreateGamePassRequest, DeveloperProduct, ExperienceThumbnail, GamePass, GameSettingsSnapshot,
+    MeshTextureAmpStatus, MonetizationImageUpload, Playability, UpdateDevProductRequest,
+    UpdateGamePassRequest, LEGACY_GENRES, PLAYABLE_DEVICES,
 };
+use rustudio_account::questionnaire::{is_unrated_label, AutoFillQuestionnaireResult};
 use rustudio_account::VersionType;
 use rustudio_engine::theme;
 
@@ -142,16 +148,81 @@ struct SecretDraft {
     error: Option<String>,
 }
 
+/// Optional picked icon image for Game Passes, Developer Products, or Badges.
+#[derive(Debug, Clone)]
+struct PickedIcon {
+    filename: String,
+    mime: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// Routes a file picker started with `Purpose::GameSettingsIcon` to the active target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum IconPickTarget {
+    #[default]
+    ExperienceIcon,
+    GamePass,
+    DevProduct,
+    #[cfg(not(target_arch = "wasm32"))]
+    Badge,
+}
+
+/// Inline form for creating or editing a Game Pass on the Monetization tab.
+#[derive(Debug, Clone)]
+struct GamePassDraft {
+    /// `None` = creating new; `Some(game_pass_id)` = updating existing.
+    game_pass_id: Option<u64>,
+    old_icon_asset_id: Option<u64>,
+    name: String,
+    description: String,
+    is_for_sale: bool,
+    price_text: String,
+    is_regional_pricing_enabled: bool,
+    icon: Option<PickedIcon>,
+    error: Option<String>,
+    busy: bool,
+}
+
 /// Inline form for creating or editing a Developer Product on the Monetization tab.
 #[derive(Debug, Clone)]
 struct DevProductDraft {
     /// `None` = creating new; `Some(product_id)` = updating existing.
     product_id: Option<u64>,
+    old_icon_asset_id: Option<u64>,
     name: String,
     price_text: String,
     description: String,
+    is_for_sale: bool,
+    is_regional_pricing_enabled: bool,
+    store_page_enabled: bool,
+    icon: Option<PickedIcon>,
     error: Option<String>,
     busy: bool,
+}
+
+/// Inline form for creating or editing an Experience Badge on the Monetization tab (native).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+struct BadgeDraft {
+    /// `None` = creating new; `Some(badge_id)` = updating existing.
+    badge_id: Option<u64>,
+    old_icon_asset_id: Option<u64>,
+    name: String,
+    description: String,
+    enabled: bool,
+    icon: Option<PickedIcon>,
+    error: Option<String>,
+    busy: bool,
+}
+
+/// Actions emitted by the Monetization page and dispatched after UI layout.
+#[derive(Default)]
+struct MonetizationActions {
+    save_game_pass: Option<GamePassDraft>,
+    save_dev_product: Option<DevProductDraft>,
+    #[cfg(not(target_arch = "wasm32"))]
+    save_badge: Option<BadgeDraft>,
+    pick_icon: Option<IconPickTarget>,
 }
 
 /// Pending local image upload (icon or screenshot) before Save.
@@ -270,6 +341,19 @@ enum WorkerMsg {
         universe_id: u64,
         result: Result<Vec<DeveloperProduct>, String>,
     },
+    GamePassSaved {
+        universe_id: u64,
+        result: Result<Vec<GamePass>, String>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    BadgeSaved {
+        universe_id: u64,
+        result: Result<Vec<ExperienceBadge>, String>,
+    },
+    QuestionnaireCompleted {
+        universe_id: u64,
+        result: Result<AutoFillQuestionnaireResult, String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +370,7 @@ pub struct GameSettingsState {
     loading: bool,
     load_error: Option<String>,
     snapshot: Option<GameSettingsSnapshot>,
+    cloud_base: Option<CloudDraft>,
     cloud_draft: Option<CloudDraft>,
 
     local_base: LocalDraft,
@@ -313,7 +398,18 @@ pub struct GameSettingsState {
     /// Confirmation dialogs matching Studio's modals.
     confirm_discard: bool,
     confirm_console: bool,
+    confirm_disable_private_servers: bool,
+    game_pass_draft: Option<GamePassDraft>,
     dev_product_draft: Option<DevProductDraft>,
+    #[cfg(not(target_arch = "wasm32"))]
+    badge_draft: Option<BadgeDraft>,
+    icon_pick_target: IconPickTarget,
+    copied_id: Option<(String, f64)>,
+
+    /// Auto-fill state for Roblox's Maturity & Compliance questionnaires.
+    questionnaire_busy: bool,
+    questionnaire_status: Option<Result<String, String>>,
+    confirm_refill_questionnaire: bool,
 
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
@@ -330,6 +426,7 @@ impl Default for GameSettingsState {
             loading: false,
             load_error: None,
             snapshot: None,
+            cloud_base: None,
             cloud_draft: None,
             local_base: LocalDraft::default(),
             local_draft: LocalDraft::default(),
@@ -349,7 +446,16 @@ impl Default for GameSettingsState {
             vip_cooldown_err: None,
             confirm_discard: false,
             confirm_console: false,
+            confirm_disable_private_servers: false,
+            game_pass_draft: None,
             dev_product_draft: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            badge_draft: None,
+            icon_pick_target: IconPickTarget::ExperienceIcon,
+            copied_id: None,
+            questionnaire_busy: false,
+            questionnaire_status: None,
+            confirm_refill_questionnaire: false,
             tx,
             rx,
             #[cfg(target_arch = "wasm32")]
@@ -439,11 +545,123 @@ fn decode_color_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
+fn mime_for_image_filename(filename: &str) -> &'static str {
+    let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "bmp" => "image/bmp",
+        "tga" => "image/x-tga",
+        _ => "image/png",
+    }
+}
+
+/// Computes Roblox's marketplace fee and creator earnings for a given Robux price.
+fn marketplace_fee_and_earnings(price: u64, tax_rate: f64, min_fee: u64) -> (u64, u64) {
+    if price == 0 {
+        return (0, 0);
+    }
+    let fee = ((price as f64 * tax_rate).round() as u64)
+        .max(min_fee)
+        .min(price);
+    let earn = price.saturating_sub(fee);
+    (fee, earn)
+}
+
+fn validate_paid_access_price(text: &str) -> Result<u64, &'static str> {
+    match text.trim().parse::<u64>() {
+        Ok(p) if (25..=1000).contains(&p) => Ok(p),
+        _ => Err("Paid Access price must be between 25 and 1,000 Robux."),
+    }
+}
+
+fn validate_private_server_price(text: &str) -> Result<u64, &'static str> {
+    match text.trim().parse::<u64>() {
+        Ok(0) => Ok(0),
+        Ok(p) if p >= 10 => Ok(p),
+        _ => Err("Private server price must be 0 (Free) or at least 10 Robux."),
+    }
+}
+
+fn validate_game_pass_draft(
+    name: &str,
+    is_for_sale: bool,
+    price_text: &str,
+) -> Result<Option<u64>, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Game pass name cannot be empty.");
+    }
+    if trimmed.chars().count() > NAME_LIMIT {
+        return Err("Game pass name cannot exceed 50 characters.");
+    }
+    if is_for_sale {
+        match price_text.trim().parse::<u64>() {
+            Ok(p) if p >= 1 => Ok(Some(p)),
+            _ => Err("Price must be at least 1 Robux when For Sale."),
+        }
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_dev_product_draft(
+    name: &str,
+    is_for_sale: bool,
+    price_text: &str,
+) -> Result<u64, &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Developer product name cannot be empty.");
+    }
+    if trimmed.chars().count() > NAME_LIMIT {
+        return Err("Developer product name cannot exceed 50 characters.");
+    }
+    if is_for_sale {
+        match price_text.trim().parse::<u64>() {
+            Ok(p) if p >= 1 => Ok(p),
+            _ => Err("Price must be at least 1 Robux when For Sale."),
+        }
+    } else {
+        let pt = price_text.trim();
+        if pt.is_empty() {
+            Ok(0)
+        } else {
+            pt.parse::<u64>()
+                .map_err(|_| "Enter a valid Robux price.")
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_badge_draft(name: &str) -> Result<(), &'static str> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Badge name cannot be empty.");
+    }
+    if trimmed.chars().count() > NAME_LIMIT {
+        return Err("Badge name cannot exceed 50 characters.");
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ Dirty & validation logic
 
 impl GameSettingsState {
+    /// Returns the cached baseline `CloudDraft` without allocating on steady-state frames.
+    fn cloud_base(&self) -> Option<Cow<'_, CloudDraft>> {
+        if let Some(base) = &self.cloud_base {
+            Some(Cow::Borrowed(base))
+        } else {
+            self.snapshot
+                .as_ref()
+                .map(|s| Cow::Owned(CloudDraft::from_snapshot(s)))
+        }
+    }
+
     fn cloud_dirty(&self) -> bool {
-        let (Some(snap), Some(draft)) = (&self.snapshot, &self.cloud_draft) else {
+        let (Some(snap), Some(draft), Some(base)) =
+            (&self.snapshot, &self.cloud_draft, self.cloud_base())
+        else {
             return false;
         };
         if !snap.can_manage_config {
@@ -452,8 +670,7 @@ impl GameSettingsState {
         if self.pending_icon.is_some() || !self.pending_thumbs.is_empty() {
             return true;
         }
-        let base = CloudDraft::from_snapshot(snap);
-        *draft != base
+        *draft != *base
     }
 
     fn local_dirty(&self) -> bool {
@@ -474,8 +691,7 @@ impl GameSettingsState {
                 if self.pending_icon.is_some() || !self.pending_thumbs.is_empty() {
                     return true;
                 }
-                if let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) {
-                    let b = CloudDraft::from_snapshot(snap);
+                if let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) {
                     d.name != b.name
                         || d.description != b.description
                         || d.genre != b.genre
@@ -487,17 +703,17 @@ impl GameSettingsState {
                 }
             }
             SettingsPage::Permissions => {
-                if let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) {
-                    d.playability != snap.config.playability()
+                if let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) {
+                    d.playability != b.playability
                 } else {
                     false
                 }
             }
             SettingsPage::Communication => {
-                if let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) {
-                    d.audio_enabled != snap.communication.audio_enabled
-                        || d.video_enabled != snap.communication.video_enabled
-                        || d.chat_group_api_enabled != snap.communication.chat_group_api_enabled
+                if let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) {
+                    d.audio_enabled != b.audio_enabled
+                        || d.video_enabled != b.video_enabled
+                        || d.chat_group_api_enabled != b.chat_group_api_enabled
                 } else {
                     false
                 }
@@ -506,19 +722,18 @@ impl GameSettingsState {
                 let local = self.local_draft.http_enabled != self.local_base.http_enabled
                     || self.local_draft.allow_insert_free_assets != self.local_base.allow_insert_free_assets
                     || self.secrets_dirty();
-                let cloud = if let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) {
-                    d.studio_access_to_apis_allowed != snap.config.studio_access_to_apis_allowed
-                        || d.allow_third_party_sales != snap.config.allow_third_party_sales
-                        || d.allow_third_party_teleports != snap.config.allow_third_party_teleports
-                        || d.allow_mesh_texture_apis != snap.config.allow_mesh_texture_apis
+                let cloud = if let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) {
+                    d.studio_access_to_apis_allowed != b.studio_access_to_apis_allowed
+                        || d.allow_third_party_sales != b.allow_third_party_sales
+                        || d.allow_third_party_teleports != b.allow_third_party_teleports
+                        || d.allow_mesh_texture_apis != b.allow_mesh_texture_apis
                 } else {
                     false
                 };
                 local || cloud
             }
             SettingsPage::Monetization => {
-                if let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) {
-                    let b = CloudDraft::from_snapshot(snap);
+                if let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) {
                     d.is_for_sale != b.is_for_sale
                         || d.price_text != b.price_text
                         || d.allow_private_servers != b.allow_private_servers
@@ -570,16 +785,13 @@ impl GameSettingsState {
             }
             SettingsPage::Monetization => {
                 if d.is_for_sale {
-                    match d.parsed_price() {
-                        Some(p) if (25..=1000).contains(&p) => {}
-                        _ => return Some("Paid Access price must be between 25 and 1,000 Robux.".into()),
+                    if let Err(err) = validate_paid_access_price(&d.price_text) {
+                        return Some(err.into());
                     }
                 }
                 if d.allow_private_servers {
-                    match d.parsed_private_server_price() {
-                        Some(0) => {}
-                        Some(p) if p >= 10 => {}
-                        _ => return Some("Private server price must be 0 (Free) or at least 10 Robux.".into()),
+                    if let Err(err) = validate_private_server_price(&d.private_server_price_text) {
+                        return Some(err.into());
                     }
                 }
                 None
@@ -593,10 +805,9 @@ impl GameSettingsState {
     }
 
     fn build_config_patch(&self) -> ConfigurationPatch {
-        let (Some(snap), Some(d)) = (&self.snapshot, &self.cloud_draft) else {
+        let (Some(b), Some(d)) = (self.cloud_base(), &self.cloud_draft) else {
             return ConfigurationPatch::default();
         };
-        let b = CloudDraft::from_snapshot(snap);
         let mut patch = ConfigurationPatch::default();
         if d.name != b.name {
             patch.name = Some(d.name.clone());
@@ -649,6 +860,7 @@ impl GameSettingsState {
         self.loading = false;
         self.load_error = None;
         self.snapshot = None;
+        self.cloud_base = None;
         self.cloud_draft = None;
         self.pending_icon = None;
         self.pending_icon_tex = None;
@@ -656,9 +868,20 @@ impl GameSettingsState {
         self.pending_thumb_tex.clear();
         self.save_status = None;
         self.secret_edit = None;
+        self.game_pass_draft = None;
         self.dev_product_draft = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.badge_draft = None;
+        }
+        self.icon_pick_target = IconPickTarget::ExperienceIcon;
+        self.copied_id = None;
         self.confirm_discard = false;
         self.confirm_console = false;
+        self.confirm_disable_private_servers = false;
+        self.questionnaire_busy = false;
+        self.questionnaire_status = None;
+        self.confirm_refill_questionnaire = false;
     }
 }
 
@@ -895,9 +1118,12 @@ impl Editor {
         });
     }
 
-    /// Handles a picked local image file for Experience Icon or Screenshot.
+    /// Handles a picked local image file for Experience Icon, Screenshot, or Monetization item icon.
     pub fn game_settings_picked_image(&mut self, is_icon: bool, path: PathBuf) {
         let Ok(bytes) = std::fs::read(&path) else {
+            if is_icon {
+                self.game_settings.icon_pick_target = IconPickTarget::ExperienceIcon;
+            }
             self.game_settings.save_status = Some(Err(format!("Could not read {}", path.display())));
             return;
         };
@@ -911,17 +1137,77 @@ impl Editor {
 
     /// Handles picked image bytes (used directly by the browser file picker on `wasm32`).
     pub fn game_settings_picked_image_bytes(&mut self, is_icon: bool, filename: String, bytes: Vec<u8>) {
+        let target = if is_icon {
+            std::mem::take(&mut self.game_settings.icon_pick_target)
+        } else {
+            IconPickTarget::ExperienceIcon
+        };
         if bytes.len() > MAX_IMAGE_BYTES {
-            self.game_settings.save_status = Some(Err("Image exceeds Roblox's 20 MB upload limit.".into()));
+            let msg = "Image exceeds Roblox's 20 MB upload limit.".to_string();
+            match target {
+                IconPickTarget::ExperienceIcon => {
+                    self.game_settings.save_status = Some(Err(msg));
+                }
+                IconPickTarget::GamePass => {
+                    if let Some(gp) = self.game_settings.game_pass_draft.as_mut() {
+                        gp.error = Some(msg);
+                    } else {
+                        self.game_settings.save_status = Some(Err(msg));
+                    }
+                }
+                IconPickTarget::DevProduct => {
+                    if let Some(dp) = self.game_settings.dev_product_draft.as_mut() {
+                        dp.error = Some(msg);
+                    } else {
+                        self.game_settings.save_status = Some(Err(msg));
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                IconPickTarget::Badge => {
+                    if let Some(bd) = self.game_settings.badge_draft.as_mut() {
+                        bd.error = Some(msg);
+                    } else {
+                        self.game_settings.save_status = Some(Err(msg));
+                    }
+                }
+            }
             return;
         }
         let filename = if filename.is_empty() { "image.png".into() } else { filename };
-        let preview = decode_color_image(&bytes);
-        let pending = PendingImage { filename, bytes, preview };
         if is_icon {
-            self.game_settings.pending_icon = Some(pending);
-            self.game_settings.pending_icon_tex = None;
+            match target {
+                IconPickTarget::ExperienceIcon => {
+                    let preview = decode_color_image(&bytes);
+                    let pending = PendingImage { filename, bytes, preview };
+                    self.game_settings.pending_icon = Some(pending);
+                    self.game_settings.pending_icon_tex = None;
+                }
+                IconPickTarget::GamePass => {
+                    if let Some(gp) = self.game_settings.game_pass_draft.as_mut() {
+                        let mime = mime_for_image_filename(&filename);
+                        gp.icon = Some(PickedIcon { filename, mime, bytes });
+                        gp.error = None;
+                    }
+                }
+                IconPickTarget::DevProduct => {
+                    if let Some(dp) = self.game_settings.dev_product_draft.as_mut() {
+                        let mime = mime_for_image_filename(&filename);
+                        dp.icon = Some(PickedIcon { filename, mime, bytes });
+                        dp.error = None;
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                IconPickTarget::Badge => {
+                    if let Some(bd) = self.game_settings.badge_draft.as_mut() {
+                        let mime = mime_for_image_filename(&filename);
+                        bd.icon = Some(PickedIcon { filename, mime, bytes });
+                        bd.error = None;
+                    }
+                }
+            }
         } else {
+            let preview = decode_color_image(&bytes);
+            let pending = PendingImage { filename, bytes, preview };
             self.game_settings.pending_thumbs.push(pending);
             self.game_settings.pending_thumb_tex.push(None);
         }
@@ -944,6 +1230,7 @@ impl Editor {
                             let thumb_ids: Vec<u64> =
                                 snap.thumbnails.iter().filter_map(|t| t.image_id).collect();
                             self.game_settings.snapshot = Some(snap);
+                            self.game_settings.cloud_base = Some(draft.clone());
                             self.game_settings.cloud_draft = Some(draft);
                             self.game_settings.load_error = None;
                             if let Some(id) = icon_id {
@@ -987,7 +1274,9 @@ impl Editor {
                                 let icon_id = snap.icon.image_id;
                                 let thumb_ids: Vec<u64> =
                                     snap.thumbnails.iter().filter_map(|t| t.image_id).collect();
-                                self.game_settings.cloud_draft = Some(CloudDraft::from_snapshot(&snap));
+                                let draft = CloudDraft::from_snapshot(&snap);
+                                self.game_settings.cloud_base = Some(draft.clone());
+                                self.game_settings.cloud_draft = Some(draft);
                                 self.game_settings.snapshot = Some(snap);
                                 if let Some(id) = icon_id {
                                     self.game_settings.remote_textures.remove(&id);
@@ -999,6 +1288,7 @@ impl Editor {
                                 }
                             } else if let Some(draft) = self.game_settings.cloud_draft.as_ref() {
                                 Self::sync_runtime_experience_security_from_draft(universe_id, draft);
+                                self.game_settings.cloud_base = Some(draft.clone());
                             }
                             self.game_settings.save_status = Some(Ok("Experience settings saved.".into()));
                             self.info("Saved Experience Settings.");
@@ -1018,6 +1308,16 @@ impl Editor {
                     }
                     match result {
                         Ok(products) => {
+                            if let Some(old_id) = self
+                                .game_settings
+                                .dev_product_draft
+                                .as_ref()
+                                .filter(|d| d.icon.is_some())
+                                .and_then(|d| d.old_icon_asset_id)
+                            {
+                                self.game_settings.remote_textures.remove(&old_id);
+                                self.game_settings.remote_requested.remove(&old_id);
+                            }
                             if let Some(snap) = self.game_settings.snapshot.as_mut() {
                                 if snap.config.universe_id == universe_id {
                                     snap.monetization.dev_products = products;
@@ -1030,6 +1330,101 @@ impl Editor {
                             if let Some(dp) = self.game_settings.dev_product_draft.as_mut() {
                                 dp.error = Some(e);
                             }
+                        }
+                    }
+                }
+                WorkerMsg::GamePassSaved { universe_id, result } => {
+                    if let Some(gp) = self.game_settings.game_pass_draft.as_mut() {
+                        gp.busy = false;
+                    }
+                    match result {
+                        Ok(passes) => {
+                            if let Some(old_id) = self
+                                .game_settings
+                                .game_pass_draft
+                                .as_ref()
+                                .filter(|d| d.icon.is_some())
+                                .and_then(|d| d.old_icon_asset_id)
+                            {
+                                self.game_settings.remote_textures.remove(&old_id);
+                                self.game_settings.remote_requested.remove(&old_id);
+                            }
+                            if let Some(snap) = self.game_settings.snapshot.as_mut() {
+                                if snap.config.universe_id == universe_id {
+                                    snap.monetization.game_passes = passes;
+                                }
+                            }
+                            self.game_settings.game_pass_draft = None;
+                            self.game_settings.save_status = Some(Ok("Game pass saved.".into()));
+                        }
+                        Err(e) => {
+                            if let Some(gp) = self.game_settings.game_pass_draft.as_mut() {
+                                gp.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                WorkerMsg::BadgeSaved { universe_id, result } => {
+                    if let Some(bd) = self.game_settings.badge_draft.as_mut() {
+                        bd.busy = false;
+                    }
+                    match result {
+                        Ok(badges) => {
+                            if let Some(old_id) = self
+                                .game_settings
+                                .badge_draft
+                                .as_ref()
+                                .filter(|d| d.icon.is_some())
+                                .and_then(|d| d.old_icon_asset_id)
+                            {
+                                self.game_settings.remote_textures.remove(&old_id);
+                                self.game_settings.remote_requested.remove(&old_id);
+                            }
+                            if let Some(snap) = self.game_settings.snapshot.as_mut() {
+                                if snap.config.universe_id == universe_id {
+                                    snap.monetization.badges = badges;
+                                }
+                            }
+                            self.game_settings.badge_draft = None;
+                            self.game_settings.save_status = Some(Ok("Badge saved.".into()));
+                        }
+                        Err(e) => {
+                            if let Some(bd) = self.game_settings.badge_draft.as_mut() {
+                                bd.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::QuestionnaireCompleted { universe_id, result } => {
+                    if self.game_settings.loaded_universe != Some(universe_id) {
+                        continue;
+                    }
+                    self.game_settings.questionnaire_busy = false;
+                    self.game_settings.confirm_refill_questionnaire = false;
+                    match result {
+                        Ok(res) => {
+                            if let Some(g) = res.guidelines.clone() {
+                                if let Some(snap) = self.game_settings.snapshot.as_mut() {
+                                    if snap.config.universe_id == universe_id {
+                                        snap.guidelines = Some(g);
+                                    }
+                                }
+                            }
+                            let msg = res.summary_text();
+                            self.game_settings.questionnaire_status = Some(Ok(msg.clone()));
+                            if matches!(
+                                &self.game_settings.save_status,
+                                Some(Err(e)) if e.to_ascii_lowercase().contains("questionnaire")
+                                    || e.to_ascii_lowercase().contains("content rating")
+                            ) {
+                                self.game_settings.save_status = Some(Ok(msg.clone()));
+                            }
+                            self.info(msg);
+                        }
+                        Err(e) => {
+                            self.game_settings.questionnaire_status = Some(Err(e.clone()));
+                            self.warn(format!("Auto-fill maturity questionnaires failed: {e}"));
                         }
                     }
                 }
@@ -1380,7 +1775,8 @@ impl Editor {
         let mut trigger_publish_save = false;
         let mut pick_icon = false;
         let mut pick_thumb = false;
-        let mut save_dev_product: Option<DevProductDraft> = None;
+        let mut mon_actions = MonetizationActions::default();
+        let mut trigger_auto_fill_questionnaire = false;
 
         let screen = ctx.content_rect();
         let [ins_l, ins_t, ins_r, ins_b] = crate::android_bridge::safe_insets_for(ctx);
@@ -1551,7 +1947,8 @@ impl Editor {
                                     &mut trigger_publish_save,
                                     &mut pick_icon,
                                     &mut pick_thumb,
-                                    &mut save_dev_product,
+                                    &mut mon_actions,
+                                    &mut trigger_auto_fill_questionnaire,
                                 );
                             });
                     },
@@ -1592,6 +1989,7 @@ impl Editor {
             self.open_roblox_destination(VersionType::Saved);
         }
         if pick_icon {
+            self.game_settings.icon_pick_target = IconPickTarget::ExperienceIcon;
             let d = rfd::AsyncFileDialog::new().add_filter("Image (PNG/JPG)", &["png", "jpg", "jpeg"]);
             self.dialogs.start(Purpose::GameSettingsIcon, d, Kind::PickFile);
         }
@@ -1599,17 +1997,159 @@ impl Editor {
             let d = rfd::AsyncFileDialog::new().add_filter("Image (PNG/JPG)", &["png", "jpg", "jpeg"]);
             self.dialogs.start(Purpose::GameSettingsThumbnail, d, Kind::PickFile);
         }
-        if let Some(dp) = save_dev_product {
+        if let Some(target) = mon_actions.pick_icon {
+            self.game_settings.icon_pick_target = target;
+            let d = rfd::AsyncFileDialog::new()
+                .add_filter("Image (PNG/JPG/BMP/TGA)", &["png", "jpg", "jpeg", "bmp", "tga"]);
+            self.dialogs.start(Purpose::GameSettingsIcon, d, Kind::PickFile);
+        }
+        if let Some(gp) = mon_actions.save_game_pass {
+            self.submit_game_pass(gp);
+        }
+        if let Some(dp) = mon_actions.save_dev_product {
             self.submit_dev_product(dp);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(bd) = mon_actions.save_badge {
+            self.submit_badge(bd);
+        }
+        if trigger_auto_fill_questionnaire && !self.game_settings.questionnaire_busy {
+            self.auto_fill_questionnaires();
+        }
 
-        // Studio confirmation modals (Discard Changes & Console Content Guidelines)
+        // Studio confirmation modals (Discard Changes, Console Content Guidelines & Disable Private Servers)
         self.draw_confirm_modals(ctx);
+    }
+
+    fn submit_game_pass(&mut self, gp: GamePassDraft) {
+        let Some(o) = self.game.doc.cloud.clone() else { return };
+        let price = match validate_game_pass_draft(&gp.name, gp.is_for_sale, &gp.price_text) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(cur) = self.game_settings.game_pass_draft.as_mut() {
+                    cur.error = Some(err.into());
+                }
+                return;
+            }
+        };
+        if let Some(cur) = self.game_settings.game_pass_draft.as_mut() {
+            cur.busy = true;
+            cur.error = None;
+        }
+        let universe_id = o.universe_id;
+        let api = self.cloud.factory(self.game.account.shared_client());
+        let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(a) = api() else {
+                    let _ = tx.send(WorkerMsg::GamePassSaved {
+                        universe_id,
+                        result: Err("Sign in to manage game passes.".into()),
+                    });
+                    if let Some(c) = &ctx {
+                        c.request_repaint();
+                    }
+                    return;
+                };
+                let icon = gp.icon.as_ref().map(|i| MonetizationImageUpload {
+                    filename: i.filename.as_str(),
+                    mime: i.mime,
+                    bytes: i.bytes.as_slice(),
+                });
+                let res = match gp.game_pass_id {
+                    Some(game_pass_id) => a
+                        .update_game_pass_async(&UpdateGamePassRequest {
+                            universe_id,
+                            game_pass_id,
+                            name: Some(gp.name.trim()),
+                            description: Some(gp.description.trim()),
+                            price_in_robux: price,
+                            is_for_sale: Some(gp.is_for_sale),
+                            is_regional_pricing_enabled: Some(gp.is_regional_pricing_enabled),
+                            icon,
+                        })
+                        .await,
+                    None => a
+                        .create_game_pass_async(&CreateGamePassRequest {
+                            universe_id,
+                            name: gp.name.trim(),
+                            description: gp.description.trim(),
+                            price_in_robux: price,
+                            is_for_sale: gp.is_for_sale,
+                            is_regional_pricing_enabled: gp.is_regional_pricing_enabled,
+                            icon,
+                        })
+                        .await
+                        .map(|_| ()),
+                };
+                let out = match res {
+                    Ok(()) => Ok(a.fetch_game_passes_async(universe_id).await),
+                    Err(e) => Err(e.0),
+                };
+                let _ = tx.send(WorkerMsg::GamePassSaved { universe_id, result: out });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
+            let Some(a) = api() else {
+                let _ = tx.send(WorkerMsg::GamePassSaved {
+                    universe_id,
+                    result: Err("Sign in to manage game passes.".into()),
+                });
+                return;
+            };
+            let icon = gp.icon.as_ref().map(|i| MonetizationImageUpload {
+                filename: i.filename.as_str(),
+                mime: i.mime,
+                bytes: i.bytes.as_slice(),
+            });
+            let res = match gp.game_pass_id {
+                Some(game_pass_id) => a.update_game_pass(&UpdateGamePassRequest {
+                    universe_id,
+                    game_pass_id,
+                    name: Some(gp.name.trim()),
+                    description: Some(gp.description.trim()),
+                    price_in_robux: price,
+                    is_for_sale: Some(gp.is_for_sale),
+                    is_regional_pricing_enabled: Some(gp.is_regional_pricing_enabled),
+                    icon,
+                }),
+                None => a
+                    .create_game_pass(&CreateGamePassRequest {
+                        universe_id,
+                        name: gp.name.trim(),
+                        description: gp.description.trim(),
+                        price_in_robux: price,
+                        is_for_sale: gp.is_for_sale,
+                        is_regional_pricing_enabled: gp.is_regional_pricing_enabled,
+                        icon,
+                    })
+                    .map(|_| ()),
+            };
+            let out = match res {
+                Ok(()) => Ok(a.fetch_game_passes(universe_id)),
+                Err(e) => Err(e.0),
+            };
+            let _ = tx.send(WorkerMsg::GamePassSaved { universe_id, result: out });
+        });
     }
 
     fn submit_dev_product(&mut self, dp: DevProductDraft) {
         let Some(o) = self.game.doc.cloud.clone() else { return };
-        let Ok(price) = dp.price_text.trim().parse::<u64>() else { return };
+        let price = match validate_dev_product_draft(&dp.name, dp.is_for_sale, &dp.price_text) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(cur) = self.game_settings.dev_product_draft.as_mut() {
+                    cur.error = Some(err.into());
+                }
+                return;
+            }
+        };
         if let Some(cur) = self.game_settings.dev_product_draft.as_mut() {
             cur.busy = true;
             cur.error = None;
@@ -1631,29 +2171,41 @@ impl Editor {
                     }
                     return;
                 };
+                let icon = dp.icon.as_ref().map(|i| MonetizationImageUpload {
+                    filename: i.filename.as_str(),
+                    mime: i.mime,
+                    bytes: i.bytes.as_slice(),
+                });
                 let res = match dp.product_id {
-                    Some(pid) => a
-                        .update_developer_product_async(
+                    Some(product_id) => a
+                        .update_developer_product_full_async(&UpdateDevProductRequest {
                             universe_id,
-                            pid,
-                            dp.name.trim(),
-                            price,
-                            dp.description.trim(),
-                        )
-                        .await
-                        .map(|_| ()),
+                            product_id,
+                            name: Some(dp.name.trim()),
+                            description: Some(dp.description.trim()),
+                            price_in_robux: if dp.is_for_sale || price >= 1 { Some(price) } else { None },
+                            is_for_sale: Some(dp.is_for_sale),
+                            is_regional_pricing_enabled: Some(dp.is_regional_pricing_enabled),
+                            store_page_enabled: Some(dp.store_page_enabled),
+                            icon,
+                        })
+                        .await,
                     None => a
-                        .create_developer_product_async(
+                        .create_developer_product_full_async(&CreateDevProductRequest {
                             universe_id,
-                            dp.name.trim(),
-                            price,
-                            dp.description.trim(),
-                        )
+                            name: dp.name.trim(),
+                            description: dp.description.trim(),
+                            price_in_robux: price,
+                            is_for_sale: dp.is_for_sale,
+                            is_regional_pricing_enabled: dp.is_regional_pricing_enabled,
+                            store_page_enabled: dp.store_page_enabled,
+                            icon,
+                        })
                         .await
                         .map(|_| ()),
                 };
                 let out = match res {
-                    Ok(()) => Ok(a.fetch_monetization_summary_async(universe_id).await.dev_products),
+                    Ok(()) => Ok(a.fetch_developer_products_async(universe_id).await),
                     Err(e) => Err(e.0),
                 };
                 let _ = tx.send(WorkerMsg::DevProductSaved { universe_id, result: out });
@@ -1671,19 +2223,173 @@ impl Editor {
                 });
                 return;
             };
+            let icon = dp.icon.as_ref().map(|i| MonetizationImageUpload {
+                filename: i.filename.as_str(),
+                mime: i.mime,
+                bytes: i.bytes.as_slice(),
+            });
             let res = match dp.product_id {
-                Some(pid) => a
-                    .update_developer_product(universe_id, pid, dp.name.trim(), price, dp.description.trim())
-                    .map(|_| ()),
+                Some(product_id) => a.update_developer_product_full(&UpdateDevProductRequest {
+                    universe_id,
+                    product_id,
+                    name: Some(dp.name.trim()),
+                    description: Some(dp.description.trim()),
+                    price_in_robux: if dp.is_for_sale || price >= 1 { Some(price) } else { None },
+                    is_for_sale: Some(dp.is_for_sale),
+                    is_regional_pricing_enabled: Some(dp.is_regional_pricing_enabled),
+                    store_page_enabled: Some(dp.store_page_enabled),
+                    icon,
+                }),
                 None => a
-                    .create_developer_product(universe_id, dp.name.trim(), price, dp.description.trim())
+                    .create_developer_product_full(&CreateDevProductRequest {
+                        universe_id,
+                        name: dp.name.trim(),
+                        description: dp.description.trim(),
+                        price_in_robux: price,
+                        is_for_sale: dp.is_for_sale,
+                        is_regional_pricing_enabled: dp.is_regional_pricing_enabled,
+                        store_page_enabled: dp.store_page_enabled,
+                        icon,
+                    })
                     .map(|_| ()),
             };
             let out = match res {
-                Ok(()) => Ok(a.fetch_monetization_summary(universe_id).dev_products),
+                Ok(()) => Ok(a.fetch_developer_products(universe_id)),
                 Err(e) => Err(e.0),
             };
             let _ = tx.send(WorkerMsg::DevProductSaved { universe_id, result: out });
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_badge(&mut self, bd: BadgeDraft) {
+        let Some(o) = self.game.doc.cloud.clone() else { return };
+        if let Err(err) = validate_badge_draft(&bd.name) {
+            if let Some(cur) = self.game_settings.badge_draft.as_mut() {
+                cur.error = Some(err.into());
+            }
+            return;
+        }
+        let creator_type = self
+            .game_settings
+            .snapshot
+            .as_ref()
+            .map(|s| s.config.creator_type)
+            .unwrap_or_default();
+        let payment_source = match creator_type {
+            rustudio_account::CreatorKind::Group => rustudio_account::badges::PaymentSourceType::Group,
+            rustudio_account::CreatorKind::User => rustudio_account::badges::PaymentSourceType::User,
+        };
+        if let Some(cur) = self.game_settings.badge_draft.as_mut() {
+            cur.busy = true;
+            cur.error = None;
+        }
+        let universe_id = o.universe_id;
+        let session = self
+            .game
+            .account
+            .shared_client()
+            .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
+        let api = self.cloud.factory(self.game.account.shared_client());
+        let tx = self.game_settings.tx.clone();
+        std::thread::spawn(move || {
+            let Some(session) = session else {
+                let _ = tx.send(WorkerMsg::BadgeSaved {
+                    universe_id,
+                    result: Err("Sign in to manage badges.".into()),
+                });
+                return;
+            };
+            let badges_api = rustudio_account::badges::BadgesApi::new(session);
+            let name = bd.name.trim();
+            let desc = bd.description.trim();
+            let res = match bd.badge_id {
+                Some(badge_id) => badges_api
+                    .update_badge(badge_id, Some(name), Some(desc), Some(bd.enabled))
+                    .and_then(|_| {
+                        if let Some(icon) = &bd.icon {
+                            badges_api
+                                .upload_badge_icon(
+                                    badge_id,
+                                    &rustudio_account::badges::BadgeIconUpload {
+                                        filename: icon.filename.as_str(),
+                                        mime: icon.mime,
+                                        bytes: icon.bytes.as_slice(),
+                                    },
+                                )
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    }),
+                None => {
+                    let icon = bd.icon.as_ref().map(|i| rustudio_account::badges::BadgeIconUpload {
+                        filename: i.filename.as_str(),
+                        mime: i.mime,
+                        bytes: i.bytes.as_slice(),
+                    });
+                    badges_api
+                        .create_badge(&rustudio_account::badges::CreateBadgeRequest {
+                            universe_id,
+                            name,
+                            description: desc,
+                            payment_source,
+                            expected_cost: 0,
+                            is_active: bd.enabled,
+                            idempotency_key: None,
+                            icon,
+                        })
+                        .map(|_| ())
+                }
+            };
+            let out = match res {
+                Ok(()) => match api() {
+                    Some(a) => Ok(a.fetch_badges(universe_id)),
+                    None => Err("Badge saved, but failed to refresh badge list.".into()),
+                },
+                Err(e) => Err(e.0),
+            };
+            let _ = tx.send(WorkerMsg::BadgeSaved { universe_id, result: out });
+        });
+    }
+
+    fn auto_fill_questionnaires(&mut self) {
+        let Some(o) = self.game.doc.cloud.clone() else { return };
+        if self.game_settings.questionnaire_busy {
+            return;
+        }
+        let universe_id = o.universe_id;
+        self.game_settings.questionnaire_busy = true;
+        self.game_settings.questionnaire_status = None;
+        self.game_settings.confirm_refill_questionnaire = false;
+        let api = self.cloud.factory(self.game.account.shared_client());
+        let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match api() {
+                    Some(a) => a
+                        .auto_fill_experience_questionnaires_async(universe_id)
+                        .await
+                        .map_err(|e| e.0),
+                    None => Err("Sign in to Roblox to submit experience questionnaires.".into()),
+                };
+                let _ = tx.send(WorkerMsg::QuestionnaireCompleted { universe_id, result });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
+            let result = match api() {
+                Some(a) => a
+                    .auto_fill_experience_questionnaires(universe_id)
+                    .map_err(|e| e.0),
+                None => Err("Sign in to Roblox to submit experience questionnaires.".into()),
+            };
+            let _ = tx.send(WorkerMsg::QuestionnaireCompleted { universe_id, result });
         });
     }
 
@@ -1964,7 +2670,8 @@ impl Editor {
         trigger_publish_save: &mut bool,
         pick_icon: &mut bool,
         pick_thumb: &mut bool,
-        save_dev_product: &mut Option<DevProductDraft>,
+        mon_actions: &mut MonetizationActions,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         let page = self.game_settings.page;
 
@@ -2001,10 +2708,22 @@ impl Editor {
 
         match page {
             SettingsPage::BasicInfo => {
-                self.draw_basic_info_page(ui, trigger_retry, trigger_publish_save, pick_icon, pick_thumb);
+                self.draw_basic_info_page(
+                    ui,
+                    trigger_retry,
+                    trigger_publish_save,
+                    pick_icon,
+                    pick_thumb,
+                    trigger_auto_fill_questionnaire,
+                );
             }
             SettingsPage::Permissions => {
-                self.draw_permissions_page(ui, trigger_retry, trigger_publish_save);
+                self.draw_permissions_page(
+                    ui,
+                    trigger_retry,
+                    trigger_publish_save,
+                    trigger_auto_fill_questionnaire,
+                );
             }
             SettingsPage::Communication => {
                 self.draw_communication_page(ui, trigger_retry, trigger_publish_save);
@@ -2013,7 +2732,7 @@ impl Editor {
                 self.draw_security_page(ui, trigger_retry, trigger_publish_save);
             }
             SettingsPage::Monetization => {
-                self.draw_monetization_page(ui, trigger_retry, trigger_publish_save, save_dev_product);
+                self.draw_monetization_page(ui, trigger_retry, trigger_publish_save, mon_actions);
             }
             SettingsPage::World => {
                 self.draw_world_page(ui);
@@ -2130,6 +2849,7 @@ impl Editor {
         trigger_publish_save: &mut bool,
         pick_icon: &mut bool,
         pick_thumb: &mut bool,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
@@ -2140,6 +2860,9 @@ impl Editor {
         let mut clear_pending_icon = false;
         let mut remove_pending_thumb: Option<usize> = None;
         let mut open_url: Option<String> = None;
+        let q_busy = self.game_settings.questionnaire_busy;
+        let q_status = self.game_settings.questionnaire_status.clone();
+        let mut q_confirm = self.game_settings.confirm_refill_questionnaire;
 
         let name_mod = self.game_settings.name_moderated_err;
         let desc_mod = self.game_settings.desc_moderated_err;
@@ -2422,36 +3145,113 @@ impl Editor {
                                 });
                         });
                         ui.add_space(6.0);
+                        let maturity = snap
+                            .guidelines
+                            .as_ref()
+                            .map(|g| {
+                                if !g.display_name.is_empty() {
+                                    g.display_name.clone()
+                                } else {
+                                    g.content_maturity.clone()
+                                }
+                            })
+                            .filter(|s| !is_unrated_label(s))
+                            .unwrap_or_else(|| "Unrated".into());
+                        let is_unrated = is_unrated_label(&maturity);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Content Maturity:").size(12.0).color(theme::text_dim()));
-                            let maturity = snap
-                                .guidelines
-                                .as_ref()
-                                .map(|g| {
-                                    if !g.display_name.is_empty() {
-                                        g.display_name.clone()
-                                    } else {
-                                        g.content_maturity.clone()
-                                    }
-                                })
-                                .filter(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "unknown" | "unrated" | "na"))
-                                .unwrap_or_else(|| "Unrated".into());
-                            let col = if maturity.eq_ignore_ascii_case("unrated") {
+                            let col = if is_unrated {
                                 theme::warn()
                             } else {
                                 STUDIO_GREEN
                             };
-                            ui.label(RichText::new(maturity).size(12.0).strong().color(col));
+                            ui.label(RichText::new(&maturity).size(12.0).strong().color(col));
                         });
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("Manage Genre ↗").clicked() {
                                 open_url = Some(creator_hub::configure(origin.universe_id));
                             }
                             if ui.button("Maturity Questionnaire ↗").clicked() {
                                 open_url = Some(creator_hub::questionnaire(origin.universe_id));
                             }
+                            if q_busy {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Auto-filling…")
+                                        .size(12.0)
+                                        .color(theme::text_dim()),
+                                );
+                            } else {
+                                let fill_btn = egui::Button::new(
+                                    RichText::new("Auto-Fill Questionnaires")
+                                        .size(12.0)
+                                        .color(if snap.can_manage_config {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::text_dim()
+                                        }),
+                                )
+                                .fill(if snap.can_manage_config {
+                                    STUDIO_BLUE
+                                } else {
+                                    theme::panel_alt()
+                                })
+                                .corner_radius(CornerRadius::same(4));
+                                let resp = ui
+                                    .add_enabled(snap.can_manage_config, fill_btn)
+                                    .on_hover_text(
+                                        "Automatically answers, submits, and publishes all Maturity & Compliance questionnaires (including IARC and Roblox questions) with Minimal / All-Ages answers.",
+                                    );
+                                if resp.clicked() {
+                                    if is_unrated {
+                                        *trigger_auto_fill_questionnaire = true;
+                                    } else {
+                                        q_confirm = !q_confirm;
+                                    }
+                                }
+                            }
                         });
+                        if q_confirm && !q_busy {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Overwrite current '{maturity}' rating with Minimal?"
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::warn()),
+                                );
+                                if ui.button("Confirm Auto-Fill").clicked() {
+                                    q_confirm = false;
+                                    *trigger_auto_fill_questionnaire = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    q_confirm = false;
+                                }
+                            });
+                        }
+                        if let Some(status) = &q_status {
+                            ui.add_space(6.0);
+                            match status {
+                                Ok(msg) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(msg).size(11.5).color(STUDIO_GREEN),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err).size(11.5).color(theme::error()),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            }
+                        }
                     });
             });
 
@@ -2564,6 +3364,7 @@ impl Editor {
             });
         }
 
+        self.game_settings.confirm_refill_questionnaire = q_confirm;
         if clear_pending_icon {
             self.game_settings.pending_icon = None;
             self.game_settings.pending_icon_tex = None;
@@ -2587,6 +3388,7 @@ impl Editor {
         ui: &mut egui::Ui,
         trigger_retry: &mut bool,
         trigger_publish_save: &mut bool,
+        trigger_auto_fill_questionnaire: &mut bool,
     ) {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
@@ -2594,6 +3396,8 @@ impl Editor {
         let origin = self.game.doc.cloud.clone().unwrap();
         let snap = self.game_settings.snapshot.clone().unwrap();
         let mut open_url: Option<String> = None;
+        let q_busy = self.game_settings.questionnaire_busy;
+        let q_status = self.game_settings.questionnaire_status.clone();
 
         if let Some(d) = self.game_settings.cloud_draft.as_mut() {
             setting_row(ui, "Playability", |ui| {
@@ -2637,8 +3441,56 @@ impl Editor {
                 }
 
                 if !snap.config.is_active && d.playability.is_active() {
-                    if link_button(ui, "Content rating questionnaire ↗") {
-                        open_url = Some(creator_hub::questionnaire(origin.universe_id));
+                    ui.horizontal_wrapped(|ui| {
+                        if link_button(ui, "Content rating questionnaire ↗") {
+                            open_url = Some(creator_hub::questionnaire(origin.universe_id));
+                        }
+                        if q_busy {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Auto-filling…")
+                                    .size(12.0)
+                                    .color(theme::text_dim()),
+                            );
+                        } else if snap.can_manage_config {
+                            let fill_btn = egui::Button::new(
+                                RichText::new("Auto-Fill Questionnaires")
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(STUDIO_BLUE)
+                            .corner_radius(CornerRadius::same(4));
+                            if ui
+                                .add(fill_btn)
+                                .on_hover_text(
+                                    "Automatically answers, submits, and publishes all Maturity & Compliance questionnaires with Minimal / All-Ages answers.",
+                                )
+                                .clicked()
+                            {
+                                *trigger_auto_fill_questionnaire = true;
+                            }
+                        }
+                    });
+                    if let Some(status) = &q_status {
+                        ui.add_space(4.0);
+                        match status {
+                            Ok(msg) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).size(11.5).color(STUDIO_GREEN),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            Err(err) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err).size(11.5).color(theme::error()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
                     }
                 } else if snap.config.is_active && !d.playability.is_active() {
                     ui.add_space(4.0);
@@ -2742,7 +3594,7 @@ impl Editor {
         let snap = self.game_settings.snapshot.clone().unwrap();
         let mut open_url: Option<&'static str> = None;
 
-        if !snap.communication.user_avatar_chat_enabled {
+        if snap.communication.user_settings_loaded && !snap.communication.user_avatar_chat_enabled {
             Self::draw_warning_banner(
                 ui,
                 "Your Roblox account does not currently have Avatar Chat / Voice enabled (`voice/v1/settings`).",
@@ -3211,142 +4063,450 @@ impl Editor {
         ui: &mut egui::Ui,
         trigger_retry: &mut bool,
         trigger_publish_save: &mut bool,
-        save_dev_product: &mut Option<DevProductDraft>,
+        actions: &mut MonetizationActions,
     ) {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
         }
-        let origin = self.game.doc.cloud.clone().unwrap();
-        let snap = self.game_settings.snapshot.clone().unwrap();
-        let tax_rate = snap.monetization.tax_rate;
-        let min_fee = snap.monetization.minimum_fee;
-        let vip_cooldown = self.game_settings.vip_cooldown_err.clone();
-        let mut open_url: Option<String> = None;
+        let Some(universe_id) = self.game.doc.cloud.as_ref().map(|o| o.universe_id) else {
+            return;
+        };
+        let Some(snap_ref) = self.game_settings.snapshot.as_ref() else {
+            return;
+        };
+        let tax_rate = snap_ref.monetization.tax_rate;
+        let min_fee = snap_ref.monetization.minimum_fee;
+        let active_vip_servers = snap_ref.monetization.active_vip_servers;
+        let active_vip_subscriptions = snap_ref.monetization.active_vip_subscriptions;
+        let rewarded_ads_eligible = snap_ref.monetization.rewarded_ads_eligible;
+        let can_manage_config = snap_ref.can_manage_config;
+        let was_allow_private_servers = self
+            .game_settings
+            .cloud_base
+            .as_ref()
+            .map(|b| b.allow_private_servers)
+            .unwrap_or(snap_ref.config.allow_private_servers);
 
-        if let Some(d) = self.game_settings.cloud_draft.as_mut() {
-            // Paid Access
-            setting_row(ui, "Paid Access", |ui| {
-                toggle_row(
-                    ui,
-                    &mut d.is_for_sale,
-                    "Require players to purchase access with Robux before playing.",
-                );
-                if d.is_for_sale {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Price (Robux):");
-                        ui.add(egui::TextEdit::singleline(&mut d.price_text).desired_width(90.0));
-                        ui.label(RichText::new("(25 – 1,000)").size(11.5).color(theme::text_dim()));
-                    });
-                    if let Some(price) = d.parsed_price().filter(|&p| (25..=1000).contains(&p)) {
-                        let fee = ((price as f64 * tax_rate).round() as u64).max(min_fee);
-                        let earn = price.saturating_sub(fee);
+        let mut open_url: Option<String> = None;
+        let mut ask_disable_private_servers = false;
+        let mut need_thumbs: Vec<u64> = Vec::new();
+
+        {
+            let vip_cooldown = self.game_settings.vip_cooldown_err.as_deref();
+            if let Some(d) = self.game_settings.cloud_draft.as_mut() {
+                // 1. Paid Access
+                setting_row(ui, "Paid Access", |ui| {
+                    toggle_row(
+                        ui,
+                        &mut d.is_for_sale,
+                        "Require players to purchase access with Robux before playing.",
+                    );
+                    if d.is_for_sale {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Price (Robux):");
+                            ui.add(egui::TextEdit::singleline(&mut d.price_text).desired_width(90.0));
+                            ui.label(RichText::new("(25 – 1,000)").size(11.5).color(theme::text_dim()));
+                        });
+                        match validate_paid_access_price(&d.price_text) {
+                            Ok(price) => {
+                                let (fee, earn) = marketplace_fee_and_earnings(price, tax_rate, min_fee);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} per sale",
+                                        tax_rate * 100.0
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                                );
+                            }
+                            Err(_) => {
+                                ui.label(
+                                    RichText::new("Enter a valid Robux price between 25 and 1,000.")
+                                        .size(11.5)
+                                        .color(theme::error()),
+                                );
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // 2. Private Servers (VIP Servers)
+                setting_row(ui, "Private Servers", |ui| {
+                    let prev_private = d.allow_private_servers;
+                    toggle_row(
+                        ui,
+                        &mut d.allow_private_servers,
+                        "Allow players to create private servers for themselves and their friends.",
+                    );
+                    let has_active_vip = active_vip_servers > 0 || active_vip_subscriptions > 0;
+                    if prev_private
+                        && !d.allow_private_servers
+                        && was_allow_private_servers
+                        && has_active_vip
+                    {
+                        d.allow_private_servers = true;
+                        ask_disable_private_servers = true;
+                    }
+                    if !d.allow_private_servers && was_allow_private_servers && has_active_vip {
+                        ui.add_space(6.0);
+                        Self::draw_warning_banner(
+                            ui,
+                            &format!(
+                                "Turning off Private Servers will cancel {active_vip_subscriptions} active subscription(s) and shut down {active_vip_servers} active server(s) when you Save."
+                            ),
+                        );
+                    }
+                    if d.allow_private_servers {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Monthly Price (Robux):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut d.private_server_price_text)
+                                    .desired_width(90.0),
+                            );
+                            ui.label(
+                                RichText::new("(0 = Free, or ≥ 10)")
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                            );
+                        });
+                        match validate_private_server_price(&d.private_server_price_text) {
+                            Ok(0) => {
+                                ui.label(
+                                    RichText::new("Free private servers.")
+                                        .size(11.5)
+                                        .color(STUDIO_GREEN),
+                                );
+                            }
+                            Ok(price) => {
+                                let (fee, earn) = marketplace_fee_and_earnings(price, tax_rate, min_fee);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} / month",
+                                        tax_rate * 100.0
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                                );
+                            }
+                            Err(_) => {
+                                ui.label(
+                                    RichText::new("Price must be 0 (Free) or at least 10 Robux.")
+                                        .size(11.5)
+                                        .color(theme::error()),
+                                );
+                            }
+                        }
+                    }
+                    if has_active_vip {
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
-                                "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} per sale",
-                                tax_rate * 100.0
+                                "Active private servers: {active_vip_servers}  ·  Active subscriptions: {active_vip_subscriptions}"
                             ))
                             .size(11.5)
                             .color(theme::text_dim()),
                         );
-                    } else {
-                        ui.label(
-                            RichText::new("Enter a valid Robux price between 25 and 1,000.")
-                                .size(11.5)
-                                .color(theme::error()),
-                        );
                     }
-                }
-            });
+                    if let Some(cool) = vip_cooldown {
+                        ui.label(RichText::new(cool).size(11.5).color(theme::error()));
+                    }
+                    ui.add_space(4.0);
+                    if link_button(ui, "Manage Private Servers ↗") {
+                        open_url = Some(creator_hub::private_servers(universe_id));
+                    }
+                });
 
-            ui.add_space(14.0);
+                ui.add_space(14.0);
 
-            // Private Servers
-            setting_row(ui, "Private Servers", |ui| {
-                toggle_row(
-                    ui,
-                    &mut d.allow_private_servers,
-                    "Allow players to create private servers for themselves and their friends.",
-                );
-                if d.allow_private_servers {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Monthly Price (Robux):");
-                        ui.add(egui::TextEdit::singleline(&mut d.private_server_price_text).desired_width(90.0));
-                        ui.label(RichText::new("(0 = Free, or ≥ 10)").size(11.5).color(theme::text_dim()));
+                // Rewarded On-Demand Ads
+                setting_row(ui, "Rewarded Ads", |ui| {
+                    ui.add_enabled_ui(rewarded_ads_eligible != Some(false), |ui| {
+                        toggle_row(
+                            ui,
+                            &mut d.allow_rewarded_ads,
+                            "Allow players to opt in to rewarded video ads for in-experience rewards.",
+                        );
                     });
-                    if let Some(price) = d.parsed_private_server_price() {
-                        if price == 0 {
-                            ui.label(RichText::new("Free private servers.").size(11.5).color(STUDIO_GREEN));
-                        } else if price >= 10 {
-                            let fee = ((price as f64 * tax_rate).round() as u64).max(min_fee);
-                            let earn = price.saturating_sub(fee);
-                            ui.label(
-                                RichText::new(format!(
-                                    "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} / month",
-                                    tax_rate * 100.0
-                                ))
+                    if rewarded_ads_eligible == Some(false) {
+                        ui.label(
+                            RichText::new("This experience does not currently meet Roblox's rewarded ads eligibility criteria.")
                                 .size(11.5)
                                 .color(theme::text_dim()),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new("Price must be 0 (Free) or at least 10 Robux.")
-                                    .size(11.5)
-                                    .color(theme::error()),
-                            );
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("Enter a valid number (0 for Free, or ≥ 10).")
-                                .size(11.5)
-                                .color(theme::error()),
                         );
                     }
-                }
-                if snap.monetization.active_vip_servers > 0 || snap.monetization.active_vip_subscriptions > 0 {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Active private servers: {}  ·  Active subscriptions: {}",
-                            snap.monetization.active_vip_servers, snap.monetization.active_vip_subscriptions
-                        ))
-                        .size(11.5)
-                        .color(theme::text_dim()),
-                    );
-                }
-                if let Some(cool) = &vip_cooldown {
-                    ui.label(RichText::new(cool).size(11.5).color(theme::error()));
-                }
-            });
-
-            ui.add_space(14.0);
-
-            // Rewarded On-Demand Ads
-            setting_row(ui, "Rewarded Ads", |ui| {
-                let eligible = snap.monetization.rewarded_ads_eligible;
-                ui.add_enabled_ui(eligible != Some(false), |ui| {
-                    toggle_row(
-                        ui,
-                        &mut d.allow_rewarded_ads,
-                        "Allow players to opt in to rewarded video ads for in-experience rewards.",
-                    );
                 });
-                if eligible == Some(false) {
-                    ui.label(
-                        RichText::new("This experience does not currently meet Roblox's rewarded ads eligibility criteria.")
-                            .size(11.5)
-                            .color(theme::text_dim()),
-                    );
-                }
-            });
+            }
+        }
+
+        if ask_disable_private_servers {
+            self.game_settings.confirm_disable_private_servers = true;
         }
 
         ui.add_space(16.0);
         ui.separator();
         ui.add_space(12.0);
 
-        // Developer Products
+        // 3. Game Passes (Dev Passes)
+        section_heading(ui, "Game Passes", "One-time permanent passes and perks for players");
+        ui.add_space(6.0);
+        let mut edit_gp: Option<GamePass> = None;
+        let mut new_gp = false;
+
+        egui::Frame::NONE
+            .fill(theme::panel_dark())
+            .stroke(Stroke::new(1.0, theme::divider()))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let passes = self
+                    .game_settings
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.monetization.game_passes.as_slice())
+                    .unwrap_or(&[]);
+                if passes.is_empty() {
+                    ui.label(RichText::new("No game passes yet.").size(12.0).color(theme::text_dim()));
+                } else {
+                    let remote_textures = &self.game_settings.remote_textures;
+                    let remote_requested = &self.game_settings.remote_requested;
+                    let copied_id = &mut self.game_settings.copied_id;
+                    egui::Grid::new("gs_game_passes")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing([12.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Icon").strong().size(12.0));
+                            ui.label(RichText::new("ID").strong().size(12.0));
+                            ui.label(RichText::new("Name").strong().size(12.0));
+                            ui.label(RichText::new("Price").strong().size(12.0));
+                            ui.label(RichText::new("Status").strong().size(12.0));
+                            ui.label(RichText::new("Action").strong().size(12.0));
+                            ui.end_row();
+                            for gp in passes {
+                                let tex = gp.icon_image_asset_id.and_then(|id| {
+                                    if id > 0
+                                        && !remote_textures.contains_key(&id)
+                                        && !remote_requested.contains_key(&id)
+                                    {
+                                        need_thumbs.push(id);
+                                    }
+                                    remote_textures.get(&id)
+                                });
+                                draw_monetization_icon(ui, tex, "coin");
+                                let id_str = gp.id.to_string();
+                                draw_copyable_id(ui, &id_str, "Game Pass", copied_id);
+                                let name_resp = ui.label(RichText::new(&gp.name).size(12.0));
+                                if !gp.description.is_empty() {
+                                    name_resp.on_hover_text(&gp.description);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if gp.is_for_sale {
+                                        let price = gp.price_in_robux.unwrap_or(0);
+                                        ui.label(RichText::new(format!("R$ {price}")).size(12.0));
+                                    } else {
+                                        ui.label(RichText::new("Off Sale").size(12.0).color(theme::text_dim()));
+                                    }
+                                    if gp.is_regional_pricing_enabled {
+                                        draw_regional_pill(ui);
+                                    }
+                                });
+                                let (st_lbl, st_col) = if gp.is_for_sale {
+                                    ("For Sale", STUDIO_GREEN)
+                                } else {
+                                    ("Off Sale", theme::text_dim())
+                                };
+                                ui.label(RichText::new(st_lbl).size(11.5).color(st_col));
+                                if ui
+                                    .add_enabled_ui(can_manage_config, |ui| ui.small_button("Edit"))
+                                    .inner
+                                    .clicked()
+                                {
+                                    edit_gp = Some(gp.clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            can_manage_config,
+                            egui::Button::new("+ Create Game Pass")
+                                .fill(theme::panel_alt())
+                                .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                    {
+                        new_gp = true;
+                    }
+                    if link_button(ui, "Open Passes on Creator Hub ↗") {
+                        open_url = Some(creator_hub::passes(universe_id));
+                    }
+                });
+            });
+
+        if let Some(gp) = edit_gp {
+            self.game_settings.game_pass_draft = Some(GamePassDraft {
+                game_pass_id: Some(gp.id),
+                old_icon_asset_id: gp.icon_image_asset_id,
+                name: gp.name,
+                description: gp.description,
+                is_for_sale: gp.is_for_sale,
+                price_text: gp.price_in_robux.map(|p| p.to_string()).unwrap_or_else(|| "50".into()),
+                is_regional_pricing_enabled: gp.is_regional_pricing_enabled,
+                icon: None,
+                error: None,
+                busy: false,
+            });
+        } else if new_gp {
+            self.game_settings.game_pass_draft = Some(GamePassDraft {
+                game_pass_id: None,
+                old_icon_asset_id: None,
+                name: String::new(),
+                description: String::new(),
+                is_for_sale: true,
+                price_text: "50".into(),
+                is_regional_pricing_enabled: false,
+                icon: None,
+                error: None,
+                busy: false,
+            });
+        }
+
+        if let Some(gp) = self.game_settings.game_pass_draft.as_mut() {
+            ui.add_space(8.0);
+            let mut close_gp = false;
+            egui::Frame::NONE
+                .fill(theme::panel_dark())
+                .stroke(Stroke::new(1.0, STUDIO_BLUE))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let title = if gp.game_pass_id.is_some() {
+                        "Edit Game Pass"
+                    } else {
+                        "New Game Pass"
+                    };
+                    ui.label(RichText::new(title).strong().size(13.0));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut gp.name)
+                                .desired_width(240.0)
+                                .hint_text("Up to 50 characters"),
+                        );
+                        let nlen = gp.name.chars().count();
+                        let col = if nlen > NAME_LIMIT { theme::error() } else { theme::text_dim() };
+                        ui.label(RichText::new(format!("{nlen}/{NAME_LIMIT}")).size(11.0).color(col));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Description:");
+                        ui.add(egui::TextEdit::singleline(&mut gp.description).desired_width(340.0));
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut gp.is_for_sale, "For Sale");
+                        ui.add_space(8.0);
+                        ui.label("Price (R$):");
+                        ui.add_enabled(
+                            gp.is_for_sale,
+                            egui::TextEdit::singleline(&mut gp.price_text).desired_width(80.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut gp.is_regional_pricing_enabled, "Regional Pricing");
+                    });
+                    if gp.is_for_sale {
+                        match gp.price_text.trim().parse::<u64>() {
+                            Ok(price) if price >= 1 => {
+                                let (fee, earn) = marketplace_fee_and_earnings(price, tax_rate, min_fee);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} per sale",
+                                        tax_rate * 100.0
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                                );
+                            }
+                            _ => {
+                                ui.label(
+                                    RichText::new("Price must be at least 1 Robux when For Sale.")
+                                        .size(11.5)
+                                        .color(theme::error()),
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !gp.busy,
+                                egui::Button::new("Upload Icon…")
+                                    .fill(theme::panel_alt())
+                                    .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            actions.pick_icon = Some(IconPickTarget::GamePass);
+                        }
+                        if let Some(icon) = &gp.icon {
+                            ui.label(RichText::new(&icon.filename).size(11.5).color(theme::text()));
+                            if ui.small_button("Clear").clicked() {
+                                gp.icon = None;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Optional (PNG, JPG, BMP, TGA)")
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                            );
+                        }
+                    });
+                    if let Some(e) = &gp.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(theme::error()));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let valid = validate_game_pass_draft(&gp.name, gp.is_for_sale, &gp.price_text).is_ok();
+                        if ui
+                            .add_enabled(
+                                valid && !gp.busy,
+                                egui::Button::new(RichText::new("Save Game Pass").color(Color32::WHITE))
+                                    .fill(STUDIO_BLUE)
+                                    .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            actions.save_game_pass = Some(gp.clone());
+                        }
+                        if ui.add_enabled(!gp.busy, egui::Button::new("Cancel")).clicked() {
+                            close_gp = true;
+                        }
+                        if gp.busy {
+                            ui.spinner();
+                        }
+                    });
+                });
+            if close_gp {
+                self.game_settings.game_pass_draft = None;
+            }
+        }
+
+        ui.add_space(14.0);
+
+        // 4. Developer Products
         section_heading(ui, "Developer Products", "Consumable in-experience purchases");
         ui.add_space(6.0);
         let mut edit_dp: Option<DeveloperProduct> = None;
@@ -3359,24 +4519,62 @@ impl Editor {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if snap.monetization.dev_products.is_empty() {
+                let products = self
+                    .game_settings
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.monetization.dev_products.as_slice())
+                    .unwrap_or(&[]);
+                if products.is_empty() {
                     ui.label(RichText::new("No developer products yet.").size(12.0).color(theme::text_dim()));
                 } else {
+                    let remote_textures = &self.game_settings.remote_textures;
+                    let remote_requested = &self.game_settings.remote_requested;
+                    let copied_id = &mut self.game_settings.copied_id;
                     egui::Grid::new("gs_dev_products")
-                        .num_columns(4)
+                        .num_columns(5)
                         .striped(true)
-                        .spacing([14.0, 5.0])
+                        .spacing([12.0, 5.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("ID").strong().size(12.0));
+                            ui.label(RichText::new("Icon").strong().size(12.0));
+                            ui.label(RichText::new("Product ID").strong().size(12.0));
                             ui.label(RichText::new("Name").strong().size(12.0));
                             ui.label(RichText::new("Price").strong().size(12.0));
                             ui.label(RichText::new("Action").strong().size(12.0));
                             ui.end_row();
-                            for p in &snap.monetization.dev_products {
-                                ui.label(RichText::new(p.product_id.to_string()).monospace().size(12.0));
-                                ui.label(RichText::new(&p.name).size(12.0));
-                                ui.label(RichText::new(format!("R$ {}", p.price_in_robux)).size(12.0));
-                                if ui.small_button("Edit").clicked() {
+                            for p in products {
+                                let tex = p.icon_image_asset_id.and_then(|id| {
+                                    if id > 0
+                                        && !remote_textures.contains_key(&id)
+                                        && !remote_requested.contains_key(&id)
+                                    {
+                                        need_thumbs.push(id);
+                                    }
+                                    remote_textures.get(&id)
+                                });
+                                draw_monetization_icon(ui, tex, "coin");
+                                let id_str = p.product_id.to_string();
+                                draw_copyable_id(ui, &id_str, "Product", copied_id);
+                                let name_resp = ui.label(RichText::new(&p.name).size(12.0));
+                                if !p.description.is_empty() {
+                                    name_resp.on_hover_text(&p.description);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if p.is_for_sale {
+                                        ui.label(RichText::new(format!("R$ {}", p.price_in_robux)).size(12.0));
+                                    } else {
+                                        ui.label(RichText::new("Off Sale").size(12.0).color(theme::text_dim()));
+                                    }
+                                    if p.is_regional_pricing_enabled {
+                                        draw_regional_pill(ui);
+                                    }
+                                });
+                                if ui
+                                    .add_enabled_ui(can_manage_config, |ui| ui.small_button("Edit"))
+                                    .inner
+                                    .clicked()
+                                {
                                     edit_dp = Some(p.clone());
                                 }
                                 ui.end_row();
@@ -3386,7 +4584,8 @@ impl Editor {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add(
+                        .add_enabled(
+                            can_manage_config,
                             egui::Button::new("+ Create Developer Product")
                                 .fill(theme::panel_alt())
                                 .corner_radius(CornerRadius::same(4)),
@@ -3396,7 +4595,7 @@ impl Editor {
                         new_dp = true;
                     }
                     if link_button(ui, "Open on Creator Hub ↗") {
-                        open_url = Some(creator_hub::developer_products(origin.universe_id));
+                        open_url = Some(creator_hub::developer_products(universe_id));
                     }
                 });
             });
@@ -3404,18 +4603,28 @@ impl Editor {
         if let Some(p) = edit_dp {
             self.game_settings.dev_product_draft = Some(DevProductDraft {
                 product_id: Some(p.product_id),
+                old_icon_asset_id: p.icon_image_asset_id,
                 name: p.name,
                 price_text: p.price_in_robux.to_string(),
                 description: p.description,
+                is_for_sale: p.is_for_sale,
+                is_regional_pricing_enabled: p.is_regional_pricing_enabled,
+                store_page_enabled: p.store_page_enabled,
+                icon: None,
                 error: None,
                 busy: false,
             });
         } else if new_dp {
             self.game_settings.dev_product_draft = Some(DevProductDraft {
                 product_id: None,
+                old_icon_asset_id: None,
                 name: String::new(),
                 price_text: "50".into(),
                 description: String::new(),
+                is_for_sale: true,
+                is_regional_pricing_enabled: false,
+                store_page_enabled: false,
+                icon: None,
                 error: None,
                 busy: false,
             });
@@ -3440,21 +4649,89 @@ impl Editor {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Name:");
-                        ui.add(egui::TextEdit::singleline(&mut dp.name).desired_width(220.0));
-                        ui.label("Price (R$):");
-                        ui.add(egui::TextEdit::singleline(&mut dp.price_text).desired_width(80.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dp.name)
+                                .desired_width(240.0)
+                                .hint_text("Up to 50 characters"),
+                        );
+                        let nlen = dp.name.chars().count();
+                        let col = if nlen > NAME_LIMIT { theme::error() } else { theme::text_dim() };
+                        ui.label(RichText::new(format!("{nlen}/{NAME_LIMIT}")).size(11.0).color(col));
                     });
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("Description:");
                         ui.add(egui::TextEdit::singleline(&mut dp.description).desired_width(340.0));
                     });
-                    if let Some(e) = &dp.error {
-                        ui.label(RichText::new(e).size(11.5).color(theme::error()));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(&mut dp.is_for_sale, "For Sale");
+                        ui.add_space(8.0);
+                        ui.label("Price (R$):");
+                        ui.add_enabled(
+                            dp.is_for_sale,
+                            egui::TextEdit::singleline(&mut dp.price_text).desired_width(80.0),
+                        );
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut dp.is_regional_pricing_enabled, "Regional Pricing");
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut dp.store_page_enabled, "Store Page");
+                    });
+                    if dp.is_for_sale {
+                        match dp.price_text.trim().parse::<u64>() {
+                            Ok(price) if price >= 1 => {
+                                let (fee, earn) = marketplace_fee_and_earnings(price, tax_rate, min_fee);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Marketplace fee ({:.0}%): R$ {fee}  ·  You earn: R$ {earn} per sale",
+                                        tax_rate * 100.0
+                                    ))
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                                );
+                            }
+                            _ => {
+                                ui.label(
+                                    RichText::new("Price must be at least 1 Robux when For Sale.")
+                                        .size(11.5)
+                                        .color(theme::error()),
+                                );
+                            }
+                        }
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let valid = !dp.name.trim().is_empty() && dp.price_text.trim().parse::<u64>().is_ok();
+                        if ui
+                            .add_enabled(
+                                !dp.busy,
+                                egui::Button::new("Upload Icon…")
+                                    .fill(theme::panel_alt())
+                                    .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            actions.pick_icon = Some(IconPickTarget::DevProduct);
+                        }
+                        if let Some(icon) = &dp.icon {
+                            ui.label(RichText::new(&icon.filename).size(11.5).color(theme::text()));
+                            if ui.small_button("Clear").clicked() {
+                                dp.icon = None;
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("Optional (PNG, JPG, BMP, TGA)")
+                                    .size(11.5)
+                                    .color(theme::text_dim()),
+                            );
+                        }
+                    });
+                    if let Some(e) = &dp.error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(theme::error()));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let valid = validate_dev_product_draft(&dp.name, dp.is_for_sale, &dp.price_text).is_ok();
                         if ui
                             .add_enabled(
                                 valid && !dp.busy,
@@ -3464,7 +4741,7 @@ impl Editor {
                             )
                             .clicked()
                         {
-                            *save_dev_product = Some(dp.clone());
+                            actions.save_dev_product = Some(dp.clone());
                         }
                         if ui.add_enabled(!dp.busy, egui::Button::new("Cancel")).clicked() {
                             close_dp = true;
@@ -3481,8 +4758,8 @@ impl Editor {
 
         ui.add_space(14.0);
 
-        // Badges summary
-        section_heading(ui, "Badges", "Read-only overview — create & edit badges on Creator Hub");
+        // 5. Experience Subscriptions
+        section_heading(ui, "Experience Subscriptions", "Recurring subscriptions for players");
         ui.add_space(6.0);
         egui::Frame::NONE
             .fill(theme::panel_dark())
@@ -3491,36 +4768,310 @@ impl Editor {
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if snap.monetization.badges.is_empty() {
-                    ui.label(RichText::new("No badges found for this experience.").size(12.0).color(theme::text_dim()));
+                let subs = self
+                    .game_settings
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.monetization.subscriptions.as_slice())
+                    .unwrap_or(&[]);
+                if subs.is_empty() {
+                    ui.label(
+                        RichText::new("No experience subscriptions configured yet.")
+                            .size(12.0)
+                            .color(theme::text_dim()),
+                    );
                 } else {
-                    egui::Grid::new("gs_badges_table")
-                        .num_columns(3)
+                    let copied_id = &mut self.game_settings.copied_id;
+                    egui::Grid::new("gs_subscriptions")
+                        .num_columns(5)
                         .striped(true)
-                        .spacing([14.0, 4.0])
+                        .spacing([12.0, 5.0])
                         .show(ui, |ui| {
                             ui.label(RichText::new("ID").strong().size(12.0));
                             ui.label(RichText::new("Name").strong().size(12.0));
+                            ui.label(RichText::new("Price").strong().size(12.0));
+                            ui.label(RichText::new("Period").strong().size(12.0));
                             ui.label(RichText::new("Status").strong().size(12.0));
                             ui.end_row();
-                            for b in &snap.monetization.badges {
-                                ui.label(RichText::new(b.id.to_string()).monospace().size(12.0));
-                                ui.label(RichText::new(&b.name).size(12.0));
+                            for sub in subs {
+                                draw_copyable_id(ui, &sub.id, "Subscription", copied_id);
+                                let name_resp = ui.label(RichText::new(&sub.name).size(12.0));
+                                if !sub.description.is_empty() {
+                                    name_resp.on_hover_text(&sub.description);
+                                }
+                                let price_label = if !sub.display_price.is_empty() {
+                                    Cow::Borrowed(sub.display_price.as_str())
+                                } else if let Some(robux) = sub.price_in_robux {
+                                    Cow::Owned(format!("R$ {robux}"))
+                                } else if !sub.price_tier.is_empty() {
+                                    Cow::Borrowed(sub.price_tier.as_str())
+                                } else {
+                                    Cow::Borrowed("—")
+                                };
+                                ui.label(RichText::new(price_label.as_ref()).size(12.0));
+                                let period = if sub.period.is_empty() { "—" } else { sub.period.as_str() };
+                                ui.label(RichText::new(period).size(12.0));
+                                let (st_lbl, st_col) = if sub.active {
+                                    ("Active", STUDIO_GREEN)
+                                } else if !sub.state.is_empty() {
+                                    (sub.state.as_str(), theme::text_dim())
+                                } else {
+                                    ("Inactive", theme::text_dim())
+                                };
+                                ui.label(RichText::new(st_lbl).size(11.5).color(st_col));
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(6.0);
+                if link_button(ui, "Manage Subscriptions on Creator Hub ↗") {
+                    open_url = Some(creator_hub::subscriptions(universe_id));
+                }
+            });
+
+        ui.add_space(14.0);
+
+        // 6. Badges (Create & Edit on native; read-only on wasm32)
+        #[cfg(not(target_arch = "wasm32"))]
+        section_heading(
+            ui,
+            "Badges",
+            "Create and edit experience badges (free daily quota; paid badges on Creator Hub)",
+        );
+        #[cfg(target_arch = "wasm32")]
+        section_heading(
+            ui,
+            "Badges",
+            "Read-only overview on Web — create & edit badges on Creator Hub",
+        );
+        ui.add_space(6.0);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut edit_badge: Option<ExperienceBadge> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut new_badge = false;
+
+        egui::Frame::NONE
+            .fill(theme::panel_dark())
+            .stroke(Stroke::new(1.0, theme::divider()))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let badges = self
+                    .game_settings
+                    .snapshot
+                    .as_ref()
+                    .map(|s| s.monetization.badges.as_slice())
+                    .unwrap_or(&[]);
+                if badges.is_empty() {
+                    ui.label(
+                        RichText::new("No badges found for this experience.")
+                            .size(12.0)
+                            .color(theme::text_dim()),
+                    );
+                } else {
+                    let remote_textures = &self.game_settings.remote_textures;
+                    let remote_requested = &self.game_settings.remote_requested;
+                    let copied_id = &mut self.game_settings.copied_id;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let cols = 5;
+                    #[cfg(target_arch = "wasm32")]
+                    let cols = 4;
+                    egui::Grid::new("gs_badges_table")
+                        .num_columns(cols)
+                        .striped(true)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Icon").strong().size(12.0));
+                            ui.label(RichText::new("ID").strong().size(12.0));
+                            ui.label(RichText::new("Name").strong().size(12.0));
+                            ui.label(RichText::new("Status").strong().size(12.0));
+                            #[cfg(not(target_arch = "wasm32"))]
+                            ui.label(RichText::new("Action").strong().size(12.0));
+                            ui.end_row();
+                            for b in badges {
+                                let tex = if b.icon_image_id > 0 {
+                                    if !remote_textures.contains_key(&b.icon_image_id)
+                                        && !remote_requested.contains_key(&b.icon_image_id)
+                                    {
+                                        need_thumbs.push(b.icon_image_id);
+                                    }
+                                    remote_textures.get(&b.icon_image_id)
+                                } else {
+                                    None
+                                };
+                                draw_monetization_icon(ui, tex, "award");
+                                let id_str = b.id.to_string();
+                                draw_copyable_id(ui, &id_str, "Badge", copied_id);
+                                let name_resp = ui.label(RichText::new(&b.name).size(12.0));
+                                if !b.description.is_empty() {
+                                    name_resp.on_hover_text(&b.description);
+                                }
                                 let (lbl, col) = if b.enabled {
                                     ("Enabled", STUDIO_GREEN)
                                 } else {
                                     ("Disabled", theme::text_dim())
                                 };
                                 ui.label(RichText::new(lbl).size(11.5).color(col));
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if ui
+                                    .add_enabled_ui(can_manage_config, |ui| ui.small_button("Edit"))
+                                    .inner
+                                    .clicked()
+                                {
+                                    edit_badge = Some(b.clone());
+                                }
                                 ui.end_row();
                             }
                         });
                 }
-                ui.add_space(6.0);
-                if link_button(ui, "Manage Badges on Creator Hub ↗") {
-                    open_url = Some(creator_hub::badges(origin.universe_id));
-                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if ui
+                        .add_enabled(
+                            can_manage_config,
+                            egui::Button::new("+ Create Badge")
+                                .fill(theme::panel_alt())
+                                .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                    {
+                        new_badge = true;
+                    }
+                    if link_button(ui, "Manage Badges on Creator Hub ↗") {
+                        open_url = Some(creator_hub::badges(universe_id));
+                    }
+                });
             });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(b) = edit_badge {
+                self.game_settings.badge_draft = Some(BadgeDraft {
+                    badge_id: Some(b.id),
+                    old_icon_asset_id: (b.icon_image_id > 0).then_some(b.icon_image_id),
+                    name: b.name,
+                    description: b.description,
+                    enabled: b.enabled,
+                    icon: None,
+                    error: None,
+                    busy: false,
+                });
+            } else if new_badge {
+                self.game_settings.badge_draft = Some(BadgeDraft {
+                    badge_id: None,
+                    old_icon_asset_id: None,
+                    name: String::new(),
+                    description: String::new(),
+                    enabled: true,
+                    icon: None,
+                    error: None,
+                    busy: false,
+                });
+            }
+
+            if let Some(bd) = self.game_settings.badge_draft.as_mut() {
+                ui.add_space(8.0);
+                let mut close_bd = false;
+                egui::Frame::NONE
+                    .fill(theme::panel_dark())
+                    .stroke(Stroke::new(1.0, STUDIO_BLUE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let title = if bd.badge_id.is_some() { "Edit Badge" } else { "New Badge" };
+                        ui.label(RichText::new(title).strong().size(13.0));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut bd.name)
+                                    .desired_width(240.0)
+                                    .hint_text("Up to 50 characters"),
+                            );
+                            let nlen = bd.name.chars().count();
+                            let col = if nlen > NAME_LIMIT { theme::error() } else { theme::text_dim() };
+                            ui.label(RichText::new(format!("{nlen}/{NAME_LIMIT}")).size(11.0).color(col));
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Description:");
+                            ui.add(egui::TextEdit::singleline(&mut bd.description).desired_width(340.0));
+                        });
+                        ui.add_space(6.0);
+                        ui.checkbox(&mut bd.enabled, "Enabled (players can earn this badge)");
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !bd.busy,
+                                    egui::Button::new("Upload Icon…")
+                                        .fill(theme::panel_alt())
+                                        .corner_radius(CornerRadius::same(4)),
+                                )
+                                .clicked()
+                            {
+                                actions.pick_icon = Some(IconPickTarget::Badge);
+                            }
+                            if let Some(icon) = &bd.icon {
+                                ui.label(RichText::new(&icon.filename).size(11.5).color(theme::text()));
+                                if ui.small_button("Clear").clicked() {
+                                    bd.icon = None;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Optional (PNG, JPG, BMP, TGA)")
+                                        .size(11.5)
+                                        .color(theme::text_dim()),
+                                );
+                            }
+                        });
+                        if bd.badge_id.is_none() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Uses free daily badge quota (expected cost: 0 R$). Create paid badges on Creator Hub.")
+                                    .size(11.0)
+                                    .color(theme::text_dim()),
+                            );
+                        }
+                        if let Some(e) = &bd.error {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(e).size(11.5).color(theme::error()));
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let valid = validate_badge_draft(&bd.name).is_ok();
+                            if ui
+                                .add_enabled(
+                                    valid && !bd.busy,
+                                    egui::Button::new(RichText::new("Save Badge").color(Color32::WHITE))
+                                        .fill(STUDIO_BLUE)
+                                        .corner_radius(CornerRadius::same(4)),
+                                )
+                                .clicked()
+                            {
+                                actions.save_badge = Some(bd.clone());
+                            }
+                            if ui.add_enabled(!bd.busy, egui::Button::new("Cancel")).clicked() {
+                                close_bd = true;
+                            }
+                            if bd.busy {
+                                ui.spinner();
+                            }
+                        });
+                    });
+                if close_bd {
+                    self.game_settings.badge_draft = None;
+                }
+            }
+        }
+
+        // Lazily kick off unrequested item icon thumbnails after borrowing ends.
+        for asset_id in need_thumbs {
+            self.request_remote_asset_image(asset_id, "150x150");
+        }
 
         if let Some(url) = open_url {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -3700,7 +5251,9 @@ impl Editor {
             ("Configure > Settings", "Set experience icon and manage content settings.", creator_hub::configure(u)),
             ("Configure > Questionnaire", "Set your experience's content maturity label.", creator_hub::questionnaire(u)),
             ("Configure > Places", "Access place settings and thumbnails.", creator_hub::places(u)),
+            ("Monetization > Game Passes", "Create and manage game passes.", creator_hub::passes(u)),
             ("Monetization > Developer Products", "Create and manage developer products.", creator_hub::developer_products(u)),
+            ("Monetization > Subscriptions", "Create and manage experience subscriptions.", creator_hub::subscriptions(u)),
             ("Engagement > Badges", "Create and manage badges.", creator_hub::badges(u)),
             ("Audience > Localization", "Manage language support and translation settings.", creator_hub::localization(u)),
         ];
@@ -3764,8 +5317,12 @@ impl Editor {
             if let Some(discard) = choice {
                 self.game_settings.confirm_discard = false;
                 if discard {
-                    if let Some(snap) = &self.game_settings.snapshot {
-                        self.game_settings.cloud_draft = Some(CloudDraft::from_snapshot(snap));
+                    if let Some(base) = &self.game_settings.cloud_base {
+                        self.game_settings.cloud_draft = Some(base.clone());
+                    } else if let Some(snap) = &self.game_settings.snapshot {
+                        let base = CloudDraft::from_snapshot(snap);
+                        self.game_settings.cloud_draft = Some(base.clone());
+                        self.game_settings.cloud_base = Some(base);
                     }
                     self.game_settings.local_draft = self.game_settings.local_base.clone();
                     self.game_settings.secrets_draft = self.game_settings.secrets_base.clone();
@@ -3774,6 +5331,7 @@ impl Editor {
                     self.game_settings.pending_thumbs.clear();
                     self.game_settings.pending_thumb_tex.clear();
                     self.game_settings.secret_edit = None;
+                    self.game_settings.confirm_disable_private_servers = false;
                     self.cloud.settings_open = false;
                 }
             }
@@ -3812,6 +5370,52 @@ impl Editor {
                         if !d.playable_devices.iter().any(|x| x == "Console") {
                             d.playable_devices.push("Console".to_string());
                         }
+                    }
+                }
+            }
+        }
+
+        if self.game_settings.confirm_disable_private_servers {
+            let (active_servers, active_subs) = self
+                .game_settings
+                .snapshot
+                .as_ref()
+                .map(|s| (s.monetization.active_vip_servers, s.monetization.active_vip_subscriptions))
+                .unwrap_or((0, 0));
+            let mut choice: Option<bool> = None;
+            egui::Modal::new(egui::Id::new("gs_disable_private_servers_modal")).show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.label(RichText::new("Disable Private Servers?").strong().size(15.0));
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "This experience currently has {active_servers} active private server(s) and {active_subs} active subscription(s). Disabling Private Servers will cancel all active subscriptions and shut down existing private servers when you save."
+                ));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Disable Private Servers")
+                                    .strong()
+                                    .color(theme::text_on(theme::error())),
+                            )
+                            .fill(theme::error())
+                            .corner_radius(CornerRadius::same(4)),
+                        )
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            if let Some(confirm) = choice {
+                self.game_settings.confirm_disable_private_servers = false;
+                if confirm {
+                    if let Some(d) = self.game_settings.cloud_draft.as_mut() {
+                        d.allow_private_servers = false;
                     }
                 }
             }
@@ -3906,6 +5510,85 @@ fn link_button(ui: &mut egui::Ui, text: &str) -> bool {
     .clicked()
 }
 
+fn draw_monetization_icon(
+    ui: &mut egui::Ui,
+    tex: Option<&egui::TextureHandle>,
+    fallback_icon: &'static str,
+) {
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(4), theme::panel_alt());
+    if let Some(t) = tex {
+        ui.painter().image(
+            t.id(),
+            r,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        rustudio_engine::ti::paint(ui.painter(), r.shrink(6.0), fallback_icon, theme::text_dim());
+    }
+    ui.painter().rect_stroke(
+        r,
+        CornerRadius::same(4),
+        Stroke::new(1.0, theme::divider()),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_copyable_id(
+    ui: &mut egui::Ui,
+    id: &str,
+    kind: &str,
+    copied_id: &mut Option<(String, f64)>,
+) {
+    let now = ui.input(|i| i.time);
+    let just_copied = copied_id
+        .as_ref()
+        .is_some_and(|(s, t)| s == id && (now - *t) < 1.5);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let btn = ui
+            .add(
+                egui::Button::new(
+                    RichText::new(id)
+                        .monospace()
+                        .size(12.0)
+                        .color(if just_copied { STUDIO_GREEN } else { theme::text() }),
+                )
+                .frame(false),
+            )
+            .on_hover_text(if just_copied {
+                format!("Copied {kind} ID!")
+            } else {
+                format!("Click to copy {kind} ID")
+            });
+        let (ir, icon_resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+        let icon_name = if just_copied { "check" } else { "copy" };
+        let icon_col = if just_copied {
+            STUDIO_GREEN
+        } else if btn.hovered() || icon_resp.hovered() {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
+        rustudio_engine::ti::paint(ui.painter(), ir, icon_name, icon_col);
+        if btn.clicked() || icon_resp.clicked() {
+            ui.ctx().copy_text(id.to_string());
+            *copied_id = Some((id.to_string(), now));
+        }
+    });
+}
+
+fn draw_regional_pill(ui: &mut egui::Ui) {
+    egui::Frame::NONE
+        .fill(Color32::from_rgba_unmultiplied(0, 162, 255, 32))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(egui::Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new("Regional").size(10.0).color(STUDIO_BLUE));
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3998,10 +5681,12 @@ mod tests {
         snap.config.genre = "All".into();
         snap.config.playable_devices = vec!["Computer".into()];
         snap.config.is_active = true;
-        let mut draft = CloudDraft::from_snapshot(&snap);
+        let base = CloudDraft::from_snapshot(&snap);
+        let mut draft = base.clone();
         draft.name = "New Name".into();
         draft.allow_third_party_sales = true;
         st.snapshot = Some(snap);
+        st.cloud_base = Some(base);
         st.cloud_draft = Some(draft);
 
         let patch = st.build_config_patch();
@@ -4010,5 +5695,336 @@ mod tests {
         assert_eq!(obj.len(), 2);
         assert_eq!(obj["name"], "New Name");
         assert_eq!(obj["permissions"]["IsThirdPartyPurchaseAllowed"], true);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn basic_info_shows_auto_fill_questionnaires_and_updates_maturity_on_completion() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc.cloud = Some(rustudio_account::CloudOrigin {
+            universe_id: 77,
+            ..Default::default()
+        });
+        ed.cloud.settings_open = true;
+        let mut snap = GameSettingsSnapshot::default();
+        snap.config.universe_id = 77;
+        snap.can_manage_config = true;
+        let draft = CloudDraft::from_snapshot(&snap);
+        let state = &mut ed.game_settings;
+        state.loaded_universe = Some(77);
+        state.page = SettingsPage::BasicInfo;
+        state.snapshot = Some(snap);
+        state.cloud_draft = Some(draft);
+        state.save_status = Some(Err(
+            "This experience needs a content rating. Complete the questionnaire in Creator Hub, then save again."
+                .into(),
+        ));
+
+        let mut auto_fill_clicked = false;
+        let frame = |ed: &mut Editor, auto_fill: &mut bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 2000.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ed.poll_game_settings(ui.ctx());
+                let mut retry = false;
+                let mut pub_save = false;
+                let mut pick_icon = false;
+                let mut pick_thumb = false;
+                ed.draw_basic_info_page(
+                    ui,
+                    &mut retry,
+                    &mut pub_save,
+                    &mut pick_icon,
+                    &mut pick_thumb,
+                    auto_fill,
+                );
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        frame(ed, &mut auto_fill_clicked);
+        let shapes = frame(ed, &mut auto_fill_clicked);
+        for label in ["Manage Genre ↗", "Maturity Questionnaire ↗", "Auto-Fill Questionnaires"] {
+            assert!(
+                shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == label)
+                }),
+                "Expected '{label}' button in Basic Info"
+            );
+        }
+
+        ed.game_settings.questionnaire_busy = true;
+        ed.game_settings
+            .tx
+            .send(WorkerMsg::QuestionnaireCompleted {
+                universe_id: 77,
+                result: Ok(AutoFillQuestionnaireResult {
+                    questionnaires_submitted: 2,
+                    questions_answered: 14,
+                    guidelines: Some(rustudio_account::game_settings::AgeGuidelines {
+                        content_maturity: "minimal".into(),
+                        display_name: "Minimal".into(),
+                    }),
+                    publish_pending: false,
+                }),
+            })
+            .unwrap();
+        let shapes = frame(ed, &mut auto_fill_clicked);
+        assert!(!ed.game_settings.questionnaire_busy);
+        assert_eq!(
+            ed.game_settings
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .guidelines
+                .as_ref()
+                .unwrap()
+                .display_name,
+            "Minimal"
+        );
+        assert!(matches!(ed.game_settings.questionnaire_status, Some(Ok(_))));
+        assert!(matches!(ed.game_settings.save_status, Some(Ok(_))));
+        assert!(
+            shapes.iter().any(|s| {
+                matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == "Minimal")
+            }),
+            "Expected updated Content Maturity label 'Minimal' in Basic Info"
+        );
+    }
+
+    #[test]
+    fn cloud_base_tracks_dirty_state_without_reallocating_and_resets_cleanly() {
+        let mut st = GameSettingsState::default();
+        let mut snap = GameSettingsSnapshot::default();
+        snap.can_manage_config = true;
+        snap.config.name = "Obby".into();
+        snap.config.is_for_sale = false;
+        snap.config.allow_private_servers = true;
+        snap.config.private_server_price = Some(100);
+        let base = CloudDraft::from_snapshot(&snap);
+        st.snapshot = Some(snap);
+        st.cloud_base = Some(base.clone());
+        st.cloud_draft = Some(base);
+
+        assert!(matches!(st.cloud_base(), Some(Cow::Borrowed(_))));
+        assert!(!st.cloud_dirty());
+        assert!(!st.page_dirty(SettingsPage::Monetization));
+
+        st.cloud_draft.as_mut().unwrap().allow_private_servers = false;
+        assert!(st.cloud_dirty());
+        assert!(st.page_dirty(SettingsPage::Monetization));
+        assert!(!st.page_dirty(SettingsPage::BasicInfo));
+        assert_eq!(st.build_config_patch().allow_private_servers, Some(false));
+
+        st.confirm_disable_private_servers = true;
+        st.reset_for_new_place();
+        assert!(st.cloud_base.is_none());
+        assert!(st.cloud_draft.is_none());
+        assert!(!st.confirm_disable_private_servers);
+        assert!(!st.cloud_dirty());
+    }
+
+    #[test]
+    fn monetization_price_and_draft_validators_match_studio_rules() {
+        assert_eq!(validate_paid_access_price("25"), Ok(25));
+        assert_eq!(validate_paid_access_price(" 1000 "), Ok(1000));
+        assert!(validate_paid_access_price("24").is_err());
+        assert!(validate_paid_access_price("1001").is_err());
+        assert!(validate_paid_access_price("abc").is_err());
+
+        assert_eq!(validate_private_server_price("0"), Ok(0));
+        assert_eq!(validate_private_server_price("10"), Ok(10));
+        assert_eq!(validate_private_server_price("250"), Ok(250));
+        assert!(validate_private_server_price("1").is_err());
+        assert!(validate_private_server_price("9").is_err());
+        assert!(validate_private_server_price("").is_err());
+
+        assert_eq!(validate_game_pass_draft("VIP", true, "150"), Ok(Some(150)));
+        assert_eq!(validate_game_pass_draft("VIP", false, ""), Ok(None));
+        assert_eq!(validate_game_pass_draft("VIP", false, "0"), Ok(None));
+        assert!(validate_game_pass_draft("", true, "50").is_err());
+        assert!(validate_game_pass_draft(&"a".repeat(51), true, "50").is_err());
+        assert!(validate_game_pass_draft("VIP", true, "0").is_err());
+        assert!(validate_game_pass_draft("VIP", true, "abc").is_err());
+
+        assert_eq!(validate_dev_product_draft("100 Coins", true, "25"), Ok(25));
+        assert_eq!(validate_dev_product_draft("100 Coins", false, ""), Ok(0));
+        assert_eq!(validate_dev_product_draft("100 Coins", false, "0"), Ok(0));
+        assert!(validate_dev_product_draft("   ", true, "25").is_err());
+        assert!(validate_dev_product_draft(&"x".repeat(51), true, "25").is_err());
+        assert!(validate_dev_product_draft("100 Coins", true, "0").is_err());
+        assert!(validate_dev_product_draft("100 Coins", false, "nope").is_err());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            assert!(validate_badge_draft("Welcome").is_ok());
+            assert!(validate_badge_draft("   ").is_err());
+            assert!(validate_badge_draft(&"b".repeat(51)).is_err());
+        }
+
+        assert_eq!(marketplace_fee_and_earnings(0, 0.3, 1), (0, 0));
+        assert_eq!(marketplace_fee_and_earnings(100, 0.3, 1), (30, 70));
+        assert_eq!(marketplace_fee_and_earnings(2, 0.3, 1), (1, 1));
+        assert_eq!(marketplace_fee_and_earnings(1, 0.3, 1), (1, 0));
+
+        assert_eq!(mime_for_image_filename("icon.png"), "image/png");
+        assert_eq!(mime_for_image_filename("icon.JPG"), "image/jpeg");
+        assert_eq!(mime_for_image_filename("icon.bmp"), "image/bmp");
+        assert_eq!(mime_for_image_filename("icon.tga"), "image/x-tga");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn monetization_page_renders_all_sections_and_applies_targeted_worker_updates() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc.cloud = Some(rustudio_account::CloudOrigin {
+            universe_id: 99,
+            ..Default::default()
+        });
+        let mut snap = GameSettingsSnapshot::default();
+        snap.config.universe_id = 99;
+        snap.can_manage_config = true;
+        snap.config.allow_private_servers = true;
+        snap.config.private_server_price = Some(100);
+        snap.monetization.tax_rate = 0.3;
+        snap.monetization.minimum_fee = 1;
+        snap.monetization.active_vip_servers = 2;
+        snap.monetization.active_vip_subscriptions = 4;
+        snap.monetization.game_passes = vec![GamePass {
+            id: 5001,
+            product_id: 5002,
+            name: "VIP Pass".into(),
+            description: "All perks".into(),
+            price_in_robux: Some(250),
+            is_for_sale: true,
+            is_regional_pricing_enabled: true,
+            icon_image_asset_id: None,
+            created: String::new(),
+            updated: String::new(),
+        }];
+        snap.monetization.dev_products = vec![DeveloperProduct {
+            id: 6001,
+            product_id: 6002,
+            name: "500 Coins".into(),
+            price_in_robux: 75,
+            description: "Coin pack".into(),
+            icon_image_asset_id: None,
+            is_for_sale: true,
+            is_regional_pricing_enabled: false,
+            store_page_enabled: true,
+        }];
+        snap.monetization.subscriptions = vec![rustudio_account::game_settings::ExperienceSubscription {
+            id: "EXP-SUB-1".into(),
+            name: "Creator Club".into(),
+            description: "Monthly rewards".into(),
+            period: "Month".into(),
+            price_tier: "Tier1".into(),
+            price_in_robux: None,
+            display_price: "$4.99".into(),
+            active: true,
+            state: "Active".into(),
+            icon_image_asset_id: None,
+        }];
+        snap.monetization.badges = vec![ExperienceBadge {
+            id: 7001,
+            name: "First Join".into(),
+            description: "Welcome".into(),
+            enabled: true,
+            icon_image_id: 0,
+        }];
+        let base = CloudDraft::from_snapshot(&snap);
+        ed.game_settings.loaded_universe = Some(99);
+        ed.game_settings.page = SettingsPage::Monetization;
+        ed.game_settings.snapshot = Some(snap);
+        ed.game_settings.cloud_base = Some(base.clone());
+        ed.game_settings.cloud_draft = Some(base);
+
+        let frame = |ed: &mut Editor| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 2400.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ed.poll_game_settings(ui.ctx());
+                let mut retry = false;
+                let mut pub_save = false;
+                let mut actions = MonetizationActions::default();
+                ed.draw_monetization_page(ui, &mut retry, &mut pub_save, &mut actions);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+
+        let shapes = frame(ed);
+        for label in [
+            "Game Passes",
+            "VIP Pass",
+            "Regional",
+            "Developer Products",
+            "500 Coins",
+            "Experience Subscriptions",
+            "Creator Club",
+            "$4.99",
+            "Badges",
+            "First Join",
+            "Manage Private Servers ↗",
+        ] {
+            assert!(
+                shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.text() == label)
+                }),
+                "Expected '{label}' on Monetization page"
+            );
+        }
+
+        // Targeted worker updates replace only their own list.
+        ed.game_settings
+            .tx
+            .send(WorkerMsg::GamePassSaved {
+                universe_id: 99,
+                result: Ok(vec![GamePass {
+                    id: 5009,
+                    name: "Super Pass".into(),
+                    price_in_robux: Some(400),
+                    is_for_sale: true,
+                    ..Default::default()
+                }]),
+            })
+            .unwrap();
+        ed.game_settings
+            .tx
+            .send(WorkerMsg::BadgeSaved {
+                universe_id: 99,
+                result: Ok(vec![ExperienceBadge {
+                    id: 7009,
+                    name: "Winner".into(),
+                    description: "Won a round".into(),
+                    enabled: true,
+                    icon_image_id: 0,
+                }]),
+            })
+            .unwrap();
+        frame(ed);
+
+        let mon = &ed.game_settings.snapshot.as_ref().unwrap().monetization;
+        assert_eq!(mon.game_passes.len(), 1);
+        assert_eq!(mon.game_passes[0].name, "Super Pass");
+        assert_eq!(mon.dev_products.len(), 1);
+        assert_eq!(mon.dev_products[0].name, "500 Coins");
+        assert_eq!(mon.subscriptions.len(), 1);
+        assert_eq!(mon.badges.len(), 1);
+        assert_eq!(mon.badges[0].name, "Winner");
     }
 }

@@ -194,12 +194,11 @@ impl Editor {
                     self.explorer.renaming.is_none() && self.explorer.scroll_to.is_none()
                 }
                 Tab::Properties => {
-                    let has_addon_section = self
-                        .game
-                        .doc
+                    let doc = self.inspected_doc();
+                    let has_addon_section = doc
                         .selection
                         .first()
-                        .and_then(|&r| self.game.doc.class_of(r))
+                        .and_then(|&r| doc.class_of(r))
                         .is_some_and(|cls| self.ui.addon_host.has_properties_sections_for(&cls));
                     !self.properties_interacting() && !has_addon_section
                 }
@@ -209,7 +208,7 @@ impl Editor {
     }
 
     fn panel_unchanged(&self, state: &mut State) -> bool {
-        let doc = &self.game.doc;
+        let doc = self.inspected_doc();
         match state {
             State::Explorer {
                 doc: id,
@@ -291,7 +290,7 @@ impl Editor {
     }
 
     fn panel_state(&self, tab: Tab) -> State {
-        let doc = &self.game.doc;
+        let doc = self.inspected_doc();
         match tab {
             Tab::Explorer => State::Explorer {
                 doc: doc.id,

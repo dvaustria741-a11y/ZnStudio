@@ -102,6 +102,8 @@ pub struct Persist {
     /// Current level L, body (ctor 1; set by Studio when the body's
     /// level list is due, STEP §1.2 step 6 / §3.5).
     pub level: u8,
+    /// Width of the previous gravity impulse on the NextGen path, in ticks.
+    pub last_stride: u8,
     /// The level list the body is in (STEP §0.3): moved by a type-1 change
     /// and, after a non-empty queue, to its island's level by the island rebuild
     /// Studio → lambda Studio (STEP §3.6 [C4]).
@@ -174,6 +176,7 @@ impl Default for Persist {
             generation: 0,
             live: false,
             level: 1,
+            last_stride: 1,
             list_level: 1,
             node_level: 1,
             pending: false,

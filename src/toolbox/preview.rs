@@ -45,11 +45,27 @@ impl Default for Orbit {
     }
 }
 
+impl Orbit {
+    pub(crate) fn camera(&self, center: Vec3, radius: f32) -> (Xform, f32) {
+        let fov = 70f32.to_radians();
+        let dist = radius / (fov * 0.5).tan() * 1.05 * self.zoom;
+        let rot = Mat3::from_rotation_y(self.yaw) * Mat3::from_rotation_x(self.pitch);
+        let pos = center + rot * Vec3::new(0.0, 0.0, dist);
+        let fwd = (center - pos).normalize_or_zero();
+        let right = fwd.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(fwd);
+        let cam = Xform { pos, rot: Mat3::from_cols(right, up, -fwd) };
+        (cam, fov)
+    }
+}
+
 #[derive(Default)]
 pub struct Previews {
     pub state: HashMap<u64, PState>,
     pub trees: HashMap<u64, Vec<TreeRow>>,
     pub orbit: Orbit,
+    /// Hold the viewpoint while editing successive versions of a draft.
+    pub(crate) keep_orbit: bool,
     /// Set by the page each frame it shows a 3D preview: (asset, pixel size).
     pub shown: Option<(u64, [u32; 2])>,
     last_shown: Option<Instant>,
@@ -61,6 +77,19 @@ pub struct Previews {
 }
 
 impl Previews {
+    /// Retire a draft through the same deferred cleanup as a closed detail page.
+    pub(crate) fn retire(&mut self, id: u64) {
+        if let Some(PState::Installed { vf, .. }) = self.state.remove(&id) {
+            self.dying.push((vf, 0));
+        }
+        self.shown = None;
+        self.texture = None;
+    }
+
+    pub(crate) fn retired(&self) -> bool {
+        self.state.is_empty() && self.dying.is_empty()
+    }
+
     pub fn wants(&self, id: u64) -> bool {
         !self.state.contains_key(&id)
     }
@@ -144,18 +173,11 @@ impl Previews {
                 Some((lo, hi)) => ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(0.5)),
                 None => (Vec3::ZERO, 2.0),
             };
-            self.orbit = Orbit::default();
+            if !self.keep_orbit { self.orbit = Orbit::default(); }
             self.state.insert(id, PState::Installed { vf, center, radius });
         }
         if let Some(PState::Installed { vf, center, radius }) = self.state.get(&id) {
-            let fov = 70f32.to_radians();
-            let dist = radius / (fov * 0.5).tan() * 1.05 * self.orbit.zoom;
-            let rot = Mat3::from_rotation_y(self.orbit.yaw) * Mat3::from_rotation_x(self.orbit.pitch);
-            let pos = *center + rot * Vec3::new(0.0, 0.0, dist);
-            let fwd = (*center - pos).normalize_or_zero();
-            let right = fwd.cross(Vec3::Y).normalize_or_zero();
-            let up = right.cross(fwd);
-            let cam = Xform { pos, rot: Mat3::from_cols(right, up, -fwd) };
+            let (cam, fov) = self.orbit.camera(*center, *radius);
             out.insert(
                 *vf,
                 rustudio_render::render::vf::Request {

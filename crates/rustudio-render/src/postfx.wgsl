@@ -369,7 +369,8 @@ fn fs_dof_cheap(in: PostOut) -> @location(0) vec4<f32> {
     }
     let blurred = sum * clamp(1.0 / (weight + 0.001), 0.0, 1.0);
     let blend = select(0.0, coc2, u.extra.x > 0.0 && c > 0.0);
-    return vec4<f32>(mix(center.rgb, blurred.rgb, blend), 1.0);
+    let lin = mix(center.rgb, blurred.rgb, blend);
+    return vec4<f32>(sqrt(clamp(lin * 0.25, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 
 // DOFDownSampleColor2xFS: vertical 2-tap downsample of (rgb, coc).
@@ -561,22 +562,161 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         return vec4<f32>(dbg, 1.0);
     }
 
-    let scene_lin = scene_post_exp_linear(raw);
-    let bloom = textureSampleLevel(tex1, samp_lin, in.uv, 0.0).rgb;
-    let sunrays = textureSampleLevel(tex2, samp_lin, in.uv, 0.0).rgb;
-    var x = scene_lin + bloom + sunrays * u.p0.x;
-
-    if (u.p0.y > 0.0) {
+    var x: vec3<f32>;
+    if (u.p0.y >= 1.0) {
+        // Blur buffer already contains Bloom + SunRays from the linear compositing pass.
         let blur_dims = vec2<f32>(textureDimensions(tex3));
         let blur_enc = textureSampleLevel(tex3, samp_lin, uv_clamp(in.uv, blur_dims), 0.0).rgb;
-        x = mix(x, blur_enc * blur_enc * 4.0, u.p0.y);
+        x = blur_enc * blur_enc * 4.0;
+    } else {
+        let scene_lin = scene_post_exp_linear(raw);
+        let bloom = textureSampleLevel(tex1, samp_lin, in.uv, 0.0).rgb;
+        let sunrays = textureSampleLevel(tex2, samp_lin, in.uv, 0.0).rgb;
+        x = scene_lin + bloom + sunrays * u.p0.x;
+        if (u.p0.y > 0.0) {
+            let blur_dims = vec2<f32>(textureDimensions(tex3));
+            let blur_enc = textureSampleLevel(tex3, samp_lin, uv_clamp(in.uv, blur_dims), 0.0).rgb;
+            x = mix(x, blur_enc * blur_enc * 4.0, u.p0.y);
+        }
     }
 
     let tm = apply_tonemap(x);
-    let cc = vec3<f32>(
-        dot(tm, u.cc_r.xyz) + u.cc_r.w,
-        dot(tm, u.cc_g.xyz) + u.cc_g.w,
-        dot(tm, u.cc_b.xyz) + u.cc_b.w,
+    let cc = clamp(
+        vec3<f32>(
+            dot(tm, u.cc_r.xyz) + u.cc_r.w,
+            dot(tm, u.cc_g.xyz) + u.cc_g.w,
+            dot(tm, u.cc_b.xyz) + u.cc_b.w,
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
     );
-    return vec4<f32>(clamp(cc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let alpha = select(1.0, dot(cc, vec3<f32>(0.299, 0.587, 0.114)), (flags & 4u) != 0u);
+    return vec4<f32>(cc, alpha);
+}
+
+// ------------------------------------------------------------------ FXAA 3.11 Quality
+// Post-tonemap screen-space anti-aliasing for non-MSAA viewports (samples == 1).
+// Reads RGB + precomputed perceptual luma in `.a` from tex0 via samp_lin.
+
+const FXAA_EDGE_THRESHOLD: f32 = 0.125;
+const FXAA_EDGE_THRESHOLD_MIN: f32 = 0.0312;
+const FXAA_SUBPIX_QUALITY: f32 = 0.75;
+const FXAA_STEP_SCALES: array<f32, 8> = array<f32, 8>(1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0);
+
+@fragment
+fn fs_fxaa(in: PostOut) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(tex0));
+    let inv = 1.0 / dims;
+    let uv = uv_clamp(in.uv, dims);
+    let center = textureSampleLevel(tex0, samp_lin, uv, 0.0);
+    let luma_m = center.a;
+
+    let luma_n = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>(0.0, -inv.y), dims), 0.0).a;
+    let luma_s = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>(0.0,  inv.y), dims), 0.0).a;
+    let luma_w = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>(-inv.x, 0.0), dims), 0.0).a;
+    let luma_e = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>( inv.x, 0.0), dims), 0.0).a;
+
+    let range_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));
+    let range_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));
+    let range = range_max - range_min;
+    if (range < max(FXAA_EDGE_THRESHOLD_MIN, range_max * FXAA_EDGE_THRESHOLD)) {
+        return vec4<f32>(center.rgb, 1.0);
+    }
+
+    let luma_nw = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>(-inv.x, -inv.y), dims), 0.0).a;
+    let luma_ne = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>( inv.x, -inv.y), dims), 0.0).a;
+    let luma_sw = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>(-inv.x,  inv.y), dims), 0.0).a;
+    let luma_se = textureSampleLevel(tex0, samp_lin, uv_clamp(uv + vec2<f32>( inv.x,  inv.y), dims), 0.0).a;
+
+    let luma_ns = luma_n + luma_s;
+    let luma_we = luma_w + luma_e;
+    let luma_nw_ne = luma_nw + luma_ne;
+    let luma_sw_se = luma_sw + luma_se;
+    let luma_nw_sw = luma_nw + luma_sw;
+    let luma_ne_se = luma_ne + luma_se;
+
+    let edge_h = abs(-2.0 * luma_w + luma_nw_sw) + abs(-2.0 * luma_m + luma_ns) * 2.0 + abs(-2.0 * luma_e + luma_ne_se);
+    let edge_v = abs(-2.0 * luma_n + luma_nw_ne) + abs(-2.0 * luma_m + luma_we) * 2.0 + abs(-2.0 * luma_s + luma_sw_se);
+    let is_horizontal = edge_h >= edge_v;
+
+    let luma1 = select(luma_w, luma_n, is_horizontal);
+    let luma2 = select(luma_e, luma_s, is_horizontal);
+    let grad1 = luma1 - luma_m;
+    let grad2 = luma2 - luma_m;
+    let is1_steepest = abs(grad1) >= abs(grad2);
+    let grad_scaled = 0.25 * max(abs(grad1), abs(grad2));
+
+    var step_len = select(inv.x, inv.y, is_horizontal);
+    var luma_local_avg = 0.0;
+    if (is1_steepest) {
+        step_len = -step_len;
+        luma_local_avg = 0.5 * (luma1 + luma_m);
+    } else {
+        luma_local_avg = 0.5 * (luma2 + luma_m);
+    }
+
+    var current_uv = uv;
+    if (is_horizontal) {
+        current_uv.y += step_len * 0.5;
+    } else {
+        current_uv.x += step_len * 0.5;
+    }
+
+    let offset = select(vec2<f32>(0.0, inv.y), vec2<f32>(inv.x, 0.0), is_horizontal);
+    var uv1 = current_uv - offset;
+    var uv2 = current_uv + offset;
+    var luma_end1 = textureSampleLevel(tex0, samp_lin, uv_clamp(uv1, dims), 0.0).a - luma_local_avg;
+    var luma_end2 = textureSampleLevel(tex0, samp_lin, uv_clamp(uv2, dims), 0.0).a - luma_local_avg;
+    var reached1 = abs(luma_end1) >= grad_scaled;
+    var reached2 = abs(luma_end2) >= grad_scaled;
+    var reached_both = reached1 && reached2;
+
+    if (!reached1) { uv1 -= offset; }
+    if (!reached2) { uv2 += offset; }
+
+    if (!reached_both) {
+        for (var i = 0; i < 8; i++) {
+            let s = FXAA_STEP_SCALES[i];
+            if (!reached1) {
+                luma_end1 = textureSampleLevel(tex0, samp_lin, uv_clamp(uv1, dims), 0.0).a - luma_local_avg;
+                reached1 = abs(luma_end1) >= grad_scaled;
+            }
+            if (!reached2) {
+                luma_end2 = textureSampleLevel(tex0, samp_lin, uv_clamp(uv2, dims), 0.0).a - luma_local_avg;
+                reached2 = abs(luma_end2) >= grad_scaled;
+            }
+            reached_both = reached1 && reached2;
+            if (!reached1) { uv1 -= offset * s; }
+            if (!reached2) { uv2 += offset * s; }
+            if (reached_both) { break; }
+        }
+    }
+
+    let dist1 = select(uv.y - uv1.y, uv.x - uv1.x, is_horizontal);
+    let dist2 = select(uv2.y - uv.y, uv2.x - uv.x, is_horizontal);
+    let is_dir1 = dist1 < dist2;
+    let dist_final = min(dist1, dist2);
+    let edge_thickness = max(dist1 + dist2, 1e-6);
+    let pixel_offset = -dist_final / edge_thickness + 0.5;
+
+    let is_luma_smaller = luma_m < luma_local_avg;
+    let end_luma = select(luma_end2, luma_end1, is_dir1);
+    let correct_var = (end_luma < 0.0) != is_luma_smaller;
+    var final_offset = select(0.0, pixel_offset, correct_var);
+
+    // Sub-pixel aliasing filter for thin wires, fences, and sub-pixel diagonal edges.
+    let luma_avg = (2.0 * (luma_ns + luma_we) + luma_nw_ne + luma_sw_se) * (1.0 / 12.0);
+    let subpix1 = clamp(abs(luma_avg - luma_m) / max(range, 1e-5), 0.0, 1.0);
+    let subpix2 = (-2.0 * subpix1 + 3.0) * subpix1 * subpix1;
+    let subpix_offset = subpix2 * subpix2 * FXAA_SUBPIX_QUALITY;
+    final_offset = max(final_offset, subpix_offset);
+
+    var final_uv = uv;
+    if (is_horizontal) {
+        final_uv.y += final_offset * step_len;
+    } else {
+        final_uv.x += final_offset * step_len;
+    }
+    let final_rgb = textureSampleLevel(tex0, samp_lin, uv_clamp(final_uv, dims), 0.0).rgb;
+    return vec4<f32>(final_rgb, 1.0);
 }

@@ -11,9 +11,9 @@ Status of Rustudio's modular built-in plugin suite (**Luau / Vide** in [`plugins
 - [x] **Alignment Tool** (`plugins/AlignmentTool`) — Min/Center/Max alignment across X/Y/Z in World/Local space, Selection Bounds or Active Object.
 - [x] **Audio Discovery** (`plugins/AudioDiscovery`) — Place-wide `Sound` / `AudioPlayer` scanner, filter, instance/path table, and live `SoundService` preview.
 - [x] **Collision Groups** (`plugins/CollisionGroups`) — `PhysicsService` collision group list + 2D matrix table, inline rename/add/delete, and selection assignment.
-- [x] **Event Emulator** (`plugins/EventEmulator`) — parity of Studio's `InputPane` (`Current Event` selector for `Theme`, `RBXEvent`, `MemStorage`, `NameBox`, `Save`/`Send` buttons) + `RepopulatableHistory` clickable history list.
+- [x] **Event Emulator** (`plugins/EventEmulator`) — `InputPane` (`Current Event` selector for `Theme`, `RBXEvent`, `MemStorage`, `NameBox`, `Save`/`Send` buttons) + `RepopulatableHistory` clickable history list.
 - [x] **Find In Place** (`plugins/FindInPlace`) — Multi-script search & Replace All with Case Sensitive (`Aa`), Whole Word (`Ab`), and Pattern/Regex (`.*`).
-- [x] **Force Visualization Control** (`plugins/ForceVisualizationControl`) — parity of Studio's draggable 220px `CoreGui` viewport overlay (`Constraints`, `Contacts`, `Gravity`, `Fluid forces`, `Net force`, `Scaling`, `Smoothing`) with exact RGB vector legend swatches and `PhysicsSettings` bindings.
+- [x] **Force Visualization Control** (`plugins/ForceVisualizationControl`) — Draggable 220px `CoreGui` viewport overlay (`Constraints`, `Contacts`, `Gravity`, `Fluid forces`, `Net force`, `Scaling`, `Smoothing`) with RGB vector legend swatches and `PhysicsSettings` bindings.
 - [x] **Localization Tools** (`plugins/LocalizationTools`) — Automatic Text Capture toggle, Cloud status, and embedded `LocalizationTable` management.
 - [x] **Material Manager** (`plugins/MaterialManager`) — Category browser, Grid & List views with single-`ViewportFrame` PBR sphere snapshots, `Use2022Materials`, and `MaterialVariant` creation.
 - [x] **Object Browser** (`plugins/ObjectBrowser`) — 3-pane Roblox class + live Enum browser with `StudioService:GetClassIcon` icons, members, inheritance, and summaries.
@@ -50,9 +50,9 @@ Status of Rustudio's modular built-in plugin suite (**Luau / Vide** in [`plugins
 
 ### 2. Testing & Emulation *(Completed)*
 - [x] **Device Simulator & Controller Emulator** (`src/device_sim/`, PR #52 by `Str8Anonymous`) — Studio 0.748 43-device presets, safe-area insets, frames, touch/pinch/rotate/swipe emulation, and virtual Gamepad1 Controller Emulator.
-- [x] **Player Emulator** (`plugins/PlayerEmulator`) — parity of Studio's flat `MainView` (`Test in Studio`, `Language`, `Pseudolocalization` + `Text Elongation (%)`, `Country/Region`, `Custom Policies`, and expandable `AllowedExternalLinkReferences`) bound to `PlayerEmulatorService`.
-- [x] **Event Emulator** (`plugins/EventEmulator`) — parity of Studio's `InputPane` (`Theme` / `RBXEvent` / `MemStorage` views, `NameBox`, `Save` / `Send`) + `RepopulatableHistory` clickable reload list.
-- [x] **Force Visualization Control** (`plugins/ForceVisualizationControl`) — parity of Studio's compact `CoreGui` viewport overlay with RGB vector legend swatches, scale sliders, and smoothing controls bound to `settings().Physics`.
+- [x] **Player Emulator** (`plugins/PlayerEmulator`) — Flat `MainView` (`Test in Studio`, `Language`, `Pseudolocalization` + `Text Elongation (%)`, `Country/Region`, `Custom Policies`, and expandable `AllowedExternalLinkReferences`) bound to `PlayerEmulatorService`.
+- [x] **Event Emulator** (`plugins/EventEmulator`) — `InputPane` (`Theme` / `RBXEvent` / `MemStorage` views, `NameBox`, `Save` / `Send`) + `RepopulatableHistory` clickable reload list.
+- [x] **Force Visualization Control** (`plugins/ForceVisualizationControl`) — Compact `CoreGui` viewport overlay with RGB vector legend swatches, scale sliders, and smoothing controls bound to `settings().Physics`.
 
 ### 3. Avatar, Lighting & World
 - [ ] **Light Guides** (`LightGuides`) — Selection-triggered 3D viewport range/cone/surface gizmos for `PointLight`, `SpotLight`, and `SurfaceLight`.

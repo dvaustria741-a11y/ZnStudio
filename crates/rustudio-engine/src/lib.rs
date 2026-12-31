@@ -11,6 +11,9 @@
 //! `cargo test -p rustudio-engine` builds without egui-wgpu's surface or the
 //! editor.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod lua_bridge;
 pub mod bytecode_cache;
 pub mod bytecode_dump;
@@ -20,18 +23,34 @@ pub mod cmeta;
 pub mod dtmeta;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
-#[cfg(not(target_arch = "wasm32"))]
+// In the browser `audio` is audio_web.rs, which has the mixer of audio.rs
+// behind it and re-exports what the engine uses of it.
+#[cfg(target_arch = "wasm32")]
+#[path = "audio_web.rs"]
+pub mod audio;
+#[cfg(target_arch = "wasm32")]
+#[path = "audio.rs"]
+mod audio_mixer;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod audio_stream;
 pub mod audio_dsp;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod audio_scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_graph;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_output;
 pub mod avatar;
 pub mod fallback;
+pub mod float_mode;
 pub mod gui;
 pub mod font_enum;
 pub mod gui_modal;
+pub mod microphone;
 pub mod mouse_lock;
+pub mod opus;
+pub mod speech;
 pub mod ltypes;
 pub mod replicate;
 mod replicate_streaming;
@@ -41,8 +60,10 @@ pub mod prediction;
 pub mod stitch;
 pub mod rig;
 pub mod runtime;
+pub mod spatial_grid;
 pub mod play_teleport;
 pub mod tool_grip;
+pub mod voice_stream;
 pub mod script_profiler;
 pub mod globals_parity;
 pub mod sharedtable;
@@ -50,11 +71,13 @@ pub mod theme;
 pub mod ti;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod luau_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gui_perf_bench;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stubs::{audio, audio_dsp, audio_scene, luau_smoke_test};
+pub use wasm_stubs::{luau_smoke_test, wasm_gamepad};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/attachment_runtime.rs"]

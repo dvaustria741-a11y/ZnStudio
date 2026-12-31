@@ -130,6 +130,20 @@ static int auxresume(lua_State* L, lua_State* co, int narg)
         }
     }
 
+    // rustudio: coroutine.resume / wrap nest to Roblox's own limit (its
+    // LUAI_MAXCCALLS, 200), though this build lets other C calls nest to
+    // 300 (luau0-src lib.rs; REE values "deep-coroutines error C stack
+    // overflow")
+    if (L->nCcalls >= 200)
+    {
+        lua_pushstring(L, "C stack overflow");
+
+        if (FFlag::LuauCoroutineFinally)
+            return auxresumefinisherror<Wrap>(L, co);
+        else
+            return CO_STATUS_ERROR;
+    }
+
     if (narg)
     {
         if (!lua_checkstack(co, narg))

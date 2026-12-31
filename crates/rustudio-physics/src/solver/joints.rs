@@ -190,7 +190,7 @@ impl Ctx<'_> {
 // The scratch row (DUAL §2.3 / JOINT D1.2, 0xb0 bytes)
 
 /// The scratch row is CORE's `rows::DualRow` (DUAL §2.3 / JOINT D1.2, 0xb0 bytes):
-/// λ (, f64 pair), rhs = (b, e) (), lo / hi per lane ( / ), ω (),
+/// λ (, f64 pair), rhs = (b, e) , lo / hi per lane ( / ), ω ,
 /// `jv` (: A.lin, A.ang, B.lin, B.ang) and `jp` (the second copy, ..).
 pub use super::rows::DualRow;
 

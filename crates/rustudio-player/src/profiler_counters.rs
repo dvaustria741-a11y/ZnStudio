@@ -11,9 +11,13 @@ use rustudio_core::profiler::{self, counter, counter_unit, Cat, Unit};
 use crate::game::Game;
 
 /// Maximum DOM nodes visited per display frame while refreshing profiler
-/// instance/part counts (~0.1 ms at 2048 nodes so a 96k-instance place never
-/// hitches the main UI thread).
-const WALK_BUDGET_PER_FRAME: usize = 2048;
+/// instance/part counts (capped alongside a 100 us time slice so large
+/// 170k+ instance places never hitch the main UI thread).
+const WALK_BUDGET_PER_FRAME: usize = 256;
+/// Minimum nodes guaranteed per slice before checking wall-clock budget.
+const WALK_MIN_NODES_PER_SLICE: usize = 64;
+/// Maximum wall-clock time spent per frame walking DOM nodes for profiler counters.
+const WALK_MAX_MICROS_PER_FRAME: u128 = 100;
 
 struct CountWalk {
     doc_id: u64,
@@ -33,7 +37,7 @@ struct Slow {
     parts: f64,
     rss: f64,
     /// Class → is a BasePart (the reflection lookup is the walk's cost).
-    part_class: std::collections::HashMap<rbx_dom_weak::Ustr, bool>,
+    part_class: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>,
 }
 
 static SLOW: std::sync::LazyLock<Mutex<Slow>> = std::sync::LazyLock::new(|| {
@@ -82,9 +86,16 @@ impl Slow {
         // Finish small documents in a single slice; time-slice large places.
         let limit = if d.len() <= budget * 2 { usize::MAX } else { budget };
         let max_nodes = d.len().saturating_mul(2).max(16);
+        let slice_start = (limit != usize::MAX).then(Instant::now);
         let mut last: Option<(rbx_dom_weak::Ustr, bool)> = None;
         let mut visited = 0usize;
         while visited < limit {
+            if visited >= WALK_MIN_NODES_PER_SLICE
+                && visited & 31 == 0
+                && slice_start.is_some_and(|t| t.elapsed().as_micros() >= WALK_MAX_MICROS_PER_FRAME)
+            {
+                break;
+            }
             let Some(r) = walk.stack.pop() else {
                 break;
             };

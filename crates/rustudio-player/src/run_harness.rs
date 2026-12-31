@@ -33,10 +33,16 @@ pub struct RunHarness {
     /// Studio playtest's do), not from program start.
     pub from_play: bool,
     pub play_started: Option<Instant>,
+    /// `--playtest-only`: the run ends when Play does (Leave or window close)
+    /// and fails when Play never started (tick_before_shot).
+    pub playtest_only: bool,
+    /// Play has been seen running in this `--playtest-only` run.
+    pub playtest_seen: bool,
     /// Play's simulated seconds since it started, when frames step a fixed dt
-    /// (RUSTUDIO_FIXED_DT): then the harness clock is this one, so a run's shots
-    /// and exit come at the same game time however loaded the machine is.
-    pub play_game_time: Option<f32>,
+    /// (`--fixed-dt` / `RUSTUDIO_FIXED_DT`): then the harness clock is this one,
+    /// kept in `f64` so long fixed-step runs do not accumulate `f32` rounding
+    /// drift across thousands of frames.
+    pub play_game_time: Option<f64>,
     /// Frame times (ms) since Play started, for the fidelity report.
     pub frame_ms: Vec<f32>,
     pub last_frame: Option<Instant>,
@@ -108,17 +114,35 @@ pub fn resolve_show_core_gui(cli: Option<bool>, env: Option<&str>, headless: boo
 }
 
 impl RunHarness {
+    /// `--playtest-only`: Play ran and has ended (not the gap between a
+    /// teleport's two sessions).
+    pub fn playtest_over(&self, game: &Game) -> bool {
+        self.playtest_seen && !game.is_playing() && !game.is_play_starting()
+    }
+
     /// Whether StudioTestService:EndTest ends the whole run here (a --no-ui
     /// run, or any run with --result) rather than only stopping Play.
     pub fn ends_on_end_test(&self) -> bool {
         self.no_ui || self.result.is_some()
     }
 
+    /// Advances `play_game_time` by one fixed-step frame without accumulating
+    /// `f32` rounding drift (uses the exact `f64` `sim_clock` step when active).
+    pub fn advance_play_game_time(&mut self, step: f32, fixed_dt: Option<f32>) {
+        let dt = match (fixed_dt, rustudio_core::sim_clock::dt_f64()) {
+            (Some(f), Some(exact)) if (step - f).abs() <= f32::EPSILON => exact,
+            _ => f64::from(step),
+        };
+        *self.play_game_time.get_or_insert(0.0) += dt;
+    }
+
     /// Seconds on the harness clock (None before Play when --from-play).
     pub fn now(&self) -> Option<f32> {
         if self.from_play {
-            if self.play_started.is_some() && self.play_game_time.is_some() {
-                return self.play_game_time;
+            if self.play_started.is_some() {
+                if let Some(t) = self.play_game_time {
+                    return Some(t as f32);
+                }
             }
             self.play_started.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
         } else {
@@ -148,10 +172,20 @@ impl RunHarness {
         self.finished = true;
         let errors = game.log.iter().filter(|l| l.level == Level::Error).count();
         let warnings = game.log.iter().filter(|l| l.level == Level::Warn).count();
-        let code = i32::from(self.fail_on_error && errors > 0);
-        if code != 0 {
+        let crash = game.play_failure.as_ref().filter(|_| self.playtest_only);
+        let reason = if crash.is_some() { "playtest-crashed" } else { reason };
+        let code = if let Some(what) = crash {
+            eprintln!("--playtest-only: {what}");
+            3
+        } else if reason == "playtest-failed" {
+            eprintln!("--playtest-only: Play did not start");
+            1
+        } else if self.fail_on_error && errors > 0 {
             eprintln!("--fail-on-error: {errors} error line(s) in the Output");
-        }
+            1
+        } else {
+            0
+        };
         EXIT_CODE.store(code, std::sync::atomic::Ordering::Relaxed);
         if reason != "shots" && reason != "bench" {
             if let Some(out) = &self.log_out {
@@ -344,6 +378,16 @@ impl RunHarness {
                 return Some("seconds");
             }
         }
+        // --playtest-only: the run ends once Play has (Leave or window close).
+        if self.playtest_only && self.play_started.is_some() {
+            self.playtest_seen |= game.is_playing();
+            if self.playtest_over(game) {
+                return Some("playtest-end");
+            }
+            if !self.playtest_seen && !game.is_play_starting() {
+                return Some("playtest-failed");
+            }
+        }
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
@@ -375,6 +419,37 @@ impl RunHarness {
         None
     }
 
+    /// Whether a headless run may leave out the wait between its frames now
+    /// (offscreen.rs): it takes one picture of the edit view, and nothing in
+    /// that view is loading. Asked once a frame.
+    pub fn skips_waits(&self, game: &mut Game, opening: bool) -> bool {
+        if self.screenshot.is_none()
+            || self.shot_after.is_some()
+            || !self.shots.is_empty()
+            || self.start_play
+            || self.end_after.is_some()
+            || game.is_playing()
+            || game.is_play_starting()
+        {
+            return false;
+        }
+        let loading = opening || game.loading();
+        if loading {
+            game.loading_at = game.frame_no;
+        }
+        !loading
+    }
+
+    /// A picture taken after `SCREENSHOT_FRAMES` frames whose waits were left
+    /// out waits for what is still loading, at most for as long as those
+    /// waits would have taken.
+    fn frames_left_for_loading(game: &Game) -> u64 {
+        if game.frame_no >= game.loading_at + mech::SCREENSHOT_QUIET_FRAMES {
+            return 0;
+        }
+        (rustudio_core::sim_clock::skipped().as_secs_f64() * 60.0).ceil() as u64
+    }
+
     pub fn tick_shots(
         &mut self,
         game: &Game,
@@ -394,17 +469,22 @@ impl RunHarness {
         } else {
             match self.shot_after {
                 Some(s) => now.is_some_and(|t| t >= s),
-                None => game.frame_no >= mech::SCREENSHOT_FRAMES,
+                None => game.frame_no >= mech::SCREENSHOT_FRAMES + Self::frames_left_for_loading(game),
             }
         };
         let path = if multi {
-            let t = self.shots[self.shot_next];
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            path.with_file_name(format!("{stem}-{t}s.png"))
+            timed_shot_path(&path, self.shots[self.shot_next])
         } else {
             path
         };
         if due && !self.screenshot_requested {
+            if game.frame_no <= 1
+                && !game.gui.world_batches.is_empty()
+                && ctx.fonts(|fonts| fonts.font_atlas_has_dirty())
+            {
+                ctx.request_repaint();
+                return None;
+            }
             self.screenshot_requested = true;
             game.write_asset_report();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -586,6 +666,12 @@ impl RunHarness {
     }
 }
 
+/// The actual filename for each --shots capture, also checked before Play.
+pub fn timed_shot_path(path: &std::path::Path, t: f32) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    path.with_file_name(format!("{stem}-{t}s.png"))
+}
+
 impl RunHarness {
     /// FILE.frames.json beside a shot: frame times since Play started.
     fn write_frame_times(&self, shot: &std::path::Path) {
@@ -623,8 +709,12 @@ pub enum HarnessAction {
     Text(String),
     /// Shift held down or let go.
     Shift(bool),
-    /// The right mouse button over the 3D view's centre, down or up.
-    RightButton(bool),
+    /// The right mouse button over the 3D view's centre (or at view position
+    /// X,Y), down or up.
+    RightButton(Option<(f32, f32)>, bool),
+    /// Hover the 3D view's centre before a right-button press so egui marks
+    /// the viewport hovered ahead of the press frame.
+    PointerCenter,
     /// Raw mouse motion (pixels), as a grabbed cursor reports it.
     MouseMotion(f32, f32),
     /// The cursor at a view position (`--ldrag`), and the left button there
@@ -836,26 +926,42 @@ impl HarnessAction {
         let (at, hold) = s.split_once(':')?;
         let (at, hold): (f32, f32) = (at.trim().parse().ok()?, hold.trim().parse().ok()?);
         Some(vec![
-            (at, HarnessAction::RightButton(true)),
-            (at + hold, HarnessAction::RightButton(false)),
+            ((at - 0.05).max(0.0), HarnessAction::PointerCenter),
+            (at, HarnessAction::RightButton(None, true)),
+            (at + hold, HarnessAction::RightButton(None, false)),
         ])
     }
 
-    /// `--rdrag DX,DY@S`: right-drag over the view: press at S, move DX,DY
+    /// `--rdrag DX,DY@S` or `--rdrag DX,DY@S:X,Y`: right-drag over the view
+    /// (centre, or view position X,Y): pre-hover, press at S, move DX,DY
     /// pixels in 10 steps over 0.5 s, let go at S + 0.6.
     pub fn parse_rdrag(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
-        let (what, at) = s.split_once('@')?;
-        let at: f32 = at.trim().parse().ok()?;
+        let (what, when) = s.split_once('@')?;
+        let (at_s, pos) = match when.split_once(':') {
+            Some((at_s, xy)) => {
+                let (px, py) = xy.split_once(',')?;
+                (at_s, Some((px.trim().parse().ok()?, py.trim().parse().ok()?)))
+            }
+            None => (when, None),
+        };
+        let at: f32 = at_s.trim().parse().ok()?;
         let (x, y) = what.split_once(',')?;
         let (dx, dy): (f32, f32) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
-        let mut v = vec![(at, HarnessAction::RightButton(true))];
+        let hover = match pos {
+            Some((px, py)) => HarnessAction::PointerAt(px, py),
+            None => HarnessAction::PointerCenter,
+        };
+        let mut v = vec![
+            ((at - 0.05).max(0.0), hover),
+            (at, HarnessAction::RightButton(pos, true)),
+        ];
         for k in 1..=10 {
             v.push((
                 at + 0.05 * k as f32,
                 HarnessAction::MouseMotion(dx / 10.0, dy / 10.0),
             ));
         }
-        v.push((at + 0.6, HarnessAction::RightButton(false)));
+        v.push((at + 0.6, HarnessAction::RightButton(pos, false)));
         Some(v)
     }
 }
@@ -966,8 +1072,12 @@ impl HarnessInput {
                     self.mods = m;
                     raw.events.push(egui::Event::ModifiersChanged(m));
                 }
-                HarnessAction::RightButton(pressed) => {
-                    let p = if locked { held_at } else { vp.center() };
+                HarnessAction::RightButton(pos, pressed) => {
+                    let p = if locked {
+                        held_at
+                    } else {
+                        pos.map_or(vp.center(), |(x, y)| vp.min + egui::vec2(x, y) * view_scale)
+                    };
                     if !locked {
                         raw.events.push(egui::Event::PointerMoved(p));
                     }
@@ -977,6 +1087,11 @@ impl HarnessInput {
                         pressed,
                         modifiers: egui::Modifiers::NONE,
                     });
+                }
+                HarnessAction::PointerCenter => {
+                    if !locked {
+                        raw.events.push(egui::Event::PointerMoved(vp.center()));
+                    }
                 }
                 HarnessAction::PointerAt(x, y) => {
                     if !locked {
@@ -1117,7 +1232,7 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_show_core_gui;
+    use super::{resolve_show_core_gui, HarnessAction};
 
     #[test]
     fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {
@@ -1129,5 +1244,101 @@ mod tests {
         assert_eq!(resolve_show_core_gui(None, Some("0"), false), (false, true));
         assert_eq!(resolve_show_core_gui(None, Some("false"), false), (false, true));
         assert_eq!(resolve_show_core_gui(Some(false), Some("1"), false), (false, true));
+    }
+
+    #[test]
+    fn rdrag_and_rhold_prehover_and_support_optional_position() {
+        let drag = HarnessAction::parse_rdrag("120,-40@5.0").expect("rdrag");
+        assert_eq!(drag.len(), 13);
+        assert!(drag[0].0 < 5.0);
+        assert!(matches!(drag[0].1, HarnessAction::PointerCenter));
+        assert!(matches!(drag[1], (t, HarnessAction::RightButton(None, true)) if (t - 5.0).abs() < 1e-6));
+        assert!(matches!(drag[12], (t, HarnessAction::RightButton(None, false)) if (t - 5.6).abs() < 1e-6));
+
+        let drag_at = HarnessAction::parse_rdrag("120,-40@5.0:300,250").expect("rdrag with xy");
+        assert_eq!(drag_at.len(), 13);
+        assert!(matches!(drag_at[0].1, HarnessAction::PointerAt(x, y) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+        assert!(matches!(drag_at[1].1, HarnessAction::RightButton(Some((x, y)), true) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+        assert!(matches!(drag_at[12].1, HarnessAction::RightButton(Some((x, y)), false) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+
+        let hold = HarnessAction::parse_rhold("2.0:0.5").expect("rhold");
+        assert_eq!(hold.len(), 3);
+        assert!(hold[0].0 < 2.0);
+        assert!(matches!(hold[0].1, HarnessAction::PointerCenter));
+        assert!(matches!(hold[1].1, HarnessAction::RightButton(None, true)));
+        assert!(matches!(hold[2].1, HarnessAction::RightButton(None, false)));
+    }
+
+    fn harness() -> super::RunHarness {
+        super::RunHarness {
+            input: super::HarnessInput::default(),
+            shot_after: None,
+            log_out: None,
+            started: rustudio_core::time::Instant::now(),
+            screenshot: None,
+            screenshot_requested: false,
+            start_play: false,
+            bench: None,
+            profile: None,
+            camera: None,
+            shots: Vec::new(),
+            shot_next: 0,
+            shot_lines: Vec::new(),
+            from_play: true,
+            play_started: Some(rustudio_core::sim_clock::now()),
+            playtest_only: false,
+            playtest_seen: false,
+            play_game_time: None,
+            frame_ms: Vec::new(),
+            last_frame: None,
+            no_ui: true,
+            no_render: true,
+            show_core_gui: false,
+            show_core_gui_explicit: true,
+            end_after: None,
+            fail_on_error: false,
+            result: None,
+            end_value: None,
+            run_frames: Vec::new(),
+            run_last: None,
+            run_playing: true,
+            finished: false,
+            held: 0.0,
+        }
+    }
+
+    /// Only a run that takes one picture of the edit view leaves its waits
+    /// out, and not while a place is opening.
+    #[test]
+    fn only_an_edit_screenshot_leaves_the_waits_out() {
+        let mut game = crate::game::Game::new(None);
+        game.frame_no = 7;
+        let shot = || super::RunHarness { screenshot: Some("shot.png".into()), ..harness() };
+        assert!(!shot().skips_waits(&mut game, true));
+        assert_eq!(game.loading_at, 7);
+        for run in [
+            harness(),
+            super::RunHarness { shots: vec![2.0], ..shot() },
+            super::RunHarness { shot_after: Some(2.0), ..shot() },
+            super::RunHarness { start_play: true, ..shot() },
+        ] {
+            game.loading_at = 0;
+            assert!(!run.skips_waits(&mut game, true));
+            assert_eq!(game.loading_at, 0, "not asked about loading");
+        }
+    }
+
+    #[test]
+    fn play_game_time_accumulates_without_f32_drift() {
+        let mut h = harness();
+        let step = 1.0f32 / 120.0;
+        for _ in 0..4800 {
+            h.advance_play_game_time(step, Some(step));
+        }
+        // In f32, 4800 additions of (1.0f32 / 120.0) drift by +1.21 ms (40.00121);
+        // f64 keeps the error under 5 µs (and exact with sim_clock::dt_f64()).
+        let t = h.play_game_time.unwrap();
+        assert!((t - 40.0).abs() < 1e-5, "unexpected drift: {t}");
+        assert!((h.now().unwrap() - 40.0).abs() < 1e-4, "unexpected now(): {:?}", h.now());
     }
 }

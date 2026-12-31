@@ -93,13 +93,15 @@ local function apply_colors(char, d)
 	end
 end
 
+-- (in the order a server makes the values: REE rigs.luau Dress; loopback/
+-- character_load "NumberValue:BodyTypeScale NumberValue:BodyProportionScale ...")
 local SCALES = {
-	{ "HeightScale", "BodyHeightScale" },
+	{ "BodyTypeScale", "BodyTypeScale" },
+	{ "ProportionScale", "BodyProportionScale" },
 	{ "WidthScale", "BodyWidthScale" },
+	{ "HeightScale", "BodyHeightScale" },
 	{ "DepthScale", "BodyDepthScale" },
 	{ "HeadScale", "HeadScale" },
-	{ "ProportionScale", "BodyProportionScale" },
-	{ "BodyTypeScale", "BodyTypeScale" },
 }
 
 -- Studio's R15 body-type factors relative to Classic, measured part by part

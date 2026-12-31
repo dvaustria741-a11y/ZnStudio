@@ -21,6 +21,8 @@ pub enum Purpose {
     OpenPlace,
     OpenFolder,
     SaveAs,
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveScript { document: u64, script: Ref },
     InsertModel,
     /// The selection when the dialog opened.
     SaveSelection { selection: Vec<Ref>, document: u64 },
@@ -39,6 +41,9 @@ pub enum Purpose {
     TerrainImage { height: bool },
     /// File Sync: the project to attach.
     FileSyncProject,
+    /// ReShade Effects: a folder or a preset.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    ReShade(crate::reshade_panel::PickedFor),
     /// Asset Manager > Import: one or more local files to import/upload.
     AssetManagerImport,
     /// Start Page > Open a Template > Edit: a place file to add as a template.
@@ -56,6 +61,8 @@ pub enum Purpose {
     GameSettingsThumbnail,
     /// AI Assistant > Attach photo(s) or text/code file(s) to the prompt.
     AssistantAttach,
+    /// AI Generator > Attach a reference image for 3D Mesh / Procedural / Texture generation.
+    GeneratorImage,
 }
 
 pub enum Kind {
@@ -101,6 +108,15 @@ impl Dialogs {
     /// Returns true if a single-file dialog is currently pending for `purpose`.
     pub fn pending_is(&self, purpose: &Purpose) -> bool {
         self.pending.as_ref().is_some_and(|(p, _)| p == purpose)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_for_test(
+        &mut self,
+        purpose: Purpose,
+        rx: Receiver<Option<PathBuf>>,
+    ) {
+        self.pending = Some((purpose, rx));
     }
 
     /// Opens `dialog`; false (and nothing happens) while another is open.
@@ -321,10 +337,31 @@ pub fn download_bytes(filename: &str, bytes: &[u8]) {
         if let Ok(anchor) = el.dyn_into::<web_sys::HtmlAnchorElement>() {
             anchor.set_href(&url);
             anchor.set_download(filename);
+            let _ = anchor.style().set_property("display", "none");
+            let appended = document
+                .body()
+                .is_some_and(|body| body.append_child(&anchor).is_ok());
             anchor.click();
+            if appended {
+                anchor.remove();
+            }
         }
     }
-    let _ = web_sys::Url::revoke_object_url(&url);
+    // Defer revoking the Blob URL so mobile browsers / WebViews can begin
+    // streaming the download before the URL is invalidated.
+    let revoke_url = url.clone();
+    let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&revoke_url);
+    });
+    if window
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            60_000,
+        )
+        .is_err()
+    {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    }
 }
 
 #[cfg(test)]

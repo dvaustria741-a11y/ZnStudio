@@ -17,6 +17,8 @@ static MODERN_CLASS_CACHE: OnceLock<RwLock<HashMap<(bool, String), Option<Arc<[u
     OnceLock::new();
 static MODERN_RIBBON_CACHE: OnceLock<RwLock<HashMap<(bool, String), Option<Arc<[u8]>>>>> =
     OnceLock::new();
+static STUDIO_AC_CACHE: OnceLock<RwLock<HashMap<(bool, String), Option<Arc<[u8]>>>>> =
+    OnceLock::new();
 static CLASSIC_SHEET: OnceLock<Option<Arc<[u8]>>> = OnceLock::new();
 static CLASSIC_INDICES: OnceLock<HashMap<String, u32>> = OnceLock::new();
 static MODERN_AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -170,6 +172,30 @@ pub fn resolve_modern_ribbon_icon(action: &str, dark: bool) -> Option<Arc<[u8]>>
     );
     let found = read_studio_arc(&format!("{rel_stem}@2x.png"))
         .or_else(|| read_studio_arc(&format!("{rel_stem}.png")));
+    cache.write().unwrap().insert(key, found.clone());
+    found
+}
+
+/// Resolves a Studio Script Editor autocomplete kind icon PNG
+/// (`InsertableObjects/{Dark|Light}/Standard/{stem}@2x.png`), cached in memory.
+pub fn resolve_studio_autocomplete_icon(stem: &str, dark: bool) -> Option<Arc<[u8]>> {
+    let cache = STUDIO_AC_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (dark, stem.to_string());
+    if let Some(hit) = cache.read().unwrap().get(&key) {
+        return hit.clone();
+    }
+
+    let mode = theme_dir(dark);
+    let hi = format!(
+        "content/studio_svg_textures/Shared/InsertableObjects/{mode}/Standard/{stem}@2x.png"
+    );
+    let found = read_studio_arc(&hi).or_else(|| {
+        let std = format!(
+            "content/studio_svg_textures/Shared/InsertableObjects/{mode}/Standard/{stem}.png"
+        );
+        read_studio_arc(&std)
+    });
+
     cache.write().unwrap().insert(key, found.clone());
     found
 }

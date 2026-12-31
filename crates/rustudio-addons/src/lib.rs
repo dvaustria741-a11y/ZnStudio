@@ -4,6 +4,7 @@
 
 pub mod archive;
 pub mod builtins;
+pub mod chrome;
 pub mod font_pack;
 pub mod icon_pack;
 pub mod keymap;

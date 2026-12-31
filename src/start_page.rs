@@ -28,12 +28,14 @@ use rustudio_core::time::Instant;
 
 use crate::app::{Editor, PendingAction};
 use crate::cloud_ui::Paged;
+use layout_prefs::StartPagePrefs;
 use rustudio_engine::theme;
 use template_prefs::{Custom, Entry, TemplatePrefs};
 use templates::{Kind, Source, TemplateInfo};
 
 mod builtin;
 mod group_cache;
+pub mod layout_prefs;
 mod mobile;
 mod recent_files;
 pub mod template_prefs;
@@ -42,9 +44,11 @@ mod studio_diff;
 pub mod templates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum MobileTab {
+pub(crate) enum MobileTab {
     #[default]
     Recent,
+    #[cfg(not(target_arch = "wasm32"))]
+    Devices,
     Templates,
     Mine,
     Shared,
@@ -89,11 +93,15 @@ pub struct StartPage {
     /// The document that was open when the page came up: another one means
     /// something was opened, so the page goes away.
     pub doc_id: u64,
-    /// Sections the person folded away (by key: recent, mine, shared,
-    /// group:<id>, files).
-    collapsed: HashSet<String>,
+    /// Persisted front-page section order, collapsed state, and hidden sections
+    /// (`~/.config/rustudio/start_page.json`).
+    pub layout: StartPagePrefs,
     /// Card sections opened past their first two rows ("Show all").
     expanded: HashSet<String>,
+    /// Experience sections waiting for their next Roblox page before expanding,
+    /// so leftover loaded cards join the next "Show more" batch instead of
+    /// flashing an intermediate "Show N more" step.
+    pending_expand: HashMap<ExperienceSource, String>,
     /// A sidebar click: scroll that section's header into view.
     jump: Option<String>,
     search: String,
@@ -142,7 +150,7 @@ pub struct StartPage {
     /// Custom thumbnails by file.
     local_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Active primary section in the mobile Start Page.
-    mobile_tab: MobileTab,
+    pub(crate) mobile_tab: MobileTab,
     /// Optional selected group inside the mobile Groups tab (`None` = all).
     mobile_group: Option<u64>,
     /// Landscape mobile modal for "Open by Place ID or URL".
@@ -158,6 +166,7 @@ impl StartPage {
         self.lists.clear();
         self.groups = None;
         self.loaded_signed_in = false;
+        self.pending_expand.clear();
         self.mobile_revealed.clear();
         self.gen += 1;
     }
@@ -198,8 +207,9 @@ impl Default for StartPage {
         StartPage {
             visible: false,
             doc_id: 0,
-            collapsed: HashSet::new(),
+            layout: StartPagePrefs::load(),
             expanded: HashSet::new(),
+            pending_expand: HashMap::new(),
             jump: None,
             search: String::new(),
             url: String::new(),
@@ -242,6 +252,11 @@ impl Default for StartPage {
 pub(super) enum Do {
     Jump(String),
     Toggle(String),
+    SectionMove(String, String, bool),
+    SectionMoveStep(String, isize),
+    SectionMoveTop(String),
+    SectionHide(String, bool),
+    SectionReset,
     ShowAll(String),
     Template(TemplateInfo),
     TemplateTab(Option<Kind>),
@@ -263,6 +278,7 @@ pub(super) enum Do {
     ForgetFile(PathBuf),
     Refresh,
     More(ExperienceSource),
+    ExpandMore(String, ExperienceSource),
     Account,
     Settings,
     Copy(String),
@@ -316,8 +332,17 @@ impl StartPage {
                     if gen != self.gen {
                         continue;
                     }
+                    let ok = r.is_ok();
+                    let matched = self.lists.get(&src).is_some_and(|p| p.page == page);
                     if let Some(p) = self.lists.get_mut(&src) {
                         p.arrived(page, r);
+                    }
+                    if matched {
+                        if let Some(key) = self.pending_expand.remove(&src) {
+                            if ok {
+                                self.expanded.insert(key);
+                            }
+                        }
                     }
                 }
                 Msg::Groups(gen, r) => {
@@ -407,7 +432,7 @@ impl StartPage {
     /// RUSTUDIO_START_PAGE=recent|mine|shared|files|groups|group:<id>: start
     /// scrolled there (desktop) or open that tab (mobile).
     pub fn open_page(&mut self, name: &str) {
-        if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
+        if matches!(name, "templates" | "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
             self.jump = Some(name.to_string());
         }
         match name {
@@ -460,6 +485,7 @@ impl Editor {
         let gen = sp.gen;
         sp.icons_asked.clear();
         sp.lists.clear();
+        sp.pending_expand.clear();
         sp.groups = Some(Ok(Vec::new()));
         if let Some(cached) = uid.and_then(group_cache::load) {
             for g in &cached {
@@ -531,8 +557,8 @@ impl Editor {
         self.start_load_page(src);
     }
 
-    fn start_load_page(&mut self, src: ExperienceSource) {
-        let Some(page) = self.start.lists.get_mut(&src).and_then(Paged::next_page) else { return };
+    fn start_load_page(&mut self, src: ExperienceSource) -> bool {
+        let Some(page) = self.start.lists.get_mut(&src).and_then(Paged::next_page) else { return false };
         let (client, ep) = self.start_client();
         let gen = self.start.gen;
         #[cfg(not(target_arch = "wasm32"))]
@@ -551,6 +577,7 @@ impl Editor {
                 let _ = tx.send(Msg::Page(gen, src, page, r));
             });
         }
+        true
     }
 
     pub(super) fn start_icons(&mut self, ids: Vec<u64>) {
@@ -770,9 +797,11 @@ impl Editor {
                 && self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !settled {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return;
@@ -936,60 +965,115 @@ impl Editor {
         } else {
             let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
             let top_inset = insets[1].clamp(0.0, 120.0);
-            let top_h = 32.0 + top_inset;
+            let top_h = top_inset + if crate::editor_chrome::native_frame() { 24.0 } else { 32.0 };
             let top_side = 6.0;
 
-            egui::Panel::top("start_top")
-                .exact_size(top_h)
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: clamp_i8(insets[0].max(top_side)),
-                    right: clamp_i8(insets[2].max(top_side)),
-                    top: clamp_i8(top_inset + 2.0),
-                    bottom: 2,
-                }))
-                .show(ui, |ui| self.start_top(ui, &mut todo));
-            egui::Panel::top("start_account")
-                .exact_size(36.0)
-                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin {
-                    right: clamp_i8(insets[2].max(10.0)),
-                    ..Default::default()
-                }))
-                .show(ui, |ui| self.start_account_bar(ui, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Menu, theme::menu_bar(), |ui, fill| {
+                egui::Panel::top("start_top")
+                    .exact_size(top_h)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: clamp_i8(insets[0].max(top_side)),
+                        right: clamp_i8(insets[2].max(top_side)),
+                        top: clamp_i8(top_inset + 2.0),
+                        bottom: 2,
+                    }))
+                    .show(ui, |ui| self.start_top(ui, &mut todo))
+            });
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Rail, theme::panel(), |ui, fill| {
+                egui::Panel::top("start_account")
+                    .exact_size(36.0)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        right: clamp_i8(insets[2].max(10.0)),
+                        ..Default::default()
+                    }))
+                    .show(ui, |ui| self.start_account_bar(ui, &mut todo))
+            });
             let nav_left = insets[0].max(10.0);
-            egui::Panel::left("start_nav")
-                .exact_size(220.0)
-                .resizable(false)
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: clamp_i8(nav_left),
-                    right: 10,
-                    top: 15,
-                    bottom: clamp_i8(insets[3].max(14.0)),
-                }))
-                .show(ui, |ui| self.start_nav(ui, false, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Nav, theme::menu_bar(), |ui, fill| {
+                egui::Panel::left("start_nav")
+                    .exact_size(220.0)
+                    .resizable(false)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: clamp_i8(nav_left),
+                        right: 10,
+                        top: 15,
+                        bottom: clamp_i8(insets[3].max(14.0)),
+                    }))
+                    .show(ui, |ui| self.start_nav(ui, false, &mut todo))
+            });
             let body_right = insets[2].max(20.0);
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: 28,
-                    right: clamp_i8(body_right),
-                    top: 20,
-                    bottom: 12,
-                }))
-                .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Welcome, theme::menu_bar(), |ui, fill| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: 28,
+                        right: clamp_i8(body_right),
+                        top: 20,
+                        bottom: 12,
+                    }))
+                    .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo))
+            });
         }
 
         for d in todo {
             match d {
                 Do::Jump(k) => {
-                    self.start.collapsed.remove(&k);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if k == "devices" {
+                        self.device_play.find_devices(&self.game);
+                    }
+                    if self.start.layout.set_collapsed(&k, false) {
+                        let _ = self.start.layout.save();
+                    }
                     self.start.jump = Some(k);
                 }
                 Do::Toggle(k) => {
-                    if !self.start.collapsed.remove(&k) {
-                        self.start.collapsed.insert(k);
+                    self.start.layout.toggle_collapsed(&k);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if k == "devices" && !self.start.layout.is_collapsed(&k) {
+                        self.device_play.find_devices(&self.game);
+                    }
+                    let _ = self.start.layout.save();
+                }
+                Do::SectionMove(from, to, after) => {
+                    let all_keys: Vec<String> = self.start_sections().into_iter().map(|s| s.key().to_string()).collect();
+                    if self.start.layout.move_section(&all_keys, &from, &to, after) {
+                        let _ = self.start.layout.save();
                     }
                 }
+                Do::SectionMoveStep(key, delta) => {
+                    let visible: Vec<String> = self
+                        .start_sections()
+                        .into_iter()
+                        .filter(|s| !self.start.layout.is_hidden(s.key()))
+                        .map(|s| s.key().to_string())
+                        .collect();
+                    if self.start.layout.move_step(&visible, &key, delta) {
+                        let _ = self.start.layout.save();
+                    }
+                }
+                Do::SectionMoveTop(key) => {
+                    let visible: Vec<String> = self
+                        .start_sections()
+                        .into_iter()
+                        .filter(|s| !self.start.layout.is_hidden(s.key()))
+                        .map(|s| s.key().to_string())
+                        .collect();
+                    if self.start.layout.move_to_top(&visible, &key) {
+                        let _ = self.start.layout.save();
+                    }
+                }
+                Do::SectionHide(key, hide) => {
+                    self.start.layout.set_hidden(&key, hide);
+                    let _ = self.start.layout.save();
+                }
+                Do::SectionReset => {
+                    self.start.layout.restore_defaults();
+                    let _ = self.start.layout.save();
+                }
                 Do::ShowAll(k) => {
-                    if !self.start.expanded.remove(&k) {
+                    if self.start.expanded.remove(&k) {
+                        self.start.pending_expand.retain(|_, v| v != &k);
+                    } else {
                         self.start.expanded.insert(k);
                     }
                 }
@@ -997,7 +1081,16 @@ impl Editor {
                     self.start.mobile_revealed.clear();
                     self.start_load_all();
                 }
-                Do::More(src) => self.start_load_page(src),
+                Do::More(src) => {
+                    self.start_load_page(src);
+                }
+                Do::ExpandMore(key, src) => {
+                    if self.start_load_page(src) {
+                        self.start.pending_expand.insert(src, key);
+                    } else {
+                        self.start.expanded.insert(key);
+                    }
+                }
                 Do::Template(t) => self.start_open_template(t),
                 Do::TemplateTab(k) => {
                     self.start.template_tab = k;
@@ -1078,9 +1171,8 @@ impl Editor {
                     let _ = self.cloud.cache.forget(p);
                 }
                 Do::ForgetFile(p) => {
-                    self.ui.recent.retain(|r| *r != p);
+                    crate::studio_ui::forget_recent(&mut self.ui, &p);
                     self.start.forget_file_preview(&p);
-                    crate::studio_ui::save_recent(&self.ui);
                 }
                 Do::Account => self.game.account.open = !self.game.account.open,
                 Do::Settings => self.ui.studio_settings.open = !self.ui.studio_settings.open,
@@ -1176,6 +1268,7 @@ impl Editor {
             Sub("Recent", &[]),
             S,
             I("Studio Settings…", "Alt+S", "studio_settings"),
+            I("Import Studio Settings…", "", "import_studio_settings"),
             #[cfg(not(target_arch = "wasm32"))]
             S,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1202,8 +1295,10 @@ impl Editor {
         let mut chosen = None;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.spacing_mut().button_padding.x = 7.0;
-            let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
-            crate::icons::paint_menu_logo(ui.painter(), badge);
+            if !crate::editor_chrome::native_frame() {
+                let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
+                crate::icons::paint_menu_logo(ui.painter(), badge);
+            }
             for (title, items) in [("File", FILE), ("Plugins", PLUGINS), ("Help", HELP)] {
                 let menu = ui.menu_button(title, |ui| self.menu_items(ui, items, &mut chosen));
                 self.ui_rects.insert(crate::studio_ui::menu_rect_key(title), menu.response.rect);
@@ -1212,7 +1307,9 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            crate::window_chrome::caption(ui, rect, "Rustudio");
+            if !crate::editor_chrome::native_frame() {
+                crate::window_chrome::caption(ui, rect, "Rustudio");
+            }
         });
         match chosen.as_deref() {
             Some("new") => todo.push(Do::Template(self.start.default_template())),
@@ -1273,7 +1370,7 @@ impl Editor {
             if settings.clicked() {
                 todo.push(Do::Settings);
             }
-            let search = ui.add(
+            let search = crate::editor_chrome::field(ui,
                 egui::TextEdit::singleline(&mut self.start.search)
                     .id(egui::Id::new("start_page_search"))
                     .hint_text("Search")
@@ -1285,32 +1382,90 @@ impl Editor {
         });
     }
 
-    fn start_nav_entries(&self) -> Vec<(String, String, bool)> {
-        let mut entries: Vec<(String, String, bool)> = vec![
-            ("recent".into(), "Recent".into(), false),
-            ("files".into(), "Recent Files".into(), false),
-            ("mine".into(), "My Experiences".into(), false),
-            ("shared".into(), "Shared with Me".into(), false),
+    /// All Start Page sections in the user's configured order (including hidden
+    /// ones; callers filter by `self.start.layout.is_hidden(s.key())`).
+    fn start_sections(&self) -> Vec<StartSection> {
+        let mut sections = vec![
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices,
+            StartSection::Templates,
+            StartSection::Recent,
+            StartSection::Files,
+            StartSection::Experience {
+                key: "mine".into(),
+                title: "My Experiences".into(),
+                src: ExperienceSource::Mine,
+                empty: "This account owns no experiences.".into(),
+            },
+            StartSection::Experience {
+                key: "shared".into(),
+                title: "Shared with Me".into(),
+                src: ExperienceSource::Shared,
+                empty: "No experiences are shared with this account.".into(),
+            },
         ];
         if let Some(Ok(groups)) = &self.start.groups {
             for g in groups {
-                let has = self
-                    .start
-                    .lists
-                    .get(&ExperienceSource::Group(g.id))
-                    .map(|p| &p.list)
-                    .is_none_or(|l| matches!(l, None | Some(Ok(_))) && !matches!(l, Some(Ok(v)) if v.is_empty()));
+                let src = ExperienceSource::Group(g.id);
+                let l = self.start.lists.get(&src).and_then(|p| p.list.as_ref());
                 // Not filtered by the group role's manageGroupGames: Roblox
                 // also grants edit per experience (a role or member can
                 // have canCloudEdit on one experience while the role flag
                 // says false), and the Start Page search only returns
-                // experiences this account can open. Empty lists stay hidden.
-                if has {
-                    entries.push((format!("group:{}", g.id), g.name.clone(), true));
+                // experiences this account can open. Empty or failed lists
+                // stay hidden.
+                if matches!(l, Some(Ok(v)) if v.is_empty()) || matches!(l, Some(Err(_))) {
+                    continue;
                 }
+                sections.push(StartSection::Experience {
+                    key: format!("group:{}", g.id),
+                    title: g.name.clone(),
+                    src,
+                    empty: "This group has no experiences.".into(),
+                });
             }
         }
-        entries
+        self.start.layout.sort_keys(&mut sections, StartSection::key);
+        sections
+    }
+
+    fn section_context_menu(
+        &self,
+        ui: &mut egui::Ui,
+        key: &str,
+        can_up: bool,
+        can_down: bool,
+        todo: &mut Vec<Do>,
+    ) {
+        if ui.add_enabled(can_up, egui::Button::new("Move up")).clicked() {
+            todo.push(Do::SectionMoveStep(key.to_string(), -1));
+            ui.close();
+        }
+        if ui.add_enabled(can_down, egui::Button::new("Move down")).clicked() {
+            todo.push(Do::SectionMoveStep(key.to_string(), 1));
+            ui.close();
+        }
+        if ui.add_enabled(can_up, egui::Button::new("Move to top")).clicked() {
+            todo.push(Do::SectionMoveTop(key.to_string()));
+            ui.close();
+        }
+        ui.separator();
+        let fold_label = if self.start.layout.is_collapsed(key) { "Expand" } else { "Collapse" };
+        if ui.button(fold_label).clicked() {
+            todo.push(Do::Toggle(key.to_string()));
+            ui.close();
+        }
+        if ui.button("Hide section").clicked() {
+            todo.push(Do::SectionHide(key.to_string(), true));
+            ui.close();
+        }
+        if self.start.layout.is_customized() {
+            ui.separator();
+            if ui.button("Reset layout").clicked() {
+                todo.push(Do::SectionReset);
+                ui.close();
+            }
+        }
     }
 
     fn start_nav(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
@@ -1325,6 +1480,11 @@ impl Editor {
         ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+            use rustudio_addons::chrome::Role;
+            let role = if fill == theme::accent() { Role::Selection } else { Role::Control };
+            if crate::editor_chrome::has(role) {
+                return crate::editor_chrome::button(ui, [w, btn_h], text, role);
+            }
             ui.add_sized(
                 [w, btn_h],
                 egui::Button::new(RichText::new(text).color(theme::text_on(fill)).strong())
@@ -1346,60 +1506,134 @@ impl Editor {
             todo.push(Do::OpenFolder);
         }
         ui.add_space(if touch { 10.0 } else { 14.0 });
-        ui.label(RichText::new("JUMP TO").small().color(theme::text_dim()));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("JUMP TO").small().color(theme::text_dim()))
+                .on_hover_text("Click to jump, drag to reorder sections");
+            if self.start.layout.is_customized() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Reset").small().color(theme::text_dim())).frame(false))
+                        .on_hover_text("Restore default section order and visibility")
+                        .clicked()
+                    {
+                        todo.push(Do::SectionReset);
+                    }
+                });
+            }
+        });
         ui.add_space(4.0);
-        let entries = self.start_nav_entries();
+        let entries: Vec<(String, String, bool)> = self
+            .start_sections()
+            .into_iter()
+            .filter(|s| {
+                if self.start.layout.is_hidden(s.key()) {
+                    return false;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    touch
+                        || !matches!(s, StartSection::Devices)
+                        || self.device_play.active_for_mobile_home()
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = touch;
+                    true
+                }
+            })
+            .map(|s| {
+                let is_group = s.is_group();
+                (s.key().to_string(), s.nav_label().to_string(), is_group)
+            })
+            .collect();
+        // Keep the "Groups" subheader whenever all groups sit together at the bottom;
+        // once a group is dragged above non-group sections, show a flat ordered list.
+        let first_group = entries.iter().position(|(_, _, g)| *g);
+        let groups_at_bottom = first_group.is_some_and(|i| entries[i..].iter().all(|(key, _, g)| *g || key == "devices"));
         let row_h = if touch { 36.0 } else { 28.0 };
         let scroll_src = if touch {
             egui::scroll_area::ScrollSource::ALL
         } else {
             egui::scroll_area::ScrollSource::default()
         };
+        let carrying_section = !touch && egui::DragAndDrop::has_payload_of_type::<SectionDrag>(ui.ctx());
         egui::ScrollArea::vertical()
             .id_salt("start_nav_scroll")
             .scroll_source(scroll_src)
             .max_height((ui.available_height() - 24.0).max(40.0))
             .show(ui, |ui| {
-            let mut groups_said = false;
-            for (key, label, indent) in entries {
-                if indent && !groups_said {
-                    groups_said = true;
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new("Groups").color(theme::text()));
+                if carrying_section {
+                    auto_scroll_drag(ui, 32.0, 6.0);
+                }
+                let mut groups_said = false;
+                let mut drawn: Vec<(String, Rect)> = Vec::with_capacity(entries.len());
+                let total = entries.len();
+                for (idx, (key, label, is_group)) in entries.into_iter().enumerate() {
+                    let indent = is_group && groups_at_bottom;
+                    if indent && !groups_said {
+                        groups_said = true;
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Groups").color(theme::text()));
+                        });
+                    }
+                    let sense = if touch { Sense::click() } else { Sense::click_and_drag() };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), sense);
+                    let dragging = !touch && resp.dragged();
+                    if dragging {
+                        ui.painter().rect_filled(r, CornerRadius::same(4), theme::bg());
+                        dashed_rect(ui.painter(), r.shrink(1.0), theme::select());
+                    } else if resp.hovered() && !carrying_section {
+                        ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
+                    }
+                    let mut x = r.min.x + if indent { 26.0 } else { 12.0 };
+                    if let Some(id) = group_id(&key) {
+                        let side = 18.0;
+                        crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
+                        x += side + 8.0;
+                    }
+                    let font = egui::FontId::proportional(if indent {
+                        if touch { 14.0 } else { 13.0 }
+                    } else if touch {
+                        15.0
+                    } else {
+                        14.0
                     });
+                    let grip_space = if !touch && (resp.hovered() || dragging) { 18.0 } else { 6.0 };
+                    let text = elide(ui.painter(), &label, &font, (r.max.x - x - grip_space).max(20.0));
+                    ui.painter().text(
+                        Pos2::new(x, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        font,
+                        if indent { theme::text_dim() } else { theme::text() },
+                    );
+                    if !touch && (resp.hovered() && !carrying_section || dragging) {
+                        paint_drag_grip(
+                            ui.painter(),
+                            Pos2::new(r.max.x - 10.0, r.center().y),
+                            theme::text_dim(),
+                        );
+                    }
+                    if !touch {
+                        resp.dnd_set_drag_payload(SectionDrag(key.clone()));
+                        if dragging {
+                            paint_section_ghost(ui.ctx(), &label);
+                        }
+                    }
+                    if resp.clicked() {
+                        todo.push(Do::Jump(key.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        self.section_context_menu(ui, &key, idx > 0, idx + 1 < total, todo);
+                    });
+                    drawn.push((key, r));
                 }
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
+                if carrying_section {
+                    handle_section_drop(ui, &drawn, todo);
                 }
-                let mut x = r.min.x + if indent { 26.0 } else { 12.0 };
-                if let Some(id) = group_id(&key) {
-                    let side = 18.0;
-                    crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
-                    x += side + 8.0;
-                }
-                let font = egui::FontId::proportional(if indent {
-                    if touch { 14.0 } else { 13.0 }
-                } else if touch {
-                    15.0
-                } else {
-                    14.0
-                });
-                let text = elide(ui.painter(), &label, &font, r.max.x - x - 6.0);
-                ui.painter().text(
-                    Pos2::new(x, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    font,
-                    if indent { theme::text_dim() } else { theme::text() },
-                );
-                if resp.clicked() {
-                    todo.push(Do::Jump(key));
-                }
-            }
-        });
+            });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
                 RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
@@ -1428,20 +1662,67 @@ impl Editor {
                 }
             });
 
+        let hidden_sections: Vec<(String, String)> = self
+            .start_sections()
+            .into_iter()
+            .filter(|s| self.start.layout.is_hidden(s.key()))
+            .map(|s| (s.key().to_string(), s.title().to_string()))
+            .collect();
+        let customized = self.start.layout.is_customized();
+
         ui.horizontal(|ui| {
             let welcome = self.game.account.profile()
                 .filter(|p| self.game.account.signed_in() && !p.name.is_empty())
                 .map(|p| format!("Welcome, {}", p.name))
                 .unwrap_or_else(|| "Welcome to Rustudio".to_owned());
-            let width = (ui.available_width() - 164.0).max(80.0);
+            let reserve = if !hidden_sections.is_empty() {
+                370.0
+            } else if customized {
+                275.0
+            } else {
+                164.0
+            };
+            let width = (ui.available_width() - reserve).max(80.0);
             ui.allocate_ui_with_layout(Vec2::new(width, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(welcome).size(26.0).strong().color(theme::text())).truncate());
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let refresh_btn = egui::Button::new("Refresh")
-                    .min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
+                let btn_h = if touch { 34.0 } else { 24.0 };
+                let refresh_btn = egui::Button::new("Refresh").min_size(Vec2::new(0.0, btn_h));
                 if ui.add_enabled(!self.start.busy(), refresh_btn).clicked() {
                     todo.push(Do::Refresh);
+                }
+                if customized {
+                    let reset_btn = egui::Button::new("Reset layout").min_size(Vec2::new(0.0, btn_h));
+                    if ui
+                        .add(reset_btn)
+                        .on_hover_text("Restore default section order and show hidden sections")
+                        .clicked()
+                    {
+                        todo.push(Do::SectionReset);
+                    }
+                }
+                if !hidden_sections.is_empty() {
+                    let label = format!("Hidden ({})", hidden_sections.len());
+                    let hidden_btn = ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, btn_h)));
+                    egui::Popup::menu(&hidden_btn).show(|ui| {
+                        ui.set_min_width(170.0);
+                        for (key, title) in &hidden_sections {
+                            if ui.button(format!("Show {title}")).clicked() {
+                                todo.push(Do::SectionHide(key.clone(), false));
+                                ui.close();
+                            }
+                        }
+                        if hidden_sections.len() > 1 {
+                            ui.separator();
+                            if ui.button("Show all hidden").clicked() {
+                                for (key, _) in &hidden_sections {
+                                    todo.push(Do::SectionHide(key.clone(), false));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 if self.start.busy() || self.cloud.busy() {
                     ui.spinner();
@@ -1532,28 +1813,55 @@ impl Editor {
         );
     }
 
-    /// A foldable section header (click to fold). Returns whether it's open.
-    fn fold_header(&mut self, ui: &mut egui::Ui, key: &str, title: &str, count: Option<String>, touch: bool, todo: &mut Vec<Do>) -> bool {
-        let open = !self.start.collapsed.contains(key);
+    /// A foldable, draggable section header (click to fold, drag to reorder,
+    /// right-click for layout actions). Returns whether it's open.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        key: &str,
+        title: &str,
+        count: Option<String>,
+        touch: bool,
+        can_up: bool,
+        can_down: bool,
+        todo: &mut Vec<Do>,
+    ) -> bool {
+        let open = !self.start.layout.is_collapsed(key);
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if touch { 36.0 } else { 30.0 }), Sense::click());
+        let sense = if touch { Sense::click() } else { Sense::click_and_drag() };
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if touch { 36.0 } else { 30.0 }), sense);
         if self.start.jump.as_deref() == Some(key) {
             self.start.jump = None;
             ui.scroll_to_rect(r, Some(egui::Align::TOP));
         }
+        let dragging = !touch && resp.dragged();
+        let carrying_section = !touch && egui::DragAndDrop::has_payload_of_type::<SectionDrag>(ui.ctx());
         let p = ui.painter();
-        if resp.hovered() {
+        if dragging {
+            p.rect_filled(r, CornerRadius::same(4), theme::bg());
+            dashed_rect(p, r.shrink(1.0), theme::select());
+        } else if resp.hovered() && !carrying_section {
             p.rect_filled(r, CornerRadius::same(4), theme::hover_bg());
         }
+        if !touch {
+            let grip_col = if dragging || (resp.hovered() && !carrying_section) {
+                theme::text_dim()
+            } else {
+                theme::text_dim().gamma_multiply(0.4)
+            };
+            paint_drag_grip(p, Pos2::new(r.min.x + 7.0, r.center().y), grip_col);
+        }
         // The fold arrow.
-        let c = Pos2::new(r.min.x + 10.0, r.center().y);
+        let arrow_x = if touch { r.min.x + 10.0 } else { r.min.x + 21.0 };
+        let c = Pos2::new(arrow_x, r.center().y);
         let tri = if open {
             vec![c + Vec2::new(-5.0, -3.0), c + Vec2::new(5.0, -3.0), c + Vec2::new(0.0, 4.0)]
         } else {
             vec![c + Vec2::new(-3.0, -5.0), c + Vec2::new(4.0, 0.0), c + Vec2::new(-3.0, 5.0)]
         };
         p.add(egui::Shape::convex_polygon(tri, theme::text_dim(), Stroke::NONE));
-        let mut x = r.min.x + 24.0;
+        let mut x = arrow_x + 14.0;
         if let Some(id) = group_id(key) {
             let side = 22.0;
             crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
@@ -1562,22 +1870,40 @@ impl Editor {
         let p = ui.painter();
         let font = egui::FontId::proportional(if touch { 17.5 } else { 16.0 });
         let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, theme::text());
-        if let Some(n) = count {
-            p.text(
+        let rule_x = if let Some(n) = count {
+            let cr = p.text(
                 Pos2::new(tr.max.x + 8.0, r.center().y + 1.0),
                 egui::Align2::LEFT_CENTER,
                 n,
                 egui::FontId::proportional(if touch { 13.5 } else { 12.5 }),
                 theme::text_dim(),
             );
-        }
+            cr.max.x + 10.0
+        } else {
+            tr.max.x + 12.0
+        };
         // A thin rule to the right edge.
-        p.line_segment(
-            [Pos2::new(tr.max.x + 34.0, r.center().y), Pos2::new(r.max.x - 4.0, r.center().y)],
-            Stroke::new(1.0, theme::divider()),
-        );
+        if rule_x < r.max.x - 8.0 {
+            p.line_segment(
+                [Pos2::new(rule_x, r.center().y), Pos2::new(r.max.x - 4.0, r.center().y)],
+                Stroke::new(1.0, theme::divider()),
+            );
+        }
+        if !touch {
+            resp.dnd_set_drag_payload(SectionDrag(key.to_string()));
+            if dragging {
+                paint_section_ghost(ui.ctx(), title);
+            } else if resp.hovered() && !carrying_section {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
         if resp.clicked() {
             todo.push(Do::Toggle(key.to_string()));
+        }
+        if !touch {
+            resp.context_menu(|ui| {
+                self.section_context_menu(ui, key, can_up, can_down, todo);
+            });
         }
         ui.add_space(6.0);
         open
@@ -1596,164 +1922,254 @@ impl Editor {
         q.is_empty() || text.to_lowercase().contains(&q)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn devices_section(
+        &mut self, ui: &mut egui::Ui, mobile_compact: Option<bool>, can_up: bool, can_down: bool, todo: &mut Vec<Do>,
+    ) {
+        let touch = mobile_compact.is_some();
+        let expanded = !self.start.layout.is_collapsed("devices");
+        self.device_play.resume_search(ui.ctx(), &self.game);
+        let devices = self.device_play.device_cards();
+        if !touch && devices.is_empty() {
+            return;
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), if touch { 42.0 } else { 36.0 }),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if expanded {
+                    self.device_play.device_action(ui, &self.game, touch);
+                }
+                let device_count = if expanded {
+                    devices.len()
+                } else {
+                    self.device_play.cached_device_count()
+                };
+                let count = (device_count > 0).then(|| device_count.to_string());
+                ui.vertical(|ui| {
+                    self.fold_header(ui, "devices", "Devices", count, touch, can_up, can_down, todo);
+                });
+            },
+        );
+        if !expanded {
+            return;
+        }
+        self.device_play.device_status(ui, &self.game, devices.is_empty(), touch, touch);
+        if !devices.is_empty() {
+            if let Some(compact) = mobile_compact {
+                mobile::device_grid(ui, compact, &devices, &mut self.device_play);
+            } else {
+                grid(ui, devices.len(), |ui, i, cs| {
+                    let device = &devices[i];
+                    let pointer = ui.ctx().pointer_hover_pos();
+                    let response = card(ui, cs, &device.title, &device.subtitle, |p, rect| {
+                        if device.paired() {
+                            let full = device.texture.is_some_and(|(_, size)| size.x > size.y);
+                            custom_thumb(p, rect, device.texture.map(|(id, _)| id), full, &device.subtitle);
+                            device.paint_paired_overlay(p, rect, pointer.is_some_and(|pt| rect.contains(pt)));
+                        } else {
+                            device.paint_nearby_thumb(p, rect, 6);
+                        }
+                    });
+                    device.interact(response, &mut self.device_play);
+                });
+            }
+        }
+        ui.add_space(8.0);
+    }
+
     fn start_home(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         let searching = !self.start.search.trim().is_empty();
-        self.start_templates_section(ui, searching, touch, todo);
+        let carrying_section = !touch && egui::DragAndDrop::has_payload_of_type::<SectionDrag>(ui.ctx());
+        if carrying_section {
+            auto_scroll_drag(ui, 52.0, 10.0);
+        }
 
-        // Recently opened from Roblox (the download cache's list).
-        let recent: Vec<_> = self
-            .cloud
-            .cache
-            .recent()
+        let visible: Vec<StartSection> = self
+            .start_sections()
             .into_iter()
-            .filter(|r| self.matches(&r.origin.name) || self.matches(&r.origin.experience))
+            .filter(|s| !self.start.layout.is_hidden(s.key()))
             .collect();
-        if !(searching && recent.is_empty()) && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), touch, todo) {
-            if recent.is_empty() {
-                ui.label(
-                    RichText::new("Places you open from Roblox show up here.").color(theme::text_dim()),
-                );
-            } else {
-                let missing: Vec<u64> = recent
-                    .iter()
-                    .map(|r| r.origin.universe_id)
-                    .filter(|u| !self.start.icons_asked.contains(u))
-                    .collect();
-                if !missing.is_empty() && self.game.account.signed_in() {
-                    self.start_icons(missing);
+
+        if visible.is_empty() {
+            ui.add_space(16.0);
+            ui.label(RichText::new("All Start Page sections are hidden.").color(theme::text_dim()));
+            ui.add_space(8.0);
+            if pill_button(ui, "Reset layout", true) {
+                todo.push(Do::SectionReset);
+            }
+            ui.add_space(24.0);
+            return;
+        }
+
+        let total = visible.len();
+        let mut drawn: Vec<(String, Rect)> = Vec::with_capacity(total);
+
+        for (idx, section) in visible.into_iter().enumerate() {
+            let can_up = idx > 0;
+            let can_down = idx + 1 < total;
+            let key = section.key().to_string();
+            let top = ui.cursor().min.y;
+            match section {
+                StartSection::Templates => {
+                    self.start_templates_section(ui, searching, touch, can_up, can_down, todo);
                 }
-                let now = unix_now();
-                let shown = self.capped(ui, "recent", recent.len());
-                grid(ui, shown, |ui, i, cs| {
-                    let o = &recent[i].origin;
-                    let is_sub_place = o.root_place_id > 0 && o.place_id != o.root_place_id;
-                    let sub = if is_sub_place && !o.experience.is_empty() {
-                        format!("{} · Opened {}", o.experience, ago(now, recent[i].opened_at))
-                    } else {
-                        format!("Opened {}", ago(now, recent[i].opened_at))
-                    };
-                    let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, cs, &o.name, &sub, |p, rect| {
-                        icon_thumb(p, rect, icon, &o.name);
-                        if is_sub_place {
-                            artwork_badge(p, rect, "Sub-place");
-                        }
-                    });
-                    let r = r.on_hover_text(format!(
-                        "{}{} by {}\nplace {} · universe {}",
-                        if is_sub_place { "Sub-place of " } else { "" },
-                        o.experience,
-                        o.creator_label(),
-                        o.place_id,
-                        o.universe_id
-                    ));
-                    let recent_hint = |place_id: u64| {
-                        (o.universe_id != 0).then(|| CloudOpenHint {
-                            place_id,
-                            universe_id: o.universe_id,
-                            team_create: o.team_create,
-                            name: if place_id == o.place_id && !o.name.is_empty() {
-                                o.name.clone()
-                            } else {
-                                o.experience.clone()
-                            },
-                        })
-                    };
-                    if r.clicked() {
-                        if let Some(h) = recent_hint(o.place_id) {
-                            todo.push(Do::CloudHint(h, false));
+                StartSection::Recent => {
+                    // Recently opened from Roblox (the download cache's list).
+                    let recent: Vec<_> = self
+                        .cloud
+                        .cache
+                        .recent()
+                        .into_iter()
+                        .filter(|r| self.matches(&r.origin.name) || self.matches(&r.origin.experience))
+                        .collect();
+                    if !(searching && recent.is_empty())
+                        && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), touch, can_up, can_down, todo)
+                    {
+                        if recent.is_empty() {
+                            ui.label(
+                                RichText::new("Places you open from Roblox show up here.").color(theme::text_dim()),
+                            );
                         } else {
-                            todo.push(Do::Cloud(o.place_id, false));
+                            let missing: Vec<u64> = recent
+                                .iter()
+                                .map(|r| r.origin.universe_id)
+                                .filter(|u| !self.start.icons_asked.contains(u))
+                                .collect();
+                            if !missing.is_empty() && self.game.account.signed_in() {
+                                self.start_icons(missing);
+                            }
+                            let now = unix_now();
+                            let shown = self.capped(ui, "recent", recent.len());
+                            grid(ui, shown, |ui, i, cs| {
+                                let o = &recent[i].origin;
+                                let is_sub_place = o.root_place_id > 0 && o.place_id != o.root_place_id;
+                                let sub = if is_sub_place && !o.experience.is_empty() {
+                                    format!("{} · Opened {}", o.experience, ago(now, recent[i].opened_at))
+                                } else {
+                                    format!("Opened {}", ago(now, recent[i].opened_at))
+                                };
+                                let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
+                                let r = card(ui, cs, &o.name, &sub, |p, rect| {
+                                    icon_thumb(p, rect, icon, &o.name);
+                                    if is_sub_place {
+                                        artwork_badge(p, rect, "Sub-place");
+                                    }
+                                });
+                                let r = r.on_hover_text(format!(
+                                    "{}{} by {}\nplace {} · universe {}",
+                                    if is_sub_place { "Sub-place of " } else { "" },
+                                    o.experience,
+                                    o.creator_label(),
+                                    o.place_id,
+                                    o.universe_id
+                                ));
+                                let recent_hint = |place_id: u64| {
+                                    (o.universe_id != 0).then(|| CloudOpenHint {
+                                        place_id,
+                                        universe_id: o.universe_id,
+                                        team_create: o.team_create,
+                                        name: if place_id == o.place_id && !o.name.is_empty() {
+                                            o.name.clone()
+                                        } else {
+                                            o.experience.clone()
+                                        },
+                                    })
+                                };
+                                if r.clicked() {
+                                    if let Some(h) = recent_hint(o.place_id) {
+                                        todo.push(Do::CloudHint(h, false));
+                                    } else {
+                                        todo.push(Do::Cloud(o.place_id, false));
+                                    }
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button("Open").clicked() {
+                                        if let Some(h) = recent_hint(o.place_id) {
+                                            todo.push(Do::CloudHint(h, false));
+                                        } else {
+                                            todo.push(Do::Cloud(o.place_id, false));
+                                        }
+                                        ui.close();
+                                    }
+                                    if is_sub_place && ui.button("Open start place").clicked() {
+                                        if let Some(h) = recent_hint(o.root_place_id) {
+                                            todo.push(Do::CloudHint(h, false));
+                                        } else {
+                                            todo.push(Do::Cloud(o.root_place_id, false));
+                                        }
+                                        ui.close();
+                                    }
+                                    if ui.button("Open a local copy").clicked() {
+                                        if let Some(h) = recent_hint(o.place_id) {
+                                            todo.push(Do::CloudHint(h, true));
+                                        } else {
+                                            todo.push(Do::Cloud(o.place_id, true));
+                                        }
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy place ID").clicked() {
+                                        todo.push(Do::Copy(o.place_id.to_string()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Remove from Recent").clicked() {
+                                        todo.push(Do::Forget(o.place_id));
+                                        ui.close();
+                                    }
+                                });
+                            });
+                            self.show_all_button(ui, "recent", recent.len(), shown, todo);
                         }
+                        ui.add_space(8.0);
                     }
-                    r.context_menu(|ui| {
-                        if ui.button("Open").clicked() {
-                            if let Some(h) = recent_hint(o.place_id) {
-                                todo.push(Do::CloudHint(h, false));
-                            } else {
-                                todo.push(Do::Cloud(o.place_id, false));
-                            }
-                            ui.close();
-                        }
-                        if is_sub_place && ui.button("Open start place").clicked() {
-                            if let Some(h) = recent_hint(o.root_place_id) {
-                                todo.push(Do::CloudHint(h, false));
-                            } else {
-                                todo.push(Do::Cloud(o.root_place_id, false));
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Open a local copy").clicked() {
-                            if let Some(h) = recent_hint(o.place_id) {
-                                todo.push(Do::CloudHint(h, true));
-                            } else {
-                                todo.push(Do::Cloud(o.place_id, true));
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Copy place ID").clicked() {
-                            todo.push(Do::Copy(o.place_id.to_string()));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Remove from Recent").clicked() {
-                            todo.push(Do::Forget(o.place_id));
-                            ui.close();
-                        }
-                    });
-                });
-                self.show_all_button(ui, "recent", recent.len(), shown, todo);
+                }
+                StartSection::Files => {
+                    let files = self.matching_files();
+                    if !(searching && files.is_empty())
+                        && self.fold_header(ui, "files", "Recent Files", Some(files.len().to_string()), touch, can_up, can_down, todo)
+                    {
+                        self.start_files(ui, &files, todo);
+                        ui.add_space(8.0);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                StartSection::Devices => {
+                    if !searching {
+                        self.devices_section(ui, None, can_up, can_down, todo);
+                    }
+                }
+                StartSection::Experience { key, title, src, empty } => {
+                    let more = self.start.lists.get(&src).is_some_and(|p| p.more);
+                    let count = self.listing_count(src);
+                    // A search only sees the pages loaded so far, so a list with
+                    // more stays, with its Show more.
+                    if searching && count.unwrap_or(0) == 0 && !more {
+                        continue;
+                    }
+                    let count = count.map(|n| if more { format!("{n}+") } else { n.to_string() });
+                    if self.fold_header(ui, &key, &title, count, touch, can_up, can_down, todo) {
+                        self.experience_grid(ui, &key, src, &empty, touch, todo);
+                        ui.add_space(8.0);
+                    }
+                }
             }
-            ui.add_space(8.0);
-        }
-
-        let files = self.matching_files();
-        if !(searching && files.is_empty()) && self.fold_header(ui, "files", "Recent Files", Some(files.len().to_string()), touch, todo) {
-            self.start_files(ui, &files, todo);
-            ui.add_space(8.0);
-        }
-
-        // My Experiences, Shared with Me, then each group.
-        let mut lists: Vec<(String, String, ExperienceSource, String)> = vec![
-            ("mine".into(), "My Experiences".into(), ExperienceSource::Mine, "This account owns no experiences.".into()),
-            ("shared".into(), "Shared with Me".into(), ExperienceSource::Shared, "No experiences are shared with this account.".into()),
-        ];
-        let groups = match self.start.groups.clone() {
-            Some(Ok(g)) => g,
-            _ => Vec::new(),
-        };
-        for g in &groups {
-            let src = ExperienceSource::Group(g.id);
-            let l = self.start.lists.get(&src).and_then(|p| p.list.as_ref());
-            // Groups with nothing this account can open (or whose first
-            // page hasn't come yet), or whose list failed, stay out of the
-            // way (see the nav note on can_edit).
-            if matches!(l, Some(Ok(v)) if v.is_empty()) {
-                continue;
-            }
-            if matches!(l, Some(Err(_))) {
-                continue;
-            }
-            lists.push((format!("group:{}", g.id), g.name.clone(), src, "This group has no experiences.".into()));
-        }
-        for (key, title, src, empty) in lists {
-            let more = self.start.lists.get(&src).is_some_and(|p| p.more);
-            let count = self.listing_count(src);
-            // A search only sees the pages loaded so far, so a list with
-            // more stays, with its Show more.
-            if searching && count.unwrap_or(0) == 0 && !more {
-                continue;
-            }
-            let count = count.map(|n| if more { format!("{n}+") } else { n.to_string() });
-            if self.fold_header(ui, &key, &title, count, touch, todo) {
-                self.experience_grid(ui, &key, src, &empty, touch, todo);
-                ui.add_space(8.0);
+            let bottom = ui.cursor().min.y;
+            if bottom > top {
+                let rect = Rect::from_min_max(
+                    Pos2::new(ui.min_rect().min.x, top),
+                    Pos2::new(ui.max_rect().max.x, bottom),
+                );
+                drawn.push((key, rect));
             }
         }
         if let Some(Err(e)) = &self.start.groups {
             if self.game.account.signed_in() {
                 ui.label(RichText::new(format!("Groups: {e}")).small().color(theme::warn()));
             }
+        }
+        if carrying_section {
+            handle_section_drop(ui, &drawn, todo);
         }
 
         ui.add_space(24.0);
@@ -1765,7 +2181,15 @@ impl Editor {
     /// Gameplay, Themed). Plus rustudio's Edit mode: hide templates, drag
     /// them into another order, and add the person's own from place files
     /// ("My Templates"; template_prefs.rs).
-    fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, touch: bool, todo: &mut Vec<Do>) {
+    fn start_templates_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        searching: bool,
+        touch: bool,
+        can_up: bool,
+        can_down: bool,
+        todo: &mut Vec<Do>,
+    ) {
         let signed_in = self.game.account.signed_in();
         let checking = self.game.account.checking();
         let tab = self.start.template_tab;
@@ -1820,21 +2244,9 @@ impl Editor {
         }
         self.start_template_drops(ui);
 
-        // Title; on the right, Reset once something was hidden or moved.
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Open a Template").size(if touch { 18.0 } else { 16.0 }).strong().color(theme::text()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if (hidden_n > 0 || !self.start.tpl.order.is_empty())
-                    && ui
-                        .add(egui::Button::new(RichText::new("Reset").color(theme::text_dim())).frame(false))
-                        .on_hover_text(format!("Bring back {} hidden template(s) and Roblox's order (your own templates stay)", hidden_n))
-                        .clicked()
-                {
-                    todo.push(Do::TemplateRestore);
-                }
-            });
-        });
-        ui.add_space(2.0);
+        if !self.fold_header(ui, "templates", "Open a Template", None, touch, can_up, can_down, todo) {
+            return;
+        }
         if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
             egui::Frame::new()
                 .fill(theme::select_bg())
@@ -1866,6 +2278,14 @@ impl Editor {
             }
             if has_custom && ui.selectable_label(mine, "My Templates").clicked() {
                 todo.push(Do::TemplateMine);
+            }
+            if (hidden_n > 0 || !self.start.tpl.order.is_empty())
+                && ui
+                    .add(egui::Button::new(RichText::new("Reset templates").color(theme::text_dim())).frame(false))
+                    .on_hover_text(format!("Bring back {} hidden template(s) and Roblox's order (your own templates stay)", hidden_n))
+                    .clicked()
+            {
+                todo.push(Do::TemplateRestore);
             }
         });
         if let Some((note, err)) = &self.start.tpl_note {
@@ -1967,6 +2387,14 @@ impl Editor {
         let hov = !touch && ui.rect_contains_pointer(r) && !dragging && !carrying;
         let title = if renaming { "" } else { e.name() };
         paint_card(ui, r, cs, hov, title, &sub, |p, tr| match e {
+            Entry::Roblox(_) if crate::editor_chrome::with_style(|s| s.cover_thumbnails) && thumb.is_some() => {
+                // The built-in templates have square cover art. Crop equally above and below.
+                let span = (tr.height() / tr.width()).min(1.0);
+                let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(1.0, span));
+                if let Some(tex) = thumb {
+                    p.image(tex, tr.shrink(3.0), uv, Color32::WHITE);
+                }
+            }
             Entry::Roblox(t) => icon_thumb(p, tr, thumb, &t.name),
             Entry::Custom(c) => custom_thumb(p, tr, thumb, c.thumb.is_none() && c.preview.is_some(), &c.name),
         });
@@ -2131,8 +2559,9 @@ impl Editor {
 
     /// "Show all (N)" under a capped section, "Show less" once opened.
     fn show_all_button(&self, ui: &mut egui::Ui, key: &str, n: usize, shown: usize, todo: &mut Vec<Do>) {
+        let searching = !self.start.search.trim().is_empty();
         let open = self.start.expanded.contains(key);
-        if shown >= n && !open {
+        if searching || (shown >= n && !open) {
             return;
         }
         if open && n <= per_row(ui) * 2 {
@@ -2145,27 +2574,47 @@ impl Editor {
         ui.add_space(10.0);
     }
 
-    /// Under an experience section: "Show N more" opens it past its first
-    /// two rows; once everything loaded is shown, "Show more" asks Roblox for
-    /// the next page (a click, not scrolling, so passing a long section on
-    /// the way to the next one doesn't keep loading it).
+    /// Under an experience section: when more pages exist on Roblox, always
+    /// show "Show more" (including any leftover loaded cards in the next batch
+    /// rather than showing a small "Show N more" step that still leaves
+    /// "Show more" behind). Once all pages are loaded, "Show N more" reveals
+    /// the final remaining cards with "Show less" to fold back to two rows.
     fn experience_buttons(&self, ui: &mut egui::Ui, key: &str, src: ExperienceSource, n: usize, shown: usize, todo: &mut Vec<Do>) {
         let (more, loading) = self.start.lists.get(&src).map_or((false, false), |p| (p.more, p.loading));
+        let searching = !self.start.search.trim().is_empty();
+        let two_rows = per_row(ui) * 2;
         let open = self.start.expanded.contains(key);
-        let less = open && (n > per_row(ui) * 2 || more);
-        if shown >= n && !more && !less {
+        let action = experience_more_action(more, open, searching, n, shown, two_rows);
+        let less = !searching && open && n > two_rows;
+        if action.is_none() && !less {
             return;
         }
         ui.horizontal(|ui| {
-            if shown < n {
-                if pill_button(ui, &format!("Show {} more", n - shown), true) {
-                    todo.push(Do::ShowAll(key.to_string()));
+            match action {
+                Some(ExperienceMoreAction::FetchAndExpand) => {
+                    let label = if loading { "Loading…" } else { "Show more" };
+                    if pill_button(ui, label, !loading) {
+                        todo.push(Do::ExpandMore(key.to_string(), src));
+                    }
                 }
-            } else if more {
-                let label = if loading { "Loading…" } else { "Show more" };
-                if pill_button(ui, label, !loading) {
-                    todo.push(Do::More(src));
+                Some(ExperienceMoreAction::ExpandLoaded) => {
+                    let label = if loading { "Loading…" } else { "Show more" };
+                    if pill_button(ui, label, !loading) {
+                        todo.push(Do::ShowAll(key.to_string()));
+                    }
                 }
+                Some(ExperienceMoreAction::FetchMore) => {
+                    let label = if loading { "Loading…" } else { "Show more" };
+                    if pill_button(ui, label, !loading) {
+                        todo.push(Do::More(src));
+                    }
+                }
+                Some(ExperienceMoreAction::ShowRemaining(rem)) => {
+                    if pill_button(ui, &format!("Show {rem} more"), true) {
+                        todo.push(Do::ShowAll(key.to_string()));
+                    }
+                }
+                None => {}
             }
             if less && pill_button(ui, "Show less", true) {
                 todo.push(Do::ShowAll(key.to_string()));
@@ -2274,6 +2723,45 @@ impl Editor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExperienceMoreAction {
+    /// Fetch the next Roblox page and expand once it arrives so any leftover
+    /// loaded cards appear together with the next batch.
+    FetchAndExpand,
+    /// Reveal already-loaded cards (at least two rows hidden) without an extra
+    /// network call, still labelled "Show more" because more pages exist.
+    ExpandLoaded,
+    /// Already expanded (or searching); fetch the next Roblox page.
+    FetchMore,
+    /// All pages are loaded; reveal the final `N` cards ("Show N more").
+    ShowRemaining(usize),
+}
+
+fn experience_more_action(
+    more: bool,
+    open: bool,
+    searching: bool,
+    n: usize,
+    shown: usize,
+    two_rows: usize,
+) -> Option<ExperienceMoreAction> {
+    if more {
+        if !open && !searching {
+            if n.saturating_sub(shown) >= two_rows {
+                Some(ExperienceMoreAction::ExpandLoaded)
+            } else {
+                Some(ExperienceMoreAction::FetchAndExpand)
+            }
+        } else {
+            Some(ExperienceMoreAction::FetchMore)
+        }
+    } else if shown < n {
+        Some(ExperienceMoreAction::ShowRemaining(n - shown))
+    } else {
+        None
+    }
+}
+
 pub(super) fn creator(e: &Experience) -> String {
     format!("{}{}", if e.creator_type == CreatorKind::User { "@" } else { "" }, e.creator_name)
 }
@@ -2371,9 +2859,13 @@ fn card(ui: &mut egui::Ui, cs: CardSize, title: &str, sub: &str, thumb: impl FnO
 
 fn paint_card(ui: &egui::Ui, r: Rect, cs: CardSize, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, CornerRadius::same(6), if hov { theme::active_tab() } else { theme::panel_dark() });
+    use rustudio_addons::chrome::Role;
+    if !crate::editor_chrome::paint(&p, r, if hov { Role::CardHover } else { Role::Card }) {
+        p.rect_filled(r, CornerRadius::same(6), if hov { theme::active_tab() } else { theme::panel_dark() });
+    }
     let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
     thumb(&p.with_clip_rect(tr), tr);
+    crate::editor_chrome::card_edges(&p, r, tr);
     if hov {
         p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, theme::select()), egui::StrokeKind::Inside);
     }
@@ -2398,6 +2890,159 @@ fn artwork_badge(p: &egui::Painter, r: Rect, label: &str) {
 
 /// What a template card carries while it's dragged: its key.
 struct TplDrag(String);
+
+/// What a Start Page section carries while it's dragged: its key.
+struct SectionDrag(String);
+
+/// One reorderable section on the Start Page.
+enum StartSection {
+    Templates,
+    Recent,
+    Files,
+    #[cfg(not(target_arch = "wasm32"))]
+    Devices,
+    Experience {
+        key: String,
+        title: String,
+        src: ExperienceSource,
+        empty: String,
+    },
+}
+
+impl StartSection {
+    fn key(&self) -> &str {
+        match self {
+            StartSection::Templates => "templates",
+            StartSection::Recent => "recent",
+            StartSection::Files => "files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "devices",
+            StartSection::Experience { key, .. } => key,
+        }
+    }
+
+    fn nav_label(&self) -> &str {
+        match self {
+            StartSection::Templates => "Templates",
+            StartSection::Recent => "Recent",
+            StartSection::Files => "Recent Files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "Devices",
+            StartSection::Experience { title, .. } => title,
+        }
+    }
+
+    fn title(&self) -> &str {
+        match self {
+            StartSection::Templates => "Open a Template",
+            StartSection::Recent => "Recent",
+            StartSection::Files => "Recent Files",
+            #[cfg(not(target_arch = "wasm32"))]
+            StartSection::Devices => "Devices",
+            StartSection::Experience { title, .. } => title,
+        }
+    }
+
+    fn is_group(&self) -> bool {
+        group_id(self.key()).is_some()
+    }
+}
+
+/// Six-dot drag handle centered at `c`.
+fn paint_drag_grip(p: &egui::Painter, c: Pos2, col: Color32) {
+    for dy in [-3.5, 0.0, 3.5] {
+        for dx in [-1.8, 1.8] {
+            p.circle_filled(c + Vec2::new(dx, dy), 1.15, col);
+        }
+    }
+}
+
+/// Floating pill following the pointer while dragging a Start Page section.
+fn paint_section_ghost(ctx: &egui::Context, title: &str) {
+    if let Some(at) = ctx.pointer_interact_pos() {
+        let gp = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("section_ghost")));
+        let font = egui::FontId::proportional(13.5);
+        let label = elide(&gp, title, &font, 170.0);
+        let text_w = gp.layout_no_wrap(label.clone(), font.clone(), theme::text()).size().x;
+        let g = Rect::from_min_size(at + Vec2::new(12.0, 10.0), Vec2::new((text_w + 34.0).clamp(110.0, 210.0), 32.0));
+        gp.rect_filled(g, CornerRadius::same(6), theme::active_tab());
+        gp.rect_stroke(g, CornerRadius::same(6), Stroke::new(1.5, theme::select()), egui::StrokeKind::Inside);
+        paint_drag_grip(&gp, Pos2::new(g.min.x + 12.0, g.center().y), theme::text_dim());
+        gp.text(Pos2::new(g.min.x + 24.0, g.center().y), egui::Align2::LEFT_CENTER, label, font, theme::text());
+    }
+    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+}
+
+/// Scrolls a `ScrollArea` smoothly when a dragged section nears its top or bottom edge.
+fn auto_scroll_drag(ui: &mut egui::Ui, edge: f32, speed: f32) {
+    let clip = ui.clip_rect();
+    if let Some(pos) = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
+        if clip.x_range().contains(pos.x) {
+            if pos.y < clip.min.y + edge && pos.y > clip.min.y - edge {
+                ui.scroll_with_delta(Vec2::new(0.0, speed));
+                ui.ctx().request_repaint();
+            } else if pos.y > clip.max.y - edge && pos.y < clip.max.y + edge {
+                ui.scroll_with_delta(Vec2::new(0.0, -speed));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+/// Computes the drop target `(target_key, after, indicator_y)` for a dragged
+/// section inside a vertical list of drawn `(key, Rect)` items. Returns `None`
+/// when dropping at `pointer_y` would leave `dragged` in its current slot.
+fn section_drop_target(drawn: &[(String, Rect)], dragged: &str, pointer_y: f32) -> Option<(String, bool, f32)> {
+    if drawn.is_empty() {
+        return None;
+    }
+    let drag_idx = drawn.iter().position(|(k, _)| k == dragged);
+    let (slot, target_idx, after, line_y) = match drawn.iter().position(|(_, r)| pointer_y <= r.center().y) {
+        Some(idx) => (idx, idx, false, drawn[idx].1.min.y - 2.0),
+        None => {
+            let last = drawn.len() - 1;
+            (drawn.len(), last, true, drawn[last].1.max.y - 2.0)
+        }
+    };
+    if drag_idx.is_some_and(|d| slot == d || slot == d + 1) {
+        return None;
+    }
+    Some((drawn[target_idx].0.clone(), after, line_y))
+}
+
+fn paint_drop_line(p: &egui::Painter, left: f32, right: f32, y: f32) {
+    let col = theme::select();
+    p.line_segment([Pos2::new(left + 4.0, y), Pos2::new(right - 4.0, y)], Stroke::new(3.0, col));
+    p.circle_filled(Pos2::new(left + 4.0, y), 3.5, col);
+    p.circle_filled(Pos2::new(right - 4.0, y), 3.5, col);
+}
+
+/// Paints the horizontal insertion bar and applies the drop when a `SectionDrag`
+/// is hovered/released inside the current scroll area.
+fn handle_section_drop(ui: &mut egui::Ui, drawn: &[(String, Rect)], todo: &mut Vec<Do>) {
+    let Some(drag) = egui::DragAndDrop::payload::<SectionDrag>(ui.ctx()) else {
+        return;
+    };
+    let clip = ui.clip_rect();
+    let Some(pos) = ui.ctx().pointer_interact_pos().or_else(|| ui.ctx().pointer_hover_pos()) else {
+        return;
+    };
+    if !clip.expand(6.0).contains(pos) {
+        return;
+    }
+    let Some((target, after, line_y)) = section_drop_target(drawn, &drag.0, pos.y) else {
+        return;
+    };
+    let left = drawn.first().map_or(clip.min.x, |(_, r)| r.min.x);
+    let right = drawn.first().map_or(clip.max.x, |(_, r)| r.max.x);
+    let p = ui.painter().with_clip_rect(clip.expand(6.0));
+    paint_drop_line(&p, left, right, line_y);
+    if ui.input(|i| i.pointer.any_released()) {
+        if let Some(released) = egui::DragAndDrop::take_payload::<SectionDrag>(ui.ctx()) {
+            todo.push(Do::SectionMove(released.0.clone(), target, after));
+        }
+    }
+}
 
 /// The dashed "Add template" card at the end of the list in Edit mode.
 fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
@@ -2606,6 +3251,111 @@ mod tests {
         sp.tx.send(Msg::Page(2, ExperienceSource::Group(1), 0, Err("HTTP 429".into()))).unwrap();
         sp.poll(&ctx);
         assert_eq!(rows(&sp, 1), Some(vec![11, 12]));
+    }
+
+    #[test]
+    fn experience_more_skips_small_remainder_when_more_pages_exist() {
+        // 11-column wide layout (22 cards in 2 rows), 25 loaded with more pages:
+        // do not show "Show 3 more" — fold those 3 into the next "Show more" fetch.
+        assert_eq!(
+            experience_more_action(true, false, false, 25, 22, 22),
+            Some(ExperienceMoreAction::FetchAndExpand)
+        );
+        // Ultra-wide layout (26 cards in 2 rows), 25 loaded with more pages:
+        // fetching page 1 must also expand so the new page isn't re-capped at 26.
+        assert_eq!(
+            experience_more_action(true, false, false, 25, 25, 26),
+            Some(ExperienceMoreAction::FetchAndExpand)
+        );
+        // Narrower layout (12 cards in 2 rows) or collapsed after loading 50:
+        // enough cards are already loaded (>= 2 rows) to reveal without refetching,
+        // still labelled "Show more" (not "Show N more") because more pages exist.
+        assert_eq!(
+            experience_more_action(true, false, false, 25, 12, 12),
+            Some(ExperienceMoreAction::ExpandLoaded)
+        );
+        assert_eq!(
+            experience_more_action(true, false, false, 50, 22, 22),
+            Some(ExperienceMoreAction::ExpandLoaded)
+        );
+        // Already expanded or searching: fetch next page directly.
+        assert_eq!(
+            experience_more_action(true, true, false, 50, 50, 22),
+            Some(ExperienceMoreAction::FetchMore)
+        );
+        assert_eq!(
+            experience_more_action(true, false, true, 4, 4, 22),
+            Some(ExperienceMoreAction::FetchMore)
+        );
+        // All pages loaded (more == false): "Show 3 more" really is the last 3.
+        assert_eq!(
+            experience_more_action(false, false, false, 25, 22, 22),
+            Some(ExperienceMoreAction::ShowRemaining(3))
+        );
+        assert_eq!(experience_more_action(false, false, false, 22, 22, 22), None);
+    }
+
+    #[test]
+    fn pending_expand_opens_section_when_next_page_arrives() {
+        let mut sp = StartPage { gen: 1, ..Default::default() };
+        sp.lists.insert(
+            ExperienceSource::Mine,
+            Paged {
+                list: Some(Ok((1..=25).map(exp).collect())),
+                page: 1,
+                more: true,
+                loading: true,
+                refreshing: false,
+            },
+        );
+        sp.pending_expand.insert(ExperienceSource::Mine, "mine".into());
+        let ctx = egui::Context::default();
+        // Stale generation is ignored and does not clear pending_expand.
+        sp.tx
+            .send(Msg::Page(0, ExperienceSource::Mine, 1, Ok((vec![exp(99)], true))))
+            .unwrap();
+        sp.poll(&ctx);
+        assert!(!sp.expanded.contains("mine"));
+        assert!(sp.pending_expand.contains_key(&ExperienceSource::Mine));
+
+        // Matching page arrives: expands section so leftovers + new page appear together.
+        sp.tx
+            .send(Msg::Page(1, ExperienceSource::Mine, 1, Ok((vec![exp(26), exp(27)], true))))
+            .unwrap();
+        sp.poll(&ctx);
+        assert!(sp.expanded.contains("mine"));
+        assert!(sp.pending_expand.is_empty());
+        assert_eq!(
+            sp.lists[&ExperienceSource::Mine].list.as_ref().unwrap().as_ref().unwrap().len(),
+            27
+        );
+    }
+
+    #[test]
+    fn section_drop_target_skips_noops_and_targets_edges() {
+        let rect = |y0: f32, y1: f32| Rect::from_min_max(Pos2::new(0.0, y0), Pos2::new(200.0, y1));
+        let drawn = vec![
+            ("templates".to_string(), rect(0.0, 100.0)),
+            ("files".to_string(), rect(100.0, 300.0)),
+            ("mine".to_string(), rect(300.0, 400.0)),
+        ];
+        // Dragging "files" (index 1):
+        // Top half of "templates" -> before templates.
+        assert_eq!(
+            section_drop_target(&drawn, "files", 25.0),
+            Some(("templates".into(), false, -2.0))
+        );
+        // Bottom half of "templates" or top half of "files" -> same slot (no-op).
+        assert_eq!(section_drop_target(&drawn, "files", 75.0), None);
+        assert_eq!(section_drop_target(&drawn, "files", 150.0), None);
+        // Bottom half of "files" or top half of "mine" -> same slot (no-op).
+        assert_eq!(section_drop_target(&drawn, "files", 250.0), None);
+        assert_eq!(section_drop_target(&drawn, "files", 320.0), None);
+        // Bottom half of "mine" -> after mine.
+        assert_eq!(
+            section_drop_target(&drawn, "files", 380.0),
+            Some(("mine".into(), true, 398.0))
+        );
     }
 
     /// Checks `doc` against values read from Studio's DataModel after it

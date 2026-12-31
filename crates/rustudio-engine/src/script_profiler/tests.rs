@@ -30,7 +30,18 @@ impl Drop for Watchdog {
     }
 }
 
-/// Runs `src` as a server Script named `name` for `frames` steps.
+/// The samples so far with a function named `name` on the stack.
+fn samples_in(name: &str) -> u64 {
+    let s = state();
+    let is_named = |n: &&Node| {
+        let f = &s.funcs[n.func as usize];
+        s.names.str(f.name).as_ref() == name
+    };
+    s.nodes.iter().filter(is_named).map(|n| n.total_samples).sum()
+}
+
+/// Runs `src` as a server Script named `name` for `frames` steps. It can ask
+/// `samples_in(name)`, to work until it was sampled however long that takes.
 fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
     let _watchdog = Watchdog::arm(name);
     let mut d = Document::new_place();
@@ -40,6 +51,8 @@ fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
     let rt = Runtime::new().unwrap();
     rt.enter(World::new(d, RunMode::Run));
     rt.bind_globals().unwrap();
+    let samples = rt.lua.create_function(|_, name: String| Ok(samples_in(&name))).unwrap();
+    rt.lua.globals().set("samples_in", samples).unwrap();
     rt.run_script(s);
     for _ in 0..frames {
         rt.step(1.0 / 60.0);
@@ -47,7 +60,8 @@ fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
     rt.leave().output
 }
 
-const HOT: &str = r#"
+// (level 1 keeps the small functions the tests look for: -O2 inlines them)
+const HOT: &str = r#"--!optimize 1
 local function hot(n)
     local x = 0
     for i = 1, n do
@@ -67,26 +81,21 @@ b.Event:Connect(function(n)
     debug.profileend()
 end)
 
--- (bounded by count too: never spin if the clock stalls)
-local t0, n = os.clock(), 0
-while os.clock() - t0 < 0.06 and n < 400 do
-    middle(20000)
-    n += 1
-end
+local began = os.clock()
+repeat middle(50000) until samples_in("hot") >= 40
 -- A C function calling back into Lua: sampled with the name its call
 -- site used (table.sort, through GETIMPORT).
-t0, n = os.clock(), 0
-while os.clock() - t0 < 0.03 and n < 400 do
-    n += 1
+while samples_in("table.sort") == 0 do
     local t = {}
     for i = 1, 300 do t[i] = (i * 7919) % 301 end
     table.sort(t, function(a, b) return math.sin(a) < math.sin(b) end)
 end
+local worked = (os.clock() - began) * 1000
 for _ = 1, 3 do
     task.wait()
     b:Fire(50000)
 end
-print("DONE")
+print("DONE", worked)
 "#;
 
 #[test]
@@ -94,7 +103,9 @@ fn records_scripts_functions_entries_markers_and_heap() {
     start_recording(false);
     set_sample_hz(4000);
     let out = run("ProfHot", HOT, 12);
-    assert!(out.iter().any(|(_, s)| s.contains("DONE")), "{out:?}");
+    // The ms the script's first run took by its own clock.
+    let worked = out.iter().find_map(|(_, s)| s.split("DONE").nth(1)?.split_whitespace().next()?.parse::<f64>().ok());
+    let worked = worked.unwrap_or_else(|| panic!("{out:?}"));
     let snap = snapshot();
     let row = snap
         .scripts
@@ -102,7 +113,7 @@ fn records_scripts_functions_entries_markers_and_heap() {
         .find(|s| s.path.ends_with("ServerScriptService.ProfHot"))
         .unwrap_or_else(|| panic!("no script row: {:#?}", snap.scripts));
     assert_eq!(row.vm, VmKind::Server);
-    assert!(row.self_ms > 40.0, "{row:?}");
+    assert!(row.self_ms > worked, "{worked} ms: {row:?}");
     assert!(row.resumes >= 4, "{row:?}");
     assert!(row.max_ms >= row.avg_ms);
     let kinds: Vec<EntryKind> = row.entries.iter().map(|e| e.kind).collect();
@@ -121,10 +132,9 @@ fn records_scripts_functions_entries_markers_and_heap() {
         .find(|f| f.script.ends_with("ProfHot") && &*f.name == "hot")
         .unwrap_or_else(|| panic!("no hot fn: {:#?}", &snap.functions[..snap.functions.len().min(10)]));
     assert_eq!(hot.line, 2);
-    // How many samples land depends on how often the sampler thread gets the
-    // CPU (a busy 2-core CI runner gave 10 for 79 ms at 4 kHz), so check where
-    // they land, not how many: `hot` holds the most of the script's samples.
-    assert!(hot.self_samples >= 3, "{hot:?}");
+    // The script worked in `hot` until that had 40 samples, and in the rest
+    // until one landed: `hot` holds the most, however fast the machine is.
+    assert!(hot.self_samples >= 40, "{hot:?}");
     let busiest = snap.functions.iter().filter(|f| f.script.ends_with("ProfHot")).map(|f| f.self_samples).max().unwrap_or(0);
     assert_eq!(hot.self_samples, busiest, "{hot:?}");
     assert!(hot.hot_lines.first().is_some_and(|(l, _)| (3..=7).contains(l)), "{hot:?}");
@@ -248,7 +258,7 @@ fn exact_mode_counts_calls_and_times_functions() {
     set_exact(true);
     let out = run(
         "ProfExact",
-        r#"
+        r#"--!optimize 1
 local function leaf(i)
     return math.sqrt(i) + 1
 end

@@ -78,6 +78,26 @@ pub fn asset_bytes(id: u64) -> Result<Vec<u8>, String> {
     })
 }
 
+// InsertService version ids are global, not asset ids or revision numbers.
+// Never consult the ordinary asset cache, upload ledger or FBX sources here.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn version_model(root: &std::path::Path, version: u64) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(root.join("versioned").join(format!("{version}.rbxm")))
+        .map_err(|_| format!("offline: asset version {version} is unavailable"))?;
+    if !is_roblox_model(&bytes) {
+        return Err(format!("offline: asset version {version} is not a Roblox model"));
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn latest_version(root: &std::path::Path, asset: u64) -> Result<u64, String> {
+    let pin = std::fs::read_to_string(root.join("versioned").join(format!("{asset}.latest")))
+        .map_err(|_| format!("offline: no pinned version for asset {asset}"))?;
+    pin.trim().parse::<u64>().ok().filter(|&v| v != 0)
+        .ok_or_else(|| format!("offline: invalid pinned version for asset {asset}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +120,34 @@ mod tests {
     </Properties>
   </Item>
 </roblox>"#;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pinned_versions_use_separate_ids_and_require_model_data() {
+        let root = std::env::temp_dir().join(format!("model-store-{}", rbx_dom_weak::types::Ref::new()));
+        let dir = root.join("versioned");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(root.join("23.rbxm"), FACTORY_DECAL).unwrap();
+        std::fs::write(dir.join("17.latest"), "23\n").unwrap();
+        let version = latest_version(&root, 17).unwrap();
+        assert_eq!(version, 23);
+        assert!(version_model(&root, version).is_err(), "regular asset must not satisfy a version read");
+        std::fs::write(dir.join("23.rbxm"), b"Kaydara FBX Binary  \x00\x1a\x00").unwrap();
+        assert!(version_model(&root, version).is_err());
+        let dom = Document::decode(FACTORY_DECAL).unwrap();
+        let mut binary = Vec::new();
+        rbx_binary::to_writer(&mut binary, &dom, dom.root().children()).unwrap();
+        std::fs::write(dir.join("23.rbxm"), &binary).unwrap();
+        assert_eq!(version_model(&root, version).unwrap(), binary);
+        assert!(version_model(&root, 17).is_err());
+        assert!(latest_version(&root, version).is_err());
+        for invalid in ["0", "17.rbxm", "../23"] {
+            std::fs::write(dir.join("17.latest"), invalid).unwrap();
+            assert!(latest_version(&root, 17).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn real_factory_decal_ignores_png_upload_source() {

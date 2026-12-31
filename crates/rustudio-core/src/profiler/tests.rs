@@ -96,12 +96,24 @@ fn nested_scopes_frames_counters_and_tree() {
     assert!(inner_node.stats.incl_ns >= 3 * 500_000);
     assert_eq!(st.self_ns + tree.nodes[o].children.iter().map(|&c| tree.nodes[c].stats.incl_ns).sum::<u64>(), st.incl_ns);
 
+    // What the recorded spans say, not what `spin` asked for: a busy machine
+    // can stop the thread for longer than a spin, in any of the scopes.
+    let total = |name: &str, from: u64, to: u64| -> u64 {
+        main.spans.iter().filter(|s| cap.name(s.name) == name && s.start >= from && s.end <= to).map(|s| s.dur()).sum()
+    };
     let hot = hot_list(&cap, t0, t1, |_| true);
-    assert_eq!(cap.name(hot[0].name), "inner");
+    let own = |name: &str| hot.iter().find(|h| cap.name(h.name) == name).unwrap().stats.self_ns;
+    let (inner_ns, script_ns) = (total("inner", t0, t1), total("Workspace.Script", t0, t1));
+    assert_eq!((own("inner"), own("Workspace.Script")), (inner_ns, script_ns));
+    assert_eq!(own("outer"), total("outer", t0, t1) - inner_ns - script_ns);
+    assert!(hot.windows(2).all(|w| w[0].stats.self_ns >= w[1].stats.self_ns), "hottest first");
 
     let f = cap.render_frames()[1];
     let by = category_breakdown(main, f.start, f.end);
-    assert!(by[Cat::Script as usize] > by[Cat::Physics as usize]);
+    let script = total("inner", f.start, f.end) + total("Workspace.Script", f.start, f.end);
+    assert!(script >= 600_000);
+    assert_eq!(by[Cat::Script as usize], script);
+    assert_eq!(by[Cat::Physics as usize], total("outer", f.start, f.end) - script);
     assert_eq!(by.iter().sum::<u64>(), f.dur());
 }
 

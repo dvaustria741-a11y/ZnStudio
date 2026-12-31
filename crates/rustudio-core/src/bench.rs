@@ -415,7 +415,7 @@ pub fn take_sections() -> Vec<(&'static str, f64, u64)> {
 
 /// CPU time this thread has used, in ms (not the time it waited for a core:
 /// on a busy machine frame times stretch, this much less so).
-fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     #[cfg(unix)]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -442,6 +442,19 @@ fn thread_cpu_ms() -> f64 {
     #[cfg(not(any(unix, windows)))]
     return f64::NAN;
     0.0
+}
+
+/// CPU time every thread of the process has used, in ms (NaN off Unix).
+pub(crate) fn process_cpu_ms() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec out-pointer and a clock id the OS defines.
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
+            return ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1e6;
+        }
+    }
+    f64::NAN
 }
 
 /// CLOCK_MONOTONIC in seconds (perf's `-k CLOCK_MONOTONIC` timestamps).

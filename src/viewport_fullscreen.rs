@@ -14,8 +14,22 @@ const HINT_TIME: Duration = Duration::from_secs(2);
 const RESTORE_TIMEOUT: Duration = Duration::from_millis(150);
 
 pub(crate) fn supported() -> bool {
+    !cfg!(target_arch = "wasm32")
+}
+
+/// Desktop OS windows toggle OS-level fullscreen via the window manager.
+/// Android and iOS surfaces are already edge-to-edge and ignore or reject
+/// `ViewportCommand::Fullscreen`, so fullscreen hides editor chrome in-place.
+fn manages_os_window() -> bool {
     !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-        && !rustudio_core::rustudio_settings::mobile_ui()
+}
+
+/// Touch/mobile environments may have no hardware keyboard (`F11` / `Esc`),
+/// so keep a compact floating exit button reachable while chrome is hidden.
+fn needs_touch_exit() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+        || rustudio_core::rustudio_settings::mobile_ui()
+        || rustudio_core::rustudio_settings::touch_device()
 }
 
 struct Session {
@@ -81,6 +95,21 @@ fn matches_binding(binding: KeyboardShortcut, key: Key, mods: Modifiers) -> bool
         && mods.alt == binding.modifiers.alt
 }
 
+fn wm_exit_decision(
+    manage_window: bool,
+    acknowledged: bool,
+    focused: bool,
+    fullscreen: Option<bool>,
+    elapsed: Duration,
+) -> (bool, bool) {
+    if !manage_window {
+        return (false, false);
+    }
+    let externally_left = acknowledged && focused && fullscreen == Some(false);
+    let refused = !acknowledged && focused && fullscreen == Some(false) && elapsed >= HINT_TIME;
+    (externally_left, refused)
+}
+
 fn restore_ready(
     windowed: bool,
     current_size: egui::Vec2,
@@ -136,7 +165,8 @@ impl Editor {
         let active = self.viewport_fullscreen.hiding_chrome();
         let enabled = supported() && !self.start.visible && !self.harness.run.no_ui
             && !self.plugin_bar.shortcuts.open;
-        let captured = active && self.game.play_game_input();
+        let captured = active
+            && (self.game.play_game_input() || (self.game.is_multi_window() && self.game.focused_play_client().is_some()));
         let bindings = if enabled {
             let mut keys = self.ui.shortcuts.global_bindings().to_vec();
             keys.extend_from_slice(self.ui.shortcuts.non_global_bindings());
@@ -186,14 +216,19 @@ impl Editor {
         if self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some() {
             return;
         }
-        let window_was_fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.game.fullscreen);
+        let manage_window = manages_os_window();
+        let window_was_fullscreen = if manage_window {
+            ctx.input(|i| i.viewport().fullscreen).unwrap_or(self.game.fullscreen)
+        } else {
+            true
+        };
         self.viewport_fullscreen.save_layout = true;
         self.viewport_fullscreen.session = Some(Session {
             entered: Instant::now(),
             window_was_fullscreen,
             game_was_fullscreen: self.game.fullscreen,
             was_playing: self.game.is_playing(),
-            acknowledged: window_was_fullscreen,
+            acknowledged: !manage_window || window_was_fullscreen,
             original_content_size: ctx.content_rect().size(),
         });
         // Clear editor keyboard focus and popup layers before the game owns
@@ -206,17 +241,28 @@ impl Editor {
         egui::Popup::close_all(ctx);
         self.ui.viewport_menu_pos = None;
         self.ui.viewport_menu_rect = None;
+        self.mobile_ui.menu_open = false;
+        self.mobile_ui.insert_open = false;
+        self.mobile_ui.open_dropdown = None;
+        self.mobile_ui.tool_settings_popover = None;
+        self.mobile_ui.context_popover = None;
         self.game.fullscreen = true;
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        if manage_window {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
         ctx.request_repaint();
     }
 
     pub(crate) fn leave_viewport_fullscreen(&mut self, ctx: &Context) {
         let Some(session) = self.viewport_fullscreen.session.take() else { return };
         self.viewport_fullscreen.reopen_panels = true;
+        let manage_window = manages_os_window();
         // Do not run DockArea over the fullscreen-sized root during the
         // asynchronous exit resize. The first dock frame uses the old window.
-        if !session.window_was_fullscreen && ctx.input(|i| i.viewport().fullscreen) != Some(false) {
+        if manage_window
+            && !session.window_was_fullscreen
+            && ctx.input(|i| i.viewport().fullscreen) != Some(false)
+        {
             self.viewport_fullscreen.restoring = Some(Restoring {
                 requested: Instant::now(),
                 original_content_size: session.original_content_size,
@@ -225,7 +271,9 @@ impl Editor {
         }
         self.game.fullscreen = session.game_was_fullscreen;
         self.game.release_game_mouse(ctx);
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(session.window_was_fullscreen));
+        if manage_window {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(session.window_was_fullscreen));
+        }
         ctx.request_repaint();
     }
 
@@ -259,14 +307,19 @@ impl Editor {
             }
         }
         let Some(session) = self.viewport_fullscreen.session.as_mut() else { return };
+        let manage_window = manages_os_window();
         let (fullscreen, focused) = ctx.input(|i| (i.viewport().fullscreen, i.focused));
-        if fullscreen == Some(true) {
+        if !manage_window || fullscreen == Some(true) {
             session.acknowledged = true;
         }
         // Do not mistake the asynchronous entry resize (or alt-tab) for exit.
-        let externally_left = session.acknowledged && focused && fullscreen == Some(false);
-        let refused = !session.acknowledged && focused && fullscreen == Some(false)
-            && session.entered.elapsed() >= HINT_TIME;
+        let (externally_left, refused) = wm_exit_decision(
+            manage_window,
+            session.acknowledged,
+            focused,
+            fullscreen,
+            session.entered.elapsed(),
+        );
         let stopped = session.was_playing && !self.game.is_playing();
         session.was_playing |= self.game.is_playing();
         if refused {
@@ -277,9 +330,65 @@ impl Editor {
         }
     }
 
-    pub(crate) fn fullscreen_hint(&self, ctx: &Context) {
+    pub(crate) fn fullscreen_hint(&mut self, ctx: &Context) {
         let Some(session) = &self.viewport_fullscreen.session else { return };
         let elapsed = session.entered.elapsed();
+        if needs_touch_exit() {
+            let screen = ctx.content_rect();
+            let insets = crate::android_bridge::safe_insets_for(ctx);
+            let pill_w = 68.0;
+            let pill_h = 30.0;
+            let pos = egui::pos2(
+                (screen.max.x - insets[2].max(10.0) - pill_w).max(screen.min.x + insets[0].max(8.0)),
+                screen.min.y + insets[1].max(10.0),
+            );
+            let mut exit_clicked = false;
+            egui::Area::new(egui::Id::new("viewport_fullscreen_exit"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos)
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let bg = theme::panel_dark().gamma_multiply(0.80);
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(pill_w, pill_h), egui::Sense::click());
+                    let fill = if resp.is_pointer_button_down_on() {
+                        theme::accent()
+                    } else {
+                        bg
+                    };
+                    let fg = if resp.is_pointer_button_down_on() {
+                        theme::text_on(fill)
+                    } else {
+                        theme::text()
+                    };
+                    ui.painter().rect(
+                        rect,
+                        egui::CornerRadius::same(15),
+                        fill,
+                        egui::Stroke::new(1.0, theme::divider().gamma_multiply(0.85)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let icon_r = egui::Rect::from_center_size(
+                        egui::pos2(rect.min.x + 17.0, rect.center().y),
+                        egui::vec2(14.0, 14.0),
+                    );
+                    rustudio_engine::ti::paint(ui.painter(), icon_r, "minimize", fg);
+                    ui.painter().text(
+                        egui::pos2(rect.min.x + 29.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Exit",
+                        egui::FontId::proportional(12.5),
+                        fg,
+                    );
+                    if resp.clicked() {
+                        exit_clicked = true;
+                    }
+                });
+            if exit_clicked {
+                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                self.leave_viewport_fullscreen(ctx);
+            }
+            return;
+        }
         if elapsed >= HINT_TIME {
             return;
         }
@@ -350,5 +459,16 @@ mod tests {
         state.reopen_panels = true;
         assert!(state.take_reopen_panels());
         assert!(!state.take_reopen_panels());
+    }
+
+    #[test]
+    fn mobile_in_place_fullscreen_ignores_wm_state() {
+        // On Android/iOS (`manage_window = false`), `viewport().fullscreen` is
+        // never driven by a desktop WM and must not trigger refusal/exit.
+        assert_eq!(wm_exit_decision(false, false, true, Some(false), HINT_TIME), (false, false));
+        assert_eq!(wm_exit_decision(false, true, true, Some(false), Duration::ZERO), (false, false));
+        // Desktop WM refusal & external exit continue working as before.
+        assert_eq!(wm_exit_decision(true, false, true, Some(false), HINT_TIME), (false, true));
+        assert_eq!(wm_exit_decision(true, true, true, Some(false), Duration::ZERO), (true, false));
     }
 }

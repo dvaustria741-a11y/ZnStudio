@@ -118,6 +118,7 @@ function createWsParser(expectMasked, onFrame, onError) {
 }
 
 function rejectUpgrade(socket, status, reason, body = reason) {
+  socket.on("error", () => socket.destroy());
   socket.end(
     `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
   );

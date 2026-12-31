@@ -24,6 +24,38 @@ pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
 }
 
+/// rustudio: a stage of painting the root window, for `RUSTUDIO_PRESENT_TRACE`
+/// (rustudio's src/present_trace.rs).
+#[derive(Debug)]
+pub enum PresentStage {
+    /// About to acquire the swapchain image.
+    Acquire,
+    /// The image is acquired.
+    Acquired,
+    /// The frame's commands are submitted.
+    Submitted(wgpu::SubmissionIndex),
+    /// About to present (after `pre_present_notify`).
+    Present,
+    /// `present` returned.
+    Presented,
+}
+
+/// rustudio: sees each [`PresentStage`] of the root window's paint.
+pub type PresentObserver = fn(PresentStage, &winit::window::Window, &RenderState);
+
+static PRESENT_OBSERVER: std::sync::OnceLock<PresentObserver> = std::sync::OnceLock::new();
+
+/// rustudio: installs the observer of the root window's paint stages.
+pub fn set_present_observer(observer: PresentObserver) {
+    let _ = PRESENT_OBSERVER.set(observer);
+}
+
+fn observe(root: bool, stage: PresentStage, window: &winit::window::Window, render_state: &RenderState) {
+    if root && let Some(observer) = PRESENT_OBSERVER.get() {
+        observer(stage, window, render_state);
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn is_windows_software_adapter(info: &wgpu::AdapterInfo) -> bool {
     let lower = info.name.to_ascii_lowercase();
@@ -47,6 +79,7 @@ struct SurfaceState {
     width: u32,
     height: u32,
     resizing: bool,
+    last_resize_at: Option<web_time::Instant>,
     needs_reconfigure: bool,
     needs_recreate: bool,
     painted_frames: u32,
@@ -135,6 +168,11 @@ impl Painter {
             desired_maximum_frame_latency,
         } = *config;
 
+        let actively_resizing = surface_state.resizing
+            || surface_state
+                .last_resize_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
+
         // Transaction presentation can hold a drawable during AppKit live resize. Keep the
         // configured low-latency path normally, but use three Metal drawables while resizing.
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
@@ -144,13 +182,29 @@ impl Painter {
             desired_maximum_frame_latency
         };
 
+        // rustudio: On Windows DX12, a latency of 1 serializes CPU/GPU behind the
+        // waitable swapchain object during modal WM_SIZE drag-resizing. Bump to 2
+        // while actively resizing so swapchain ResizeBuffers doesn't stall every pixel.
+        #[cfg(target_os = "windows")]
+        let desired_maximum_frame_latency = if actively_resizing {
+            Some(desired_maximum_frame_latency.unwrap_or(2).max(2))
+        } else {
+            desired_maximum_frame_latency
+        };
+        #[cfg(not(target_os = "windows"))]
+        let _ = actively_resizing;
+
         let width = surface_state.width;
         let height = surface_state.height;
         // rustudio: Mailbox where the surface offers it, otherwise Fifo.
         // Secondary OS viewports (multi-window Server & Clients) prefer
         // non-blocking Mailbox/Immediate so they never serialize VSync waits
         // against the root window on the event-loop thread.
-        let present_mode = if !surface_state.is_root {
+        #[cfg(target_os = "windows")]
+        let prefer_nonblocking_resize = actively_resizing;
+        #[cfg(not(target_os = "windows"))]
+        let prefer_nonblocking_resize = false;
+        let present_mode = if !surface_state.is_root || prefer_nonblocking_resize {
             if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
                 wgpu::PresentMode::Mailbox
             } else if surface_state.present_modes.contains(&wgpu::PresentMode::Immediate) {
@@ -208,25 +262,35 @@ impl Painter {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let val_scope = render_state
-                .device
-                .push_error_scope(wgpu::ErrorFilter::Validation);
-            let oom_scope = render_state
-                .device
-                .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let int_scope = render_state
-                .device
-                .push_error_scope(wgpu::ErrorFilter::Internal);
-            surface_state
-                .surface
-                .configure(&render_state.device, &surf_config);
-            let int_err = pop_error_scope_sync(int_scope);
-            let oom_err = pop_error_scope_sync(oom_scope);
-            let val_err = pop_error_scope_sync(val_scope);
-            if let Some(err) = int_err.or(oom_err).or(val_err) {
-                log::warn!("Surface::configure failed ({err}); scheduling surface recreate");
-                surface_state.needs_recreate = true;
-                return false;
+            let try_configure = |surface: &wgpu::Surface<'static>| {
+                let val_scope = render_state
+                    .device
+                    .push_error_scope(wgpu::ErrorFilter::Validation);
+                let oom_scope = render_state
+                    .device
+                    .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let int_scope = render_state
+                    .device
+                    .push_error_scope(wgpu::ErrorFilter::Internal);
+                surface.configure(&render_state.device, &surf_config);
+                let int_err = pop_error_scope_sync(int_scope);
+                let oom_err = pop_error_scope_sync(oom_scope);
+                let val_err = pop_error_scope_sync(val_scope);
+                int_err.or(oom_err).or(val_err)
+            };
+            if let Some(first_err) = try_configure(&surface_state.surface) {
+                // On mobile Vulkan (e.g. Android rotation mid-frame), `Surface::configure`
+                // can transiently fail waiting for the GPU to go idle. Drain the device
+                // and retry configuring once before escalating to a full surface recreate.
+                log::warn!(
+                    "Surface::configure failed ({first_err}); waiting for GPU idle before retry"
+                );
+                poll_device_for_surface_op(&render_state.device);
+                if let Some(err) = try_configure(&surface_state.surface) {
+                    log::warn!("Surface::configure retry failed ({err}); scheduling surface recreate");
+                    surface_state.needs_recreate = true;
+                    return false;
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -237,6 +301,36 @@ impl Painter {
         }
         surface_state.painted_frames = 0;
         true
+    }
+
+    fn try_create_surface(
+        &self,
+        window: Arc<winit::window::Window>,
+    ) -> Result<wgpu::Surface<'static>, crate::WgpuError> {
+        // `wgpu-hal` calls `.expect("AndroidSurface failed")` on
+        // `vkCreateAndroidSurfaceKHR`, which panics on transient driver errors
+        // such as `ERROR_NATIVE_WINDOW_IN_USE_KHR` during Android rotation/resume.
+        // Convert any panic into an error so callers can retry on the next frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.instance.create_surface(window)
+            })) {
+                Ok(res) => res.map_err(Into::into),
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_owned())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "create_surface panicked".to_owned());
+                    Err(crate::WgpuError::CustomNativeAdapterSelectionError(msg))
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.instance.create_surface(window).map_err(Into::into)
+        }
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -251,32 +345,48 @@ impl Painter {
     ) -> Result<(), crate::WgpuError> {
         profiling::function_scope!();
 
-        let Some(mut old_state) = self.surfaces.remove(&viewport_id) else {
+        let Some(old_state) = self.surfaces.remove(&viewport_id) else {
             return Ok(());
         };
+        let old_width = old_state.width;
+        let old_height = old_state.height;
+        let old_resizing = old_state.resizing;
 
-        let surface = match self.instance.create_surface(Arc::clone(window)) {
+        // Release attachments, drain in-flight GPU work, and DROP the old
+        // `wgpu::Surface` BEFORE creating a new one. On Android Vulkan
+        // (`VK_KHR_android_surface`), a single `ANativeWindow` cannot have two
+        // `VkSurfaceKHR` handles attached simultaneously (`ERROR_NATIVE_WINDOW_IN_USE_KHR`).
+        self.depth_texture_view.remove(&viewport_id);
+        self.msaa_texture_view.remove(&viewport_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(render_state) = self.render_state.as_ref() {
+            poll_device_for_surface_op(&render_state.device);
+        }
+        drop(old_state);
+
+        let surface = match self.try_create_surface(Arc::clone(window)) {
             Ok(surface) => surface,
             Err(err) => {
-                // Keep the surface entry registered with `needs_recreate = true`
-                // so a transient failure (e.g. Android ANativeWindow swap during
-                // resume/rotation) retries on the next frame instead of
-                // permanently dropping `ViewportId::ROOT` into a black screen.
-                old_state.needs_recreate = true;
-                self.surfaces.insert(viewport_id, old_state);
-                self.context.request_repaint_of(viewport_id);
-                return Err(err.into());
+                // `viewport_id` is absent from `self.surfaces`, so the recovery
+                // block at the start of `paint_and_update_textures` will retry
+                // creating the surface on the next repaint instead of stranding
+                // `ViewportId::ROOT` on a black screen.
+                self.context.request_repaint_after_for(
+                    std::time::Duration::from_millis(50),
+                    viewport_id,
+                );
+                return Err(err);
             }
         };
         let size = window.inner_size();
-        let width = if size.width > 0 { size.width } else { old_state.width };
-        let height = if size.height > 0 { size.height } else { old_state.height };
+        let width = if size.width > 0 { size.width } else { old_width };
+        let height = if size.height > 0 { size.height } else { old_height };
         self.install_surface(
             surface,
             viewport_id,
             width,
             height,
-            old_state.resizing,
+            old_resizing,
         );
         Ok(())
     }
@@ -336,17 +446,33 @@ impl Painter {
                 if let Some((fallback_backend, primary_name, fallback_name)) =
                     android_fallback_backend
                 {
-                    let primary_res: Result<(), crate::WgpuError> = match self
-                        .instance
-                        .create_surface(Arc::clone(&window))
+                    let mut primary_res: Result<(), crate::WgpuError> = match self
+                        .try_create_surface(Arc::clone(&window))
                     {
                         Ok(surface) => self.add_surface(surface, viewport_id, size).await,
-                        Err(err) => Err(err.into()),
+                        Err(err) => Err(err),
                     };
                     let configure_failed = self
                         .surfaces
                         .get(&viewport_id)
                         .is_some_and(|s| s.needs_recreate);
+                    if primary_res.is_ok() && !configure_failed {
+                        if let (
+                            crate::WgpuSetup::CreateNew(setup),
+                            Some(rs),
+                        ) = (&self.config.wgpu_setup, self.render_state.as_ref())
+                        {
+                            if rs.adapter.get_info().backend == wgpu::Backend::Gl {
+                                if let Some(probe) = &setup.android_device_probe {
+                                    if let Err(err) = probe(&rs.adapter, &rs.device, &rs.queue) {
+                                        primary_res = Err(
+                                            crate::WgpuError::CustomNativeAdapterSelectionError(err),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if primary_res.is_ok() && !configure_failed {
                         return Ok(());
                     }
@@ -458,12 +584,30 @@ impl Painter {
                     .await?;
                     return Ok(());
                 }
-                let surface = self.instance.create_surface(window)?;
+                let surface = self.try_create_surface(window)?;
                 self.add_surface(surface, viewport_id, size).await?;
             }
         } else {
-            log::warn!("No window - clearing all surfaces");
-            self.surfaces.clear();
+            // rustudio: Drain any background render thread and in-flight GPU work
+            // before dropping surfaces (required on Windows DX12 before releasing
+            // IDXGISwapChain3 / destroying an HWND). Only clear all surfaces when
+            // the root viewport itself loses its window; detaching a secondary
+            // viewport must never wipe the root surface.
+            crate::prewarm::before_paint();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(render_state) = self.render_state.as_ref() {
+                poll_device_for_surface_op(&render_state.device);
+            }
+            if viewport_id == ViewportId::ROOT {
+                log::warn!("No root window - clearing all surfaces");
+                self.depth_texture_view.clear();
+                self.msaa_texture_view.clear();
+                self.surfaces.clear();
+            } else {
+                self.depth_texture_view.remove(&viewport_id);
+                self.msaa_texture_view.remove(&viewport_id);
+                self.surfaces.remove(&viewport_id);
+            }
         }
         Ok(())
     }
@@ -613,6 +757,7 @@ impl Painter {
                 height,
                 alpha_mode,
                 resizing,
+                last_resize_at: None,
                 needs_reconfigure: width == 0 || height == 0,
                 needs_recreate: false,
                 painted_frames: 0,
@@ -771,12 +916,29 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        if self.surfaces.contains_key(&viewport_id) {
-            self.resize_and_generate_depth_texture_view_and_msaa_view(
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            let width = width_in_pixels.get();
+            let height = height_in_pixels.get();
+            if surface_state.width == width && surface_state.height == height {
+                return;
+            }
+            // rustudio: Defer Surface::configure and depth/MSAA view recreation
+            // until paint_and_update_textures so bursts of resize events
+            // (e.g. Win32 WM_SIZE during modal drag-resize) coalesce into one
+            // swapchain resize per actually-painted frame.
+            surface_state.width = width;
+            surface_state.height = height;
+            surface_state.needs_reconfigure = true;
+            surface_state.last_resize_at = Some(web_time::Instant::now());
+            #[cfg(target_os = "windows")]
+            self.context.request_repaint_after_for(
+                std::time::Duration::from_millis(200),
                 viewport_id,
-                width_in_pixels,
-                height_in_pixels,
             );
+        } else if self.render_state.is_some() {
+            // Surface recreate is pending (e.g. Android rotation/resume); wake paint
+            // so `paint_and_update_textures` creates the surface at the new size.
+            self.context.request_repaint_of(viewport_id);
         } else {
             log::warn!(
                 "Ignoring window resize notification with no surface created via Painter::set_window()"
@@ -834,6 +996,9 @@ impl Painter {
                 for id in textures_delta.free.drain() {
                     renderer.free_texture(&id);
                 }
+                if uploaded {
+                    renderer.flush_pending_mips(&render_state.device, &render_state.queue);
+                }
             }
             if uploaded {
                 render_state.queue.submit([]);
@@ -871,7 +1036,7 @@ impl Painter {
         // leaving `self.surfaces` without an entry for `viewport_id`. Recover
         // here instead of permanently returning 0.0 into a black screen.
         if !self.surfaces.contains_key(&viewport_id) && self.render_state.is_some() {
-            match self.instance.create_surface(Arc::clone(window)) {
+            match self.try_create_surface(Arc::clone(window)) {
                 Ok(surface) => {
                     let size = window.inner_size();
                     self.install_surface(surface, viewport_id, size.width, size.height, false);
@@ -937,16 +1102,19 @@ impl Painter {
             return vsync_sec;
         }
 
-        if surface_state.width == 0 || surface_state.height == 0 {
-            let size = window.inner_size();
-            if size.width > 0 && size.height > 0 {
+        // rustudio: Reconcile swapchain dimensions against `window.inner_size()`
+        // so a missed or early resize event (e.g. Android landscape rotation)
+        // never leaves the swapchain stuck at stale portrait/landscape bounds.
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            if surface_state.width != size.width || surface_state.height != size.height {
                 surface_state.width = size.width;
                 surface_state.height = size.height;
                 surface_state.needs_reconfigure = true;
-            } else {
-                self.context.request_repaint_of(viewport_id);
-                return vsync_sec;
             }
+        } else if surface_state.width == 0 || surface_state.height == 0 {
+            self.context.request_repaint_of(viewport_id);
+            return vsync_sec;
         }
 
         let mut encoder =
@@ -985,15 +1153,86 @@ impl Painter {
             )
         };
 
+        // rustudio: On Windows, once the 200 ms post-resize grace window elapses
+        // (and live resizing is no longer active), clear `last_resize_at` and
+        // reconfigure back to normal VSync / frame latency. While still inside
+        // the window, schedule a repaint for the remaining duration so an idle
+        // window does not remain stuck in resize mode indefinitely.
+        #[cfg(target_os = "windows")]
+        if let Some(t) = surface_state.last_resize_at {
+            const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+            let elapsed = t.elapsed();
+            if !surface_state.resizing && elapsed >= RESIZE_SETTLE {
+                surface_state.last_resize_at = None;
+                surface_state.needs_reconfigure = true;
+            } else if !surface_state.resizing {
+                let remaining = RESIZE_SETTLE.saturating_sub(elapsed);
+                self.context.request_repaint_after_for(
+                    remaining.max(std::time::Duration::from_millis(1)),
+                    viewport_id,
+                );
+            }
+        }
+
         if surface_state.needs_reconfigure {
             if !Self::configure_surface(surface_state, render_state, &self.config.surface) {
                 self.context
                     .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
                 return vsync_sec;
             }
+            let width = surface_state.width;
+            let height = surface_state.height;
+            if let Some(depth_format) = self.options.depth_stencil_format {
+                self.depth_texture_view.insert(
+                    viewport_id,
+                    render_state
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("egui_depth_texture"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: self.options.msaa_samples.max(1),
+                            dimension: wgpu::TextureDimension::D2,
+                            format: depth_format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[depth_format],
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                );
+            }
+            if self.options.msaa_samples > 1 {
+                let texture_format = render_state.target_format;
+                self.msaa_texture_view.insert(
+                    viewport_id,
+                    render_state
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("egui_msaa_texture"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: self.options.msaa_samples.max(1),
+                            dimension: wgpu::TextureDimension::D2,
+                            format: texture_format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[texture_format],
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                );
+            }
             surface_state.needs_reconfigure = false;
         }
 
+        let root = surface_state.is_root;
+        observe(root, PresentStage::Acquire, window, render_state);
         let output_frame = {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
@@ -1002,6 +1241,7 @@ impl Painter {
             vsync_sec += start.elapsed().as_secs_f32();
             output_frame
         };
+        observe(root, PresentStage::Acquired, window, render_state);
 
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
@@ -1159,10 +1399,11 @@ impl Painter {
             profiling::scope!("Queue::submit");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
-            render_state
+            let submitted = render_state
                 .queue
                 .submit(core::iter::chain(user_cmd_bufs, [encoded]));
             vsync_sec += start.elapsed().as_secs_f32();
+            observe(root, PresentStage::Submitted(submitted), window, render_state);
         };
 
         // Ensure that the queue guard does not do unnecessary work when dropped
@@ -1192,6 +1433,7 @@ impl Painter {
         }
 
         window.pre_present_notify();
+        observe(root, PresentStage::Present, window, render_state);
 
         {
             profiling::scope!("present");
@@ -1200,6 +1442,7 @@ impl Painter {
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }
+        observe(root, PresentStage::Presented, window, render_state);
         surface_state.painted_frames = surface_state.painted_frames.saturating_add(1);
 
         vsync_sec
@@ -1220,6 +1463,21 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        let dropping_surface = self
+            .surfaces
+            .keys()
+            .any(|id| !active_viewports.contains(id));
+        if dropping_surface {
+            // rustudio: eframe calls gc_viewports before paint_and_update_textures.
+            // Wait for the background render thread and drain the GPU queue before
+            // unconfiguring/releasing a secondary DX12 swapchain and destroying its
+            // HWND, avoiding DXGI device removal that exits the whole process.
+            crate::prewarm::before_paint();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(render_state) = self.render_state.as_ref() {
+                poll_device_for_surface_op(&render_state.device);
+            }
+        }
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));
@@ -1230,6 +1488,20 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_device_for_surface_op(device: &wgpu::Device) {
+    #[cfg(target_os = "android")]
+    let poll_type = wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: Some(std::time::Duration::from_millis(750)),
+    };
+    #[cfg(not(target_os = "android"))]
+    let poll_type = wgpu::PollType::wait_indefinitely();
+    if let Err(err) = device.poll(poll_type) {
+        log::warn!("wgpu device.poll during surface op returned: {err:?}");
     }
 }
 

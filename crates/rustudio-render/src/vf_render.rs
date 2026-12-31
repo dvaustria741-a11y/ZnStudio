@@ -55,7 +55,11 @@ pub struct Layers {
     items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
+    /// Replaced texture IDs kept alive through the current frame's paint pass
+    /// and freed on the next `render_viewport_frames` call.
+    retired_ids: Vec<egui::TextureId>,
     blit: Option<Blit>,
+    fallback_glass: Option<wgpu::BindGroup>,
     /// The world's globals from the last frame (material params, exposure).
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
@@ -70,9 +74,9 @@ impl Layers {
     }
 
     /// Part `r`'s draws changed (`set_item`).
-    pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw], bias: f32) {
-        let solid_host = draws.first().is_none_or(|h| {
-            h.tex_mode != TexMode::Decal && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+    pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw]) {
+        let solid_host = draws.first().is_some_and(|h| {
+            h.tex_mode != TexMode::Decal && shows(h) && h.alpha >= 0.999 && h.material_id != 1584
         });
         let mut out = Vec::with_capacity(draws.len());
         for d in draws {
@@ -88,7 +92,7 @@ impl Layers {
                 None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => Class::SurfaceDecal,
                 None => Class::Blended,
             };
-            out.push(Prep { class, key: draw_key(d), raw: to_raw(d, bias), pos: d.xf.pos, radius: radius_of(d) });
+            out.push(Prep { class, key: draw_key(d), raw: to_raw(d), pos: d.xf.pos, radius: radius_of(d) });
         }
         self.items.entry(layer).or_default().insert(r, out);
     }
@@ -163,7 +167,59 @@ const BLIT: &str = r#"
 }
 "#;
 
+/// Per-viewport ViewportFrame scene and target state swapped for detached
+/// Client windows (`Renderer::begin_extra_viewport` / `end_extra_viewport`).
+/// Compiled blit pipeline (`Layers::blit`) and `globals_gen` stay shared on
+/// `Renderer` so extra viewports reuse the pipeline and observe `rebind_globals`.
+#[derive(Default)]
+pub(super) struct ViewportFrameSlot {
+    layer_of: HashMap<Ref, Ref>,
+    items: HashMap<Ref, rustc_hash::FxHashMap<Ref, Vec<Prep>>>,
+    gen: HashMap<Ref, u64>,
+    targets: HashMap<Ref, Target>,
+    base: Option<Globals>,
+}
+
+impl ViewportFrameSlot {
+    pub(super) fn target_memory(&self) -> (usize, u64) {
+        let bytes: u64 = self
+            .targets
+            .values()
+            .map(|t| u64::from(t.size[0]) * u64::from(t.size[1]) * 16)
+            .sum();
+        (self.targets.len(), bytes)
+    }
+
+    pub(super) fn clear_all(&mut self, rs: &egui_wgpu::RenderState) {
+        let gone: Vec<egui::TextureId> = self.targets.drain().map(|(_, t)| t.id).collect();
+        if !gone.is_empty() {
+            let mut egui_r = rs.renderer.write();
+            for id in &gone {
+                egui_r.free_texture(id);
+            }
+            drop(egui_r);
+            for id in gone {
+                crate::world_gui::unregister_native(id);
+            }
+        }
+        self.layer_of.clear();
+        self.items.clear();
+        self.gen.clear();
+        self.base = None;
+    }
+}
+
 impl Layers {
+    /// Swaps per-viewport ViewportFrame items/targets/globals with a detached
+    /// Client window slot while keeping shared `blit` and `globals_gen`.
+    pub(super) fn swap_slot(&mut self, slot: &mut ViewportFrameSlot) {
+        std::mem::swap(&mut self.layer_of, &mut slot.layer_of);
+        std::mem::swap(&mut self.items, &mut slot.items);
+        std::mem::swap(&mut self.gen, &mut slot.gen);
+        std::mem::swap(&mut self.targets, &mut slot.targets);
+        std::mem::swap(&mut self.base, &mut slot.base);
+    }
+
     /// (live ViewportFrame target count, estimated GPU bytes across their targets).
     pub(super) fn target_memory(&self) -> (usize, u64) {
         let bytes: u64 = self
@@ -323,6 +379,17 @@ impl Renderer {
         Some(png)
     }
 
+    /// True when any offscreen ViewportFrame target or deferred free is live.
+    pub fn has_vf_targets(&self) -> bool {
+        !self.vf.targets.is_empty() || !self.vf.retired_ids.is_empty()
+    }
+
+    /// Resets the per-frame material upload throttle for preview-only frames
+    /// that have no main world render pass.
+    pub fn reset_material_uploads(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Draws the ViewportFrames in `reqs` whose parts, camera, size or
     /// lighting changed since their last draw; frees the targets of frames
     /// not asked for in 30 s. After the frame's `render` (skinned vertices
@@ -330,6 +397,10 @@ impl Renderer {
     pub fn render_viewport_frames(&mut self, rs: &egui_wgpu::RenderState, reqs: &HashMap<Ref, Request>) {
         self.pool.flush();
         self.vf.drawn = 0;
+        for id in self.vf.retired_ids.drain(..) {
+            rs.renderer.write().free_texture(&id);
+            crate::world_gui::unregister_native(id);
+        }
         let now = Instant::now();
         let mut gone = Vec::new();
         self.vf.targets.retain(|r, t| {
@@ -346,10 +417,20 @@ impl Renderer {
         // Layers no frame asks for and nothing holds: forget their generation.
         let Renderer { vf, .. } = self;
         vf.gen.retain(|l, _| vf.items.get(l).is_some_and(|s| !s.is_empty()) || vf.targets.contains_key(l));
-        let (Some(base), Some(glass_bg)) = (self.vf.base, self.target.as_ref().map(|t| t.glass_bg.clone())) else {
+        if reqs.is_empty() {
             return;
-        };
+        }
+        // A restored widget can be visible before the first world draw.
+        // ViewportFrames supply their own camera and lighting. Their shader
+        // doesn't sample the glass snapshot, but the pipeline needs its group.
         let device = &rs.device;
+        let base = self.vf.base.unwrap_or_else(bytemuck::Zeroable::zeroed);
+        let glass_bg = match &self.target {
+            Some(target) => target.glass_bg.clone(),
+            None => self.vf.fallback_glass.get_or_insert_with(|| {
+                Self::glass_group(device, &self.glass_layout, self.tight, &self.black_view, &self.black_view)
+            }).clone(),
+        };
         if self.vf.blit.is_none() {
             let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("viewport frame blit"),
@@ -401,8 +482,9 @@ impl Renderer {
             let size = [req.size[0].clamp(1, 4096), req.size[1].clamp(1, 4096)];
             if self.vf.targets.get(&vf).is_none_or(|t| t.size != size) {
                 if let Some(old) = self.vf.targets.remove(&vf) {
-                    rs.renderer.write().free_texture(&old.id);
-                    crate::world_gui::unregister_native(old.id);
+                    // Defer freeing until the next pass so any mesh already
+                    // emitted earlier in this frame still resolves `old.id`.
+                    self.vf.retired_ids.push(old.id);
                 }
                 let t = self.vf_target(rs, size);
                 self.vf.targets.insert(vf, t);
@@ -416,7 +498,9 @@ impl Renderer {
             let _s = rustudio_core::bench::scope("vf_draw");
             self.vf.drawn += 1;
             let enc = encoder.get_or_insert_with(|| {
-                rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
+                let mut e = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") });
+                self.encode_pending_mips(&rs.device, &mut e);
+                e
             });
             self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);
         }
@@ -610,7 +694,22 @@ impl Renderer {
         at += decal.len() as u32;
         see_runs.extend(runs(&mut surface_decals.iter().map(|e| e.1), at));
         at += surface_decals.len() as u32;
-        see_runs.extend(runs(&mut blended.iter().map(|e| e.1), at));
+        let blended_base = at;
+        for (i, e) in blended.iter().enumerate() {
+            let idx = blended_base + i as u32;
+            let is_decal = e.2.extra[3] == super::DECAL_TEX_MODE;
+            match see_runs.last_mut() {
+                Some(l)
+                    if l.1 >= blended_base
+                        && l.0 == e.1
+                        && l.2 == idx
+                        && (raw[l.1 as usize].extra[3] == super::DECAL_TEX_MODE) == is_decal =>
+                {
+                    l.2 = idx + 1;
+                }
+                _ => see_runs.push((e.1, idx, idx + 1)),
+            }
+        }
         let bg_key = (self.vf.globals_gen, self.probe.cur, self.probe.next(), self.reduced);
         let need_bg = self
             .vf
@@ -687,8 +786,8 @@ impl Renderer {
             for r in &see_runs {
                 let cull = self.culls_back(r.0 .0);
                 pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
-                    // (on the face's plane, by Studio's decal depth bias)
-                    viewport.linear_decal_color(device, usize::from(cull))
+                    // (one-sided on the face's plane, by Studio's decal depth bias)
+                    viewport.linear_decal_color(device)
                 } else if cull {
                     viewport.linear_transparent_culled(device)
                 } else {

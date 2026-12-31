@@ -2,16 +2,20 @@ package io.github.rippelz.rustudio;
 
 import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Insets;
@@ -20,11 +24,14 @@ import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
@@ -62,15 +69,33 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class RustudioActivity extends NativeActivity {
+    private final BrowserPanel browserPanel = new BrowserPanel(this);
+    public void updateBrowser(String frame) { browserPanel.enqueueUpdate(frame); }
+    public String browserStatus() { return browserPanel.status; }
+    boolean isImeDesired() { return imeDesired; }
+
+    private final DeviceDiscovery playDiscovery = new DeviceDiscovery();
+    public void browseRustudio(boolean on) { runOnUiThread(() -> playDiscovery.browse(this, on)); }
+    public String nearbyRustudio() { return playDiscovery.snapshot; }
+    public void requestRustudio(int port, String target, String invite) {
+        runOnUiThread(() -> playDiscovery.request(this, port, target, invite));
+    }
     private static final String TAG = "RustudioActivity";
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
     private static final int REQ_SAVE_DIALOG = 41003;
+    private static final int REQ_MICROPHONE = 41004;
+    // How a staged export ended: ExportOutcome::from_native (export_outcome.rs).
+    private static final int EXPORT_WRITTEN = 0;
+    private static final int EXPORT_FAILED = 2;
+    private static final int EXPORT_NOTHING_STAGED = 3;
     private static final String ACTION_INSTALL_STATUS = "io.github.rippelz.rustudio.ACTION_INSTALL_STATUS";
 
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
@@ -97,13 +122,29 @@ public class RustudioActivity extends NativeActivity {
     };
     private boolean windowMetricsObserverInstalled = false;
     private ClipboardManager.OnPrimaryClipChangedListener clipboardListener = null;
+    private volatile String cachedClipboard = null;
+    private volatile boolean clipboardCacheDirty = true;
+    private volatile long lastClipboardTimestamp = -1L;
+    private volatile long lastSelfClipboardSetUptimeMs = 0L;
+    private PowerManager.OnThermalStatusChangedListener thermalStatusListener = null;
     private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
+    private volatile boolean imeAutocorrect = false;
     private volatile long lastShowKeyboardUptimeMs = 0L;
     private volatile long imeDropSinceUptimeMs = 0L;
     private volatile float lastImeHeightDp = 0.0f;
+    private volatile float[] lastSafeInsetsDp = new float[] { 0f, 0f, 0f, 0f };
+    private volatile boolean windowMetricsMeasured = false;
+    private volatile long lastMemoryInfoUptimeMs = 0L;
+    private volatile boolean cachedLowMemory = false;
+    private volatile int cachedAvailMemoryMb = 0;
+    private final ExecutorService backgroundExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "rustudio-bg");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile boolean isTestLoopLaunch = false;
     private volatile int testLoopScenario = 1;
 
@@ -154,9 +195,12 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeInputBlurred();
     static native void nativeImeEventsDirty();
     static native void nativePendingOpenDirty();
+    static native void nativeExportOutcome(String id, int outcome, String detail);
     static native void nativeHardwareKeyboardChanged(boolean active);
     static native void nativeLowMemory();
     static native void nativeHasClipboardText(boolean hasText);
+    static native void nativeThermalStatusChanged(int status);
+    static native void nativeDisplayRefreshHz(float hz);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -171,6 +215,82 @@ public class RustudioActivity extends NativeActivity {
         installImeBridgeView();
         installCaptureView();
         installWindowMetricsObserver();
+        installThermalObserver();
+        refreshMemoryInfoIfStale();
+        captureRecentAnrTracesAsync();
+    }
+
+    /**
+     * Captures Android 11+ (API 30+) ApplicationExitInfo ANR traces from
+     * previous launches into `Logs/crash/anr-<ts>-<pid>.txt` so ANR kills
+     * (uncatchable SIGKILL) surface in Rustudio's crash logs and debug reports.
+     */
+    private void captureRecentAnrTracesAsync() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return;
+        }
+        backgroundExecutor.execute(() -> {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                File logsDir = getExternalFilesDir("Logs");
+                if (am == null || logsDir == null) {
+                    return;
+                }
+                File crashDir = new File(logsDir, "crash");
+                if (!crashDir.exists() && !crashDir.mkdirs()) {
+                    return;
+                }
+                List<ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(getPackageName(), 0, 8);
+                if (reasons == null || reasons.isEmpty()) {
+                    return;
+                }
+                for (ApplicationExitInfo info : reasons) {
+                    if (info == null || info.getReason() != ApplicationExitInfo.REASON_ANR) {
+                        continue;
+                    }
+                    long ts = info.getTimestamp();
+                    int pid = info.getPid();
+                    File out = new File(crashDir, "anr-" + ts + "-" + pid + ".txt");
+                    if (out.exists()) {
+                        continue;
+                    }
+                    StringBuilder header = new StringBuilder();
+                    header.append("rustudio android ANR (ApplicationExitInfo)\n");
+                    header.append("timestamp_ms: ").append(ts).append('\n');
+                    header.append("pid: ").append(pid).append('\n');
+                    header.append("process: ").append(info.getProcessName()).append('\n');
+                    header.append("importance: ").append(info.getImportance()).append('\n');
+                    header.append("pss_kb: ").append(info.getPss()).append(" rss_kb: ").append(info.getRss()).append('\n');
+                    if (info.getDescription() != null) {
+                        header.append("description: ").append(info.getDescription()).append('\n');
+                    }
+                    header.append('\n');
+                    File tmp = new File(crashDir, ".anr-" + ts + "-" + pid + ".tmp");
+                    try (OutputStream os = new BufferedOutputStream(new FileOutputStream(tmp))) {
+                        os.write(header.toString().getBytes(StandardCharsets.UTF_8));
+                        try (InputStream trace = info.getTraceInputStream()) {
+                            if (trace != null) {
+                                byte[] buf = new byte[8192];
+                                int remaining = 256 * 1024;
+                                int n;
+                                while (remaining > 0 && (n = trace.read(buf, 0, Math.min(buf.length, remaining))) > 0) {
+                                    os.write(buf, 0, n);
+                                    remaining -= n;
+                                }
+                            } else {
+                                os.write("(no ANR trace stream attached)\n".getBytes(StandardCharsets.UTF_8));
+                            }
+                        }
+                    }
+                    if (!tmp.renameTo(out)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "captureRecentAnrTracesAsync failed", t);
+            }
+        });
     }
 
     private void installCaptureView() {
@@ -188,6 +308,9 @@ public class RustudioActivity extends NativeActivity {
                 captureView.setClickable(false);
                 addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
                 installCapturedPointerListenerIfNeeded(captureView);
+                if (pointerCaptureDesired) {
+                    activateHardwareMouseCapture();
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "installCaptureView failed", t);
                 captureView = null;
@@ -305,6 +428,20 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    /** Tells the editor how the export staged in folder {@code id} ended: only then is a place saved. */
+    private void reportExportOutcome(String id, int outcome, String detail) {
+        if (nativeLibLoaded) {
+            try {
+                nativeExportOutcome(id, outcome, detail);
+                return;
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+        if (outcome == EXPORT_FAILED) {
+            showToast("Save to File failed: " + detail);
+        }
+    }
+
     private void safeNativeHardwareKeyboardChanged(boolean active) {
         if (!nativeLibLoaded) {
             return;
@@ -335,26 +472,136 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
-    private boolean hasClipboardTextOnUiThread() {
+    private void safeNativeThermalStatusChanged(int status) {
+        if (!nativeLibLoaded) {
+            return;
+        }
         try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null || !cm.hasPrimaryClip()) {
-                return false;
+            nativeThermalStatusChanged(status);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeDisplayRefreshHz(float hz) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeDisplayRefreshHz(hz);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    /**
+     * Registers a Java PowerManager thermal status listener on Android 10 (API 29),
+     * where NDK AThermal_* APIs do not exist yet. On Android 11+ (API 30+), native
+     * android_adpf.rs registers AThermal_registerThermalStatusListener directly to
+     * avoid duplicate binder callbacks.
+     */
+    private void installThermalObserver() {
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) {
+            return;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return;
             }
-            ClipDescription desc = cm.getPrimaryClipDescription();
-            if (desc == null) {
-                return true;
+            safeNativeThermalStatusChanged(pm.getCurrentThermalStatus());
+            if (thermalStatusListener == null) {
+                thermalStatusListener = status -> safeNativeThermalStatusChanged(status);
+                pm.addThermalStatusListener(thermalStatusListener);
             }
-            return desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
-                || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
-                || desc.hasMimeType("text/*");
+        } catch (Throwable t) {
+            Log.w(TAG, "installThermalObserver failed", t);
+        }
+    }
+
+    /**
+     * API 30 fallback for PowerManager.getThermalHeadroom (NDK AThermal_getThermalHeadroom
+     * was introduced in API 31). Returns NaN when unsupported.
+     */
+    public float getThermalHeadroom(int forecastSeconds) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Float.NaN;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return Float.NaN;
+            }
+            return pm.getThermalHeadroom(forecastSeconds);
         } catch (Throwable ignored) {
-            return false;
+            return Float.NaN;
         }
     }
 
     private void pushClipboardHasTextToNative() {
-        safeNativeHasClipboardText(hasClipboardTextOnUiThread());
+        boolean hasText = false;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipDescription desc = cm.getPrimaryClipDescription();
+                if (desc == null) {
+                    hasText = true;
+                    clipboardCacheDirty = true;
+                } else {
+                    hasText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                        || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                        || desc.hasMimeType("text/*");
+                    long sinceSelf = android.os.SystemClock.uptimeMillis() - lastSelfClipboardSetUptimeMs;
+                    boolean recentSelf = sinceSelf >= 0L && sinceSelf < 500L && "Rustudio".equals(desc.getLabel());
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        long ts = desc.getTimestamp();
+                        if (ts != lastClipboardTimestamp) {
+                            if (recentSelf) {
+                                lastClipboardTimestamp = ts;
+                            } else {
+                                clipboardCacheDirty = true;
+                            }
+                        }
+                    } else if (!recentSelf) {
+                        clipboardCacheDirty = true;
+                    }
+                }
+            } else {
+                cachedClipboard = null;
+                clipboardCacheDirty = false;
+                lastClipboardTimestamp = -1L;
+            }
+        } catch (Throwable ignored) {
+            clipboardCacheDirty = true;
+        }
+        safeNativeHasClipboardText(hasText);
+    }
+
+    private String readClipboardOnUiThread() {
+        String text = null;
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence seq = clip.getItemAt(0).coerceToText(this);
+                    if (seq != null) {
+                        text = seq.toString();
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ClipDescription desc = clip != null ? clip.getDescription() : cm.getPrimaryClipDescription();
+                    if (desc != null) {
+                        lastClipboardTimestamp = desc.getTimestamp();
+                    }
+                }
+            } else {
+                lastClipboardTimestamp = -1L;
+            }
+            cachedClipboard = text;
+            clipboardCacheDirty = false;
+            safeNativeHasClipboardText(text != null && !text.isEmpty());
+        } catch (Exception ignored) {
+        }
+        return text;
     }
 
     private void pushWindowMetricsToNative() {
@@ -364,6 +611,8 @@ public class RustudioActivity extends NativeActivity {
     private void pushWindowMetricsToNative(WindowInsets providedInsets) {
         try {
             float[] insets = extractSafeInsetsDp(providedInsets);
+            lastSafeInsetsDp = insets;
+            windowMetricsMeasured = true;
             float imeH = getImeHeightDp();
             safeNativeWindowMetrics(insets[0], insets[1], insets[2], insets[3], imeH);
         } catch (Throwable ignored) {
@@ -417,7 +666,7 @@ public class RustudioActivity extends NativeActivity {
         }
         pointerCaptureListenerInstalled = true;
         target.setOnCapturedPointerListener((view, event) -> {
-            if (event == null) {
+            if (event == null || !pointerCaptureDesired || imeDesired || !hasWindowFocus()) {
                 return false;
             }
             int action = event.getActionMasked();
@@ -619,20 +868,18 @@ public class RustudioActivity extends NativeActivity {
     }
 
     /** Called from Rust JNI (`android_ffi::set_pointer_capture`) to request or release capture. */
-    public void setPointerCapture(final boolean capture) {
-        if (Build.VERSION.SDK_INT < 26) {
-            return;
-        }
+    public void setPointerCapture(final boolean mouseActive, final boolean capture) {
         runOnUiThread(() -> {
-            if (capture) {
-                if (!hardwareMouseActive) {
-                    pointerCaptureDesired = false;
-                    return;
-                }
-                pointerCaptureDesired = true;
+            // NativeActivity may consume every uncaptured motion event in
+            // AInputQueue before dispatchGenericMotionEvent ever runs.
+            hardwareMouseActive = mouseActive;
+            if (mouseActive) {
+                registerInputDeviceListener();
+            }
+            pointerCaptureDesired = mouseActive && capture;
+            if (pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             } else {
-                pointerCaptureDesired = false;
                 releaseHardwareMouseCapture(false);
             }
         });
@@ -642,6 +889,11 @@ public class RustudioActivity extends NativeActivity {
     public void onPointerCaptureChanged(boolean hasCapture) {
         super.onPointerCaptureChanged(hasCapture);
         pointerCaptured = hasCapture;
+        // A grant can arrive after a quick RMB release, touch or focus loss.
+        if (hasCapture && (!pointerCaptureDesired || imeDesired || !hasWindowFocus())) {
+            releaseHardwareMouseCapture(false);
+            return;
+        }
         lastUncapturedMouseX = Float.NaN;
         lastUncapturedMouseY = Float.NaN;
         lastTouchpadX = Float.NaN;
@@ -688,6 +940,7 @@ public class RustudioActivity extends NativeActivity {
             }
             try {
                 imeView = new ImeBridgeView(RustudioActivity.this, imeQueue);
+                imeView.setAutocorrectEnabled(imeAutocorrect);
                 ViewGroup.LayoutParams lp = new ViewGroup.LayoutParams(1, 1);
                 addContentView(imeView, lp);
             } catch (Throwable t) {
@@ -719,6 +972,9 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        browserPanel.destroy();
+        playDiscovery.browse(this, false);
+        playDiscovery.request(this, 0, "", "");
         stopKeepAliveService();
         // winit 0.30 ignores Android's MainEvent::Destroy, so calling
         // NativeActivity's super.onDestroy() deadlocks the UI thread forever in
@@ -762,7 +1018,18 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (!imeDesired && lastImeHeightDp <= 10.0f) {
+            applyImmersiveMode();
+        }
+        browserPanel.onResume();
+        pushClipboardHasTextToNative();
+    }
+
+    @Override
     protected void onPause() {
+        browserPanel.onPause();
         releaseHardwareMouseCapture(false);
         super.onPause();
     }
@@ -770,13 +1037,24 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        if (!imeDesired && lastImeHeightDp <= 10.0f) {
+            applyImmersiveMode();
+        }
         safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
         pushWindowMetricsToNative();
         Window w = getWindow();
         View d = w != null ? w.getDecorView() : null;
         if (d != null) {
             d.requestApplyInsets();
-            d.post(this::pushWindowMetricsToNative);
+            d.post(() -> {
+                if (!imeDesired && lastImeHeightDp <= 10.0f) {
+                    applyImmersiveMode();
+                }
+                pushWindowMetricsToNative();
+                browserPanel.onConfigurationChanged();
+            });
+        } else {
+            browserPanel.onConfigurationChanged();
         }
     }
 
@@ -887,6 +1165,7 @@ public class RustudioActivity extends NativeActivity {
                 window.setAttributes(lp);
                 Log.i(TAG, "Requested display mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz)");
             }
+            safeNativeDisplayRefreshHz(best.getRefreshRate());
         } catch (Throwable t) {
             Log.w(TAG, "applyPreferredRefreshRate failed", t);
         }
@@ -1042,7 +1321,16 @@ public class RustudioActivity extends NativeActivity {
     // -------------------------------------------------------------------------
 
     public float[] getSafeInsetsDp() {
-        return extractSafeInsetsDp(null);
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (!windowMetricsMeasured) {
+                runOnUiThread(() -> pushWindowMetricsToNative(null));
+            }
+            return lastSafeInsetsDp;
+        }
+        float[] res = extractSafeInsetsDp(null);
+        lastSafeInsetsDp = res;
+        windowMetricsMeasured = true;
+        return res;
     }
 
     @SuppressWarnings("deprecation")
@@ -1070,11 +1358,27 @@ public class RustudioActivity extends NativeActivity {
         }
         if (insets != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
-                l = Math.max(l, cut.left);
-                t = Math.max(t, cut.top);
-                r = Math.max(r, cut.right);
-                b = Math.max(b, cut.bottom);
+                Insets safe = insets.getInsets(
+                    WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars()
+                );
+                l = Math.max(l, safe.left);
+                t = Math.max(t, safe.top);
+                r = Math.max(r, safe.right);
+                b = Math.max(b, safe.bottom);
+            } else {
+                int sysL = Math.max(0, insets.getSystemWindowInsetLeft());
+                int sysT = Math.max(0, insets.getSystemWindowInsetTop());
+                int sysR = Math.max(0, insets.getSystemWindowInsetRight());
+                // Cap bottom system window inset by stableInsetBottom so IME height
+                // is never mixed into safe-area insets on API 28-29.
+                int sysB = Math.max(0, Math.min(
+                    insets.getSystemWindowInsetBottom(),
+                    insets.getStableInsetBottom()
+                ));
+                l = Math.max(l, sysL);
+                t = Math.max(t, sysT);
+                r = Math.max(r, sysR);
+                b = Math.max(b, sysB);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DisplayCutout cutout = insets.getDisplayCutout();
@@ -1104,6 +1408,9 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public float getImeHeightDp() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            return lastImeHeightDp;
+        }
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0.0f) {
             density = 1.0f;
@@ -1255,12 +1562,31 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
+    public void setKeyboardAutocorrect(final boolean enabled) {
+        if (imeAutocorrect == enabled) {
+            return;
+        }
+        imeAutocorrect = enabled;
+        runOnUiThread(() -> {
+            if (imeView != null) {
+                imeView.setAutocorrectEnabled(imeAutocorrect);
+                if (imeDesired && imeView.hasFocus()) {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imeView.resetComposition();
+                        imm.restartInput(imeView);
+                    }
+                }
+            }
+        });
+    }
+
     public void hideKeyboard() {
         imeDesired = false;
         imeDropSinceUptimeMs = 0L;
         inputBlurred.set(false);
         runOnUiThread(() -> {
-            if (imeDesired) {
+            if (imeDesired || (browserPanel != null && browserPanel.hasFocus())) {
                 return;
             }
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -1296,6 +1622,7 @@ public class RustudioActivity extends NativeActivity {
         private int batchDepth = 0;
         private int pendingExtraBefore = 0;
         private int pendingExtraAfter = 0;
+        private boolean autocorrectEnabled = false;
 
         ImeBridgeView(Context context, ConcurrentLinkedQueue<String> queue) {
             super(context);
@@ -1308,6 +1635,10 @@ public class RustudioActivity extends NativeActivity {
             setClickable(false);
             setLongClickable(false);
             setAlpha(0.0f);
+        }
+
+        void setAutocorrectEnabled(boolean enabled) {
+            autocorrectEnabled = enabled;
         }
 
         void setImeActive(boolean active) {
@@ -1450,13 +1781,22 @@ public class RustudioActivity extends NativeActivity {
             if (!isFocusable()) {
                 return null;
             }
-            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD is required alongside
-            // TYPE_TEXT_FLAG_NO_SUGGESTIONS to stop Samsung Keyboard / Gboard
-            // from auto-correcting or auto-spacing after `.` + uppercase (e.g.
-            // `game.R` -> `game R`, `Replicated.` -> `Replica `).
-            outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
-                | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                | EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            if (autocorrectEnabled) {
+                // Natural-language input (e.g. AI Assistant chat composer):
+                // enable OS predictive suggestion strip, autocorrect, and
+                // sentence auto-capitalization.
+                outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+                    | EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES
+                    | EditorInfo.TYPE_TEXT_FLAG_AUTO_CORRECT;
+            } else {
+                // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD is required alongside
+                // TYPE_TEXT_FLAG_NO_SUGGESTIONS to stop Samsung Keyboard / Gboard
+                // from auto-correcting or auto-spacing after `.` + uppercase (e.g.
+                // `game.R` -> `game R`, `Replicated.` -> `Replica `).
+                outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+                    | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                    | EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
+            }
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN;
@@ -1730,7 +2070,9 @@ public class RustudioActivity extends NativeActivity {
                             return true;
                         }
                     }
-                    return true;
+                    // Let unhandled keys (including KEYCODE_BACK and system
+                    // keys) propagate through Android's standard dispatch path.
+                    return false;
                 }
             };
         }
@@ -1754,29 +2096,72 @@ public class RustudioActivity extends NativeActivity {
 
     @SuppressWarnings("deprecation")
     public void performHaptic(int kind) {
-        try {
-            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vib == null || !vib.hasVibrator()) {
-                return;
+        // Run Vibrator Binder IPC off android_main so rapid keycap taps in the
+        // Script Editor never block the render/event loop.
+        backgroundExecutor.execute(() -> {
+            try {
+                Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (vib == null || !vib.hasVibrator()) {
+                    return;
+                }
+                long ms = (kind == 2) ? 30 : (kind == 1 ? 15 : 8);
+                int amp = (kind == 2) ? 200 : (kind == 1 ? 120 : 60);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    vib.vibrate(VibrationEffect.createOneShot(ms, amp));
+                } else {
+                    vib.vibrate(ms);
+                }
+            } catch (Exception ignored) {
             }
-            long ms = (kind == 2) ? 30 : (kind == 1 ? 15 : 8);
-            int amp = (kind == 2) ? 200 : (kind == 1 ? 120 : 60);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(ms, amp));
-            } else {
-                vib.vibrate(ms);
-            }
-        } catch (Exception ignored) {
+        });
+    }
+
+    private volatile boolean microphoneAsked = false;
+    private volatile boolean microphoneRefused = false;
+
+    /** RECORD_AUDIO: 0 while the system asks, 1 granted, 2 refused. */
+    public int microphonePermission() {
+        String permission = android.Manifest.permission.RECORD_AUDIO;
+        if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
+            return 1;
+        }
+        if (microphoneRefused) {
+            return 2;
+        }
+        if (!microphoneAsked) {
+            microphoneAsked = true;
+            runOnUiThread(() -> requestPermissions(new String[] { permission }, REQ_MICROPHONE));
+        }
+        return 0;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == REQ_MICROPHONE) {
+            // (no result: the question was interrupted, so it is asked again)
+            microphoneAsked = results.length > 0;
+            microphoneRefused = results.length > 0 && results[0] != PackageManager.PERMISSION_GRANTED;
         }
     }
 
     public void clipboardSet(String text) {
-        safeNativeHasClipboardText(text != null && !text.isEmpty());
+        String normalized = text != null ? text : "";
+        cachedClipboard = normalized;
+        clipboardCacheDirty = false;
+        lastSelfClipboardSetUptimeMs = android.os.SystemClock.uptimeMillis();
+        safeNativeHasClipboardText(!normalized.isEmpty());
         runOnUiThread(() -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("Rustudio", text != null ? text : ""));
+                    cm.setPrimaryClip(ClipData.newPlainText("Rustudio", normalized));
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ClipDescription desc = cm.getPrimaryClipDescription();
+                        if (desc != null) {
+                            lastClipboardTimestamp = desc.getTimestamp();
+                        }
+                    }
                 }
             } catch (Exception ignored) {
             }
@@ -1784,30 +2169,30 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public String clipboardGet() {
-        AtomicReference<String> out = new AtomicReference<>(null);
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readClipboardOnUiThread();
+        }
+        if (!clipboardCacheDirty) {
+            return cachedClipboard;
+        }
+        AtomicReference<String> out = new AtomicReference<>(cachedClipboard);
         CountDownLatch latch = new CountDownLatch(1);
         runOnUiThread(() -> {
             try {
-                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                if (cm != null && cm.hasPrimaryClip()) {
-                    ClipData clip = cm.getPrimaryClip();
-                    if (clip != null && clip.getItemCount() > 0) {
-                        CharSequence seq = clip.getItemAt(0).coerceToText(this);
-                        if (seq != null) {
-                            out.set(seq.toString());
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
+                out.set(readClipboardOnUiThread());
             } finally {
                 latch.countDown();
             }
         });
         try {
-            latch.await(1500, TimeUnit.MILLISECONDS);
+            if (latch.await(150, TimeUnit.MILLISECONDS)) {
+                return out.get();
+            }
         } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
-        return out.get();
+        // UI thread may be blocked in NativeActivity's cond.wait(); never stall 1.5s.
+        return cachedClipboard;
     }
 
     public boolean shareText(String title, String text) {
@@ -1858,27 +2243,37 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
+    private void refreshMemoryInfoIfStale() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (lastMemoryInfoUptimeMs != 0L && now - lastMemoryInfoUptimeMs < 2000L) {
+            return;
+        }
+        lastMemoryInfoUptimeMs = now;
+        backgroundExecutor.execute(() -> {
+            try {
+                ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                if (am != null) {
+                    ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                    am.getMemoryInfo(mi);
+                    cachedLowMemory = mi.lowMemory;
+                    cachedAvailMemoryMb = (int) (mi.availMem / (1024L * 1024L));
+                }
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
     public boolean isLowMemory() {
         if (lowMemoryFlag.getAndSet(false)) {
             return true;
         }
-        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            return mi.lowMemory;
-        }
-        return false;
+        refreshMemoryInfoIfStale();
+        return cachedLowMemory;
     }
 
     public int getAvailableMemoryMb() {
-        ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-        if (am != null) {
-            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
-            am.getMemoryInfo(mi);
-            return (int) (mi.availMem / (1024L * 1024L));
-        }
-        return 0;
+        refreshMemoryInfoIfStale();
+        return cachedAvailMemoryMb;
     }
 
     public String takePendingOpenPath() {
@@ -2003,7 +2398,8 @@ public class RustudioActivity extends NativeActivity {
                         || lower.endsWith(".json")
                         || lower.endsWith(".obj")
                         || lower.endsWith(".gltf")
-                        || lower.endsWith(".glb");
+                        || lower.endsWith(".glb")
+                        || lower.endsWith(".zip");
                 if (!hasKnownExt) {
                     chosenName = chosenName + defExt;
                 }
@@ -2016,7 +2412,19 @@ public class RustudioActivity extends NativeActivity {
             final String expectedStem = chosenName.indexOf('.') > 0
                 ? chosenName.substring(0, chosenName.lastIndexOf('.'))
                 : chosenName;
-            Thread flusher = new Thread(() -> flushStagedExportToUri(stageDir, staged, expectedStem, saveUri), "saf-export-flush");
+            Thread flusher = new Thread(() -> {
+                int outcome = EXPORT_FAILED;
+                String detail = null;
+                try {
+                    outcome = flushStagedExportToUri(stageDir, staged, expectedStem, saveUri)
+                        ? EXPORT_WRITTEN
+                        : EXPORT_NOTHING_STAGED;
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed to flush staged export to SAF URI " + saveUri, t);
+                    detail = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                }
+                reportExportOutcome(stageDir.getName(), outcome, detail);
+            }, "saf-export-flush");
             flusher.setDaemon(true);
             flusher.start();
             finishFileDialog(staged.getAbsolutePath());
@@ -2138,7 +2546,26 @@ public class RustudioActivity extends NativeActivity {
         throw new IOException("ContentResolver returned null OutputStream for " + dstUri);
     }
 
-    private void flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri) {
+    /** Deletes the document the picker created, but never one that has content: it may be an older save. */
+    private void deleteIfEmpty(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            if (c == null || !c.moveToFirst() || c.isNull(0) || c.getLong(0) != 0L) {
+                return;
+            }
+            DocumentsContract.deleteDocument(getContentResolver(), uri);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not remove the empty document " + uri, e);
+        }
+    }
+
+    /**
+     * Waits for the editor to finish the staged file, then copies it to {@code dstUri}.
+     *
+     * @return true once the whole file is written, false if no complete file ever appeared
+     * @throws IOException if the copy failed
+     */
+    private boolean flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri)
+            throws IOException {
         long deadline = System.currentTimeMillis() + 300_000L;
         File ready = null;
         long prevLen = -1L;
@@ -2149,7 +2576,7 @@ public class RustudioActivity extends NativeActivity {
                 Thread.sleep(150L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                throw new IOException("interrupted", e);
             }
             File[] files = stageDir.listFiles();
             if (files == null || files.length == 0) {
@@ -2207,7 +2634,8 @@ public class RustudioActivity extends NativeActivity {
             if (remaining == null || remaining.length == 0) {
                 stageDir.delete();
             }
-            return;
+            deleteIfEmpty(dstUri);
+            return false;
         }
 
         final long expectedBytes = ready.length();
@@ -2244,26 +2672,12 @@ public class RustudioActivity extends NativeActivity {
             if (remaining == null || remaining.length == 0) {
                 stageDir.delete();
             }
-        } catch (IOException e) {
-            Log.e(TAG, "IOException flushing staged export to SAF URI " + dstUri, e);
+            return true;
+        } catch (IOException | RuntimeException e) {
             if (copiedBytes == 0L) {
-                try {
-                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
-                } catch (Exception ignored) {
-                }
+                deleteIfEmpty(dstUri);
             }
-            String detail = e.getMessage() != null ? e.getMessage() : "I/O error";
-            showToast("Save to File failed: " + detail);
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
-            if (copiedBytes == 0L) {
-                try {
-                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
-                } catch (Exception ignored) {
-                }
-            }
-            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            showToast("Save to File failed: " + detail);
+            throw e;
         }
     }
 
@@ -2446,13 +2860,60 @@ public class RustudioActivity extends NativeActivity {
         return false;
     }
 
+    private boolean isPhysicalQwertyKeyboard(android.view.InputDevice dev) {
+        if (dev == null || dev.isVirtual()) {
+            return false;
+        }
+        if ((dev.getSources() & android.view.InputDevice.SOURCE_KEYBOARD)
+                != android.view.InputDevice.SOURCE_KEYBOARD) {
+            return false;
+        }
+        if (dev.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+            return false;
+        }
+        // Built-in phone keypad/touch/sensor drivers (e.g. mtk-kpd, gpio-keys,
+        // xiaomi-touch, fingerprint/side-key uinput) can advertise SOURCE_KEYBOARD
+        // + KEYBOARD_TYPE_ALPHABETIC even on phones with no physical keyboard.
+        // On Android 10+ (API 29+), require an external peripheral unless running
+        // in ChromeOS, and verify the device actually exposes QWERTY movement keys.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && !dev.isExternal()
+                && !isChromeOs()) {
+            return false;
+        }
+        boolean[] has = dev.hasKeys(
+                android.view.KeyEvent.KEYCODE_Q,
+                android.view.KeyEvent.KEYCODE_W,
+                android.view.KeyEvent.KEYCODE_A,
+                android.view.KeyEvent.KEYCODE_S,
+                android.view.KeyEvent.KEYCODE_D,
+                android.view.KeyEvent.KEYCODE_SPACE);
+        if (has == null) {
+            return false;
+        }
+        for (boolean ok : has) {
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public boolean hasHardwareKeyboard() {
         try {
-            android.content.res.Configuration cfg = getResources().getConfiguration();
-            if (cfg != null
-                    && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
-                    && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
-                return true;
+            if (isChromeOs()) {
+                android.content.res.Configuration cfg = getResources().getConfiguration();
+                if (cfg != null
+                        && cfg.keyboard == android.content.res.Configuration.KEYBOARD_QWERTY
+                        && cfg.hardKeyboardHidden != android.content.res.Configuration.HARDKEYBOARDHIDDEN_YES) {
+                    return true;
+                }
+            }
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+                if (isPhysicalQwertyKeyboard(dev)) {
+                    return true;
+                }
             }
         } catch (Exception ignored) {
         }
@@ -2635,6 +3096,146 @@ public class RustudioActivity extends NativeActivity {
         } catch (Exception e) {
             Log.e(TAG, "installApk failed", e);
             return "ERR:" + e.getMessage();
+        }
+    }
+
+    /**
+     * Opens a Rustudio folder or file in Android's Files app via
+     * {@link RustudioDocumentsProvider}.
+     */
+    public String openLocalPath(String pathStr) {
+        if (pathStr == null || pathStr.isEmpty()) {
+            return "ERR:empty path";
+        }
+        File target = new File(pathStr);
+        String docId = RustudioDocumentsProvider.documentIdForPath(this, target);
+        if (docId == null) {
+            return "ERR:Folder is in private app storage and cannot be opened in Files";
+        }
+        if (target.isDirectory() && !target.exists()) {
+            target.mkdirs();
+        }
+        Uri docUri = DocumentsContract.buildDocumentUri(RustudioDocumentsProvider.AUTHORITY, docId);
+        Uri rootUri = DocumentsContract.buildRootUri(
+            RustudioDocumentsProvider.AUTHORITY,
+            RustudioDocumentsProvider.ROOT_ID
+        );
+        boolean isDir = target.isDirectory() || !target.isFile();
+        final String[] result = new String[] { "ERR:No Files app available to open this folder" };
+        CountDownLatch latch = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                if (isDir) {
+                    Intent viewDoc = new Intent(Intent.ACTION_VIEW);
+                    viewDoc.setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR);
+                    viewDoc.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK
+                    );
+                    try {
+                        startActivity(viewDoc);
+                        result[0] = "OK";
+                        return;
+                    } catch (Exception first) {
+                        Log.d(TAG, "ACTION_VIEW on document dir failed, trying root URI", first);
+                    }
+                    Intent viewRoot = new Intent(Intent.ACTION_VIEW, rootUri);
+                    viewRoot.addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK
+                    );
+                    try {
+                        startActivity(viewRoot);
+                        result[0] = "OK";
+                        return;
+                    } catch (Exception second) {
+                        Log.w(TAG, "ACTION_VIEW on DocumentsProvider root failed", second);
+                        result[0] = "ERR:Open the Files app and choose Rustudio to browse this folder";
+                    }
+                } else {
+                    Intent viewFile = new Intent(Intent.ACTION_VIEW, docUri);
+                    viewFile.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(viewFile);
+                        result[0] = "OK";
+                    } catch (Exception e) {
+                        Intent share = new Intent(Intent.ACTION_SEND);
+                        share.setType("*/*");
+                        share.putExtra(Intent.EXTRA_STREAM, docUri);
+                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(Intent.createChooser(share, target.getName()));
+                        result[0] = "OK";
+                    }
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "openLocalPath failed for " + pathStr, e);
+                result[0] = "ERR:" + e.getMessage();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(2000, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+        }
+        return result[0];
+    }
+
+    /**
+     * Copies a saved PNG screenshot into Android's shared {@code Pictures/Rustudio}
+     * gallery folder via {@link MediaStore} (Android 10+ / API 29+, no storage
+     * permission required). Returns the relative gallery path on success or empty
+     * string on older APIs / failure.
+     */
+    public String saveScreenshotToGallery(String pngPath) {
+        if (pngPath == null || pngPath.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return "";
+        }
+        File src = new File(pngPath);
+        if (!src.isFile() || src.length() <= 0) {
+            return "";
+        }
+        ContentResolver resolver = getContentResolver();
+        String relDir = Environment.DIRECTORY_PICTURES + File.separator + "Rustudio";
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.Images.Media.DISPLAY_NAME, src.getName());
+        values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+        values.put(MediaStore.Images.Media.RELATIVE_PATH, relDir);
+        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+        Uri itemUri = null;
+        try {
+            itemUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (itemUri == null) {
+                return "";
+            }
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = resolver.openOutputStream(itemUri)) {
+                if (out == null) {
+                    resolver.delete(itemUri, null, null);
+                    return "";
+                }
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Images.Media.IS_PENDING, 0);
+            resolver.update(itemUri, done, null, null);
+            return "Pictures/Rustudio/" + src.getName();
+        } catch (Exception e) {
+            Log.w(TAG, "saveScreenshotToGallery failed", e);
+            if (itemUri != null) {
+                try {
+                    resolver.delete(itemUri, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+            return "";
         }
     }
 }

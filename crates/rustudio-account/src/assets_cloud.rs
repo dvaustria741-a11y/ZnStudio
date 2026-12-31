@@ -1,4 +1,4 @@
-//! Read-only Studio asset endpoints, used by Studio.
+//! Read-only Studio asset endpoints.
 //! All requests carry the user's login session; no publishing routes exist here.
 use crate::{Error, Result, Session};
 use serde_json::Value;

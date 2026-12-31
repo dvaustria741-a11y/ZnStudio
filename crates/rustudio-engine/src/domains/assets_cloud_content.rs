@@ -2,8 +2,10 @@
 use super::*;
 use std::sync::{atomic::{AtomicU64,Ordering},mpsc::{self,Receiver,TryRecvError}};
 static NEXT:AtomicU64=AtomicU64::new(1);
+#[derive(Clone,Copy)]
+enum JobKind{Mesh,Image}
 #[derive(Default)]
-struct ContentJobs{pending:HashMap<u64,Receiver<Result<Vec<u8>,String>>>,ids:Vec<String>}
+struct ContentJobs{pending:HashMap<u64,(JobKind,Receiver<Result<Vec<u8>,String>>)>,ids:Vec<String>}
 impl Drop for ContentJobs{fn drop(&mut self){for id in &self.ids{rustudio_core::assets::unregister_generated(id);}}}
 const UNSUPPORTED:&str="The input content type is not supported by AssetService::CreateDataModelContentAsync yet!";
 enum Source{Image(rustudio_core::texture::Rgba),Mesh(Arc<Vec<u8>>)}
@@ -32,13 +34,14 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
             "EditableMesh"=>{
                 let snapshot=crate::runtime::editable::mesh_part_source(&content);
                 if let Some(uri)=crate::runtime::editable::content_uri(r,None){lua.app_data_mut::<ContentJobs>().unwrap().ids.push(uri);}
-                let (uri,_)=snapshot.ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?.map_err(|_|rt_err("Error creating FileMeshData: Empty Result"))?;
-                Source::Mesh(rustudio_core::assets::generated(&uri).ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?)
+                let src=snapshot.ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?.map_err(|_|rt_err("Error creating FileMeshData: Empty Result"))?;
+                Source::Mesh(rustudio_core::assets::generated(&src.id).ok_or_else(||rt_err("Error creating FileMeshData: Empty Result"))?)
             },
             _=>return Err(rt_err(UNSUPPORTED)),
         };
+        let kind=match &source{Source::Mesh(_)=>JobKind::Mesh,Source::Image(_)=>JobKind::Image};
         let token=NEXT.fetch_add(1,Ordering::Relaxed);let(tx,rx)=mpsc::channel();
-        lua.app_data_mut::<ContentJobs>().unwrap().pending.insert(token,rx);
+        lua.app_data_mut::<ContentJobs>().unwrap().pending.insert(token,(kind,rx));
         let run=move||{
             let result=match source{
                 Source::Mesh(bytes)=>Ok((*bytes).clone()),
@@ -61,11 +64,15 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
     lua.globals().set("__ac_content_poll",lua.create_function(|lua,token:u64|{
         let result=(|| ->mlua::Result<(bool,Value)>{
         let mut jobs=lua.app_data_mut::<ContentJobs>().unwrap();
-        let rx=jobs.pending.get(&token).ok_or_else(||rt_err("Unknown content request"))?;
+        let (kind,rx)=jobs.pending.get(&token).ok_or_else(||rt_err("Unknown content request"))?;
+        let kind=*kind;
         let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return Ok((false,Value::Nil)),Err(_)=>Err("Content processor disconnected".into()),Ok(result)=>result};
         jobs.pending.remove(&token);
         let bytes=result.map_err(rt_err)?;
-        let id=format!("{}datamodel/{token}",crate::runtime::editable::OPAQUE_PREFIX);
+        let id=match kind{
+            JobKind::Mesh=>format!("{}{token}",rustudio_core::editable_source::OPAQUE_MESH_PREFIX),
+            JobKind::Image=>format!("{}datamodel/img/{token}",crate::runtime::editable::OPAQUE_PREFIX),
+        };
         rustudio_core::assets::register_generated(&id,bytes);jobs.ids.push(id.clone());drop(jobs);
         Ok((true,crate::runtime::editable::content_value(lua,&rbx_dom_weak::types::Content::from_uri(id))?))
         })();

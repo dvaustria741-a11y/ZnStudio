@@ -1121,9 +1121,18 @@ impl FontsImpl {
     /// Get the right font implementation from [`FontFamily`].
     pub fn font(&mut self, family: &FontFamily) -> Font<'_> {
         let cached_family = self.family_cache.entry(family.clone()).or_insert_with(|| {
-            let fonts = &self.definitions.families.get(family);
-            let fonts =
-                fonts.unwrap_or_else(|| panic!("FontFamily::{family:?} is not bound to any fonts"));
+            let families = &self.definitions.families;
+            // A cached Play layout can outlive an atlas reset on the web. Only
+            // dynamic Roblox faces can be temporarily absent. Keep ordinary
+            // registration errors visible, and prefer the real face once bound.
+            let fonts = families.get(family).or_else(|| match family {
+                FontFamily::Name(name)
+                    if name.starts_with("rbx:") || name.starts_with("rbxasset://fonts/") =>
+                {
+                    families.get(&FontFamily::Proportional)
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("FontFamily::{family:?} is not bound to any fonts"));
 
             let fonts: Vec<FontFaceKey> = fonts
                 .iter()
@@ -1178,7 +1187,11 @@ impl GalleyCache {
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
     ) -> (u64, Arc<Galley>) {
-        if job.wrap.max_width.is_finite() {
+        // rustudio: a Studio text job (a GUI object's text) wraps where Roblox
+        // does, at the whole device px its box holds (gui_walk.rs `wrap_width`):
+        // its width is kept as given.
+        let studio = job.sections.iter().any(|s| s.format.studio_text_size.is_some());
+        if job.wrap.max_width.is_finite() && !studio {
             // Protect against rounding errors in egui layout code.
 
             // Say the user asks to wrap at width 200.0.

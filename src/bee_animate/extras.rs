@@ -506,6 +506,33 @@ pub struct CameraKey {
     pub fov_deg: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ShakeDecay {
+    #[default]
+    FadeOut,
+    Constant,
+    Punch,
+}
+
+impl ShakeDecay {
+    pub const ALL: &'static [ShakeDecay] = &[
+        ShakeDecay::FadeOut,
+        ShakeDecay::Punch,
+        ShakeDecay::Constant,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            ShakeDecay::FadeOut => "Fade Out",
+            ShakeDecay::Punch => "Punch",
+            ShakeDecay::Constant => "Constant",
+        }
+    }
+}
+
+fn default_shake_roll() -> f32 {
+    0.35
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShakeEvent {
     pub tick: Tick,
@@ -513,6 +540,10 @@ pub struct ShakeEvent {
     pub intensity: f32,
     pub frequency: f32,
     pub seed: u32,
+    #[serde(default)]
+    pub decay: ShakeDecay,
+    #[serde(default = "default_shake_roll")]
+    pub roll: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -520,21 +551,39 @@ pub enum ImpactStyle {
     WhiteFlash,
     InvertFlash,
     DarkImpact,
+    CrimsonFlash,
+    CustomTint,
 }
 
 impl ImpactStyle {
     pub const ALL: &'static [ImpactStyle] = &[
         ImpactStyle::WhiteFlash,
-        ImpactStyle::InvertFlash,
         ImpactStyle::DarkImpact,
+        ImpactStyle::InvertFlash,
+        ImpactStyle::CrimsonFlash,
+        ImpactStyle::CustomTint,
     ];
     pub fn label(self) -> &'static str {
         match self {
             ImpactStyle::WhiteFlash => "White Flash",
             ImpactStyle::InvertFlash => "Invert Flash",
             ImpactStyle::DarkImpact => "Dark Impact",
+            ImpactStyle::CrimsonFlash => "Crimson Flash",
+            ImpactStyle::CustomTint => "Custom Tint",
         }
     }
+}
+
+fn default_impact_intensity() -> f32 {
+    0.85
+}
+
+fn default_impact_fade() -> bool {
+    true
+}
+
+fn default_impact_tint() -> [u8; 3] {
+    [255, 214, 92]
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -542,6 +591,12 @@ pub struct ImpactEvent {
     pub tick: Tick,
     pub duration_frames: u32,
     pub style: ImpactStyle,
+    #[serde(default = "default_impact_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_impact_fade")]
+    pub fade_out: bool,
+    #[serde(default = "default_impact_tint")]
+    pub tint: [u8; 3],
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -551,6 +606,9 @@ pub struct CameraFxState {
     pub lock_viewport: bool,
     pub keys: BTreeMap<Tick, CameraKey>,
     pub easing: BTreeMap<Tick, [f32; 2]>,
+    /// World-space offsets from the straight segment's one-third and two-thirds points.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_offsets: BTreeMap<Tick, [[f32; 3]; 2]>,
     pub shakes: Vec<ShakeEvent>,
     pub impacts: Vec<ImpactEvent>,
 }
@@ -562,7 +620,7 @@ pub struct EvalCam {
     pub pitch: f32,
     pub fov_deg: f32,
     pub shake: Vec3,
-    pub impact: Option<(ImpactStyle, f32)>,
+    pub impact: Option<(ImpactStyle, f32, [u8; 3])>,
 }
 
 pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<EvalCam> {
@@ -574,15 +632,26 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
         let dur = (sh.duration_frames.max(1) as i32) * tpf;
         if tick >= sh.tick && tick < sh.tick + dur {
             let p = (tick - sh.tick) as f32 / dur as f32;
-            let decay = (1.0 - p) * (1.0 - p);
+            let decay = match sh.decay {
+                ShakeDecay::FadeOut => (1.0 - p) * (1.0 - p),
+                ShakeDecay::Constant => 1.0,
+                ShakeDecay::Punch => {
+                    if p < 0.15 {
+                        p / 0.15
+                    } else {
+                        ((1.0 - (p - 0.15) / 0.85).max(0.0)).powf(2.4)
+                    }
+                }
+            };
             let secs = (tick - sh.tick) as f32 / (TICK_FREQUENCY as f32);
             let w = secs * sh.frequency * std::f32::consts::TAU;
             let s = sh.seed as f32 * 1.37;
             let amp = sh.intensity * decay;
+            let rot_scale = 0.5 + sh.roll.clamp(0.0, 1.5);
             shake.x += (w + s).sin() * amp * 0.45;
             shake.y += (w * 1.31 + s * 2.1).cos() * amp * 0.45;
-            sy += (w * 1.13 + s).sin() * amp * 0.03;
-            sp += (w * 0.91 + s * 1.7).cos() * amp * 0.025;
+            sy += (w * 1.13 + s).sin() * amp * 0.03 * rot_scale;
+            sp += (w * 0.91 + s * 1.7).cos() * amp * 0.025 * rot_scale;
         }
     }
 
@@ -591,7 +660,9 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
         let dur = (imp.duration_frames.max(1) as i32) * tpf;
         if tick >= imp.tick && tick < imp.tick + dur {
             let p = (tick - imp.tick) as f32 / dur as f32;
-            impact = Some((imp.style, (1.0 - p * 0.35).clamp(0.0, 1.0)));
+            let env = if imp.fade_out { 1.0 - p * 0.72 } else { 1.0 };
+            let strength = (imp.intensity.clamp(0.1, 1.0) * env).clamp(0.0, 1.0);
+            impact = Some((imp.style, strength, imp.tint));
             break;
         }
     }
@@ -613,7 +684,7 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
                 let a = (tick - t0) as f32 / (t1 - t0) as f32;
                 let smooth = camera_curve(a, fx.easing.get(&t0).copied().unwrap_or([0., 1.]));
                 CameraKey {
-                    pos: k0.pos.lerp(k1.pos, smooth),
+                    pos: fx.path_position(t0, k0.pos, k1.pos, smooth),
                     yaw: k0.yaw
                         + ((k1.yaw - k0.yaw + std::f32::consts::PI)
                             .rem_euclid(std::f32::consts::TAU)
@@ -642,10 +713,45 @@ pub fn evaluate_camera_fx(fx: &CameraFxState, tick: Tick, fps: u32) -> Option<Ev
     })
 }
 
+pub(super) fn monitor_rect(rect: Rect, left: bool, mobile_view: Option<Rect>) -> Option<Rect> {
+    if let Some(view) = mobile_view {
+        let width = (view.width() * 0.38).clamp(112., 216.)
+            .min(view.height() * 0.48).min(view.width() - 12.);
+        return (width >= 84.).then(|| Rect::from_min_size(
+            Pos2::new(view.right() - width - 6., view.top() + 4.),
+            Vec2::new(width, width * 9. / 16.),
+        ));
+    }
+    if rustudio_core::rustudio_settings::mobile_ui() {
+        // Between the top toolbars and the fly controls, clear of the view cube.
+        let portrait = rect.height() > rect.width();
+        let x = if portrait { 14. } else { rect.width() * 0.24 };
+        let y = if portrait { 104. } else { 58. };
+        let width = (rect.width() * 0.30)
+            .clamp(108., 164.)
+            .min(rect.height() * 0.43)
+            .min(rect.width() - x - 6.)
+            .min((rect.height() - y - 6.) * 16. / 9.);
+        return (width >= 84.).then(|| {
+            Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::new(width, width * 9. / 16.))
+        });
+    }
+    let width = (rect.width() * 0.28).clamp(144., 288.);
+    let height = width * 9. / 16.;
+    if rect.width() < width + 24. || rect.height() < height + 96. {
+        return None;
+    }
+    let x = if left { rect.left() + 12. } else { rect.right() - width - 12. };
+    Some(Rect::from_min_size(
+        Pos2::new(x, rect.top() + 92.),
+        Vec2::new(width, height),
+    ))
+}
+
 pub fn draw_camera_fx_overlays(
     painter: &Painter,
     rect: Rect,
-    _doc: &Document,
+    monitor_bounds: Option<Rect>,
     state: &EditorState,
     fx: &CameraFxState,
     monitor: Option<egui::TextureId>,
@@ -654,16 +760,27 @@ pub fn draw_camera_fx_overlays(
         return;
     }
     let eval = evaluate_camera_fx(fx, state.playback.playhead, state.frame_rate);
-    if let Some(ec) = eval {
-        if let Some((style, strength)) = ec.impact {
-            let alpha = (strength * 165.0).clamp(0.0, 195.0) as u8;
-            let col = match style {
+    let impact_col = eval.and_then(|ec| {
+        ec.impact.map(|(style, strength, tint)| {
+            let alpha = (strength * 205.0).clamp(0.0, 225.0) as u8;
+            match style {
                 ImpactStyle::WhiteFlash => Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
                 ImpactStyle::InvertFlash => {
-                    Color32::from_rgba_unmultiplied(20, 220, 255, alpha / 2)
+                    Color32::from_rgba_unmultiplied(24, 225, 255, (alpha as f32 * 0.65) as u8)
                 }
                 ImpactStyle::DarkImpact => Color32::from_rgba_unmultiplied(8, 8, 12, alpha),
-            };
+                ImpactStyle::CrimsonFlash => Color32::from_rgba_unmultiplied(235, 38, 78, alpha),
+                ImpactStyle::CustomTint => {
+                    Color32::from_rgba_unmultiplied(tint[0], tint[1], tint[2], alpha)
+                }
+            }
+        })
+    });
+
+    // Paint the impact flash on the main 3D viewport when watching through the
+    // animated camera (`Follow`) or when PiP is off.
+    if let Some(col) = impact_col {
+        if !fx.pip_preview || fx.lock_viewport {
             painter.rect_filled(rect, CornerRadius::ZERO, col);
         }
     }
@@ -671,27 +788,14 @@ pub fn draw_camera_fx_overlays(
     if !fx.enabled || !fx.pip_preview {
         return;
     }
-    let pip_w = (rect.width() * 0.28).clamp(144.0, 288.0);
-    let pip_h = pip_w * 9.0 / 16.0;
-    if rect.width() < pip_w + 24.0 || rect.height() < pip_h + 96.0 {
+    let Some(pip_rect) = monitor_bounds else {
         return;
-    }
-    let pip_rect = Rect::from_min_size(
-        Pos2::new(rect.max.x - pip_w - 12.0, rect.min.y + 92.0),
-        Vec2::new(pip_w, pip_h),
-    );
+    };
     painter.rect_filled(
         pip_rect,
-        CornerRadius::same(3),
+        CornerRadius::same(6),
         Color32::from_rgba_unmultiplied(18, 19, 24, 228),
     );
-    painter.rect_stroke(
-        pip_rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0, rustudio_engine::theme::divider()),
-        egui::StrokeKind::Inside,
-    );
-
     if let Some(id) = monitor {
         painter.image(
             id,
@@ -700,11 +804,26 @@ pub fn draw_camera_fx_overlays(
             Color32::WHITE,
         );
     }
+    // Paint the impact flash INSIDE the PiP monitor on top of the camera image!
+    if let Some(col) = impact_col {
+        painter.rect_filled(pip_rect, CornerRadius::same(6), col);
+    }
+    painter.rect_stroke(
+        pip_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, rustudio_engine::theme::divider()),
+        egui::StrokeKind::Inside,
+    );
     if let Some(ec) = eval {
         painter.rect_filled(
             Rect::from_min_size(pip_rect.min, Vec2::new(66., 19.)),
-            2.,
-            Color32::from_black_alpha(180),
+            CornerRadius {
+                nw: 6,
+                ne: 0,
+                sw: 0,
+                se: 4,
+            },
+            Color32::from_black_alpha(185),
         );
         painter.text(
             Pos2::new(pip_rect.min.x + 6.0, pip_rect.min.y + 4.0),
@@ -719,4 +838,200 @@ pub fn draw_camera_fx_overlays(
 pub fn camera_curve(t: f32, [a, b]: [f32; 2]) -> f32 {
     let u = 1. - t;
     3. * u * u * t * a + 3. * u * t * t * b + t * t * t
+}
+
+/// Paints unmistakably distinct Camera Keyframes (sky-blue diamonds), Camera
+/// Shake spans (amber wave bars + subtle body wash), and Impact Frames
+/// (electric violet/white flash bars) directly onto the live Clip Editor+
+/// timeline ruler and body. Clicking any marker jumps the playhead to it.
+pub fn draw_camera_fx_timeline_markers(
+    ui: &mut egui::Ui,
+    state: &mut EditorState,
+    fx: &CameraFxState,
+) -> bool {
+    if fx.keys.is_empty() && fx.shakes.is_empty() && fx.impacts.is_empty() {
+        return false;
+    }
+    let Some(ruler_rect) = ui
+        .ctx()
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("ace_timeline_ruler_rect")))
+    else {
+        return false;
+    };
+    let body_rect = ui
+        .ctx()
+        .data(|d| d.get_temp::<Rect>(egui::Id::new("ace_timeline_body_rect")))
+        .unwrap_or(ruler_rect);
+    if !ruler_rect.is_positive() {
+        return false;
+    }
+
+    let metrics = crate::anim_editor::ui_timeline::TimelineMetrics::from_state(ruler_rect, state);
+    let fps = state.frame_rate.max(1);
+    let tpf = ticks_per_frame(fps).max(1);
+    let frame_of = |t: Tick| ((t as f64) * (fps as f64) / (TICK_FREQUENCY as f64)).round() as i32;
+
+    let body_painter = ui.painter_at(body_rect);
+    let ruler_painter = ui.painter_at(ruler_rect);
+    let mut jump_tick: Option<Tick> = None;
+
+    // 1. Camera Shake spans — amber translucent body wash + striped/wavy bar on ruler bottom
+    let amber_wash = Color32::from_rgba_unmultiplied(245, 158, 11, 22);
+    let amber_edge = Color32::from_rgba_unmultiplied(245, 158, 11, 110);
+    for (idx, sh) in fx.shakes.iter().enumerate() {
+        let end_t = sh.tick + (sh.duration_frames.max(1) as i32) * tpf;
+        let x0 = metrics.tick_to_x(sh.tick);
+        let x1 = metrics.tick_to_x(end_t).max(x0 + 8.0);
+        if x1 < ruler_rect.left() || x0 > ruler_rect.right() {
+            continue;
+        }
+        let cx0 = x0.max(ruler_rect.left());
+        let cx1 = x1.min(ruler_rect.right());
+        let span_body = Rect::from_min_max(
+            Pos2::new(cx0, body_rect.top()),
+            Pos2::new(cx1, body_rect.bottom()),
+        );
+        body_painter.rect_filled(span_body, CornerRadius::ZERO, amber_wash);
+        body_painter.line_segment(
+            [Pos2::new(cx0, body_rect.top()), Pos2::new(cx0, body_rect.bottom())],
+            Stroke::new(1.5, amber_edge),
+        );
+
+        let bar_r = Rect::from_min_max(
+            Pos2::new(cx0, ruler_rect.bottom() - 9.0),
+            Pos2::new(cx1, ruler_rect.bottom() - 2.0),
+        );
+        ruler_painter.rect_filled(
+            bar_r,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 195),
+        );
+        // Paint mini zigzag wave inside the shake bar so it is visually unmistakable
+        let mut pts = Vec::new();
+        let steps = ((bar_r.width() / 4.5).ceil() as usize).clamp(2, 48);
+        for s in 0..=steps {
+            let fx_pos = bar_r.left() + bar_r.width() * (s as f32 / steps as f32);
+            let fy_pos = if s % 2 == 0 {
+                bar_r.top() + 1.5
+            } else {
+                bar_r.bottom() - 1.5
+            };
+            pts.push(Pos2::new(fx_pos, fy_pos));
+        }
+        ruler_painter.add(egui::Shape::line(
+            pts,
+            Stroke::new(1.2, Color32::from_rgb(35, 22, 4)),
+        ));
+
+        let hit = ui.interact(
+            bar_r.expand2(Vec2::new(2.0, 4.0)),
+            ui.id().with(("bee_tl_shake", idx, sh.tick)),
+            egui::Sense::click(),
+        );
+        if hit.clicked() {
+            jump_tick = Some(sh.tick);
+        }
+        hit.on_hover_text(format!(
+            "Shake f{} · {}f · Int {:.1} · {:.0}Hz ({})",
+            frame_of(sh.tick),
+            sh.duration_frames,
+            sh.intensity,
+            sh.frequency,
+            sh.decay.label()
+        ));
+    }
+
+    // 2. Impact Frames — electric violet/white vertical flash band + bright cap on ruler
+    let violet = Color32::from_rgb(217, 70, 239);
+    let violet_wash = Color32::from_rgba_unmultiplied(217, 70, 239, 34);
+    for (idx, imp) in fx.impacts.iter().enumerate() {
+        let end_t = imp.tick + (imp.duration_frames.max(1) as i32) * tpf;
+        let x0 = metrics.tick_to_x(imp.tick);
+        let x1 = metrics.tick_to_x(end_t).max(x0 + 6.0);
+        if x1 < ruler_rect.left() || x0 > ruler_rect.right() {
+            continue;
+        }
+        let cx0 = x0.max(ruler_rect.left());
+        let cx1 = x1.min(ruler_rect.right());
+        let span_body = Rect::from_min_max(
+            Pos2::new(cx0, body_rect.top()),
+            Pos2::new(cx1, body_rect.bottom()),
+        );
+        body_painter.rect_filled(span_body, CornerRadius::ZERO, violet_wash);
+        body_painter.line_segment(
+            [Pos2::new(cx0, body_rect.top()), Pos2::new(cx0, body_rect.bottom())],
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+        );
+
+        let bar_r = Rect::from_min_max(
+            Pos2::new(cx0, ruler_rect.bottom() - 16.0),
+            Pos2::new(cx1.max(cx0 + 7.0), ruler_rect.bottom() - 9.0),
+        );
+        ruler_painter.rect_filled(bar_r, CornerRadius::same(3), violet);
+        ruler_painter.rect_filled(
+            bar_r.shrink(2.0),
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 225),
+        );
+
+        let hit = ui.interact(
+            bar_r.expand2(Vec2::new(3.0, 3.0)),
+            ui.id().with(("bee_tl_impact", idx, imp.tick)),
+            egui::Sense::click(),
+        );
+        if hit.clicked() {
+            jump_tick = Some(imp.tick);
+        }
+        hit.on_hover_text(format!(
+            "Impact f{} · {} · {}f ({:.0}%)",
+            frame_of(imp.tick),
+            imp.style.label(),
+            imp.duration_frames,
+            imp.intensity * 100.0
+        ));
+    }
+
+    // 3. Camera Keyframes — distinct sky-blue diamond pins along the ruler
+    let sky = Color32::from_rgb(56, 189, 248);
+    let ink = Color32::from_rgb(15, 23, 36);
+    for (&k, cam_key) in &fx.keys {
+        let x = metrics.tick_to_x(k);
+        if x < ruler_rect.left() - 6.0 || x > ruler_rect.right() + 6.0 {
+            continue;
+        }
+        let c = Pos2::new(x, ruler_rect.top() + 8.0);
+        let r = 5.0;
+        let diamond = vec![
+            Pos2::new(c.x, c.y - r),
+            Pos2::new(c.x + r, c.y),
+            Pos2::new(c.x, c.y + r),
+            Pos2::new(c.x - r, c.y),
+        ];
+        ruler_painter.add(egui::Shape::convex_polygon(
+            diamond,
+            sky,
+            Stroke::new(1.3, ink),
+        ));
+        let hit = ui.interact(
+            Rect::from_center_size(c, Vec2::splat(16.0)),
+            ui.id().with(("bee_tl_camkey", k)),
+            egui::Sense::click(),
+        );
+        if hit.clicked() {
+            jump_tick = Some(k);
+        }
+        hit.on_hover_text(format!(
+            "Camera Key f{} · FOV {:.0}°",
+            frame_of(k),
+            cam_key.fov_deg
+        ));
+    }
+
+    if let Some(t) = jump_tick {
+        state.playback.set_play_state(crate::anim_editor::state::PlayState::Pause);
+        state.playback.playhead = t;
+        true
+    } else {
+        false
+    }
 }

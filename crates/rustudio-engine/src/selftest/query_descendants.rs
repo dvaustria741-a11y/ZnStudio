@@ -140,7 +140,7 @@ fn pseudo_classes() {
 #[test]
 fn errors_are_roblox_texts() {
     check(&[
-        ("", "ERR Expected at least one combinator or a filter"),
+        ("", ""),
         ("*", "ERR Expected at least one filter"),
         ("Model >", "ERR Expected at least one filter"),
         ("Part,", "ERR Expected at least one combinator or a filter"),

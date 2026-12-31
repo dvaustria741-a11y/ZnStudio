@@ -37,11 +37,11 @@ Folder… (round 15's project folders).
 
 | Menu | Works in rustudio | Disabled (not yet) | Status |
 |---|---|---|---|
-| File | New, Open from File, Open from Roblox (account window), Open Folder…, Recent (real list, ~/.config/rustudio/recent.txt), Close Place (to a new place: rustudio has no start page), Import Roblox Model, Save to File (As), Save to Roblox (As), Publish (As), Avatar Settings, Beta Features (local opt-ins), About rustudio, Exit | Import (3D importer), Export as .obj / glTF, Manage Audience, Experience Settings, Open Configs, Studio Settings, Customize Shortcuts, Open Auto Saves | done |
+| File | New, Open from File, Open from Roblox (account window), Open Folder…, Recent (real list, ~/.config/rustudio/recent.txt), Close Place (returns to the Start Page), Import (3D importer), Import Roblox Model, Export as .obj / glTF, Save to File (As), Save to Roblox (As), Publish (As), Experience Settings, Avatar Settings, Studio Settings, Customize Shortcuts, Open Auto Saves, Beta Features (local opt-ins), About rustudio, Exit | Manage Audience, Open Configs | done |
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste Into (Ctrl+Shift+V), Paste at Original Location and Paste into at Original Location (rustudio's paste keeps positions, so they equal Paste / Paste Into), Duplicate, Delete, Group as Model (Ctrl+G), Group as Folder (Ctrl+Alt+G), Ungroup, Lock Selection (Alt+L), Unlock All, Anchor Selection (Alt+A), Select All (Workspace's children) | Lock Tool, Anchor Tool, Convert to Package, Get Latest Package, Save as Default Instance, Format Document / Selection, Indent, Unindent | done |
 | View | Zoom In / Out (UI zoom), Full Screen (F11), Show Grid (Alt+G) and 2 / 4 / 16 studs, Show UI, Screenshot (to ~/Pictures), Mute | Show View Selector, Show Wind Direction, Show Grid Material, Show Wireframe Rendering, Show Welds, Show Constraint Details, Expand / Collapse Script Folds, Toggle Comment | done |
-| Plugins | — | Manage Plugins, Plugins Folder, Save as Local Plugin, Publish as Plugin (rustudio runs no Studio plugins; the person's own Dervex Tools / Place B Weathering entries are not listed) | done (disabled) |
-| Test | Start Test Session > Test (F5), Test Here, Run (F8); Toggle Client/Server View; Stop (Shift+F5); Device Simulator (greyed with its check during Play, as Studio); Controller Emulator (checked while its panel is open) | Server and Clients (F7), Team Test, Player Emulator, Debug Error (Never shown checked), Reload Script, Show Client / Server Viewport, Add Clients, Pause, Pause Client/Server, End Session, Exit Client | done |
+| Plugins | Manage Plugins, Plugins Folder, Save as Local Plugin, Publish as Plugin (local and installed Marketplace plugins run in rustudio's plugin host) | — | done |
+| Test | Start Test Session > Test (F5), Test Here, Run (F8); Toggle Client/Server View; Stop (Shift+F5); Device Simulator (greyed with its check during Play, as Studio); Controller Emulator (checked while its panel is open) | Server and Clients (F7), Team Test, Player Emulator, Debug Error (Never shown checked), Reload Script, Show Client / Server Viewport (the Viewport tab is the Server; each client has its own tab), Add Clients, Pause, Pause Client/Server, End Session, Exit Client | done |
 | Window | Properties, Explorer (Alt+X), Output toggles with checkmarks, Insert Object, Reset Layout | Toolbox, Activity History, Asset Manager, every 3D / Avatar / Collaboration / Debug / Localization / Performance Summary / Script entry (captured order) | done |
 | Help | Documentation, Tutorials, Developer Forum (open in the browser) | Start Studio Tour, Open Logs Folder | done |
 | Menu look | 233-px File menu; check column; shortcuts left-aligned in a column after the longest label | the same metrics (studio_actions.rs `menu_metrics`) | done |
@@ -50,12 +50,12 @@ Folder… (round 15's project folders).
 
 | Tab | Studio's buttons (in order) | rustudio | Status |
 |---|---|---|---|
-| Home | Select, Move, Scale, Rotate, Transform · Geometric, snap (☐ 1 studs, ☐ 45°) · Part, Terrain, Character, GUI, Script, Import · Material, Color, Group, Lock, Anchor · Explorer, Properties, Toolbox, Assets | all present in order. Working: the four tools, snap, Part (+ shape arrow), GUI (ScreenGui in StarterGui), Script (into the selection, else ServerScriptService), Import, Group, Lock, Anchor, Explorer, Properties. Disabled: Transform, Geometric, Terrain, Character, Material, Color, Toolbox, Assets | done |
+| Home | Select, Move, Scale, Rotate, Transform · Geometric, snap (☐ 1 studs, ☐ 45°) · Part, Terrain, Character, GUI, Script, Import · Material, Color, Group, Lock, Anchor · Explorer, Properties, Toolbox, Assets | all present in order. Working: the tools (Select, Move, Scale, Rotate, Transform), dragger mode (Geometric/Physical), snap, Part (+ shape arrow), Terrain (Terrain Editor), Character (Rig Builder), GUI (ScreenGui in StarterGui), Script (into the selection, else ServerScriptService), Import, Material, Color, Group, Lock, Anchor, Explorer, Properties, Toolbox, Assets (Asset Manager) | done |
 | Model | tools, snap · Pivot, Reset · Part, Effect · Attachment, Constraint, Weld · Material, Color, Texture, Group, Lock, Anchor · Align (more past 1280 px not seen) | in order; Effect inserts ParticleEmitter / Beam / Trail / Fire / Smoke / Sparkles / Highlight into the selected parts, Attachment into each selected part, Weld joins two selected parts with a WeldConstraint; Constraint opens Studio's two-column menu (Align Position … Vector Force; the columns are filled left first, so the one empty cell is at the bottom right, where reading ends); with two parts or attachments selected it joins them (an Attachment in each part at their closest points, one undo step), with one object selected the constraint goes into it, and with nothing selected into Workspace; Pivot, Reset, Material, Color, Texture, Align disabled | partial (the buttons right of Align weren't visible in the 1280-px reference) |
-| Avatar | tools, snap · Settings · Character, Setup, Accessory, Adaptive…, UGC Validati… · Clip Editor, Graph Editor | Settings opens Avatar Settings; the rest disabled | done |
+| Avatar | tools, snap · Settings · Character, Setup, Accessory, Layered, UGC Validation · Clip Editor+, Graph Editor | Native UGC creation, fitting, automatic cages, face rigging and local validation in Edit mode. Desktop supports reviewed Marketplace submissions. Server acceptance is unverified. | partial |
 | UI | GUI, Frame, Label, Input, Appearance, Layout, Constraint · Style Editor | GUI works; Frame / Label / Input insert into a selected GUI object (greyed otherwise, as in Studio); Appearance / Layout / Constraint list their UI classes; Style Editor disabled | done |
 | Script | Back, Fwd · Script · Format, Find, Go to Line · Command, Output · Breakpoints, Call Stack, Watch · Analysis, Script Activity | Script and Output work; the rest disabled | done |
-| Plugins | the installed plugins' buttons | Manage Plugins, Plugins Folder (disabled), "rustudio doesn't run Studio plugins yet" | done |
+| Plugins | the installed plugins' buttons | Manage Plugins, Plugins Folder, and installed plugins' toolbar buttons | done |
 | Ribbon icons | Studio's own art | Tabler glyphs, one family, active tool highlighted | done (own art) |
 
 ## Test controls
@@ -85,7 +85,7 @@ Folder… (round 15's project folders).
 | Search | "Search" field | "Search" field (name or class) | done |
 | Drag and drop | above / into / below with an indicator, several at once, auto-scroll, auto-expand | indicator line (above / below) or box (into), the selection drags together, scrolls at the list's edges, a collapsed row expands after 0.6 s; above / below put the objects in that row's parent (siblings are sorted, as in Studio) | done |
 | Row "+" | a + just right of the hovered row's name opens Insert Object for that object | the same, placed after the name (round 17; self-tests `explorer-plus-insert`, `explorer-plus-name`) | done |
-| Insert Object popup | search field, classes by category, icons, and a Recommended section for the object it opens on | the same: Studio's ReflectionMetadata ClassCategory groups, search, Enter inserts the first match; with an empty search a **Recommended** group comes first, holding the classes whose ReflectionMetadata `PreferredParent` / `PreferredParents` is the parent's class or a superclass (a ScreenGui gets Frame, TextLabel, …; a Part gets Decal, ParticleEmitter, …; Lighting gets Sky and Atmosphere), not repeated under their categories (`studio_panels::recommended_children`) | done |
+| Insert Object popup | search field, classes by category, icons, and a Recommended section for the object it opens on | the same: Studio's ReflectionMetadata ClassCategory groups, search, Enter inserts the first match; with an empty search a **Recommended** group comes first, holding the classes whose ReflectionMetadata `PreferredParent` / `PreferredParents` is the parent's class or a superclass (a ScreenGui gets Frame, TextLabel, …; a Part gets Decal, ParticleEmitter, …; Lighting gets Sky and Atmosphere), not repeated under their categories (`studio_panels::recommended_children`). The classes Studio's "+" menu puts under the services (Script / ModuleScript / Folder under ServerScriptService, RemoteEvent / RemoteFunction under ReplicatedStorage, …) have no PreferredParent in ReflectionMetadata (measured), so those come from a curated fallback table in the same function, estimate from Creator Hub's documented patterns (a LocalScript under a TextButton/ImageButton to script Activated, decals/particles/lights/welds/prompts under parts, a Handle part + script under a Tool, effects under a Sound) | done |
 | Shortcuts | F2, Ctrl+D, Del, Ctrl+G, Ctrl+U, Ctrl+Shift+V, arrows, Shift-click | all; arrows when the Explorer has the keyboard (last click in it): Up / Down move (Shift extends), Left collapses or goes to the parent, Right expands or goes to the first child | done |
 | Ctrl+Shift+V | Paste Into | works from a real keyboard (egui-winit sends it as a Paste event with Shift; copy now puts a line on the system clipboard, without which egui-winit sent no Ctrl+V at all) — self-test `paste-into-shortcut` | done |
 | Context menu (part) | Cut, Copy, Copy As ▸ · Duplicate, Delete, Rename · Group as Model, Group as Folder, Solid Modeling ▸, Insert ▸, Hierarchy ▸ · Zoom to, Show Orientation Indicator · Convert to Package, Save / Export ▸ · Help | the same order; Copy As, Solid Modeling, Show Orientation Indicator, Convert to Package disabled; Insert ▸ Insert Part / Insert Object… / Import Roblox Model; Hierarchy ▸ Select Children; Save / Export ▸ Save to File…; Help opens the class's docs | done |
@@ -97,7 +97,7 @@ Folder… (round 15's project folders).
 | Item | Studio (measured in an offline Studio) | rustudio | Status |
 |---|---|---|---|
 | Drag a part | with Select or Move, press on a part and drag: it slides over the surfaces under the cursor (a 4-stud cube from (−12, 2, −16) to (−9.33, 2, −1.98) with snap off, (−7, 2, −2) with 1-stud snap), lands on top of a part it is dragged onto, an unselected part is selected first, the selection moves together, one Undo puts it back | the same (src/part_drag.rs): the grab point follows the surface under the cursor (else the ground plane), the part rests on it by its half-extent along the surface normal, the axes along the surface snap to the Move increment, Locked parts stay, one "Drag" undo step; self-test `part-drag` | done |
-| Box selection |  | the same (src/viewport.rs `marquee_pick`); self-test `box-select-live` | done |
+| Box selection | | the same (src/viewport.rs `marquee_pick`); self-test `box-select-live` | done |
 
 ## Playtests (round 17)
 
@@ -159,7 +159,7 @@ pair in `checks/ui/side-output.png`.
 |---|---|---|---|
 | Colours | by message type from the theme: Log MainText (188, 190, 200); Information InfoText (143, 180, 255); Warning (245, 118, 48) and Error (231, 87, 80) DemiBold; System SensitiveText (223, 106, 247) | the same, Builder Mono (Bold: no semi-bold face ships) | done |
 | Line form | "message - Script:line"; errors "Full.Name:3: boom - Script:3", then "Stack Begin", one "Script 'Full.Name', Line N - function f" (or without " - function") per Luau frame, "Stack End", in blue | the same, every Luau frame from `debug.traceback` | done |
-| Timestamps | "HH:MM:SS.mmm  " local time, off by default (⋯ > Show Timestamp) | the same | done |
+| Timestamps | "HH:MM:SS.mmm " local time, off by default (⋯ > Show Timestamp) | the same | done |
 | Context bar | green (0, 204, 103) for server lines (Run included), blue (52, 154, 213) for client lines; none on stack lines | the same | done |
 | Toolbar | All Messages, All Contexts, Filter…, clear, ⋯ | the same; ⋯ holds Show Timestamp / Show Context / Show Source | done |
 | Line pitch | 15 px | 15 px | done |
@@ -168,8 +168,7 @@ pair in `checks/ui/side-output.png`.
 
 Captured: Studio 0.748's simulator bar, its dropdowns for every form,
 the frames of all 30 framed devices, the scaling, network, performance
-and touch popovers, Calibrate and Manage devices (local captures; the
-numbers are in). Studio's frame images and icons are
+and touch popovers, Calibrate and Manage devices. Studio's frame images and icons are
 Roblox's art: Rustudio draws its own frames from measurements and uses
 Tabler icons (one drawn icon: the virtual controller).
 

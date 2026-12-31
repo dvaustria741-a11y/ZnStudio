@@ -217,7 +217,7 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("hsr".into())
-        .spawn(move || {
+        .spawn(rustudio_core::loading::counted(move || {
             let out = match hidden_mesh(&mesh_id, body_hsr, &cage, &garments) {
                 Ok(v) => v,
                 Err(e) => {
@@ -229,7 +229,7 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
             };
             states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, State::Ready(out));
             crate::wrap::bump_generation();
-        })
+        }))
         .ok();
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {

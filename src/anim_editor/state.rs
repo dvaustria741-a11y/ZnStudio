@@ -694,6 +694,7 @@ pub struct PublishToRobloxState {
     pub title: String,
     pub description: String,
     pub creator_index: usize,
+    pub preferred_group_id: Option<u64>,
     pub creators: Vec<crate::anim_editor::publish::PublishCreator>,
     pub loading_creators: bool,
     pub overwrite_mode: bool,
@@ -1066,6 +1067,7 @@ pub struct RigCache {
     pub compatible_place_anims: Vec<PlaceAnimEntry>,
     pub has_humanoid: bool,
     pub humanoid_walkspeed: Option<f32>,
+    pub humanoid_hip_height: Option<f32>,
     pub validation_issues: Vec<RigValidationIssue>,
 }
 

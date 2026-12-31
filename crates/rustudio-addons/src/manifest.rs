@@ -217,6 +217,11 @@ pub enum Capability {
     /// Apply undoable edits to the open place (create, rename, reparent, delete,
     /// properties/attributes/tags, selection, open scripts) and Explorer context actions.
     DocWrite,
+    /// Send outbound HTTP(S) requests to domains allowlisted in `permissions.http_domains`.
+    Http,
+    /// Attach RusTudio's signed-in Roblox session to HTTPS requests sent to official
+    /// `*.roblox.com` endpoints without exposing the raw `.ROBLOSECURITY` cookie to Luau.
+    RobloxAuth,
 }
 
 impl Capability {
@@ -230,6 +235,8 @@ impl Capability {
         Capability::ScriptEditorEdit,
         Capability::DocRead,
         Capability::DocWrite,
+        Capability::Http,
+        Capability::RobloxAuth,
     ];
 
     /// Parses a manifest capability name (accepts canonical names and dotted aliases).
@@ -247,6 +254,8 @@ impl Capability {
             }
             "doc.read" | "doc_read" | "document.read" => Some(Capability::DocRead),
             "doc.write" | "doc_write" | "document.write" => Some(Capability::DocWrite),
+            "http" | "network" | "net.http" => Some(Capability::Http),
+            "roblox.auth" | "roblox_auth" | "http.roblox_auth" => Some(Capability::RobloxAuth),
             _ => None,
         }
     }
@@ -262,6 +271,8 @@ impl Capability {
             Capability::ScriptEditorEdit => "script_editor.edit",
             Capability::DocRead => "doc.read",
             Capability::DocWrite => "doc.write",
+            Capability::Http => "http",
+            Capability::RobloxAuth => "roblox.auth",
         }
     }
 
@@ -276,6 +287,8 @@ impl Capability {
             Capability::ScriptEditorEdit => "Edit Scripts & Keymaps",
             Capability::DocRead => "Read Place & Selection",
             Capability::DocWrite => "Modify Place (Undoable)",
+            Capability::Http => "HTTP Network Requests",
+            Capability::RobloxAuth => "Use Signed-In Roblox Account",
         }
     }
 
@@ -306,6 +319,12 @@ impl Capability {
             Capability::DocWrite => {
                 "Create, rename, reparent, delete, or edit instances and selection in the open place using undoable transactions."
             }
+            Capability::Http => {
+                "Send outbound HTTP(S) requests to domains explicitly allowlisted in the addon manifest."
+            }
+            Capability::RobloxAuth => {
+                "Attach your signed-in RusTudio Roblox session to HTTPS requests sent to official *.roblox.com APIs (your raw .ROBLOSECURITY cookie is never exposed to the addon)."
+            }
         }
     }
 
@@ -319,7 +338,7 @@ impl Capability {
             Capability::ScriptEditorRead
             | Capability::ScriptEditorEdit
             | Capability::DocRead => "Medium",
-            Capability::DocWrite => "High",
+            Capability::DocWrite | Capability::Http | Capability::RobloxAuth => "High",
         }
     }
 }
@@ -619,6 +638,11 @@ capabilities = ["  "]"#
         assert_eq!(Capability::parse("storage.local"), Some(Capability::Storage));
         assert_eq!(Capability::parse("notifications"), Some(Capability::Notifications));
         assert_eq!(Capability::parse("ui.notifications"), Some(Capability::Notifications));
+        assert_eq!(Capability::parse("roblox.auth"), Some(Capability::RobloxAuth));
+        assert_eq!(Capability::parse("roblox_auth"), Some(Capability::RobloxAuth));
+        assert_eq!(Capability::parse("http.roblox_auth"), Some(Capability::RobloxAuth));
+        assert_eq!(Capability::RobloxAuth.id(), "roblox.auth");
+        assert_eq!(Capability::RobloxAuth.risk_tier(), "High");
         assert_eq!(Capability::parse("unknown.cap"), None);
 
         let spec = PermissionsSpec {

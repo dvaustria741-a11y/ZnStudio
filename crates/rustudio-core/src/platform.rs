@@ -2,6 +2,33 @@
 //! statistics, the desktop trash, system fonts, shared library names.
 
 use std::path::Path;
+use crate::time::{Duration, SystemTime};
+
+/// The system's leave to record, for as long as it is held. The phones ask
+/// the person themselves the first time; until they answered this is an
+/// error, so ask again later. (macOS asks when the device opens.)
+pub struct MicrophoneUse(());
+
+pub fn use_microphone() -> Result<MicrophoneUse, String> {
+    #[cfg(target_os = "android")]
+    let answer = crate::android_ffi::microphone_permission();
+    #[cfg(target_os = "ios")]
+    let answer = crate::ios_ffi::use_microphone(true);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let answer = 1;
+    match answer {
+        0 => Err("waiting for the system's permission".into()),
+        1 => Ok(MicrophoneUse(())),
+        _ => Err("the system's settings don't let rustudio use the microphone".into()),
+    }
+}
+
+impl Drop for MicrophoneUse {
+    fn drop(&mut self) {
+        #[cfg(target_os = "ios")]
+        crate::ios_ffi::use_microphone(false);
+    }
+}
 
 /// This process's resident memory in bytes, where the system tells it.
 pub fn resident_bytes() -> Option<u64> {
@@ -258,9 +285,92 @@ pub fn ios_shared_documents_url(path: &Path) -> String {
     format!("shareddocuments://{}", percent_encode_path(&abs.to_string_lossy()))
 }
 
-/// Returns whether OS process `pid` appears to be running right now.
-/// Used to distinguish live sibling sessions from crashed ones during
-/// local auto-recovery scanning.
+/// Whether the session that wrote a file at `written` still runs as process
+/// `pid`. Tells live sibling sessions from crashed ones during local
+/// auto-recovery scanning.
+///
+/// An id alone doesn't tell: the system gives it to another process or thread
+/// later, soon after a restart and often on a phone (Linux's default is 32,768
+/// ids, threads included). So a process of another user isn't ours, and neither
+/// is one started after the file was written.
+pub fn session_alive(pid: u32, written: SystemTime) -> bool {
+    /// Room for file systems that store times to 2 seconds (FAT).
+    const FILE_TIME_STEP: Duration = Duration::from_secs(2);
+    process_alive(pid) && process_started(pid).is_none_or(|started| started <= written + FILE_TIME_STEP)
+}
+
+/// When process `pid` started, where the system tells it.
+fn process_started(pid: u32) -> Option<SystemTime> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Field 22 of proc_pid_stat(5), in clock ticks since boot. The name
+        // before it may hold spaces and brackets.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+        // The boot time in /proc/stat can't be read by an Android app.
+        // SAFETY: sysconf has no preconditions; clock_gettime fills `up`.
+        let (hz, up) = unsafe {
+            let mut up: libc::timespec = std::mem::zeroed();
+            if libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut up) != 0 {
+                return None;
+            }
+            (libc::sysconf(libc::_SC_CLK_TCK), up)
+        };
+        let hz = u64::try_from(hz).ok().filter(|hz| *hz > 0)?;
+        let up = Duration::new(u64::try_from(up.tv_sec).ok()?, u32::try_from(up.tv_nsec).ok()?);
+        let started = Duration::from_secs_f64(ticks as f64 / hz as f64);
+        SystemTime::now().checked_sub(up)?.checked_add(started)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: proc_pidinfo writes at most the size given into `info`.
+        let info = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let pid = libc::c_int::try_from(pid).ok()?;
+            if libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) != size {
+                return None;
+            }
+            info
+        };
+        let started = Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(info.pbi_start_tvusec);
+        SystemTime::UNIX_EPOCH.checked_add(started)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, FILETIME},
+            System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        };
+        /// 1601 to 1970, in the 100 ns units of FILETIME.
+        const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+        // SAFETY: standard Win32 calls, on a handle checked and closed here.
+        let created = unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            let [created, exited, kernel, user] = &mut times;
+            let ok = GetProcessTimes(handle, created, exited, kernel, user);
+            CloseHandle(handle);
+            if ok == 0 {
+                return None;
+            }
+            times[0]
+        };
+        let units = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let units = units.checked_sub(UNIX_EPOCH_FILETIME)?;
+        SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(units.checked_mul(100)?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether process `pid` runs right now, as this user.
 pub fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -278,13 +388,8 @@ pub fn process_alive(pid: u32) -> bool {
             return false;
         };
         // SAFETY: kill(pid, 0) only probes process existence and delivers no signal.
-        let rc = unsafe { libc::kill(raw_pid, 0) };
-        let exists = if rc == 0 {
-            true
-        } else {
-            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        };
-        if !exists {
+        // It fails with EPERM for another user's process, on Android any other app's.
+        if unsafe { libc::kill(raw_pid, 0) } != 0 {
             return false;
         }
         // On Linux, treat zombie processes ('Z' / 'X') as dead so a defunct
@@ -307,15 +412,16 @@ pub fn process_alive(pid: u32) -> bool {
             return true;
         }
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError},
+            Foundation::CloseHandle,
             System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         };
         const STILL_ACTIVE: u32 = 259;
         // SAFETY: OpenProcess/GetExitCodeProcess/CloseHandle are standard Win32 calls.
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            // Access denied: a process of the system or of another user.
             if handle.is_null() {
-                return GetLastError() == ERROR_ACCESS_DENIED;
+                return false;
             }
             let mut exit_code: u32 = 0;
             let ok = GetExitCodeProcess(handle, &raw mut exit_code);
@@ -348,11 +454,7 @@ pub fn open_path(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(target_os = "android")]
     {
-        let _ = path;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "opening local folders is not supported on Android",
-        ))
+        crate::android_ffi::open_path(path).map_err(std::io::Error::other)
     }
     #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
     {
@@ -666,6 +768,18 @@ pub fn shared_library_names(stem: &str, versions: &[&str]) -> Vec<std::ffi::CStr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_session_is_alive_only_since_its_process_started() {
+        let pid = std::process::id();
+        let started = process_started(pid).expect("start time");
+        let age = started.elapsed().expect("started in the past");
+        assert!(age < Duration::from_secs(24 * 3600), "{age:?}");
+        assert!(session_alive(pid, SystemTime::now()));
+        assert!(!session_alive(pid, started - Duration::from_secs(60)));
+        assert!(!session_alive(0, SystemTime::now()));
+    }
 
     #[test]
     fn process_stats() {

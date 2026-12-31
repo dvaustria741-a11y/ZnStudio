@@ -1,5 +1,4 @@
-//! Studio's slider editor for ranged number properties (checks/ui/studio/
-//! props-slider.png, an offline Studio). A property gets one when
+//! Studio's slider editor for ranged number properties. A property gets one when
 //! Studio's ReflectionMetadata.xml gives it UIMinimum and UIMaximum (303
 //! members: Transparency, Reflectance, Lighting.Brightness / ClockTime /
 //! ShadowSoftness, Sound.Volume, ParticleEmitter.Rate…). The step is

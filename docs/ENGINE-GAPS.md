@@ -4,7 +4,7 @@ What real games touch that rustudio doesn't implement, counted by the gap
 telemetry (`RUSTUDIO_GAPS=FILE`, crates/rustudio-core/src/telemetry.rs) while playing the
 fidelity corpus: **Place A** (lobby, START GAME, 60 s of a Map 1 match with
 walking and firing), the **demo** scene and the **control** place (Play,
-walking, jumping, clicking). Every member is checked against Studio's own API
+walking, jumping, clicking). Every member is checked against Roblox's API
 dump (app/api-dump.json), so only real Roblox members are counted.
 
 Gap kinds:
@@ -67,7 +67,29 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 
 [Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
-are estimates. Windows and browser decoding and browser audio output remain open.
+are estimates. Windows and browser video decoding remain open.
+
+## Audio objects
+
+| Feature | Status |
+|---|---|
+| SoundService.DefaultListenerLocation | **done**: Roblox's CoreScripts make the listener where they are installed; without them the client makes the same AudioListener, Wire and AudioDeviceOutput itself |
+| AudioPlayer Play, Stop, TimePosition and Asset from server scripts | **done**: they reach every client and guest, late joiners included; each side renders its own copy, so sides run a little apart |
+| PositionType and PositionInstance of AudioEmitter and AudioListener | Setting PositionType of an AudioEmitter or AudioListener says in Output that it isn't enabled yet, and they keep the value but stay where their parent is, which matches Studio's observed behaviour. |
+| AudioEcho and AudioReverb tails | **done**: they play until nothing is left in them |
+| Audio objects a plugin makes in Edit mode | **done**: they sound; the place's own stay silent |
+| Output device | **done**: reopened after a failed start, an unplugged device or a changed default, away from the game thread. Surround devices play every channel of AudioPlayers and stream writers; an AudioListener renders stereo |
+| AudioPlayer:Stop(atTime), GetWaveformAsync | **done**: the stop ends on its frame; the waveform waits for the asset |
+| AudioWindSynthesizer | Its properties work; it makes no sound and logs nothing, which matches Studio's observed behaviour |
+| AudioStreamWriter | **done**, but Space and Write raise "AudioStreamWriter is not enabled" until Roblox's client settings switch EnableRealtimeScriptableAudio on, as observed in Studio 0.751 for Space |
+| AudioStreamReader | **done**, but Read and Peek raise "AudioStreamReader is not enabled" until the same setting is on; not observed in a running Studio |
+| AudioSearchParams.Title | kept, but not sent with a search; what Studio does with it was not checked in a running Studio |
+| CompressorSoundEffect.SideChain | **done**: a Sound or SoundGroup drives it |
+| SoundService:GetAudioInstances | **done** (RobloxScriptSecurity): returns live `Audio*` instances in the DataModel |
+| AudioDeviceInput, VoiceChatService.UseAudioApi, EnableDefaultVoice and DefaultDistanceAttenuation | **done** between rustudio players ([Voice chat](VOICE-CHAT.md)). Roblox's own voice servers can't be joined. Open: echo cancellation, the browser version, voices breaking up when the host runs at about 5 fps |
+| AudioTextToSpeech, AudioSpeechToText and AssetService:CreateAssetAsync (Audio) | **done** on desktop with a signed-in Roblox account (throttled and backed off; Studio Settings > rustudio > Roblox speech services turns text-to-speech off and lists places allowed to send speech; nothing is sent in automated, offline or MCP runs; not available in the browser). Roblox refuses speech-to-text in an unpublished local place, as it does in Studio. How speech is told from noise is rustudio's own. The silence hold and the 280-character Text window are not documented by Roblox and not measured |
+| Acoustic simulation (SoundService.AcousticSimulationEnabled, OcclusionEnabled, DiffractionEnabled, ReverbEnabled, BasePart.AudioCanCollide) | walls muffle, sound bends around edges and rooms echo, for AudioEmitters heard by AudioListeners. Walls and the way around them follow losses measured in Studio 0.751. A room's level and length are a fit to rooms measured there (mostly within 0.6 dB and 15 %, for the material of its walls); its size is probed from the listener with a few rays, and with several listeners each room is looked at every few frames. OcclusionEnabled, DiffractionEnabled and ReverbEnabled change nothing. On AudioEmitter and AudioListener that matches what was measured in Studio; SoundService's were not switched there |
+| Browser audio (Audio API graph, Sound effects, Ogg/MP3/WAV/FLAC decoding) | **done** ([WEB.md](WEB.md)): decoded in slices on the page's thread and played through an AudioWorklet (or scheduled buffers on insecure pages). Microphone, voice chat and Roblox speech services are not available in the browser |
 
 ## InputBinding.UIButton (buttons bound to input actions)
 
@@ -90,8 +112,7 @@ were false, PreferredInput KeyboardAndMouse, IsTenFootInterface false,
 CurrentScreenOrientation LandscapeLeft, ViewportDisplaySize Medium, and the
 ScreenInsets only knew the top bar. With Test > Device Simulator (or
 `--device ID`) they now answer for the simulated device, with the numbers
-measured in Studio's Play for each of its 43 presets (,
-Device Simulator):
+measured in Studio's Play for each of its 43 presets:
 
 | Member | Status |
 |---|---|
@@ -106,7 +127,7 @@ Device Simulator):
 | UserInputService TouchStarted / TouchMoved / TouchEnded, TouchTap, TouchTapInWorld, TouchLongPress, TouchPan, TouchSwipe, TouchPinch, TouchRotate; InputBegan / Changed / Ended with UserInputType Touch (UserInputService, bound actions and GuiObjects) | **done** (mouse-as-touch on a simulated phone or tablet): one InputObject per finger; Roblox's PlayerModule thumbstick and jump button work from it |
 | Input action system KeyCode TouchPosition (with a UIModifier), TouchDelta, TouchPinch | **done**: Roblox's Input Action System player scripts (Workspace.PlayerScriptsUseInputActionSystem) get their DynamicThumbstick, touch camera and pinch zoom from fingers; which fingers count and the pinch's units are estimates |
 | Virtual controller (Controller Emulator): gamepad InputBegan / Changed / Ended from keys, GamepadConnected / Disconnected, GamepadEnabled, PreferredInput Gamepad | **done**: Studio's key map and events; Roblox's PlayerModule walks and jumps from it |
-| GuiObject.TouchTap | open: not fired yet (GuiObjects get the Touch InputBegan / InputEnded and their buttons' MouseButton1Click / Activated) |
+| GuiObject.TouchTap, TouchLongPress, TouchPan, TouchPinch, TouchRotate, TouchSwipe | **done**: UserInputService's gestures, on the button or Active object the finger landed on (as in the docs' samples), from real fingers and the simulator's; that an object neither Active nor a button hears none, that a two-finger gesture is the first finger's object's, and that a scroll or drag ends them are estimates |
 
 ## Animation and editable assets
 
@@ -138,14 +159,13 @@ non-Linux quota selection need further comparison.
 | [Networked Play](../checks/parity/network-play.md) | Native Rustudio hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. The private QUIC protocol does not connect to Roblox game servers. |
 | [Streaming](../checks/parity/streaming-focus.md) | Additional foci, [queued requests, timeouts and low-memory cancellation](../checks/parity/streaming-requests.md), delivered-region pauses, effective radius limits, connected focus bounds, terrain updates, [held references through eviction and return](../checks/parity/streaming-parked.md), and wasm32 streaming. Velocity and latency buffers, adaptive quotas and Safari pressure remain unverified. |
 | [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
-| [ProximityPrompt](../ | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
+| ProximityPrompt | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side. |
 
 ## Server Authority
 
 Workspace.AuthorityMode was loaded and saved and nothing read it: a Server
 Authority place played as a classic one. Measured against Studio 0.749 with
-small test places (details in, Server
-Authority):
+small test places:
 
 | Member | Status |
 |---|---|
@@ -156,12 +176,12 @@ Authority):
 | Simulation access errors in BindToSimulation / BindToAnimation callbacks | **done**: Studio 0.749's rule and messages (measured) |
 | InputAction state replication (actions under the Player) | **done**: client → server each simulation frame; the server copy's events fire on a change (estimate) |
 | ControlState replication (Owner = the player) | **done**: the owner's fields become the server's state each simulation frame, no extra frame of delay |
-| Player:GetCameraState | **done** (Studio parity, exact error strings and defaults) |
-| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (Studio parity, : warnings, assembly propagation, snapshot history, exact physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
+| Player:GetCameraState | **done** (matching error strings and defaults) |
+| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (warnings, assembly propagation, snapshot history, physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
 | Automatic NetworkOwnership in classic Play | Nearby players can acquire loose assemblies and connected free mechanisms. Network guests simulate eligible primitives, fully mapped welded groups, standalone MeshParts with verified box collision and matching mass properties, and eligible articulated mechanisms. Loaded-client radius changes are unverified. |
-| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` parity); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` exact Studio SA errors |
+| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` parity); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` Studio SA errors |
 | Instance stitching (Instance.new / Clone / fromExisting in simulation callbacks) | **done**: deterministic GUID hash, same-frame chained stitching, default-reset + `Attributes`/`Tags` reconciliation, rollback preservation, resimulation recycling, and confirmed-frame expiry |
-| Attribute limits under NextGenerationReplication | **done** on the server (Studio parity, : UTF-8 byte limits, exact type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
+| Attribute limits under NextGenerationReplication | **done** on the server (UTF-8 byte limits, type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
 | Workspace.AuthorityMode read by game scripts | **done**: readable on both sides (measured; the API dump still says RobloxScriptSecurity), not writable |
 
 ## Round 19: the whole corpus, and what was wrong rather than missing
@@ -188,12 +208,12 @@ members that existed but behaved wrongly, found by the diff against Studio:
 Render fixes from the same places: Neon bloom (rings → Studio's smooth
 two-Gaussian halo, self-test `bloom-smooth`), see-through parts drawn from
 inside (Place B's white wash), Technology ShadowMap → Soft, a script
-camera's roll. Measurements and sources:.
+camera's roll.
 
 Open, by how much they block the corpus: Realistic local lights close to
 the light (`lightcap-real`: Studio 2–4× brighter within a few studs);
 water in terrain rays; WriteVoxels / ReadVoxels; Place C's `animation`
-area reads 0 from an offline-Studio artifact , and
+area reads 0 from an offline-Studio artifact, and
 Place B's walk / jump facts differ because offline Studio's meshes around its
 spawn never load and collide as boxes.
 
@@ -210,7 +230,7 @@ documented one (create.roblox.com/docs/reference/engine/classes/…).
 | 3 | 6 | UserInputService.TextBoxFocusReleased | event-unwired | Fires when a TextBox loses focus, with that TextBox | CameraInput, ControlModule.Keyboard | **done**: fired with each TextBox.FocusLost |
 | 4 | 6 | UserInputService.WindowFocused | event-unwired | Fires when the Roblox window gains focus | CameraInput, ControlModule.Keyboard | **done**: from the OS window's focus each frame; UIS:IsWindowFocused() too |
 | 5 | 5 | Humanoid.Seated | event-unwired | Fires when the humanoid sits in or leaves a Seat / VehicleSeat: (active, seatPart) | ControlModule, Animate | **done** (round 13): touching an enabled empty Seat / VehicleSeat or Seat:Sit sits the humanoid (SeatWeld built as Studio's does: C0 (0, Size.Y × 0.5, 0)·Angles(−π/2,0,0), C1 per rig type from the rig attachments; Seat.Occupant, Humanoid.SeatPart / Sit, state Seated); jumping, Sit = false, a removed weld or a disabled / gone seat gets it up. Proved in Play on the control place: Seated(true, TestSeat), root 2.00 over the seat's centre, jump → Seated(false, nil) + Jumping, touch re-sits after the 1 s cooldown |
-| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client) |
+| 6 | 3 | GuiService.MenuOpened | event-unwired | Fires when the player opens the Roblox Esc menu | CameraInput | **done** (round 13): Esc in Play opens a game menu (Resume / Reset Character / Leave); MenuOpened / MenuClosed fire on the client and GuiService.MenuIsOpen follows. Proved on the control place: MenuOpened(true) MenuClosed(false) ×2; Reset killed the character (Died on server and client). `SetCore("ResetButtonCallback")` works as measured in Studio 0.751. `false` greys the button and turns R off, and a BindableEvent fires while the character lives |
 | 7 | 3 | UserInputService.TextBoxFocused | event-unwired | Fires when a TextBox gains focus, with that TextBox | ControlModule.Keyboard | **done**: fired with each TextBox.Focused |
 | 8 | 3 | UserInputService.WindowFocusReleased | event-unwired | Fires when the Roblox window loses focus | CameraInput | **done** (as WindowFocused) |
 | 9 | 2 | DataModel.PlaceId | default-only | The place's id; 0 for an unpublished place opened from a file in Studio | Place A PlayerSettings, Progression | **done**. GameId, CreatorId and PlaceVersion are 0. JobId is the zero UUID on the Play client and empty on the server. PrivateServerId is empty. The RunService property resolves to the same service as GetService("RunService"). |
@@ -289,11 +309,16 @@ touch one open gap in all: Place A `UserInputService.GamepadDisconnected`
 (demo and control: none). Output free of errors in all three.
 
 Also implemented while working the list: Humanoid:SetStateEnabled /
-GetStateEnabled (a disabled state is never entered), ChangeState beyond
+GetStateEnabled (a disabled state is only entered by ChangeState), ChangeState beyond
 Jumping (Seated, Dead, FallingDown, GettingUp, Ragdoll, Physics, the
 walking states), Seat:Sit / VehicleSeat:Sit, client-side HealthChanged /
 Died from a replicated Health, Lighting.ClockTime / TimeOfDay /
 SetMinutesAfterMidnight as one value.
+
+**NPC seating follow-up:** Server NPCs can sit via `Seat:Sit`,
+`VehicleSeat:Sit` or a `SeatWeld` to the root. The `npc_seat_*` Play tests
+cover `Seated` on both sides, seat reuse after removal, and replacing a weld
+without ejecting the new occupant. Touch-to-sit remains player-only.
 
 ### Place A as a game: why Round read nil and no one scored
 
@@ -448,19 +473,61 @@ not implemented.
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well
-   outside its cone in LightingStyle Soft (night calibration,
-   round 13); the Place A chapel's darkness comes mostly from this.
+   outside its cone in LightingStyle Soft; the Place A chapel's darkness comes mostly from this.
    **ForceField visual**: Studio draws the spawn bubble at 10 s in demo and
    control; rustudio draws none. Terrain editing from scripts (FillBlock …).
 2. ~~PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints~~
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
-3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
+3. ~~**TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.~~ (done: `domains/services_core.rs`, measured against Studio's edit/server rules; this list lagged the code)
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
 5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
+   Since: `Workspace:CalculateJumpHeight` / `CalculateJumpPower` /
+   `CalculateJumpDistance` (RobloxScriptSecurity; the Studio-measured
+   7.1585116386414 at gravity 196.2, JumpPower 50 — take-off at
+   `mech::JUMP_TAKEOFF_FACTOR` × JumpPower).
 
 ### UIBlur (Studio 0.750)
 
 UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.
+
+### Collision group notifications
+
+Studio reflection and script captures expose `PhysicsService.CollisionGroupCollidableChanged`
+even though it is absent from the public API dump. Scripts can connect, but changing
+a collision pair does not deliver a notification to game scripts.
+
+## API dump 0.750.0.7502041
+
+`api-dump.json` is the public Roblox `API-Dump.json` for 0.750.0.7502041,
+the Studio users run; it was 0.744's with hand-added members. 970 classes,
+3909 properties, 3725 functions, 871 events, 670 enums.
+`tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
+`KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
+(the tracker's Full-API-Dump "Default"), and a `Content` stub reads
+`Content.none`. ReflectionService's hidden classes are Studio 0.750's
+measured `GetClasses()` taken against this dump.
+
+Closed with it:
+
+- **ParticleEmitter Detail & Warp** (DetailEnabled … AlphaErosion): read
+  their Studio defaults, refuse a value of another DataType, cast a bool,
+  and go with a Clone (stub writes are copied).
+- **HandleAdornment.DoubleSided**, **Humanoid.UsesAvatarCollider**, the
+  0.748 capability changes (REE `capability_0748`), the Player members the
+  runtime used to add by hand (AgeChecked, DeviceTrustLevel,
+  FrustumStreaming, HasRobloxSubscription, User).
+- **SecurityCapabilities**: Studio's names (AssetRequire is
+  LoadUnownedAsset, Avatar AvatarAppearance) and print order; Add / Remove
+  answer a new set; only SecurityCapability items are taken.
+
+What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
+what users run): WrapLayer.RotateScaleDeformationMap /
+ScaleOnlyDeformationMap, HttpRbxApiService.GetDocumentationUrl, three
+AnimatedImageService functions, Workspace.ReplicateInstanceDestroySetting,
+DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
+WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
+and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
+InputActionType gains CFrame and KeyCode nine items.

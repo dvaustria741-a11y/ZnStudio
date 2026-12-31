@@ -19,6 +19,20 @@ pub(super) struct Frame {
     events: Vec<PlayHumanoidEvent>,
     npc_events: Vec<PlayNpcEvent>,
     contacts: Vec<PlayTouch>,
+    #[serde(default)]
+    state_sim_gen: u64,
+    #[serde(default)]
+    solved_control_seq: u64,
+}
+
+impl Frame {
+    pub(super) fn states(&self) -> &[(Ref, Option<State>)] {
+        &self.states
+    }
+
+    pub(super) fn velocities(&self) -> &[(Ref, Option<Vec3>)] {
+        &self.velocities
+    }
 }
 
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
@@ -54,6 +68,8 @@ pub(super) struct Host {
     spins: FxHashMap<Ref, Spin>,
     states: HashMap<Ref, &'static str>,
     velocities: FxHashMap<Ref, Vec3>,
+    last_sim_gen: u64,
+    last_solved_control_seq: u64,
 }
 
 impl Host {
@@ -66,15 +82,23 @@ impl Host {
             changes(&mut self.spins, &st.spin, Some)
         })
         .unwrap_or_default();
+        let state_sim_gen = peer.state_sim_gen;
+        let solved_control_seq = peer.solved_control_seq;
+        let gen_changed = state_sim_gen != self.last_sim_gen;
+        let seq_changed = solved_control_seq != self.last_solved_control_seq;
         if velocities.is_empty()
             && spins.is_empty()
             && states.is_empty()
+            && !gen_changed
+            && !seq_changed
             && peer.hum_events.is_empty()
             && peer.touches.is_empty()
             && peer.npc_events.is_empty()
         {
             return None;
         }
+        self.last_sim_gen = state_sim_gen;
+        self.last_solved_control_seq = solved_control_seq;
         Some(Box::new(Frame {
             states,
             velocities,
@@ -82,6 +106,8 @@ impl Host {
             events: std::mem::take(&mut peer.hum_events),
             npc_events: std::mem::take(&mut peer.npc_events),
             contacts: std::mem::take(&mut peer.touches),
+            state_sim_gen,
+            solved_control_seq,
         }))
     }
 }
@@ -94,10 +120,26 @@ pub(super) struct Guest {
     events: Vec<HumPhaseEvents>,
     npc_events: Vec<npc::NpcEvent>,
     contacts: Vec<PlayTouch>,
+    pub(super) state_sim_gen: u64,
+    pub(super) solved_control_seq: u64,
 }
 
 impl Guest {
+    pub(super) fn states(&self) -> &HashMap<Ref, &'static str> {
+        &self.states
+    }
+
+    pub(super) fn velocity_of(&self, sr: Ref) -> Vec3 {
+        self.velocities.get(&sr).copied().unwrap_or(Vec3::ZERO)
+    }
+
+    pub(super) fn velocities(&self) -> &FxHashMap<Ref, Vec3> {
+        &self.velocities
+    }
+
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
+        self.state_sim_gen = self.state_sim_gen.max(frame.state_sim_gen);
+        self.solved_control_seq = self.solved_control_seq.max(frame.solved_control_seq);
         for (id, value) in frame.velocities {
             if let Some(v) = value {
                 self.velocities.insert(id, v);
@@ -118,7 +160,7 @@ impl Guest {
         self.contacts.extend(frame.contacts);
         self.npc_events
             .extend(frame.npc_events.into_iter().map(|event| match event {
-                PlayNpcEvent::State(id, old, new) => npc::NpcEvent::State(id, old, new),
+                PlayNpcEvent::State(id, old, new, seat) => npc::NpcEvent::State(id, old, new, seat),
                 PlayNpcEvent::Move(id, State::Running, speed) => npc::NpcEvent::Running(id, speed),
                 PlayNpcEvent::Move(id, state, speed) => {
                     npc::NpcEvent::Move(id, state.enum_name(), speed)
@@ -138,6 +180,7 @@ impl Guest {
                     .movement
                     .map(|(state, speed)| (state.enum_name(), speed)),
                 running_speed: event.running,
+                floor_notifications: Vec::new(),
                 humanoid_server: Some(event.humanoid),
                 seat_server: seat,
             });
@@ -146,6 +189,46 @@ impl Guest {
 
     pub(super) fn publish_motion(&mut self, doc: u64) {
         live::apply_spin_changes(doc, std::mem::take(&mut self.spins));
+    }
+
+    /// Publishes the latest host-replicated velocities and humanoid states into
+    /// the guest client `World` before `PreSimulation` / `Stepped` run so
+    /// scripts reading `AssemblyLinearVelocity` or `Humanoid:GetState()` see
+    /// the freshest host step instead of a 1-frame-stale snapshot.
+    ///
+    /// When `char_vel_overlay` carries a sub-host-tick projection for the local
+    /// character root (from a client `LinearVelocity` mover or velocity write
+    /// between 60 Hz host steps), it overrides the stale host velocity for that
+    /// part until the next host simulation update arrives.
+    pub(super) fn publish_pre_sim(&self, game: &mut Game, char_vel_overlay: Option<(Ref, Vec3)>) {
+        let Some(s) = game.play.as_mut() else { return };
+        let client_own = s.client_sim.own_motion(&s.map.c2s);
+        let mut client_velocities = rustc_hash::FxHashMap::with_capacity_and_hasher(
+            self.velocities.len() + client_own.len() + 1,
+            Default::default(),
+        );
+        for (sr, v) in &self.velocities {
+            if let Some(&cr) = s.map.s2c.get(sr) {
+                client_velocities.insert(cr, *v);
+            }
+        }
+        client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
+        if let Some((sr, v)) = char_vel_overlay {
+            if let Some(&cr) = s.map.s2c.get(&sr) {
+                client_velocities.insert(cr, v);
+            }
+        }
+        let mut client_states = HashMap::with_capacity(self.states.len());
+        for (sr, st) in &self.states {
+            if let Some(&cr) = s.map.s2c.get(sr) {
+                client_states.insert(cr, *st);
+            }
+        }
+        if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
+            w.velocities = client_velocities;
+            w.velocity_reads.clear();
+            w.humanoid_states = client_states;
+        }
     }
 
     pub(super) fn prepare(&mut self, phase: &mut ServerPhase) {

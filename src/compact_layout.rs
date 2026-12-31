@@ -36,6 +36,8 @@ pub struct State {
     portrait: bool,
     pub compact: bool,
     pub dialog: bool,
+    pub(crate) collapsed_widgets: Vec<u32>,
+    pub(crate) strips: Vec<(crate::app::Tab, crate::panels::Spot)>,
 }
 
 impl State {
@@ -69,7 +71,7 @@ impl State {
         self.layout().collapsed
     }
     pub fn icons_only(&self) -> bool {
-        !self.prefs.labels.unwrap_or(!self.compact)
+        !self.prefs.labels.unwrap_or(!self.compact || settings::touch_device())
     }
     pub fn pick_tab(&mut self, old: RibbonTab, new: RibbonTab) {
         let collapsed = old == new && !self.collapsed();

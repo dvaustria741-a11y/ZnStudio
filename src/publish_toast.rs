@@ -234,10 +234,14 @@ impl PublishToasts {
 
     /// Advances timers and renders active publish toasts centered above the bottom edge.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        self.ui_at(ctx, Instant::now());
+    }
+
+    /// `ui` in a frame at `now`.
+    fn ui_at(&mut self, ctx: &egui::Context, now: Instant) {
         if self.toasts.is_empty() {
             return;
         }
-        let now = Instant::now();
         let dark = theme::is_dark();
         let palette = ToastPalette::active();
         let screen = ctx.content_rect();
@@ -463,6 +467,7 @@ mod tests {
 
     #[test]
     fn toast_palette_tracks_active_ui_theme_and_custom_overrides() {
+        let _guard = crate::addons::THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = theme::palette();
 
         // Standard built-in / addon theme derives toast colors from its own tokens.
@@ -560,6 +565,8 @@ corner_radius_window = 0
 
     #[test]
     fn published_toast_auto_dismisses_after_five_seconds_but_publishing_stays() {
+        // (the pill is found by its theme colour)
+        let _guard = crate::addons::THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = egui::Context::default();
         let mut toasts = PublishToasts::default();
         toasts.show_publishing("Lobby");
@@ -575,18 +582,20 @@ corner_radius_window = 0
         );
 
         toasts.show_published("Lobby", 42);
-        toasts.toasts[0].elapsed = AUTO_DISMISS - Duration::from_millis(500);
+        let shown = Instant::now();
+        toasts.toasts[0].last_tick = Some(shown);
+        let before = shown + AUTO_DISMISS - Duration::from_millis(500);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
             ..Default::default()
         };
         // Two frames so egui's Area sizing settles to the fitted content size.
         let mut out = ctx.run_ui(raw.clone(), |ui| {
-            toasts.ui(ui.ctx());
+            toasts.ui_at(ui.ctx(), before);
         });
         out.textures_delta.clear();
         let mut out = ctx.run_ui(raw, |ui| {
-            toasts.ui(ui.ctx());
+            toasts.ui_at(ui.ctx(), before);
         });
         let pill_rect = find_rect_with_fill(&out.shapes, ToastPalette::active().background);
         out.textures_delta.clear();
@@ -612,9 +621,8 @@ corner_radius_window = 0
             "published toast stays visible before 5s"
         );
 
-        toasts.toasts[0].elapsed = AUTO_DISMISS;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            toasts.ui(ui.ctx());
+            toasts.ui_at(ui.ctx(), shown + AUTO_DISMISS);
         });
         out.textures_delta.clear();
         assert!(

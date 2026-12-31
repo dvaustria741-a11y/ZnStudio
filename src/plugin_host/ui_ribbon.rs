@@ -111,6 +111,7 @@ pub struct PluginUi {
 
 enum Icon {
     Loading,
+    LoadingThumbnail,
     Image(egui::ColorImage),
     Tex(egui::TextureHandle),
     /// `local`: an rbxasset:// file that isn't there (Studio draws a grey
@@ -118,20 +119,43 @@ enum Icon {
     Failed { local: bool },
 }
 
+enum IconLoad {
+    Image(egui::ColorImage),
+    Thumbnail { asset: u64, error: String },
+}
+
+type IconResult = Result<IconLoad, String>;
+
+// The same plugin image can load in Studio but require authentication for
+// asset delivery. Public thumbnails have no version and are only for display.
+fn failed_icon_download(id: &str, error: String, signed_in: bool, offline: bool) -> IconResult {
+    match rustudio_core::assets::cloud_asset_ref(id) {
+        Some(asset) if !signed_in && !offline && asset.version.is_none() => {
+            Ok(IconLoad::Thumbnail { asset: asset.id, error })
+        }
+        _ => Err(error),
+    }
+}
+
 /// Toolbar / action icons by content id, decoded on worker threads.
 pub struct IconCache {
     map: HashMap<String, Icon>,
-    tx: Sender<(String, Result<egui::ColorImage, String>)>,
-    rx: Receiver<(String, Result<egui::ColorImage, String>)>,
-    /// Ids whose failure Output already got, and with which message.
-    kind: HashMap<String, bool>,
+    tx: Sender<(String, IconResult)>,
+    rx: Receiver<(String, IconResult)>,
+    thumbnails: Vec<(String, u64, String)>,
+    thumbnail_deadline: Option<rustudio_core::time::Instant>,
+    /// Ids whose failure Output already got, and with which message (`None` = silent, e.g. ExplorerIconContent).
+    kind: HashMap<String, Option<bool>>,
     repaint_ctx: Option<egui::Context>,
 }
 
 impl Default for IconCache {
     fn default() -> Self {
         let (tx, rx) = channel();
-        IconCache { map: HashMap::new(), tx, rx, kind: HashMap::new(), repaint_ctx: None }
+        IconCache {
+            map: HashMap::new(), tx, rx, thumbnails: Vec::new(), thumbnail_deadline: None,
+            kind: HashMap::new(), repaint_ctx: None,
+        }
     }
 }
 
@@ -143,11 +167,21 @@ impl IconCache {
     /// Starts loading `id` (once). `button`: the Output message on failure
     /// is a toolbar button's (else a PluginAction's / PluginMenu's).
     pub fn request(&mut self, id: &str, button: bool) {
+        self.request_inner(id, Some(button));
+    }
+
+    /// Starts loading `id` (once) without emitting an Output warning on failure
+    /// (used for `Instance.ExplorerIconContent` custom icons in Explorer).
+    pub fn request_silent(&mut self, id: &str) {
+        self.request_inner(id, None);
+    }
+
+    fn request_inner(&mut self, id: &str, kind: Option<bool>) {
         let id = id.trim();
         if id.is_empty() || self.map.contains_key(id) {
             return;
         }
-        self.kind.insert(id.to_string(), button);
+        self.kind.insert(id.to_string(), kind);
         self.map.insert(id.to_string(), Icon::Loading);
         let tx = self.tx.clone();
         let owned = id.to_string();
@@ -178,7 +212,11 @@ impl IconCache {
         let mut out = Vec::new();
         for (id, r) in self.rx.try_iter() {
             match r {
-                Ok(img) => {
+                Ok(IconLoad::Thumbnail { asset, error }) => {
+                    self.map.insert(id.clone(), Icon::LoadingThumbnail);
+                    self.thumbnails.push((id, asset, error));
+                }
+                Ok(IconLoad::Image(img)) => {
                     self.map.insert(id, Icon::Image(img));
                 }
                 Err(_) => {
@@ -190,20 +228,73 @@ impl IconCache {
                     #[cfg(not(target_arch = "wasm32"))]
                     let skipped_mobile_svg = false;
                     if !skipped_mobile_svg {
-                        if self.kind.get(&id).copied().unwrap_or(true) {
-                            out.push(format!("Unable to load plugin icon: {id}"));
-                        } else {
-                            out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format."));
+                        match self.kind.get(&id).copied().flatten() {
+                            Some(true) => out.push(format!("Unable to load plugin icon: {id}")),
+                            Some(false) => out.push(format!("Unable to load icon {id}. Image may have an invalid or unknown format.")),
+                            None => {}
                         }
                     }
                 }
             }
         }
+        if !self.thumbnails.is_empty() {
+            let pending = self.take_thumbnails(rustudio_core::time::Instant::now());
+            // The asset thumbnail endpoint accepts up to 100 IDs per request.
+            for batch in pending.chunks(100) {
+                self.request_thumbnails(batch.to_vec());
+            }
+        }
         out
     }
 
+    // Original downloads finish across frames. Separate thumbnail requests
+    // for two buttons in the same toolbar reproduced HTTP 429 on macOS.
+    // Bound the wait so a stalled original cannot hold up the whole toolbar.
+    fn take_thumbnails(&mut self, now: rustudio_core::time::Instant) -> Vec<(String, u64, String)> {
+        use rustudio_core::{mech::PLUGIN_ICON_BATCH_WAIT_MS, time::Duration};
+        let deadline = *self.thumbnail_deadline.get_or_insert_with(|| {
+            now + Duration::from_millis(PLUGIN_ICON_BATCH_WAIT_MS)
+        });
+        if now < deadline && self.map.iter().any(|(id, icon)| {
+            matches!(icon, Icon::Loading)
+                && rustudio_core::assets::cloud_asset_ref(id).is_some_and(|asset| asset.version.is_none())
+        }) {
+            if let Some(ctx) = &self.repaint_ctx {
+                ctx.request_repaint_after(deadline - now);
+            }
+            return Vec::new();
+        }
+        self.thumbnail_deadline = None;
+        std::mem::take(&mut self.thumbnails)
+    }
+
+    fn request_thumbnails(&self, batch: Vec<(String, u64, String)>) {
+        let ids: Vec<_> = batch.iter().map(|(_, asset, _)| *asset).collect();
+        let tx = self.tx.clone();
+        let repaint = self.repaint_ctx.clone();
+        let finish = move |images: Vec<(u64, Vec<u8>)>| {
+            for (id, asset, error) in batch {
+                let result = thumbnail_result(&images, asset, error);
+                let _ = tx.send((id, result));
+            }
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let images = rustudio_account::web::cloud::CloudApi::asset_thumbnails_async(&ids).await;
+            finish(images.unwrap_or_default());
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(move || {
+            use rustudio_account::characters::{thumbnails, Thumb};
+            finish(thumbnails(Thumb::Asset, &ids).unwrap_or_default());
+        });
+    }
+
     pub fn busy(&self) -> bool {
-        self.map.values().any(|i| matches!(i, Icon::Loading))
+        self.map.values().any(|i| matches!(i, Icon::Loading | Icon::LoadingThumbnail))
     }
 
     fn texture(&mut self, ctx: &egui::Context, id: &str) -> Option<Result<egui::TextureHandle, bool>> {
@@ -215,12 +306,70 @@ impl IconCache {
         match e {
             Icon::Tex(t) => Some(Ok(t.clone())),
             Icon::Failed { local } => Some(Err(*local)),
-            Icon::Loading => {
+            Icon::Loading | Icon::LoadingThumbnail => {
                 ctx.request_repaint();
                 None
             }
             _ => None,
         }
+    }
+}
+
+fn thumbnail_result(images: &[(u64, Vec<u8>)], asset: u64, error: String) -> IconResult {
+    images.iter()
+        .find(|(target, _)| *target == asset)
+        .and_then(|(_, bytes)| decode(bytes).ok())
+        .map(IconLoad::Image)
+        .ok_or(error)
+}
+
+#[cfg(test)]
+#[test]
+fn only_failed_signed_out_cloud_icons_can_request_thumbnails() {
+    let id = "rbxassetid://42";
+    let failed = |id, signed_in, offline| failed_icon_download(id, "delivery failed".into(), signed_in, offline);
+    assert!(matches!(failed(id, false, false), Ok(IconLoad::Thumbnail { asset: 42, .. })));
+    assert!(failed(id, true, false).is_err());
+    assert!(failed(id, false, true).is_err());
+    for other in ["rbxassetid://0", "rbxassetid://42?version=3", "rbxasset://textures/face.png", "icon.png"] {
+        assert!(failed(other, false, false).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn icon_thumbnails_batch_across_frames_without_waiting_for_local_files() {
+    let mut cache = IconCache::default();
+    for id in ["rbxassetid://42", "rbxassetid://43", "icon.png"] {
+        cache.map.insert(id.into(), Icon::Loading);
+    }
+    let first = failed_icon_download("rbxassetid://42", "failed".into(), false, false);
+    cache.tx.send(("rbxassetid://42".into(), first)).unwrap();
+    assert!(cache.poll().is_empty());
+    assert_eq!(cache.thumbnails.len(), 1);
+    let deadline = cache.thumbnail_deadline.unwrap();
+    cache.map.insert("rbxassetid://43".into(), Icon::LoadingThumbnail);
+    cache.thumbnails.push(("rbxassetid://43".into(), 43, "failed".into()));
+    assert_eq!(cache.take_thumbnails(rustudio_core::time::Instant::now()).len(), 2);
+    assert!(cache.thumbnail_deadline.is_none());
+    assert!(cache.thumbnails.is_empty());
+
+    cache.map.insert("rbxassetid://43".into(), Icon::Loading);
+    cache.thumbnails.push(("rbxassetid://42".into(), 42, "failed".into()));
+    cache.thumbnail_deadline = Some(deadline);
+    assert_eq!(cache.take_thumbnails(deadline).len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn icon_thumbnails_match_by_asset_and_keep_the_original_error() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let images = [(13, vec![]), (42, png.into_inner())];
+    let result = |id| thumbnail_result(&images, id, "delivery failed".into());
+    assert!(matches!(result(42), Ok(IconLoad::Image(_))));
+    for id in [13, 99] {
+        assert_eq!(result(id).err().as_deref(), Some("delivery failed"));
     }
 }
 
@@ -322,7 +471,7 @@ async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
+async fn load_icon_web(id: &str) -> IconResult {
     let bytes: Vec<u8> = if let Some(g) = rustudio_core::assets::generated(id) {
         g.as_ref().clone()
     } else if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
@@ -349,7 +498,10 @@ async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
         };
         list.into_iter().next().map(|(_, b)| b).ok_or("thumbnail not ready")?
     } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
-        fetch_rbx_asset_web(aid).await?
+        match fetch_rbx_asset_web(aid).await {
+            Ok(bytes) => bytes,
+            Err(e) => return failed_icon_download(id, e, rustudio_core::assets::signed_in(), false),
+        }
     } else if id.starts_with("http://") || id.starts_with("https://") {
         let resp = rustudio_account::web::web_http::rbx_fetch("GET", id, None, None, None, None)
             .await
@@ -370,7 +522,7 @@ async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
             }
             None => Err(e),
         },
-    }
+    }.map(IconLoad::Image)
 }
 
 /// An icon's image: rbxassetid / roblox.com asset URLs and rbxasset://
@@ -378,7 +530,7 @@ async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
 /// API, other http(s) URLs fetched directly. A Decal's model leads to its
 /// Texture.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
+fn load_icon(id: &str) -> IconResult {
     let bytes: Vec<u8> = if let Some(q) = id.strip_prefix("rbxthumb://") {
         let field = |k: &str| {
             q.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string()))
@@ -399,7 +551,10 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
         let mut resp = ureq::get(id).call().map_err(|e| e.to_string())?;
         resp.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|e| e.to_string())?
     } else {
-        rustudio_core::assets::content_blocking(id)?.as_ref().clone()
+        match rustudio_core::assets::content_blocking(id) {
+            Ok(bytes) => bytes.as_ref().clone(),
+            Err(e) => return failed_icon_download(id, e, rustudio_core::assets::signed_in(), rustudio_core::assets::offline()),
+        }
     };
     match decode(&bytes) {
         Ok(img) => Ok(img),
@@ -414,7 +569,7 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
             }
             None => Err(e),
         },
-    }
+    }.map(IconLoad::Image)
 }
 
 /// Extracts an inner image asset ref from a Roblox XML or binary Decal /
@@ -695,6 +850,21 @@ impl Editor {
         false
     }
 
+    /// Draws an instance's custom `ExplorerIconContent` asset into `rect` if
+    /// decoded, loading it asynchronously without emitting plugin-icon errors.
+    pub fn paint_explorer_custom_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, rect: Rect, icon: &str, tint: Color32) -> bool {
+        let icon = icon.trim();
+        if icon.is_empty() {
+            return false;
+        }
+        self.plugin_bar.icons.request_silent(icon);
+        if let Some(Ok(tex)) = self.plugin_bar.icons.texture(ctx, icon) {
+            p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), tint);
+            return true;
+        }
+        false
+    }
+
     /// Label of whichever Roblox dragger plugin button is currently active,
     /// for the status bar when Roblox's draggers are selected.
     pub fn active_roblox_dragger_label(&self) -> Option<&'static str> {
@@ -725,11 +895,13 @@ impl Editor {
     /// plugin or rustudio's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
         self.weld_place = None;
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.roblox_draggers() {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);
-        } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
-            if let Some(id) = self.plugins.active_plugin() {
+        } else if self.native_draggers() {
+            // (during Play the edit DataModel's plugin keeps its state)
+            let active = if self.edit_tools.is_some() { None } else { self.plugins.active_plugin() };
+            if let Some(id) = active {
                 self.plugin_bar.saved_tool = None;
                 self.plugins.trigger(Trigger::Deactivate(id));
                 self.tool = tool;
@@ -816,37 +988,43 @@ impl Editor {
 
     /// A plugin activated: the ribbon tool is drawn unselected (kept for
     /// GetSelectedRibbonTool); deactivated: it comes back. The person
-    /// picking a ribbon tool deactivates the active plugin.
+    /// picking a ribbon tool deactivates the active plugin. All of it is
+    /// about the edit DataModel's tool: a playtest's own is left alone.
     fn plugin_activation_sync(&mut self) {
         let changed = self.plugins.take_activation_change();
         let active = self.plugins.active_plugin();
+        let tool = *self.edit_tool_mut();
         if changed {
             match active {
                 Some(_) => {
-                    if self.tool != Tool::None {
-                        self.plugin_bar.saved_tool = Some(self.tool);
+                    if tool != Tool::None {
+                        self.plugin_bar.saved_tool = Some(tool);
                     }
-                    self.tool = Tool::None;
+                    self.set_edit_tool(Tool::None);
                 }
                 None => {
                     if let Some(t) = self.plugin_bar.saved_tool.take() {
                         let native_ok = self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID)
                             || !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate);
-                        if self.tool == Tool::None && native_ok {
-                            self.tool = t;
+                        if tool == Tool::None && native_ok {
+                            self.set_edit_tool(t);
                         }
                     }
                 }
             }
-        } else if active.is_some() && self.tool != Tool::None && self.plugin_bar.last_tool != Some(self.tool) {
+        } else if active.is_some() && tool != Tool::None && self.plugin_bar.last_tool != Some(tool) {
             // The person picked a ribbon tool.
             self.plugin_bar.saved_tool = None;
             if let Some(id) = active {
                 self.plugins.trigger(Trigger::Deactivate(id));
             }
         }
-        self.plugin_bar.last_tool = Some(self.tool);
-        let shown = if active.is_some() { self.plugin_bar.saved_tool.unwrap_or(self.tool) } else { self.tool };
+        self.plugin_bar.last_tool = Some(*self.edit_tool_mut());
+        let shown = if active.is_some() && self.edit_tools.is_none() {
+            self.plugin_bar.saved_tool.unwrap_or(self.tool)
+        } else {
+            self.tool
+        };
         crate::plugin_host::api::studio::set_ribbon_tool(ribbon_tool_name(shown));
     }
 

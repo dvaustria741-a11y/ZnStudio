@@ -106,9 +106,16 @@ pub fn primary(ui: &mut Ui, label: &str) -> Response {
 pub fn toggle(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
     let t = AceTheme::from_egui(ui.visuals());
     let row = ui.horizontal(|ui| {
+        if ui.spacing().interact_size.y >= 32. {
+            ui.set_min_height(ui.spacing().interact_size.y);
+        }
         let (r, _) = ui.allocate_exact_size(vec2(28., 16.), Sense::hover());
         let label = ui.label(text);
-        let mut response = ui.interact(r.union(label.rect), ui.next_auto_id(), Sense::click());
+        let mut target = r.union(label.rect);
+        if ui.spacing().interact_size.y >= 32. {
+            target = target.expand2(vec2(0., ((ui.spacing().interact_size.y - target.height()) * 0.5).max(0.)));
+        }
+        let mut response = ui.interact(target, ui.next_auto_id(), Sense::click());
         if response.clicked() {
             *value = !*value;
             response.mark_changed();

@@ -3125,6 +3125,18 @@ reentry:
                     }
                     else
                     {
+                        // rustudio: Studio's direct number classifiers consume one
+                        // result from a multi-return argument (Luau's NoneSafe
+                        // fastcall convention). At O1 preserve that nil slot for
+                        // argument checking without changing zero-argument calls,
+                        // indirect calls or an environment's own replacements.
+                        if (nparams == 0 && LUAU_INSN_B(call) == 0 &&
+                            (bfid == LBF_MATH_ISNAN || bfid == LBF_MATH_ISINF || bfid == LBF_MATH_ISFINITE))
+                        {
+                            setnilvalue(L->top);
+                            L->top++;
+                        }
+
                         // continue execution through the fallback code
                         VM_NEXT();
                     }

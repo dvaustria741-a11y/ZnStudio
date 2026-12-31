@@ -7,9 +7,13 @@
 //! transactions.
 
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
-use rbx_dom_weak::types::{Attributes, Color3, Enum, Ref, Tags, Variant, Vector3};
+use rbx_dom_weak::types::{
+    Attributes, Color3, Content, ContentId, Enum, Ref, Tags, Variant, Vector3,
+};
 use rbx_dom_weak::{InstanceBuilder, ustr};
+use rustudio_account::cloud::CreatorKind;
 use rustudio_core::doc::Document;
 
 /// Stable opaque string key for an instance [`Ref`] inside Luau addons.
@@ -39,6 +43,7 @@ impl DocValue {
             Variant::Float64(f) => Some(Self::Float(*f)),
             Variant::String(s) => Some(Self::String(s.clone())),
             Variant::ContentId(c) => Some(Self::String(c.as_str().to_string())),
+            Variant::Content(c) => c.as_uri().map(|u| Self::String(u.to_string())),
             Variant::Vector3(v3) => Some(Self::Vector3([v3.x, v3.y, v3.z])),
             Variant::CFrame(cf) => Some(Self::Vector3([cf.position.x, cf.position.y, cf.position.z])),
             Variant::Color3(c) => Some(Self::Color3([c.r, c.g, c.b])),
@@ -60,6 +65,12 @@ impl DocValue {
             (Self::Float(f), Some(Variant::Int32(_))) => Some(Variant::Int32(*f as i32)),
             (Self::Float(f), Some(Variant::Int64(_))) => Some(Variant::Int64(*f as i64)),
             (Self::Float(f), _) => Some(Variant::Float32(*f as f32)),
+            (Self::String(s), Some(Variant::ContentId(_))) => {
+                Some(Variant::ContentId(ContentId::from(s.clone())))
+            }
+            (Self::String(s), Some(Variant::Content(_))) => {
+                Some(Variant::Content(Content::from_uri(s.clone())))
+            }
             (Self::String(s), _) => Some(Variant::String(s.clone())),
             (Self::Vector3([x, y, z]), Some(Variant::CFrame(cf))) => {
                 let mut next = *cf;
@@ -101,20 +112,82 @@ pub struct DocNode {
     pub props: BTreeMap<String, DocValue>,
 }
 
-/// Cached read-only snapshot of an open [`Document`].
-#[derive(Clone, Debug, Default)]
-pub struct DocSnapshot {
+/// Cloud place identity exposed to addons when the open place came from Roblox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudDocInfo {
+    pub place_id: u64,
+    pub universe_id: u64,
+    pub creator_id: u64,
+    pub is_group: bool,
+    pub creator_name: String,
+}
+
+/// Lightweight document metadata tracked per frame without cloning the DOM tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DocMeta {
     pub title: String,
+    pub cloud: Option<CloudDocInfo>,
     pub root_ref: Option<Ref>,
     pub root_id: String,
     pub journal_end: u64,
     pub selection: Vec<String>,
     pub selection_refs: Vec<Ref>,
-    pub nodes: HashMap<String, DocNode>,
-    pub id_to_ref: HashMap<String, Ref>,
-    pub ref_to_id: HashMap<Ref, String>,
+}
+
+impl DocMeta {
+    /// Returns `true` when this metadata still matches `doc` with zero edits or selection changes.
+    pub fn matches_document(&self, doc: &Document) -> bool {
+        self.root_ref == Some(doc.dom.root_ref())
+            && self.journal_end == doc.journal_end()
+            && self.title == doc.title
+            && self.selection_refs == doc.selection
+            && self.cloud == snapshot_cloud_info(doc)
+    }
+
+    /// Captures O(selection.len()) metadata from `doc` without traversing the DOM tree.
+    pub fn from_document(doc: &Document) -> Self {
+        let root_ref = doc.dom.root_ref();
+        Self {
+            title: doc.title.clone(),
+            cloud: snapshot_cloud_info(doc),
+            root_ref: Some(root_ref),
+            root_id: ref_id(root_ref),
+            journal_end: doc.journal_end(),
+            selection: doc.selection.iter().copied().map(ref_id).collect(),
+            selection_refs: doc.selection.clone(),
+        }
+    }
+}
+
+/// Cached read-only snapshot of an open [`Document`].
+///
+/// Heavy tree collections are `Rc`-shared so selection-only updates are O(selection.len()).
+#[derive(Clone, Debug, Default)]
+pub struct DocSnapshot {
+    pub title: String,
+    pub cloud: Option<CloudDocInfo>,
+    pub root_ref: Option<Ref>,
+    pub root_id: String,
+    pub journal_end: u64,
+    pub selection: Vec<String>,
+    pub selection_refs: Vec<Ref>,
+    pub nodes: Rc<HashMap<String, DocNode>>,
+    pub id_to_ref: Rc<HashMap<String, Ref>>,
+    pub ref_to_id: Rc<HashMap<Ref, String>>,
     /// DFS pre-order list of all instance IDs under root.
-    pub order: Vec<String>,
+    pub order: Rc<Vec<String>>,
+    /// Exact class name -> DFS-ordered list of instance IDs for O(1) class lookups.
+    pub by_class: Rc<HashMap<String, Vec<String>>>,
+}
+
+pub(crate) fn snapshot_cloud_info(doc: &Document) -> Option<CloudDocInfo> {
+    doc.cloud.as_ref().map(|c| CloudDocInfo {
+        place_id: c.place_id,
+        universe_id: c.universe_id,
+        creator_id: c.creator_id,
+        is_group: c.creator_type == CreatorKind::Group,
+        creator_name: c.creator_name.clone(),
+    })
 }
 
 impl DocSnapshot {
@@ -123,6 +196,7 @@ impl DocSnapshot {
         self.root_ref == Some(doc.dom.root_ref())
             && self.journal_end == doc.journal_end()
             && self.title == doc.title
+            && self.cloud == snapshot_cloud_info(doc)
             && self.selection_refs == doc.selection
     }
 
@@ -138,8 +212,10 @@ impl DocSnapshot {
         next
     }
 
-    /// Captures a fresh snapshot of `doc` (only called when the document or selection changed).
+    /// Captures a fresh snapshot of `doc` (only called on demand when an addon reads the DOM tree).
     pub fn from_document(doc: &Document) -> Self {
+        let _prof =
+            rustudio_core::profiler::scope("addon_doc_snapshot", rustudio_core::profiler::Cat::Ui);
         let root_ref = doc.dom.root_ref();
         let mut id_to_ref = HashMap::new();
         let mut ref_to_id = HashMap::new();
@@ -162,6 +238,7 @@ impl DocSnapshot {
 
         let mut nodes = HashMap::with_capacity(order_refs.len());
         let mut order = Vec::with_capacity(order_refs.len());
+        let mut by_class: HashMap<String, Vec<String>> = HashMap::new();
         let mut path_cache: HashMap<Ref, String> = HashMap::with_capacity(order_refs.len());
 
         for r in order_refs {
@@ -221,13 +298,18 @@ impl DocSnapshot {
                 }
             }
 
+            let class_name = inst.class.to_string();
+            by_class
+                .entry(class_name.clone())
+                .or_default()
+                .push(id.clone());
             nodes.insert(
                 id.clone(),
                 DocNode {
                     id: id.clone(),
                     r,
                     name: inst.name.clone(),
-                    class: inst.class.to_string(),
+                    class: class_name,
                     parent_id,
                     children_ids,
                     full_path,
@@ -248,15 +330,17 @@ impl DocSnapshot {
 
         Self {
             title: doc.title.clone(),
+            cloud: snapshot_cloud_info(doc),
             root_ref: Some(root_ref),
             root_id: ref_to_id.get(&root_ref).cloned().unwrap_or_default(),
             journal_end: doc.journal_end(),
             selection,
             selection_refs: doc.selection.clone(),
-            nodes,
-            id_to_ref,
-            ref_to_id,
-            order,
+            nodes: Rc::new(nodes),
+            id_to_ref: Rc::new(id_to_ref),
+            ref_to_id: Rc::new(ref_to_id),
+            order: Rc::new(order),
+            by_class: Rc::new(by_class),
         }
     }
 
@@ -297,6 +381,10 @@ pub enum DocCommand {
         ref_id: String,
         prop: String,
         value: DocValue,
+    },
+    BatchSetProps {
+        label: String,
+        edits: Vec<(String, String, DocValue)>,
     },
     SetAttribute {
         ref_id: String,
@@ -399,6 +487,41 @@ pub fn apply_doc_commands(
                             }
                         }
                     }
+                }
+            }
+            DocCommand::BatchSetProps { label, edits } => {
+                let mut prop_changes = Vec::with_capacity(edits.len());
+                for (ref_id, prop, value) in edits {
+                    let Some(&r) = snap.id_to_ref.get(&ref_id) else {
+                        continue;
+                    };
+                    if doc.dom.get_by_ref(r).is_none() {
+                        continue;
+                    }
+                    if prop == "Name" {
+                        if let DocValue::String(s) = value {
+                            if !s.is_empty() {
+                                doc.rename(r, &s);
+                                effects.mutated = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let existing = doc.prop(r, &prop);
+                    if let Some(variant) =
+                        value.to_variant_matching(existing.as_ref(), &snap.id_to_ref)
+                    {
+                        prop_changes.push((r, ustr(&prop), variant));
+                    }
+                }
+                if !prop_changes.is_empty() {
+                    let tx_label = if label.trim().is_empty() {
+                        "Addon: Batch Edit".to_string()
+                    } else {
+                        label
+                    };
+                    doc.set_props(&tx_label, prop_changes, None);
+                    effects.mutated = true;
                 }
             }
             DocCommand::SetAttribute {

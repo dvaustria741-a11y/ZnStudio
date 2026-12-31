@@ -203,7 +203,7 @@ fn a_hitch_runs_four_frames_and_drops_the_rest() {
 /// PlayerModule reads the key, as in Play).
 #[test]
 fn the_character_walks_under_fixed_simulation() {
-    if rustudio_core::default_scripts::studio_dir().is_none() {
+    if !rustudio_core::test_files::has_studio() {
         return;
     }
     let mut game = fixed_play(true, 1.0 / 60.0);

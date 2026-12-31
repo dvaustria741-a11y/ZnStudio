@@ -197,6 +197,13 @@ fn points(lua: &Lua, r: Ref) -> Vec<LPath2DControlPoint> {
 }
 
 fn set_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) -> mlua::Result<()> {
+    store_points(lua, r, v);
+    world(lua)?.fire(r, "ControlPointChanged", vec![]);
+    Ok(())
+}
+
+/// The points kept and drawn, without ControlPointChanged.
+fn store_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) {
     let shared_pts: Vec<crate::gui::Path2DPointData> = v
         .iter()
         .map(|p| crate::gui::Path2DPointData {
@@ -220,10 +227,8 @@ fn set_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) -> mlua::Result<()
     {
         let mut sh = crate::gui::share();
         sh.path2d.insert(r, shared_pts);
-        sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
+        crate::gui::push_path2d_dirty(&mut sh, r);
     }
-    world(lua)?.fire(r, "ControlPointChanged", vec![]);
-    Ok(())
 }
 
 // Exact Path2D curve math in float32 (polynomial coefficients, adaptive length,
@@ -456,16 +461,27 @@ fn number(args: &MultiValue, i: usize, what: &str) -> mlua::Result<f64> {
     }
 }
 
-/// A point of the curve as Studio gives it: UDim2 of the parent's size.
+/// The GUI-to-screen shift: a client's top bar is above its GUI's y = 0
+/// (`World::gui_inset`).
+fn screen_shift(lua: &Lua) -> mlua::Result<Vec2> {
+    let w = world(lua)?;
+    Ok(Vec2::new(0.0, if w.side == Side::Client { w.gui_inset() } else { 0.0 }))
+}
+
+/// A point of the curve as Studio gives it: UDim2 of the parent's size, or
+/// under a parent of no area the point's screen pixels (REE
+/// tools/parity/expected/path2d_layout.txt "flat parent t=0 -> UDim2(0 120
+/// 0 40)", the parent's box at (119, 39) on screen).
 fn as_udim2(lua: &Lua, p: Vec2, origin: Vec2, size: Vec2) -> mlua::Result<Value> {
     let rel = p - origin;
     let u = if size.x * size.y == 0.0 {
+        let at = p + screen_shift(lua)?;
         world(lua)?
             .output
             .push((rustudio_core::log::Level::Warn, "Path2D parent rectangle has zero area.".into()));
         LUDim2 {
-            x: LUDim { scale: 0.0, offset: rel.x as i32 },
-            y: LUDim { scale: 0.0, offset: rel.y as i32 },
+            x: LUDim { scale: 0.0, offset: at.x as i32 },
+            y: LUDim { scale: 0.0, offset: at.y as i32 },
         }
     } else {
         LUDim2 {
@@ -476,24 +492,33 @@ fn as_udim2(lua: &Lua, p: Vec2, origin: Vec2, size: Vec2) -> mlua::Result<Value>
     Ok(Value::UserData(lua.create_userdata(u)?))
 }
 
-/// The segment and its own t for a curve t (even over segments, clamped).
+/// The segment and its own t for a curve t (even over segments, clamped;
+/// NaN is the start: REE tools/parity/expected/path2d.txt "lines outside
+/// t=nan -> UDim2(0 0 0 0) | Vector2(100 0)").
 fn locate(t: f32, n: usize) -> (usize, f32) {
+    if t.is_nan() {
+        return (0, 0.0);
+    }
     let t = t.clamp(0.0, 1.0) * n as f32;
     let i = (t.floor() as usize).min(n - 1);
     (i, t - i as f32)
 }
 
-/// Segment and local t after walking `dist` pixels along the curve (32-step RK4).
+/// Segment and local t after walking `dist` pixels along the curve (32-step
+/// RK4). A distance no segment holds (float32 lengths leaving the last a
+/// hair short of the whole) answers the start, as in Studio (REE
+/// tools/parity/expected/path2d.txt "short of the end arc t=1 -> UDim2(0 0 0
+/// 0) | Vector2(110 80)").
 fn walk(segs: &[Seg], dist: f32) -> (usize, f32) {
     let mut left = dist.max(0.0);
     for (i, s) in segs.iter().enumerate() {
         let whole = s.length();
-        if left <= whole || i + 1 == segs.len() {
+        if left <= whole {
             return (i, s.parameter_at(left, whole));
         }
         left -= whole;
     }
-    (segs.len().saturating_sub(1), 1.0)
+    (0, 0.0)
 }
 
 /// Index argument as Studio casts it: booleans are 1 or 0, numbers round half away from zero,
@@ -591,10 +616,13 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
             failed |= v.len() != int_keys;
             let over = v.len() > MAX_POINTS;
             v.truncate(MAX_POINTS);
-            set_points(lua, this, v)?;
+            // (a failed cast keeps the prefix quietly: REE
+            // tools/parity/expected/path2d.txt "failed later: ")
             if failed {
+                store_points(lua, this, v);
                 return Err(rt_err("Variant cast failed"));
             }
+            set_points(lua, this, v)?;
             if over {
                 return Err(rt_err("Path2D:SetControlPoints() only supports 100 control points."));
             }
@@ -749,7 +777,10 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
                 _ => 1.0,
             };
             let pad = if th > 0.0 { th * 0.5 + 0.5 } else { 0.0 };
-            one(Value::UserData(lua.create_userdata(LRect { min: lo - pad, max: hi + pad })?))
+            // (in screen pixels: REE tools/parity/expected/path2d_layout.txt
+            // "frame rect -> Rect(49 29 251 111)", the frame at (50, -28))
+            let shift = screen_shift(lua)?;
+            one(Value::UserData(lua.create_userdata(LRect { min: lo - pad + shift, max: hi + pad + shift })?))
         }
         "GetPositionOnCurve" | "GetTangentOnCurve" | "GetPositionOnCurveArcLength" | "GetTangentOnCurveArcLength" => {
             let t = number(args, 1, "float")? as f32;

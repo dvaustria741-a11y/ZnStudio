@@ -35,7 +35,9 @@ end
 local priorPublish=M.PublishAsync
 M.PublishAsync=function(self,t,value)
     if self.ClassName~='MessagingService' then if priorPublish then return priorPublish(self,t,value)end;error('Unsupported PublishAsync receiver',0)end
-    server();topic(t)
+    -- (remote_xfer::check_nesting first: REE table_depth "messaging deepest
+    -- 297", "messaging-ring error tables cannot be cyclic")
+    server();topic(t);__rs_nesting(value,4)
     local bytes
     if type(value)=='string' then
         if not utf8.len(value) then error('MessagingService:PublishAsync(): Cannot publish message, can only accept valid UTF-8 characters.',0)end
@@ -59,7 +61,7 @@ mod tests {
     fn local_messaging_validation_delivery_disconnect() {
         let lua = Lua::new();
         lua.load(r#"
-__rs_lua_methods={}; task={wait=function()end};server=true
+__rs_lua_methods={}; task={wait=function()end};server=true;function __rs_nesting()end
 function create()
  local event={listeners={}}
  event.Event={Connect=function(_,fn)local c={Connected=true};function c:Disconnect()self.Connected=false end;table.insert(event.listeners,{fn=fn,c=c});return c end}

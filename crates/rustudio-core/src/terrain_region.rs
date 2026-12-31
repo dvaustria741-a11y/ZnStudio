@@ -298,20 +298,22 @@ impl Region {
 /// Every voxel in the box from `lo`, `size` cells, set to `mat` at full
 /// occupancy (Air clears them): Studio's Fill / Delete on a region.
 pub fn set_box(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], mat: u8) {
+    if size[0] <= 0 || size[1] <= 0 || size[2] <= 0 {
+        return;
+    }
+    let hi = [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]];
     let cell = if mat == 0 { AIR } else { (mat, 255, 0) };
-    v.set_raw_many(each(lo, size).map(|w| (w, cell)).collect::<Vec<_>>());
+    v.write_raw_boxes([(lo, hi, cell)]);
 }
 
 /// `from` becomes `to` in the box; Air as `from` fills the empty cells,
 /// Air as `to` clears (the Fill tool's Replace mode).
 pub fn replace_box(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], from: u8, to: u8) {
-    let cells: Vec<_> = each(lo, size)
-        .filter_map(|w| {
-            let c = v.get_raw(w);
-            (c.0 == from).then(|| (w, if to == 0 { AIR } else if from == 0 { (to, 255, 0) } else { (to, c.1, c.2) }))
-        })
-        .collect();
-    v.set_raw_many(cells);
+    if size[0] <= 0 || size[1] <= 0 || size[2] <= 0 {
+        return;
+    }
+    let hi = [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]];
+    v.replace(lo, hi, from, to);
 }
 
 #[cfg(test)]

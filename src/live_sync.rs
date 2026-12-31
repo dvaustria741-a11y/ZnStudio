@@ -55,6 +55,25 @@ pub struct Plan {
     pub skipped: Vec<(Ref, String)>,
 }
 
+// A live create or reparent under Part resets the connection with 0x104.
+// MeshPart and storage folders both accepted the same SurfaceAppearance.
+pub(crate) const SURFACE_PARENT_WARNING: &str =
+    "Team Create cannot put a SurfaceAppearance under a Part. Select a MeshPart instead.";
+
+pub(crate) fn invalid_surface_parent(doc: &Document, class: &str, parent: Ref) -> bool {
+    class == "SurfaceAppearance"
+        && doc.class_of(parent).is_some_and(|c| {
+            rustudio_core::doc::is_a(&c, "BasePart") && !rustudio_core::doc::is_a(&c, "MeshPart")
+        })
+}
+
+/// Whether any of these instances is a package's link or has one inside it.
+pub(crate) fn has_package_link(doc: &Document, refs: &[Ref]) -> bool {
+    refs.iter()
+        .flat_map(|&r| doc.subtree(r))
+        .any(|r| doc.dom.get_by_ref(r).is_some_and(|i| i.class == "PackageLink"))
+}
+
 /// Plans one frame's journal marks. `allocate` hands out new instance
 /// referents in this session's namespace.
 pub fn plan(
@@ -140,6 +159,30 @@ pub fn plan(
                 moves.push(r);
                 continue;
             }
+            if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+                out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+                continue;
+            }
+            // DataModel services and NotCreatable classes cannot be created
+            // over live replication; sending them resets the Team Create
+            // session (receive packet error / 0x104).
+            if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
+                // Nothing under it can be created either: say how much.
+                let held = match doc.subtree(r).len().saturating_sub(1) {
+                    0 => String::new(),
+                    1 => " (nor the instance inside it)".into(),
+                    n => format!(" (nor the {n} instances inside it)"),
+                };
+                out.unsynced.push((
+                    r,
+                    format!(
+                        "{}: class {} is not creatable in Team Create{held}",
+                        path(doc, r),
+                        inst.class
+                    ),
+                ));
+                continue;
+            }
             // A referent the server already uses would take it from that
             // instance (the session's allocator should never hand one out).
             let id = loop {
@@ -170,6 +213,10 @@ pub fn plan(
             continue;
         }
         let (Some(id), Some(inst)) = (model.server_id(r), doc.dom.get_by_ref(r)) else { continue };
+        if invalid_surface_parent(doc, inst.class.as_str(), inst.parent()) {
+            out.unsynced.push((r, format!("{}: {SURFACE_PARENT_WARNING}", path(doc, r))));
+            continue;
+        }
         match model.server_id(inst.parent()) {
             Some(parent) => out.ops.push(LiveOp::Reparent { reference: r, id, parent }),
             None => out.unsynced.push((r, format!("{}: moved under an instance that is not on the server", path(doc, r)))),
@@ -227,6 +274,50 @@ pub fn plan(
             } else {
                 doc.prop(r, target_name)
             };
+            if target_name == "SolidMeshHolder" {
+                if let Some(Variant::NetAssetRef(net)) = &value {
+                    if net.data().is_empty() {
+                        continue;
+                    }
+                    if let Some(blob) = solid_mesh_to_csgmdl(net.data()) {
+                        if props_seen.insert((r, rbx_dom_weak::ustr("MeshData2"))) {
+                            out.ops.push(LiveOp::Property {
+                                reference: r,
+                                id,
+                                class: class.to_string(),
+                                name: "MeshData2".to_string(),
+                                value: PropValue::SharedString(blob),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
+            if target_name == "MeshData2" {
+                // If MeshData2 was cleared while SolidMeshHolder carries the live
+                // union geometry (regardless of mark order in this batch), do not
+                // emit an empty MeshData2 or block SolidMeshHolder transcoding.
+                let is_empty_md2 = matches!(&value, Some(Variant::SharedString(s)) if s.data().is_empty());
+                if is_empty_md2
+                    && matches!(
+                        doc.prop(r, "SolidMeshHolder"),
+                        Some(Variant::NetAssetRef(net)) if !net.data().is_empty()
+                    )
+                {
+                    props_seen.remove(&(r, prop_ustr));
+                    continue;
+                }
+                if let Some(fixed) = value.as_ref().and_then(repair_legacy_mesh_data2_variant) {
+                    out.ops.push(LiveOp::Property {
+                        reference: r,
+                        id,
+                        class: class.to_string(),
+                        name: "MeshData2".to_string(),
+                        value: PropValue::SharedString(fixed),
+                    });
+                    continue;
+                }
+            }
             match value.as_ref().and_then(|v| live_value(v, model)) {
                 Some(value) => out.ops.push(LiveOp::Property {
                     reference: r,
@@ -329,6 +420,28 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
                 deferred.push((r, target_name.to_string()));
                 continue;
             }
+            if target_name == "SolidMeshHolder" {
+                if let Variant::NetAssetRef(net) = value {
+                    let has_md2 = matches!(
+                        inst.properties.get(&rbx_dom_weak::ustr("MeshData2")),
+                        Some(Variant::SharedString(s)) if !s.data().is_empty()
+                    );
+                    if !has_md2 {
+                        if let Some(blob) = solid_mesh_to_csgmdl(net.data()) {
+                            if emitted.insert(rbx_dom_weak::ustr("MeshData2")) {
+                                props.push(("MeshData2".to_string(), PropValue::SharedString(blob)));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+            if target_name == "MeshData2" {
+                if let Some(fixed) = repair_legacy_mesh_data2_variant(value) {
+                    props.push(("MeshData2".to_string(), PropValue::SharedString(fixed)));
+                    continue;
+                }
+            }
             match live_value(value, model) {
                 Some(value) => props.push((target_name.to_string(), value)),
                 None => skipped.push((r, format!("{}.{target_name}: its value has no Team Create form yet", path(doc, r)))),
@@ -357,6 +470,77 @@ fn same_default_value(default: &Variant, value: &Variant) -> bool {
     }
 }
 
+/// Converts a `SolidMeshHolder` (`SolidMesh` v0) payload into a `CSGMDL` v5
+/// blob (with tangents) for Team Create `MeshData2` replication while outbound
+/// `0xa5` `NetAssetRef` streaming is not yet implemented.
+fn solid_mesh_to_csgmdl(bytes: &[u8]) -> Option<Vec<u8>> {
+    let m = rustudio_core::mesh::parse(bytes).ok()?;
+    rustudio_core::mesh::encode_csgmdl_v5_from_mesh(&m).ok()
+}
+
+/// Repairs a legacy pre-0.11.2 `MeshData2` (`CSGMDL` v5 with `nt == 0`) into a
+/// Studio-valid `CSGMDL` v5 blob with tangents.
+fn repair_legacy_mesh_data2_variant(value: &Variant) -> Option<Vec<u8>> {
+    let bytes: &[u8] = match value {
+        Variant::SharedString(s) => s.data(),
+        Variant::BinaryString(b) => b.as_ref(),
+        _ => return None,
+    };
+    if !rustudio_core::mesh::csgmdl_missing_tangents(bytes) {
+        return None;
+    }
+    rustudio_core::mesh::repair_csgmdl_missing_tangents(bytes).ok()
+}
+
+/// Finds every server-bound `PartOperation` instance in a live Team Create
+/// session whose `MeshData2` is a legacy pre-0.11.2 `CSGMDL` v5 blob missing
+/// tangents (`nt == 0`) and returns `LiveOp::Property` updates to send to the
+/// server before `TeamCreatePlaceUploadRequest` runs.
+pub fn plan_legacy_union_repairs(doc: &Document, model: &LiveModel) -> Vec<LiveOp> {
+    let mut targets: Vec<(Ref, u64, String, Vec<u8>)> = Vec::new();
+    let root = doc.dom.root_ref();
+    let mut stack = vec![root];
+    while let Some(r) = stack.pop() {
+        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+        if r != root && !is_local_live_instance(doc, model, r) {
+            if let Some(id) = model.server_id(r) {
+                if let Some(bytes) = rustudio_core::doc::legacy_no_tangent_mesh_data2(inst) {
+                    targets.push((r, id, inst.class.to_string(), bytes.to_vec()));
+                }
+            }
+        }
+        for &child in inst.children().iter().rev() {
+            stack.push(child);
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut cache: std::collections::HashMap<rbx_types::SharedStringHash, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut ops = Vec::with_capacity(targets.len());
+    for (r, id, class, raw) in targets {
+        let key = rbx_types::SharedString::new(raw.clone()).hash();
+        let repaired = if let Some(cached) = cache.get(&key) {
+            cached.clone()
+        } else {
+            let Ok(fixed) = rustudio_core::mesh::repair_csgmdl_missing_tangents(&raw) else {
+                continue;
+            };
+            cache.insert(key, fixed.clone());
+            fixed
+        };
+        ops.push(LiveOp::Property {
+            reference: r,
+            id,
+            class,
+            name: "MeshData2".to_string(),
+            value: PropValue::SharedString(repaired),
+        });
+    }
+    ops
+}
+
 /// Non-replicated `rbx_binary` serialization-only alias names that should not
 /// be sent directly in `NewObject` (canonical properties like `FormFactor` and
 /// `Attributes` still map through `writer::wire_name_for` when non-default).
@@ -377,6 +561,7 @@ fn is_materialized_default_base_prop(name: &str, value: &Variant) -> bool {
             "ModelMeshData" | "PhysicalConfigData" | "AeroMeshData" | "MeshData" | "MeshData2",
             Variant::SharedString(s),
         ) => s.data().is_empty(),
+        ("SolidMeshHolder", Variant::NetAssetRef(n)) => n.data().is_empty(),
         ("PrimaryPart", Variant::Ref(r)) => r.is_none(),
         ("NeedsPivotMigration", Variant::Bool(false)) => true,
         ("ModelMeshSize", Variant::Vector3(v)) => v.x == 0.0 && v.y == 0.0 && v.z == 0.0,
@@ -470,6 +655,9 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "RightLegColor") => return vec!["RightLegColor3"],
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "Value" | "ConstrainedValue") => {
+            return vec!["value"];
+        }
         ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
         ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
         ("TrussPart", "style") => return vec!["Style"],
@@ -1159,6 +1347,36 @@ mod tests {
         assert_eq!(parents, [0x11, id(folder), id(sub)]);
     }
 
+    #[test]
+    fn surface_appearance_checks_parent_class_before_create_and_move() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let part = live.new_inst(InstanceBuilder::new("Part").with_name("MeshPart"));
+        let mesh = live.new_inst(InstanceBuilder::new("MeshPart").with_name("Part"));
+        live.set_parent(part, server);
+        live.set_parent(mesh, server);
+        let surface = live.new_inst(InstanceBuilder::new("SurfaceAppearance"));
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert_eq!(plan.ops.len(), 2);
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert!(live.model.server_id(surface).is_none());
+
+        live.set_parent(surface, mesh);
+        let plan = live.plan();
+        let mesh_id = live.model.server_id(mesh).unwrap();
+        assert!(matches!(plan.ops.as_slice(), [LiveOp::Create { parent, .. }] if *parent == mesh_id));
+        let id = live.model.server_id(surface).unwrap();
+        live.set_parent(surface, part);
+        let plan = live.plan();
+        assert!(plan.ops.is_empty());
+        assert_eq!(plan.unsynced[0].0, surface);
+        assert_eq!(live.model.server_id(surface), Some(id));
+
+        live.set_parent(surface, server);
+        assert!(matches!(live.plan().ops.as_slice(), [LiveOp::Reparent { parent: 0x11, .. }]));
+    }
+
     /// Defaults are not sent (the server's NewObject omits them too); a value
     /// with no wire form drops only itself.
     #[test]
@@ -1300,6 +1518,97 @@ mod tests {
         let plan = live.plan();
         assert!(plan.ops.is_empty(), "{:?}", plan.ops);
         assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+    }
+
+    /// Cut refuses packages in a live session because of this. The server's
+    /// copy has no link.
+    #[test]
+    fn a_copied_package_is_created_without_its_link() {
+        let (mut live, [server, a, ..]) = Live::new();
+        let link = Variant::Content(rbx_types::Content::from_uri("rbxassetid://9111823334"));
+        let package = InstanceBuilder::new("Model").with_name("Package").with_child(
+            InstanceBuilder::new("PackageLink").with_name("PackageLink").with_property("PackageContent", link),
+        );
+        let package = live.doc.dom.insert(server, package);
+        assert!(has_package_link(&live.doc, &[a, package]));
+        assert!(!has_package_link(&live.doc, &[a]));
+        live.start();
+        assert_eq!(live.doc.duplicate(&[package]).len(), 1);
+        let plan = live.plan();
+        assert_eq!(kinds(&plan), ["create String(\"Package\")"]);
+        assert!(plan.unsynced.iter().any(|(_, m)| m.contains("PackageLink is not creatable")), "{:?}", plan.unsynced);
+    }
+
+    #[test]
+    fn nested_non_creatable_and_service_classes_are_rejected_without_creating_children() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let bad_pkg = live.new_inst(InstanceBuilder::new("Packages").with_name("Packages"));
+        let child = live.doc.dom.insert(
+            bad_pkg,
+            InstanceBuilder::new("ModuleScript").with_name("GoodSignal"),
+        );
+        let good = live.new_inst(InstanceBuilder::new("Folder").with_name("ValidFolder"));
+        live.set_parent(bad_pkg, server);
+        live.set_parent(good, server);
+
+        let plan = live.plan();
+        assert!(
+            plan.unsynced.iter().any(|(r, m)| *r == bad_pkg && m.contains("not creatable")),
+            "expected Packages to be reported unsynced: {:?}",
+            plan.unsynced
+        );
+        assert!(
+            plan.ops.iter().all(|op| !matches!(op, LiveOp::Create { reference, .. } if *reference == bad_pkg || *reference == child)),
+            "neither Packages nor its child may be sent as Create: {:?}",
+            plan.ops
+        );
+        assert!(
+            plan.ops.iter().any(|op| matches!(op, LiveOp::Create { reference, class, .. } if *reference == good && class == "Folder")),
+            "valid sibling Folder should still be created: {:?}",
+            plan.ops
+        );
+    }
+
+    /// Paste Into with a class newer than the reflection database in the
+    /// model: all of it is created on the server, not only what is outside
+    /// that instance.
+    #[test]
+    fn a_pasted_model_keeps_what_is_under_a_class_newer_than_the_database() {
+        let (mut live, [server, ..]) = Live::new();
+        let mut from = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel")), "Clipboard".into());
+        let model = InstanceBuilder::new("Model").with_name("Door").with_child(
+            InstanceBuilder::new("NavigationModifier")
+                .with_name("Blocker")
+                .with_child(InstanceBuilder::new("Folder").with_name("Parts").with_child(InstanceBuilder::new("Part").with_name("Frame"))),
+        );
+        assert!(!rustudio_core::doc::db().classes.contains_key("NavigationModifier"), "pick a class the database lacks");
+        let root = from.dom.root_ref();
+        let model = from.dom.insert(root, model);
+        let bytes = from.copy(&[model]).unwrap();
+        live.start();
+        let pasted = live.doc.try_paste(&bytes, server, "Paste").unwrap();
+        assert_eq!(live.doc.subtree(pasted[0]).len(), 4);
+
+        let plan = live.plan();
+        assert!(plan.unsynced.is_empty(), "{:?}", plan.unsynced);
+        assert_eq!(
+            kinds(&plan),
+            ["Door", "Blocker", "Parts", "Frame"].map(|n| format!("create String({n:?})"))
+        );
+    }
+
+    /// What a refused class takes with it is said, not left out.
+    #[test]
+    fn a_refused_class_reports_how_much_it_held() {
+        let (mut live, [server, ..]) = Live::new();
+        live.start();
+        let link = live.new_inst(InstanceBuilder::new("Packages").with_name("Packages"));
+        let folder = live.doc.dom.insert(link, InstanceBuilder::new("Folder"));
+        live.doc.dom.insert(folder, InstanceBuilder::new("Part"));
+        live.set_parent(link, server);
+        let plan = live.plan();
+        assert!(plan.unsynced.iter().any(|(r, m)| *r == link && m.contains("2 instances inside")), "{:?}", plan.unsynced);
     }
 }
 
@@ -1792,5 +2101,153 @@ mod studio_parity_tests {
             "ModelMeshCFrame",
             &Variant::CFrame(rbx_types::CFrame::identity()),
         ));
+    }
+
+    fn manifold_tetrahedron_tris() -> Vec<([glam::Vec3; 3], [f32; 3])> {
+        let v = [
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(2.0, 0.0, 0.0),
+            glam::Vec3::new(0.0, 2.0, 0.0),
+            glam::Vec3::new(0.0, 0.0, 2.0),
+        ];
+        let c = [1.0, 0.25, 0.25];
+        vec![
+            ([v[0], v[2], v[1]], c),
+            ([v[0], v[1], v[3]], c),
+            ([v[1], v[2], v[3]], c),
+            ([v[2], v[0], v[3]], c),
+        ]
+    }
+
+    fn legacy_no_tangent_csgmdl() -> Vec<u8> {
+        let mut b = b"CSGMDL".to_vec();
+        b.extend(5u32.to_le_bytes());
+        let mut x: u32 = 1337;
+        let mut key = [0u8; 31];
+        for kb in &mut key {
+            x = x.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+            *kb = (((x >> 16) & 0x7fff) % 127) as u8;
+        }
+        for (i, v) in b.iter_mut().enumerate() {
+            *v ^= key[i % key.len()];
+        }
+        b.extend(3u16.to_le_bytes());
+        for v in [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(0u16.to_le_bytes()); // normals
+        b.extend(0u16.to_le_bytes()); // colors
+        b.extend(3u16.to_le_bytes());
+        b.extend([3u8, 3, 3]);
+        b.extend(3u16.to_le_bytes());
+        for v in [0.0f32, 0.0, 2.0, 0.0, 0.0, -2.0] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(0u16.to_le_bytes()); // nt == 0 (legacy broken union)
+        b.extend(3u32.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend([0u8, 1, 1]);
+        b.push(2);
+        b.extend(0u32.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn union_solid_mesh_holder_transcodes_to_valid_mesh_data2_for_team_create() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let holder = rustudio_core::mesh::encode_solid_mesh_holder(&manifold_tetrahedron_tris())
+            .expect("encode SolidMeshHolder");
+        let u = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("UnionOperation")
+                .with_name("WallUnion")
+                .with_property("SolidMeshHolder", Variant::NetAssetRef(rbx_types::NetAssetRef::new(holder.clone()))),
+        );
+        let mut model = LiveModel::default();
+        let mut skipped = Vec::new();
+        let mut deferred = Vec::new();
+        let props = create_props(&doc, &model, u, &mut skipped, &mut deferred);
+        assert!(skipped.is_empty(), "unexpected skipped props: {skipped:?}");
+        let md2 = props
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("MeshData2", PropValue::SharedString(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .expect("MeshData2 fallback should be emitted for Team Create");
+        assert!(!rustudio_core::mesh::csgmdl_missing_tangents(md2));
+        assert!(rustudio_core::mesh::parse(md2).is_ok());
+
+        // ChangeProperty("SolidMeshHolder") (e.g., SubstituteGeometry) must also
+        // transcode to MeshData2 rather than failing sync.
+        model.bind_local(100, ws);
+        model.bind_local(101, u);
+        let marks = vec![Mark::Prop(u, rbx_dom_weak::ustr("SolidMeshHolder"))];
+        let p = plan(&doc, &mut model, &marks, &mut || Ok(200));
+        assert!(p.unsynced.is_empty(), "unexpected unsynced: {:?}", p.unsynced);
+        assert!(matches!(
+            p.ops.as_slice(),
+            [LiveOp::Property { id: 101, name, value: PropValue::SharedString(b), .. }]
+                if name == "MeshData2" && !rustudio_core::mesh::csgmdl_missing_tangents(b)
+        ));
+    }
+
+    #[test]
+    fn team_create_repairs_legacy_no_tangent_unions_in_place_and_on_create() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let broken = legacy_no_tangent_csgmdl();
+        assert!(rustudio_core::mesh::csgmdl_missing_tangents(&broken));
+
+        let old_u = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("UnionOperation")
+                .with_name("OldServerWall")
+                .with_property("MeshData2", Variant::SharedString(rbx_types::SharedString::new(broken.clone()))),
+        );
+        let cloud_u = doc.dom.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("UnionOperation")
+                .with_name("CloudWall")
+                .with_property("MeshData2", Variant::SharedString(rbx_types::SharedString::new(broken.clone())))
+                .with_property("AssetId", Variant::ContentId(rbx_types::ContentId::from("rbxassetid://12345"))),
+        );
+        let mut model = LiveModel::default();
+        model.bind_local(10, ws);
+        model.bind_local(11, old_u);
+        model.bind_local(12, cloud_u);
+
+        // Creating/duplicating a legacy union repairs MeshData2 before sending.
+        let mut skipped = Vec::new();
+        let mut deferred = Vec::new();
+        let create_out = create_props(&doc, &model, old_u, &mut skipped, &mut deferred);
+        let created_md2 = create_out
+            .iter()
+            .find_map(|(k, v)| match (k.as_str(), v) {
+                ("MeshData2", PropValue::SharedString(b)) => Some(b.as_slice()),
+                _ => None,
+            })
+            .expect("repaired MeshData2 on create");
+        assert!(!rustudio_core::mesh::csgmdl_missing_tangents(created_md2));
+
+        // Pre-publish Team Create repair fixes existing server unions and skips cloud unions.
+        let repairs = plan_legacy_union_repairs(&doc, &model);
+        assert_eq!(repairs.len(), 1);
+        let repaired_bytes = match &repairs[0] {
+            LiveOp::Property { id: 11, name, value: PropValue::SharedString(b), .. }
+                if name == "MeshData2" && !rustudio_core::mesh::csgmdl_missing_tangents(b) =>
+            {
+                b.clone()
+            }
+            other => panic!("unexpected repair op: {other:?}"),
+        };
+        // Once applied to the local DOM after successful send, a second call is a no-op.
+        doc.dom.get_by_ref_mut(old_u).unwrap().properties.insert(
+            rbx_dom_weak::ustr("MeshData2"),
+            Variant::SharedString(rbx_types::SharedString::new(repaired_bytes)),
+        );
+        assert!(plan_legacy_union_repairs(&doc, &model).is_empty());
     }
 }

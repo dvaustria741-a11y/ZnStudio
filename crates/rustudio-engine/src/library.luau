@@ -31,9 +31,21 @@ function version() return "0.2.0 (rustudio)" end
 -- A plugin's thread (identity 5) also prints its asset id: -2 for a local
 -- plugin (measured in Studio 0.747).
 local rs_plugin_asset = __rs_plugin_asset
-function printidentity(prefix)
-    local id = rs_identity()
-    local label = if type(prefix) == "string" or type(prefix) == "number" then tostring(prefix) else "Current identity is"
+local rs_print_identity = __rs_print_identity or rs_identity
+function printidentity(...)
+    local id = rs_print_identity()
+    local n = select("#", ...)
+    local label
+    if n == 0 then
+        label = "Current identity is"
+    else
+        local last = select(n, ...)
+        if type(last) == "string" or type(last) == "number" then
+            label = tostring(last)
+        else
+            label = "(null)"
+        end
+    end
     print(label .. " " .. id)
     if id == 5 then print("Current asset id is " .. rs_plugin_asset()) end
 end
@@ -152,12 +164,13 @@ function LuaSignal:Fire(...)
 end
 
 -- UserSettings():GetService("UserGameSettings"): the player's client
--- settings with Studio's defaults (MouseSensitivity measured in an offline Studio);
+-- settings with a fresh client's defaults (REE tools/parity/expected/
+-- settings.txt: MouseSensitivity and GamepadCameraSensitivity 1);
 -- changes fire Changed / GetPropertyChangedSignal like an Instance. The
 -- engine reads RotationType (shift-lock and first person turn the
 -- character with the camera).
 local ugs_values = {
-    MouseSensitivity = 0.52,
+    MouseSensitivity = 1,
     MouseSensitivityFirstPerson = Vector2.new(1, 1),
     MouseSensitivityThirdPerson = Vector2.new(1, 1),
     ComputerCameraMovementMode = Enum.ComputerCameraMovementMode.Default,
@@ -175,7 +188,7 @@ local ugs_values = {
     PartyVoiceVolume = 1,
     VoiceChatVolume = 1,
     Fullscreen = false,
-    GamepadCameraSensitivity = 0.2,
+    GamepadCameraSensitivity = 1,
     CameraYInverted = false,
     IsUsingCameraYInverted = false,
     IsUsingGamepadCameraSensitivity = false,
@@ -280,6 +293,9 @@ local user_features = {
     UserVRSkipOcclusionInFirstPerson = true,
 }
 function M.IsUserFeatureEnabled(self, name)
+    if type(name) == "table" then
+        error("Flag {} does not exist", 0)
+    end
     local v = user_features[name]
     if v == nil then error("Flag " .. tostring(name) .. " does not exist", 0) end
     return v
@@ -315,13 +331,44 @@ do
 end
 
 ------------------------------------------------------------------- Debris
-function M.AddItem(self, item, lifetime)
-    lifetime = tonumber(lifetime) or 10
-    delay(lifetime, function()
-        if item and item.Parent ~= nil then
+-- Items are destroyed at one engine step right after the task.wait /
+-- task.delay resumptions and before their deferred pass, in order of due
+-- time; a lifetime of 0 or less at the next step (Roblox 0.747: REE
+-- waiter_expiry "lifetime 0 from ...", "debris order"). The runtime calls
+-- __rs_debris_step at that step while items are queued.
+local debris, debris_seq, debris_steps = {}, 0, 0
+local function debris_step()
+    debris_steps += 1
+    local due = {}
+    local kept = {}
+    for _, e in debris do
+        if e.step < debris_steps and e.at <= e.clock() then
+            table.insert(due, e)
+        else
+            table.insert(kept, e)
+        end
+    end
+    debris = kept
+    if #debris == 0 then __rs_debris_step = nil end
+    table.sort(due, function(a, b)
+        if a.at ~= b.at then return a.at < b.at end
+        return a.seq < b.seq
+    end)
+    for _, e in due do
+        local item = e.item
+        if item.Parent ~= nil then
             pcall(item.Destroy, item)
         end
-    end)
+    end
+end
+function M.AddItem(self, item, lifetime)
+    lifetime = tonumber(lifetime) or 10
+    if not item then return end
+    -- (the game's clock while it runs; an edit session's time() stays 0)
+    local clock = if game:GetService("RunService"):IsRunning() then time else os.clock
+    debris_seq += 1
+    table.insert(debris, { item = item, at = clock() + math.max(lifetime, 0), clock = clock, seq = debris_seq, step = debris_steps })
+    __rs_debris_step = debris_step
 end
 
 ------------------------------------------------------------- TweenService
@@ -385,7 +432,8 @@ local function gui_cast_name(v)
     elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
     else return t end
 end
-local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
+-- `ends`: the method's UDim2 arguments, { property, value } each in order.
+local function gui_tween(obj, method_name, ends, dir, style, t, override, cb)
     if cb ~= nil and type(cb) ~= "function" then
         local cn = gui_cast_name(cb)
         if cn ~= "null" then
@@ -396,6 +444,10 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     if override ~= nil then
         if type(override) == "boolean" then
             -- ok
+        elseif type(override) == "number" then
+            -- (a number casts as C does: REE tween_args "override-number ok
+            -- true", "override-zero ok true")
+            override = override ~= 0
         elseif type(override) == "string" and (override:lower() == "true" or override:lower() == "false") then
             override = override:lower() == "true"
         else
@@ -427,6 +479,18 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     end
     local style_item = enum_of("EasingStyle", style, Enum.EasingStyle.Quad)
     local dir_item = enum_of("EasingDirection", dir, Enum.EasingDirection.Out)
+    -- The ends are cast after the rest, last first (REE tween_args "order
+    -- udim-dir … EasingDirection", "order size-pos … double to UDim2").
+    local goals = {}
+    for i = #ends, 1, -1 do
+        local v = ends[i][2]
+        if v == nil then
+            error("Argument " .. i .. " missing or nil", 0)
+        elseif typeof(v) ~= "UDim2" then
+            error("Unable to cast " .. gui_cast_name(v) .. " to UDim2", 0)
+        end
+        goals[ends[i][1]] = v
+    end
     if style_item == Enum.EasingStyle.Spring or style_item == Enum.EasingStyle.Bezier then
         error("GuiObject:" .. method_name .. " does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier", 0)
     end
@@ -452,15 +516,15 @@ local function gui_tween(obj, method_name, goals, dir, style, t, override, cb)
     return true
 end
 function M.TweenPosition(self, pos, dir, style, t, override, cb)
-    return gui_tween(self, "TweenPosition", { Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenPosition", { { "Position", pos } }, dir, style, t, override, cb)
 end
 M.TweenPositionInternal = M.TweenPosition
 function M.TweenSize(self, size, dir, style, t, override, cb)
-    return gui_tween(self, "TweenSize", { Size = size }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSize", { { "Size", size } }, dir, style, t, override, cb)
 end
 M.TweenSizeInternal = M.TweenSize
 function M.TweenSizeAndPosition(self, size, pos, dir, style, t, override, cb)
-    return gui_tween(self, "TweenSizeAndPosition", { Size = size, Position = pos }, dir, style, t, override, cb)
+    return gui_tween(self, "TweenSizeAndPosition", { { "Size", size }, { "Position", pos } }, dir, style, t, override, cb)
 end
 M.TweenSizeAndPositionInternal = M.TweenSizeAndPosition
 
@@ -567,7 +631,11 @@ local function bind_message(actor, topic, fn, parallel)
     if type(fn) ~= "function" then error("Unable to cast " .. typeof(fn) .. " to Function", 0) end
     if topic == nil then error("Argument 1 missing or nil", 0) end
     topic = tostring(topic)
-    if not owns(actor) then error("rustudio: bind messages from the owning Actor", 0) end
+    -- (REE actor_message_args "Calling BindToMessage on an Actor is only
+    -- allowed in scripts that are a descendent of that Actor")
+    if not owns(actor) then
+        error(`Calling {if parallel then "BindToMessageParallel" else "BindToMessage"} on an Actor is only allowed in scripts that are a descendent of that Actor`, 0)
+    end
     return connect(actor, "ActorMessage:" .. topic, fn, false, false, parallel)
 end
 function M.BindToMessage(self, topic, fn) return bind_message(self, topic, fn) end
@@ -1518,7 +1586,7 @@ local function cas_string_arg(v, idx, quiet)
     if t == "string" then return v end
     if t == "number" then return tostring(v) end
     if not quiet then
-        warn("argument #" .. idx .. " expects a string, but " .. typeof(v) .. " was passed")
+        __rs_warn_string_param(v, idx)
     end
     return cas_cast_text(v)
 end
@@ -1721,12 +1789,12 @@ local function fire_cas(self, ev, ...)
 end
 local function cas_run_callback(a, name, state, io)
     if type(a.fn) ~= "function" then return false end
-    local ok, r = rs_call_action(a.ident, a.owner or 0, a.fn, name, state, io)
+    local ok, r, reported = rs_call_action(a.ident, a.owner or 0, a.fn, name, state, io)
     if not ok then
         local msg = type(r) == "string" and r or ""
         local raw_err = if string.match(msg, "^table: 0x%x+$") then "Error occurred, no output from Luau." else msg
         local suffix = if raw_err == "Error occurred, no output from Luau." then "" else raw_err
-        task.spawn(function() error(raw_err, 0) end)
+        if not reported then task.spawn(function() error(raw_err, 0) end) end
         if M.__rs_log_error then
             M.__rs_log_error("ContextActionService: Unexpected error while invoking callback: " .. suffix)
         end
@@ -2149,6 +2217,22 @@ local function v2_list(flat)
     return out
 end
 local GESTURE = { Begin = "Begin", Change = "Change", End = "End" }
+-- A gesture for UserInputService, then for the GuiObject it is on
+-- (domains/gui_input.luau).
+local function fire_gesture(uis, event, gpe, positions, state, ...)
+    local args = table.pack(...)
+    if state then
+        args.n += 1
+        args[args.n] = Enum.UserInputState[GESTURE[state]]
+    end
+    args[args.n + 1] = gpe
+    if positions then
+        fire(uis, event, positions, table.unpack(args, 1, args.n + 1))
+    else
+        fire(uis, event, table.unpack(args, 1, args.n + 1))
+    end
+    if __rs_gui_gesture then __rs_gui_gesture(event, positions, state, ...) end
+end
 -- kind: Began / Moved / Ended (a finger), or a gesture: Tap, LongPress, Pan,
 -- Swipe, Pinch, Rotate (Roblox's UserInputService signatures).
 function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
@@ -2167,18 +2251,18 @@ function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
         if kind == "Ended" then table.insert(touch_done, id) end
     elseif kind == "Tap" then
         local positions = v2_list(a)
-        fire(uis, "TouchTap", positions, gpe)
+        fire_gesture(uis, "TouchTap", gpe, positions)
         if positions[1] then fire(uis, "TouchTapInWorld", positions[1], gpe) end
     elseif kind == "LongPress" then
-        fire(uis, "TouchLongPress", v2_list(a), Enum.UserInputState[GESTURE[b]], gpe)
+        fire_gesture(uis, "TouchLongPress", gpe, v2_list(a), b)
     elseif kind == "Pan" then
-        fire(uis, "TouchPan", v2_list(a), Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]), Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPan", gpe, v2_list(a), d, Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]))
     elseif kind == "Swipe" then
-        fire(uis, "TouchSwipe", Enum.SwipeDirection[a], b, gpe)
+        fire_gesture(uis, "TouchSwipe", gpe, nil, nil, Enum.SwipeDirection[a], b)
     elseif kind == "Pinch" then
-        fire(uis, "TouchPinch", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPinch", gpe, v2_list(a), d, b, c)
     elseif kind == "Rotate" then
-        fire(uis, "TouchRotate", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchRotate", gpe, v2_list(a), d, b, c)
     end
 end
 -- (a lifted finger's object goes once the frame's GUI events had it)
@@ -2261,14 +2345,14 @@ function M.IsTenFootInterface()
     return ten_foot == true
 end
 -- Studio's Play reports a 58 px top bar (Studio, GuiService:GetGuiInset());
--- the edit DataModel has none (plugins: src/plugin_host/widgets_ui.rs).
+-- the edit DataModel has none (plugins: src/plugin_host/widgets_ui.rs), nor
+-- does a client with no window (`World::gui_inset`).
 local function edit_dm()
     local ok, e = pcall(function() return game:GetService("RunService"):IsEdit() end)
     return ok and e
 end
 function M.GetGuiInset()
-    if edit_dm() then return Vector2.zero, Vector2.zero end
-    return Vector2.new(0, 58), Vector2.zero
+    return Vector2.new(0, __rs_gui_inset()), Vector2.zero
 end
 function M.GetEmotesMenuOpen() return false end
 function M.GetInspectMenuEnabled() return false end
@@ -2279,8 +2363,31 @@ __rs_ps_modes = {
     TouchCamera = {},
     TouchMovement = {},
 }
+-- The argument casts to the bucket's enum as a C++ method's would (REE
+-- player_scripts_modes "big number error Unable to cast double to
+-- ComputerMovementMode", "other enum error Unable to cast KeyCode to ...",
+-- "table error Unable to cast Array to ...", "nothing error Argument 1
+-- missing or nil").
+local function ps_mode_item(e, mode)
+    if mode == nil then error("Argument 1 missing or nil", 0) end
+    local t = typeof(mode)
+    if t == "EnumItem" then
+        if tostring(mode.EnumType) ~= e then
+            error("Unable to cast " .. tostring(mode.EnumType) .. " to " .. e, 0)
+        end
+        return mode
+    elseif t == "number" or t == "string" then
+        for _, item in Enum[e]:GetEnumItems() do
+            if (t == "number" and item.Value == mode) or (t == "string" and item.Name == mode) then
+                return item
+            end
+        end
+    end
+    error("Unable to cast " .. gui_cast_name(mode) .. " to " .. e, 0)
+end
 local function reg_ps_mode(self, bucket, event_name, mode)
-    if mode == nil then return end
+    local e = if string.find(bucket, "Movement$") then bucket .. "Mode" else bucket .. "MovementMode"
+    mode = ps_mode_item(e, mode)
     local list = __rs_ps_modes[bucket]
     for _, v in ipairs(list) do
         if v == mode then return end
@@ -2448,7 +2555,10 @@ function M.GetPartsObscuringTarget(self, ...)
     if type(points) ~= "table" or (#points == 0 and next(points) ~= nil) then
         error("Unable to cast " .. cas_cast_name(points) .. " to Array", 0)
     end
-    -- Parts hit between the camera and each point (Invisicam).
+    -- Parts hit between the camera and each point (Invisicam): the ray again
+    -- from the camera past every part it found, so parts tied with one (a
+    -- coincident face) are listed too, in the order the ray takes its ties
+    -- (REE grid_order "ties ... obscuring A,C,B").
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = clean_ignore
@@ -2456,12 +2566,12 @@ function M.GetPartsObscuringTarget(self, ...)
     local from = self.CFrame.Position
     for _, p in points do
         if typeof(p) ~= "Vector3" then continue end
-        local origin = from
-        for _ = 1, 16 do
-            local r = workspace:Raycast(origin, p - origin, params)
-            if not r then break end
-            if not seen[r.Instance] then seen[r.Instance] = true; table.insert(out, r.Instance) end
-            origin = r.Position + (p - origin).Unit * 0.01
+        while true do
+            local r = workspace:Raycast(from, p - from, params)
+            if not r or seen[r.Instance] then break end
+            seen[r.Instance] = true
+            table.insert(out, r.Instance)
+            params:AddToFilter(r.Instance)
         end
     end
     return out
@@ -2528,15 +2638,19 @@ function M.Move(self, dir_arg, rel_arg)
         h = ch and ch:FindFirstChildOfClass("Humanoid")
         if not h then
             if not ch then
-                if not player_move_warned[self] then
-                    player_move_warned[self] = true
+                if player_move_warned[self] ~= "char" then
+                    player_move_warned[self] = "char"
                     warn("Player:Move called, but player currently has no character.")
                 end
             else
-                warn("Player:Move called, but player currently has no humanoid.")
+                if player_move_warned[self] ~= "hum" then
+                    player_move_warned[self] = "hum"
+                    warn("Player:Move called, but player currently has no humanoid.")
+                end
             end
             return
         end
+        player_move_warned[self] = nil
     end
     if not h:IsDescendantOf(game) then return end
     if relative then
@@ -2570,8 +2684,9 @@ function M.Move(self, dir_arg, rel_arg)
         if sq <= 1e-5 then
             dir = Vector3.zero
         else
-            local v = Vector3.new(dx, dy, dz).Unit
-            dir = Vector3.new(if v.X == 0 then 0 else v.X, if v.Y == 0 then 0 else v.Y, if v.Z == 0 then 0 else v.Z)
+            -- (a zero entry keeps its sign: REE loopback/player_move "world
+            -- ok  -0 -0 -1" for -Vector3.zAxis)
+            dir = Vector3.new(dx, dy, dz).Unit
         end
     end
     local old = h.MoveDirection
@@ -2580,92 +2695,7 @@ function M.Move(self, dir_arg, rel_arg)
     end
 end
 
--- WorldRoot:BulkMoveTo: each part to its CFrame (the mode only changes which
--- events Roblox fires; Changed fires here either way).
-local function bulk_cast_name(v)
-    local t = typeof(v)
-    if t == "number" then return "double"
-    elseif t == "boolean" then return "bool"
-    elseif t == "function" then return "Function"
-    elseif t == "EnumItem" then return tostring(v.EnumType)
-    elseif t == "table" then
-        local n = #v
-        local count = 0
-        for _ in pairs(v) do count += 1 end
-        if count > n then return "Dictionary" end
-        return "Array"
-    end
-    return t
-end
-
-local function is_dict_table(t)
-    local n = #t
-    local count = 0
-    for k in pairs(t) do
-        count += 1
-        if type(k) ~= "number" or k < 1 or k > n or k ~= math.floor(k) then
-            return true
-        end
-    end
-    return count > n
-end
-
-function M.BulkMoveTo(self, parts, cframes, mode)
-    if mode ~= nil then
-        local mt = typeof(mode)
-        if mt == "EnumItem" then
-            if mode.EnumType ~= Enum.BulkMoveMode then
-                error("Unable to cast " .. tostring(mode.EnumType) .. " to BulkMoveMode", 0)
-            end
-        elseif mt == "string" then
-            if mode ~= "FireAllEvents" and mode ~= "FireCFrameChanged" then
-                error("Unable to cast string to BulkMoveMode", 0)
-            end
-        elseif mt == "number" then
-            local iv = math.floor(mode)
-            if iv ~= 0 and iv ~= 1 then
-                error("Unable to cast double to BulkMoveMode", 0)
-            end
-        else
-            error("Unable to cast " .. bulk_cast_name(mode) .. " to BulkMoveMode", 0)
-        end
-    end
-    if cframes == nil then
-        error("Argument 2 missing or nil", 0)
-    end
-    if type(cframes) ~= "table" then
-        error("Unable to cast " .. bulk_cast_name(cframes) .. " to Array", 0)
-    end
-    if is_dict_table(cframes) then
-        error("Unable to cast Dictionary to Array", 0)
-    end
-    if type(parts) ~= "table" then
-        error("Expected table argument, got " .. type(parts), 0)
-    end
-    local np = #parts
-    local nc = #cframes
-    for i = 1, np do
-        local p = parts[i]
-        if p ~= nil and typeof(p) ~= "Instance" then
-            error("Unable to cast value to Object", 0)
-        end
-    end
-    if np ~= nc then
-        error(string.format("Length of part list (%d) and length of CFrame list (%d) do not match.", np, nc), 0)
-    end
-    for i = 1, nc do
-        local cf = cframes[i]
-        if typeof(cf) ~= "CFrame" then
-            error(string.format("CFrame list must only contain CFrames, cframeList[%d] is a %s.", i, bulk_cast_name(cf)), 0)
-        end
-    end
-    for i = 1, np do
-        local p = parts[i]
-        if p ~= nil and p:IsA("BasePart") then
-            p.CFrame = cframes[i]
-        end
-    end
-end
+-- (WorldRoot:BulkMoveTo lives natively in runtime_ext.rs + runtime_routes.rs.)
 
 -- The Content datatype (asset references): kept as its URI string here;
 -- Content properties take strings.
@@ -2697,34 +2727,41 @@ local function render_sort()
         return a.n < b.n
     end)
 end
-local function run_render_steps(dt)
+local function run_render_steps(dt, before_post_character)
     local snap = render_order
+    local hook_ran = false
     for _, e in snap do
         if e.active then
-            if rs_spawn_with_identity then
-                rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
-            else
-                task.spawn(e.fn, dt)
+            if before_post_character and not hook_ran and e.p > 300 then
+                hook_ran = true
+                before_post_character()
             end
+            __rs_run_bound(e.name, e.ident, 0, e.binder, e.fn, dt)
         end
     end
+    if before_post_character and not hook_ran then
+        before_post_character()
+    end
 end
-__rs_run_render_steps = function(dt)
+__rs_run_render_steps = function(dt, before_post_character)
     if #render_order > 0 then
         render_ran = true
-        run_render_steps(dt)
+        run_render_steps(dt, before_post_character)
+    elseif before_post_character then
+        before_post_character()
     end
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
+    name = if type(name) == "string" then name else tostring(name)
     render_seq += 1
     local p = if typeof(priority) == "EnumItem" then priority.Value else tonumber(priority)
     local ident = if __rs_get_identity then __rs_get_identity() else 2
     local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
-    local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true }
+    local entry = { name = name, p = p or 0, n = render_seq, fn = fn, ident = ident, owner = owner, active = true, binder = __rs_running() }
     table.insert(render_steps, entry)
     render_sort()
-    if not render_conn then
+    if not render_conn and self:IsClient() then
         render_conn = self.RenderStepped:Connect(function(dt)
             if render_ran then
                 render_ran = false
@@ -2735,6 +2772,7 @@ function M.BindToRenderStep(self, name, priority, fn)
     end
 end
 function M.UnbindFromRenderStep(self, name)
+    name = if type(name) == "string" then name else tostring(name)
     local removed = 0
     for i = #render_steps, 1, -1 do
         if render_steps[i].name == name then
@@ -2801,26 +2839,38 @@ end
 -- the server made): what a Seat does for any Weld named SeatWeld
 -- added under it whose Part1 is a humanoid's body part: Occupant, SeatPart
 -- and Sit [verified: matches Roblox: the name "SeatWeld", IsA Weld].
+-- Sit first, then the seat's Occupant and the humanoid's SeatPart (REE
+-- loopback/seat_replication: a client hears "Changed Sit", then "seat
+-- Changed Occupant", then "Changed SeatPart").
 function __rs_seated(humanoid, seat)
+    humanoid.Sit = true
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
-    humanoid.Sit = true
 end
-function __rs_unseat(humanoid, seat)
+function __rs_unseat(humanoid, seat, root)
+    -- A script can detach the Humanoid or replace the weld before this step.
+    -- Check each link separately, using the root that was actually seated.
     if seat then
         for _, w in seat:GetChildren() do
-            if w.Name == "SeatWeld" and w:IsA("Weld") then w:Destroy() end
+            if w.Name == "SeatWeld" and w:IsA("Weld") then
+                local part = w.Part1
+                if part == root or part == nil then w:Destroy() end
+            end
         end
-        if seat.Occupant == humanoid then __rs_set_raw(seat, "Occupant", nil) end
-        if seat:IsA("VehicleSeat") then
-            seat.Throttle = 0
-            seat.ThrottleFloat = 0
-            seat.Steer = 0
-            seat.SteerFloat = 0
+        if seat.Occupant == humanoid then
+            __rs_set_raw(seat, "Occupant", nil)
+            if seat:IsA("VehicleSeat") then
+                seat.Throttle = 0
+                seat.ThrottleFloat = 0
+                seat.Steer = 0
+                seat.SteerFloat = 0
+            end
         end
     end
-    __rs_set_raw(humanoid, "SeatPart", nil)
-    humanoid.Sit = false
+    if humanoid and (humanoid.SeatPart == seat or humanoid.SeatPart == nil) then
+        __rs_set_raw(humanoid, "SeatPart", nil)
+        humanoid.Sit = false
+    end
 end
 
 -------------------------------------- RaycastParams / OverlapParams / CatalogSearchParams
@@ -3022,6 +3072,10 @@ function M.__rs_install_params()
                 data.FilterType = Enum.RaycastFilterType.Exclude
                 data.FilterDescendantsInstances = {}
                 local idx_fn = function(_, key)
+                    -- (a read takes strings only, a write numbers too: REE
+                    -- proxy_values "unknown RaycastParams ... @105: invalid
+                    -- argument #2 (string expected, got number)", "unknown-write
+                    -- RaycastParams ... 1 is not a valid member")
                     if type(key) ~= "string" then
                         error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                     end
@@ -3033,6 +3087,7 @@ function M.__rs_install_params()
                     return if filter_lists[key] then list_copy(v) else v
                 end
                 local newidx_fn = function(_, key, val)
+                    if type(key) == "number" then key = tostring(key) end
                     if type(key) ~= "string" then
                         error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                     end
@@ -3150,15 +3205,17 @@ function M.__rs_install_params()
                 data[f[1]] = if type(f[2]) == "table" then {} else f[2]
             end
             local idx_fn = function(_, key)
+                if type(key) == "number" then key = tostring(key) end
                 if type(key) ~= "string" then
                     error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                 end
                 if not known[key] then
-                    error(key .. " is not a valid member of CatalogSearchParams", 0)
+                    error("'" .. key .. "' is not a valid member of CatalogSearchParams", 0)
                 end
                 return data[key]
             end
             local newidx_fn = function(_, key, val)
+                if type(key) == "number" then key = tostring(key) end
                 if type(key) ~= "string" then
                     error("invalid argument #2 (string expected, got " .. typeof(key) .. ")", 2)
                 end

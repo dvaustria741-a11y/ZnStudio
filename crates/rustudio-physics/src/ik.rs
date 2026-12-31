@@ -1,22 +1,21 @@
-//! Studio Physical Dragger IK solver (`Workspace:IKMoveTo` / `IKDragger`).
+//! Physical Dragger IK solver (`Workspace:IKMoveTo`).
 //!
-//! matched to Studio (`IKDragger`,
-//! `IKDragger`, `IKDragger`, `stepIk`, `setIKConfig`):
+//! Behaviour summary:
 //! - Rigid assemblies are built from enabled rigid joints (`Weld`, `WeldConstraint`,
-//!   `Motor6D`, `RigidConstraint`, `Snap`, `Glue`, kinematic `AnimationConstraint`)
-//!   plus temporary movement welds uniting the dragged selection.
+//!  `Motor6D`, `RigidConstraint`, `Snap`, `Glue`, kinematic `AnimationConstraint`)
+//!  plus temporary movement welds uniting the dragged selection.
 //! - Mechanisms are connected components of unanchored assemblies linked by
-//!   geometric/limit constraints (`HingeConstraint`, `BallSocketConstraint`,
-//!   `PrismaticConstraint`, `CylindricalConstraint`, `SlidingBallConstraint`,
-//!   `UniversalConstraint`, `PlaneConstraint`, `RodConstraint`, `RopeConstraint`,
-//!   `SpringConstraint` limits, `TorsionSpringConstraint` limits, `Rotate*`).
+//!  geometric/limit constraints (`HingeConstraint`, `BallSocketConstraint`,
+//!  `PrismaticConstraint`, `CylindricalConstraint`, `SlidingBallConstraint`,
+//!  `UniversalConstraint`, `PlaneConstraint`, `RodConstraint`, `RopeConstraint`,
+//!  `SpringConstraint` limits, `TorsionSpringConstraint` limits, `Rotate*`).
 //! - `move_to` attaches `PosIK` (`BallInSocket`, `floor_p = 1/t_stiff - 1`) and
-//!   `RotIK` (`Orientation`, `floor_p = 1/r_stiff - 1`) between the dragged
-//!   assembly's handle frame and the world target, runs `IK_STEP_ITERS` (16)
-//!   outer position-lane solves through Studio's `DualBatch` with `setIKConfig`
-//!   parameters, and with `collisions = true` dynamically expands the active
-//!   mechanism set to include any unanchored mechanism contacted by an active
-//!   part (`Enum.IKCollisionsMode.IncludeContactedMechanisms`).
+//!  `RotIK` (`Orientation`, `floor_p = 1/r_stiff - 1`) between the dragged
+//!  assembly's handle frame and the world target, runs `IK_STEP_ITERS` (16)
+//!  outer position-lane solves through Studio's `DualBatch` with `setIKConfig`
+//!  parameters, and with `collisions = true` dynamically expands the active
+//!  mechanism set to include any unanchored mechanism contacted by an active
+//!  part (`Enum.IKCollisionsMode.IncludeContactedMechanisms`).
 
 use std::collections::HashMap;
 
@@ -262,7 +261,7 @@ fn build_parry_shape(kind: u8, size: Vec3) -> (rp::SharedShape, Mat3) {
 }
 
 fn part_mesh_pieces(doc: &Document, r: Ref, size: Vec3) -> Vec<rp::SharedShape> {
-    let Some((physics_mesh::Geometry::Pieces(_), id)) = physics_mesh::of_part_id(doc, r) else {
+    let Some(physics_mesh::Geometry::Pieces(p)) = physics_mesh::of_part(doc, r) else {
         return Vec::new();
     };
     let init = match doc.prop(r, "InitialSize") {
@@ -270,7 +269,7 @@ fn part_mesh_pieces(doc: &Document, r: Ref, size: Vec3) -> Vec<rp::SharedShape> 
         _ => size.max(Vec3::splat(1e-4)),
     };
     let scale = size / init;
-    physics_mesh::shapes(id, scale, size)
+    physics_mesh::shapes(&p, scale, size)
         .map(|s| (*s).clone())
         .unwrap_or_default()
 }
@@ -1036,11 +1035,13 @@ impl IkDragger {
             for cy in c0.y..=c1.y {
                 for cx in c0.x..=c1.x {
                     let key = [cx, cy, cz];
+                    if !vox.has_solid_near(key) {
+                        continue;
+                    }
                     let tris = self.terrain_tris.entry(key).or_insert_with(|| {
-                        let verts = terrain::chunk_triangles(vox, key, &|_| false);
-                        verts
-                            .chunks_exact(3)
-                            .map(|c| [Vec3::from(c[0].pos), Vec3::from(c[1].pos), Vec3::from(c[2].pos)])
+                        terrain::chunk_query_triangles(vox, key, &|_| false)
+                            .into_iter()
+                            .map(|(p, _)| [Vec3::from(p[0]), Vec3::from(p[1]), Vec3::from(p[2])])
                             .collect()
                     });
                     for tri in tris.iter() {

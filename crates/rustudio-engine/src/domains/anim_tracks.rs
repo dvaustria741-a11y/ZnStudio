@@ -30,8 +30,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
 
@@ -53,30 +52,19 @@ fn root_motion_key() -> JointName {
 #[cfg(target_arch = "wasm32")]
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
-static CAM_POS_SET: AtomicBool = AtomicBool::new(false);
-static CAM_POS_X: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Y: AtomicU32 = AtomicU32::new(0);
-static CAM_POS_Z: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static CAM_POS: std::cell::Cell<Option<Vec3>> = const { std::cell::Cell::new(None) };
+}
 
-/// Updates the current camera position so distant animated rigs can reduce
-/// keyframe evaluation frequency on `wasm32`.
+/// Updates the current thread's camera position so distant animated rigs can
+/// reduce keyframe evaluation frequency on `wasm32` without cross-thread races.
 pub fn set_camera_pos(pos: Vec3) {
-    CAM_POS_X.store(pos.x.to_bits(), Ordering::Relaxed);
-    CAM_POS_Y.store(pos.y.to_bits(), Ordering::Relaxed);
-    CAM_POS_Z.store(pos.z.to_bits(), Ordering::Relaxed);
-    CAM_POS_SET.store(true, Ordering::Relaxed);
+    CAM_POS.with(|c| c.set(Some(pos)));
 }
 
 #[cfg(target_arch = "wasm32")]
 fn camera_pos() -> Option<Vec3> {
-    if !CAM_POS_SET.load(Ordering::Relaxed) {
-        return None;
-    }
-    Some(Vec3::new(
-        f32::from_bits(CAM_POS_X.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Y.load(Ordering::Relaxed)),
-        f32::from_bits(CAM_POS_Z.load(Ordering::Relaxed)),
-    ))
+    CAM_POS.with(|c| c.get())
 }
 
 use glam::{Mat3, Quat, Vec3};
@@ -181,12 +169,12 @@ pub struct Seq {
     /// Immutable AnimationGraphDefinition snapshot, shared by its tracks.
     graph: Option<Table>,
     /// Native keyframes can be sampled without the Lua VM.
-    keys: KeyframeJoints,
+    keys: Arc<KeyframeJoints>,
     /// CurveAnimation channels are Lua tables and stay on the VM thread.
     curves: rustc_hash::FxHashMap<JointName, Table>,
     /// CurveAnimation FaceControls FACS channels (control name -> FloatCurve keys).
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
@@ -194,7 +182,7 @@ pub struct Seq {
     /// A CurveAnimation (GetTimeOfKeyframe refuses it, as Studio does).
     curve: bool,
     /// The clip's authoring rig (its AnimationRigData), for retargeting.
-    rig: Option<Rc<super::anim_retarget::Rig>>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
     /// True when the clip has a root-level `HumanoidRootPart` track (Weight > 0),
     /// enabling `Animator.RootMotion` / `Animator.RootMotionWeight`.
     has_root_motion: bool,
@@ -245,6 +233,11 @@ struct Track {
     activation: u64,
     /// Bumped on every Play() / explicit TimePosition write for replication.
     play_gen: u64,
+    /// Bumped on every Play() alone: a replicated copy plays again at each
+    /// (anim_replicate), where a TimePosition write only moves its time.
+    plays: u64,
+    /// When Play() last made it active, in order among all tracks.
+    played: Option<u64>,
     /// Speed and weight edits outside fixed binds will not run again on replay.
     external_edit: u32,
     /// True for tracks created by anim_replicate::sync (never echoed back).
@@ -273,8 +266,15 @@ pub struct Tracks {
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
+    /// Clip id → the Animator step it was first asked for in (`load`).
+    first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
     animated: rustc_hash::FxHashMap<Ref, RigBindings>,
+    /// Cached `has_joint(d, rig)` results keyed by rig, invalidated whenever
+    /// the document's `tree_revision` changes.
+    rig_has_joint: rustc_hash::FxHashMap<Ref, bool>,
+    rig_has_joint_doc_id: u64,
+    rig_has_joint_tree_rev: u64,
     /// The order in which rigs began posing.
     animated_order: Vec<Ref>,
     /// rig → the rig Studio builds from it for retargeting (None: not an R15
@@ -294,6 +294,8 @@ pub struct Tracks {
     /// The step `load_ms` is for, and the time spent loading clips in it.
     load_step: u64,
     load_ms: f64,
+    /// Activations so far (Track::played's counter).
+    plays: u64,
     /// Reused per-frame scratch buffers for `step_filtered` (taken via
     /// `std::mem::take` so re-entrant `StepAnimations` calls stay isolated).
     scratch_order: Vec<Ref>,
@@ -338,15 +340,16 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// KeyframeSequence parsed directly on an asset worker thread (`Send`), so
 /// loading an animation clip never transfers thousands of Pose instances into
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
+#[derive(Clone)]
 struct ParsedKfs {
-    keys: KeyframeJoints,
-    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
-    frames: Vec<Frame>,
+    keys: Arc<KeyframeJoints>,
+    facs: Arc<rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>>,
+    frames: Arc<Vec<Frame>>,
     packed: bool,
     length: f64,
     looped: bool,
     priority: Option<u32>,
-    rig: Option<super::anim_retarget::Rig>,
+    rig: Option<Arc<super::anim_retarget::Rig>>,
 }
 
 enum DecodedClip {
@@ -358,6 +361,65 @@ enum DecodedClip {
 thread_local! {
     static PARSED_CLIPS: std::cell::RefCell<rustudio_core::asset_work::Jobs<Option<DecodedClip>>> =
         std::cell::RefCell::new(Default::default());
+}
+
+/// The clips used last, by asset id, for every DataModel of the process: a
+/// Play's server and clients ask for the same default animations, and the next
+/// Play for them again. It holds only what no VM changes (`Seq` has the rest).
+#[derive(Default)]
+struct ClipCache {
+    /// (most recently used last)
+    clips: Vec<(u64, ParsedKfs)>,
+    keys: usize,
+}
+
+static CLIP_CACHE: std::sync::Mutex<ClipCache> = std::sync::Mutex::new(ClipCache { clips: Vec::new(), keys: 0 });
+
+impl ParsedKfs {
+    /// How many keys it holds: what its memory goes by.
+    fn key_count(&self) -> usize {
+        self.keys.values().map(Vec::len).sum::<usize>() + self.facs.values().map(Vec::len).sum::<usize>() + self.frames.len()
+    }
+}
+
+impl ClipCache {
+    fn get(&mut self, id: u64) -> Option<ParsedKfs> {
+        let at = self.clips.iter().position(|(n, _)| *n == id)?;
+        let clip = self.clips.remove(at);
+        self.clips.push(clip);
+        self.clips.last().map(|(_, p)| p.clone())
+    }
+
+    fn put(&mut self, id: u64, clip: ParsedKfs) {
+        let count = clip.key_count();
+        if count > rustudio_core::mech::ANIM_CLIP_CACHE_KEYS {
+            return;
+        }
+        self.keys += count;
+        if let Some(at) = self.clips.iter().position(|(n, _)| *n == id) {
+            self.keys -= self.clips.remove(at).1.key_count();
+        }
+        self.clips.push((id, clip));
+        while self.keys > rustudio_core::mech::ANIM_CLIP_CACHE_KEYS {
+            self.keys -= self.clips.remove(0).1.key_count();
+        }
+    }
+}
+
+fn clip_cache() -> std::sync::MutexGuard<'static, ClipCache> {
+    CLIP_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `decode_and_parse_clip`, unless a DataModel has parsed the asset already.
+fn clip_of(id: u64, bytes: &[u8]) -> Option<DecodedClip> {
+    if let Some(clip) = clip_cache().get(id) {
+        return Some(DecodedClip::Kfs(clip));
+    }
+    let parsed = decode_and_parse_clip(bytes);
+    if let Some(DecodedClip::Kfs(clip)) = &parsed {
+        clip_cache().put(id, clip.clone());
+    }
+    parsed
 }
 
 fn numeric_asset_id(id: &str) -> Option<u64> {
@@ -614,7 +676,16 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, facs, frames, packed, length, looped, priority, rig }
+    ParsedKfs {
+        keys: Arc::new(keys),
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
+        packed,
+        length,
+        looped,
+        priority,
+        rig: rig.map(Arc::new),
+    }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -651,7 +722,7 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         looped: p.looped,
         priority,
         curve: false,
-        rig: p.rig.map(Rc::new),
+        rig: p.rig,
         has_root_motion,
     })
 }
@@ -749,7 +820,7 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
             let w = world(lua)?;
-            super::anim_retarget::clip_rig(w.d(), r).map(Rc::new)
+            super::anim_retarget::clip_rig(w.d(), r).map(Arc::new)
         }
         None => None,
     };
@@ -758,10 +829,10 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
     Ok(Seq {
         graph: t.get("graph")?,
         rig,
-        keys: keyframes,
+        keys: Arc::new(keyframes),
         curves,
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
@@ -954,15 +1025,15 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 .copied()
                 .find(|c| tmp.class_of(*c).is_some_and(|cl| rustudio_core::doc::is_a(&cl, "AnimationRigData")))
         })
-        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Rc::new));
+        .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Arc::new));
 
     let has_root_motion = keys.contains_key(&root_motion_key());
     let s = Rc::new(Seq {
         graph: None,
-        keys,
+        keys: Arc::new(keys),
         curves: rustc_hash::FxHashMap::default(),
-        facs,
-        frames,
+        facs: Arc::new(facs),
+        frames: Arc::new(frames),
         packed,
         length,
         looped,
@@ -992,62 +1063,77 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             return Ok((None, true));
         }
     }
+    let asset = numeric_asset_id(id);
+    let registered = asset.is_some()
+        && lua
+            .globals()
+            .get::<Function>("__rs_anim_registered")
+            .and_then(|f| f.call::<Value>(id))
+            .is_ok_and(|v| !matches!(v, Value::Nil));
+    // (an asset's clip first asked for arrives an Animator step or more
+    // later: REE animation_writes "length at load 0 ... after a frame or
+    // more true"; one an Animator outside the DataModel asks for does not
+    // come: animation_stepping "rig outside length 0". A sequence registered
+    // here, and an id no asset has, are at once.)
+    if asset.is_some() && !registered {
+        let mut t = tracks(lua);
+        let steps = t.steps;
+        match t.first_asked.get(id) {
+            None => {
+                t.first_asked.insert(id.to_string(), steps);
+                return Ok((None, true));
+            }
+            Some(&at) if at == steps => return Ok((None, true)),
+            Some(_) => {}
+        }
+    }
     let _s = rustudio_core::bench::scope("anim_seq_load");
     let started = rustudio_core::time::Instant::now();
     // Fast path for downloaded numeric animation assets: decode and parse
     // KeyframeSequences completely on the asset worker thread without copying
     // thousands of Pose instances into WeakDom or constructing Lua tables.
-    if let Some(n) = numeric_asset_id(id) {
-        let registered = lua
-            .globals()
-            .get::<Function>("__rs_anim_registered")
-            .and_then(|f| f.call::<Value>(id))
-            .is_ok_and(|v| !matches!(v, Value::Nil));
+    if let Some(n) = asset {
         if !registered {
-            match rustudio_core::assets::public_prefetch(n) {
-                rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
-                rustudio_core::assets::Fetch::Pending => {}
-                rustudio_core::assets::Fetch::Ready(bytes) => {
-                    let parsed = if !budgeted {
-                        decode_and_parse_clip(&bytes)
-                    } else {
-                        let key = n.to_string();
-                        let taken = PARSED_CLIPS.with(|j| {
-                            let mut j = j.borrow_mut();
-                            j.poll();
-                            j.take(&key)
-                        });
-                        match taken {
-                            Some(res) => res,
-                            None => {
-                                if !PARSED_CLIPS.with(|j| j.borrow().running(&key)) {
-                                    PARSED_CLIPS.with(|j| {
-                                        j.borrow_mut().start(&key, move || decode_and_parse_clip(&bytes));
-                                    });
-                                }
-                                return Ok((None, true));
-                            }
-                        }
-                    };
-                    match parsed {
-                        Some(DecodedClip::Kfs(p)) => {
-                            let s = Rc::new(seq_from_parsed(lua, p)?);
-                            let mut t = tracks(lua);
-                            if t.load_step != t.steps {
-                                t.load_step = t.steps;
-                                t.load_ms = 0.0;
-                            }
-                            t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
-                            t.seqs.insert(id.to_string(), s.clone());
-                            return Ok((Some(s), false));
-                        }
-                        Some(DecodedClip::Other(dom)) => {
-                            super::stash_decoded_dom(n, dom);
-                        }
-                        None => {}
+            let key = n.to_string();
+            let mut parsed = clip_cache().get(n).map(|clip| Some(DecodedClip::Kfs(clip)));
+            if parsed.is_some() {
+                PARSED_CLIPS.with(|j| j.borrow_mut().forget(&key));
+            } else {
+                let (done, running) = PARSED_CLIPS.with(|j| {
+                    let mut j = j.borrow_mut();
+                    j.poll();
+                    (j.take(&key), j.running(&key))
+                });
+                if running {
+                    return Ok((None, true));
+                }
+                parsed = done;
+            }
+            if parsed.is_none() {
+                match rustudio_core::assets::public_prefetch(n) {
+                    rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
+                    rustudio_core::assets::Fetch::Pending | rustudio_core::assets::Fetch::Unavailable(_) => {}
+                    rustudio_core::assets::Fetch::Ready(bytes) if !budgeted => parsed = Some(clip_of(n, &bytes)),
+                    rustudio_core::assets::Fetch::Ready(bytes) => {
+                        PARSED_CLIPS.with(|j| j.borrow_mut().start(&key, move || clip_of(n, &bytes)));
+                        return Ok((None, true));
                     }
                 }
-                rustudio_core::assets::Fetch::Unavailable(_) => {}
+            }
+            match parsed.flatten() {
+                Some(DecodedClip::Kfs(p)) => {
+                    let s = Rc::new(seq_from_parsed(lua, p)?);
+                    let mut t = tracks(lua);
+                    if t.load_step != t.steps {
+                        t.load_step = t.steps;
+                        t.load_ms = 0.0;
+                    }
+                    t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+                    t.seqs.insert(id.to_string(), s.clone());
+                    return Ok((Some(s), false));
+                }
+                Some(DecodedClip::Other(dom)) => super::stash_decoded_dom(n, dom),
+                None => {}
             }
         }
     }
@@ -1325,12 +1411,9 @@ const END_FADE: f64 = 0.3;
 // ----------------------------------------------------------------- step
 
 /// One track's time / weight / events; returns whether it poses its rig.
-fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
-    let (pending, mut inputs) = {
-        let t = tracks(lua);
-        let Some(st) = t.all.get(&r) else { return Ok(None) };
-        (st.pending.clone(), st.graph.as_ref().and_then(|node| node.pending_inputs()))
-    };
+/// Track `r`'s clip, if it is still on its way: in, once `load` has it.
+fn take_arrival(lua: &Lua, r: Ref) -> mlua::Result<()> {
+    let pending = tracks(lua).all.get(&r).and_then(|st| st.pending.clone());
     if let Some(id) = pending {
         let (seq, still) = load(lua, &id)?;
         let mut resolve = None;
@@ -1339,7 +1422,6 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             if let Some(seq) = &seq {
                 st.seq = Some(seq.clone());
                 st.graph = GraphPlayback::new(seq, &id);
-                inputs = st.graph.as_ref().and_then(|node| node.pending_inputs());
                 st.rm_cache = None;
                 if !st.looped_set {
                     st.looped = seq.looped;
@@ -1369,6 +1451,16 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             receive_graph(lua, &inst_value(lua, r)?, &id, &overrides, None)?;
         }
     }
+    Ok(())
+}
+
+fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
+    take_arrival(lua, r)?;
+    let inputs = {
+        let t = tracks(lua);
+        let Some(st) = t.all.get(&r) else { return Ok(None) };
+        st.graph.as_ref().and_then(|node| node.pending_inputs())
+    };
     if let Some(inputs) = inputs {
         // Each input resolves independently. Never recurse into another
         // graph or seek the other branch when a delayed source arrives.
@@ -2178,7 +2270,7 @@ fn composed<'a, T, V, E>(
 /// Blend the contributions in priority order, retaining load order within each
 /// priority. Reuse the contribution storage across a rig's joints.
 /// Measured in Studio: track weights < 0.001 are ignored; any remaining weight
-/// `(1 - used)` blends directly with the Identity quaternion (0, 0, 0, 1) in
+/// `(1 - )` blends directly with the Identity quaternion (0, 0, 0, 1) in
 /// the NLERP sum rather than post-slerping from Identity.
 fn blend(poses: &mut [(i64, Xform, f64)], legacy: bool) -> Option<Xform> {
     let result = if legacy { blend_with_weight::<true>(poses) } else { blend_with_weight::<false>(poses) };
@@ -2238,7 +2330,7 @@ fn blend_with_weight<const LEGACY: bool>(poses: &mut [(i64, Xform, f64)]) -> Opt
     } else {
         Quat::IDENTITY
     };
-    // Remaining weight (1 - used) NLERPs the normalized blended quaternion with Identity.
+    // Remaining weight (1 - ) NLERPs the normalized blended quaternion with Identity.
     if used < 1.0 {
         let u = used as f32;
         if rot.w < 0.0 {
@@ -2468,6 +2560,26 @@ pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
     step_filtered(lua, Some(animator), dt)
 }
 
+/// Whether `r` is inside the Workspace or a WorldModel.
+fn under_world_root(d: &rustudio_core::doc::Document, r: Ref) -> bool {
+    let mut cur = d.dom.get_by_ref(r).map_or_else(Ref::none, |i| i.parent());
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if matches!(i.class.as_str(), "Workspace" | "WorldModel") {
+            return true;
+        }
+        cur = i.parent();
+    }
+    false
+}
+
+/// Whether `rig` holds a joint an Animator poses (a Motor6D or another
+/// JointInstance, a Bone, an AnimationConstraint).
+fn has_joint(d: &rustudio_core::doc::Document, rig: Ref) -> bool {
+    d.dom.descendants_of(rig).any(|i| {
+        matches!(i.class.as_str(), "Bone" | "AnimationConstraint") || rustudio_core::doc::is_a(i.class.as_str(), "JointInstance")
+    })
+}
+
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = rustudio_core::bench::scope("animator");
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
@@ -2485,7 +2597,10 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let d = w.d();
                     t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.active) || d.dom.get_by_ref(*r).is_some()).collect()
                 };
-                t.all.retain(|r, _| alive.contains(r));
+                if alive.len() != t.all.len() {
+                    let alive_set: FxHashSet<Ref> = alive.iter().copied().collect();
+                    t.all.retain(|r, _| alive_set.contains(r));
+                }
                 t.order = alive;
             }
         }
@@ -2531,8 +2646,65 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         history.clear();
         (order, by_rig, track_vecs, rig_at, pose_tracks, rigs, history)
     };
+    // The engine steps an Animator only inside a world (the Workspace or a
+    // WorldModel): one in ReplicatedStorage or out of the DataModel holds its
+    // tracks where Play left them (REE tools/parity/expected/animation_stepping.txt).
+    // Animator:StepAnimations steps its own wherever it is.
+    let mut in_world: rustc_hash::FxHashMap<Ref, bool> = Default::default();
     // rig → tracks posing it, in step order.
     for &r in &order {
+        if only_owner.is_none() {
+            let (owner, rig) = tracks(lua).all.get(&r).map_or((Ref::none(), Ref::none()), |s| (s.owner, s.rig));
+            let stepped = match in_world.get(&owner) {
+                Some(&on) => on,
+                None => {
+                    // (nor one whose rig has no joint to pose: its tracks
+                    // stay at 0 with no weight, REE animation_stepping
+                    // "workspace no joints ... moved false ... weight 0")
+                    let on = owner.is_none() || {
+                        let w = world(lua)?;
+                        let d = w.d();
+                        if !under_world_root(d, owner) {
+                            false
+                        } else if rig.is_none() {
+                            true
+                        } else {
+                            let mut t = tracks(lua);
+                            if t.animated.get(&rig).is_some_and(|b| !b.joints.is_empty()) {
+                                true
+                            } else {
+                                if t.rig_has_joint_doc_id != d.id || t.rig_has_joint_tree_rev != d.tree_revision {
+                                    t.rig_has_joint.clear();
+                                    t.rig_has_joint_doc_id = d.id;
+                                    t.rig_has_joint_tree_rev = d.tree_revision;
+                                }
+                                *t.rig_has_joint.entry(rig).or_insert_with(|| has_joint(d, rig))
+                            }
+                        }
+                    };
+                    in_world.insert(owner, on);
+                    on
+                }
+            };
+            if !stepped {
+                // (a track Stop(0) cut still lets go in a world, its rig
+                // with no joint to pose: REE animation_stepping "workspace
+                // no joints after stop false"; "outside ... after stop true")
+                let cut = tracks(lua).all.get(&r).is_some_and(|s| s.cut && s.active);
+                if cut && world(lua).is_ok_and(|w| under_world_root(w.d(), owner)) {
+                    step_track(lua, r, dt)?;
+                    continue;
+                }
+                // (its clip still comes while the Animator is in the
+                // DataModel: REE animation_stepping "replicated storage
+                // length 4.30000019 moved false")
+                let waits = tracks(lua).all.get(&r).is_some_and(|s| s.pending.is_some());
+                if waits && world(lua).is_ok_and(|w| w.d().is_ancestor(w.d().dom.root_ref(), owner)) {
+                    take_arrival(lua, r)?;
+                }
+                continue;
+            }
+        }
         if let Some(rig) = step_track(lua, r, dt)? {
             match rig_at.get(&rig) {
                 Some(&i) => by_rig[i].1.push(r),
@@ -2628,7 +2800,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         let tracks_start = pose_tracks.len();
         {
             let t = tracks(lua);
-            // Studio applies one track at a time in
+            // Studio applies one track at a time in reverse
             // activation order in legacy mode. Give each slot its own
             // rank within the priority so the per-joint mask still
             // determines which tracks consume the remaining weight.
@@ -2858,6 +3030,7 @@ pub struct TrackRep {
     /// as Animator replication carries it.
     pub priority: u32,
     pub play_gen: u64,
+    pub plays: u64,
     pub mirrored: bool,
     pub origin_player: Option<Ref>,
 }
@@ -2885,10 +3058,29 @@ pub fn replicated_state(lua: &Lua) -> Vec<TrackRep> {
                 _ => 1000,
             },
             play_gen: s.play_gen,
+            plays: s.plays,
             mirrored: s.mirrored,
             origin_player: s.origin_player,
         })
         .collect()
+}
+
+/// A replicated copy told to stop (anim_replicate): it stops as a script's
+/// Stop does, and one another sender track already stopped fires Stopped
+/// again (REE src/animation/mod.rs receive: two stopped in one frame fire it
+/// twice on each client).
+pub fn copy_stop(lua: &Lua, track: &Value, fade: f64) -> mlua::Result<()> {
+    let Some(r) = me_ref(track) else { return Ok(()) };
+    if tracks(lua).all.get(&r).is_some_and(|s| s.playing) {
+        stop(lua, (track.clone(), Some(fade)))
+    } else {
+        fire(lua, r, "Stopped", vec![])
+    }
+}
+
+/// Whether a track is playing.
+pub fn is_playing(lua: &Lua, track: &Value) -> bool {
+    me_ref(track).is_some_and(|r| tracks(lua).all.get(&r).is_some_and(|s| s.playing))
 }
 
 /// Marks a track created by anim_replicate::sync so it is never echoed back.
@@ -3033,6 +3225,8 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         cut: false,
         activation: 0,
         play_gen: 0,
+        plays: 0,
+        played: None,
         external_edit: 0,
         mirrored: false,
         origin_player: None,
@@ -3065,6 +3259,11 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         None => return Ok((true, Value::Nil, Value::Nil)),
     };
     let count = t.all.values().filter(|s| s.active && s.owner == owner).count();
+    let activating = t.all.get(&r).is_some_and(|s| !s.active);
+    if activating {
+        t.plays += 1;
+    }
+    let order = t.plays;
     t.activation_count = t.activation_count.wrapping_add(1);
     let activation = t.activation_count;
     let st = t.all.get_mut(&r).expect("track");
@@ -3091,6 +3290,7 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
     st.end_pending = false;
     st.zero_weight_steps = 0;
     st.play_gen = st.play_gen.wrapping_add(1);
+    st.plays = st.plays.wrapping_add(1);
     fade_track(st, weight.unwrap_or(1.0).max(0.0), fade.unwrap_or(0.1).max(0.0));
     if !st.active {
         // Studio's insertion checks count > the configured limit (257 slots).
@@ -3101,6 +3301,7 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         }
         st.activation = activation;
         st.active = true;
+        st.played = Some(order);
     }
     st.me = me.clone();
     st.speed = spd;
@@ -3211,13 +3412,18 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 Value::String(s) => s.to_str().ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0.0),
                 _ => 0.0,
             };
+            // In float32, as Studio stores it: a looped write wraps with the
+            // clip's float length (4.3 on a 4.3 s clip reads 0, -0.3 reads 4),
+            // an unlooped one clamps to it (REE tools/parity/expected/animation_writes.txt).
             st.time = match st.seq.as_ref() {
                 // Preserve requested seek position while the KeyframeSequence is
-                // still decoding so mirrored/replicated tracks don't reset to 0.
-                None => v.max(0.0),
+                // still decoding so mirrored/replicated tracks don't reset to 0;
+                // it reads back as written (REE animation_writes "set before
+                // arrival ok -0.30000001192092896").
+                None => v as f32 as f64,
                 Some(seq) if seq.length <= 0.0 => v as f32 as f64,
-                Some(seq) if st.looped => v.rem_euclid(seq.length),
-                Some(seq) => v.clamp(0.0, seq.length),
+                Some(seq) if st.looped => f64::from((v as f32).rem_euclid(seq.length as f32)),
+                Some(seq) => f64::from((v as f32).clamp(0.0, seq.length as f32)),
             };
             st.start_at_end = false;
             if let Some(node) = &mut st.graph {
@@ -3248,7 +3454,10 @@ fn playing(lua: &Lua, owner: Value) -> mlua::Result<Table> {
 fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> {
     let Some(r) = me_ref(&me) else { return Ok(Value::Nil) };
     let t = tracks(lua);
-    let Some(q) = t.all.get(&r).and_then(|s| s.seq.as_ref()) else { return Ok(Value::Nil) };
+    let Some(st) = t.all.get(&r) else { return Ok(Value::Nil) };
+    // (a clip not yet in has no keyframes to look up either: REE
+    // animation_writes "time of keyframe before error Invalid operation")
+    let Some(q) = st.seq.as_ref() else { return Ok(Value::Boolean(false)) };
     if q.curve {
         return Ok(Value::Boolean(false));
     }
@@ -3258,14 +3467,20 @@ fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> 
 /// Animator:GetTrackByAnimationId: an active track of this Animator.
 fn by_id(lua: &Lua, (owner, id): (Value, String)) -> mlua::Result<Value> {
     let Some(o) = me_ref(&owner) else { return Ok(Value::Nil) };
+    // The Animator's active tracks, the first activated first (REE
+    // tools/parity/expected/animation_members.txt: "playing"); a stopped
+    // one leaves at the Animator's next step.
     let cands: Vec<(Ref, Value)> = {
         let t = tracks(lua);
-        t.order
+        let mut found: Vec<(u64, Ref, Value)> = t
+            .order
             .iter()
             .filter_map(|r| t.all.get(r).map(|s| (*r, s)))
-            .filter(|(_, s)| s.active && s.owner == o)
-            .map(|(r, s)| (r, s.anim.clone()))
-            .collect()
+            .filter(|(_, s)| s.owner == o && s.active)
+            .map(|(r, s)| (s.played.unwrap_or(u64::MAX), r, s.anim.clone()))
+            .collect();
+        found.sort_by_key(|(order, _, _)| *order);
+        found.into_iter().map(|(_, r, anim)| (r, anim)).collect()
     };
     for (r, anim) in cands {
         if let Some(a) = opt_inst(&anim) {
@@ -3457,6 +3672,8 @@ mod tests {
                     cut: false,
                     activation: 0,
                     play_gen: 0,
+                    plays: 0,
+                    played: None,
                     external_edit: 0,
                     mirrored: false,
                     origin_player: None,
@@ -3471,6 +3688,40 @@ mod tests {
             );
             assert_eq!(reps.len(), tracks(&lua).order.len());
         }
+    }
+
+    /// The cache hands every DataModel the same clip, and lets go of the one
+    /// not used for longest when its keys are over the limit.
+    #[test]
+    fn the_clip_cache_shares_clips_and_stays_bounded() {
+        let limit = rustudio_core::mech::ANIM_CLIP_CACHE_KEYS;
+        let clip = |keys: usize| {
+            let frame = |_| Frame { t: 0.0, lookup_t: 0.0, fire: true, name: String::new(), markers: Vec::new() };
+            ParsedKfs {
+                keys: Default::default(),
+                facs: Default::default(),
+                frames: Arc::new((0..keys).map(frame).collect()),
+                packed: false,
+                length: 0.0,
+                looped: false,
+                priority: None,
+                rig: None,
+            }
+        };
+        let mut cache = ClipCache::default();
+        cache.put(1, clip(limit / 2));
+        cache.put(2, clip(limit / 4));
+        assert!(Arc::ptr_eq(&cache.get(1).unwrap().frames, &cache.get(1).unwrap().frames));
+        cache.put(3, clip(limit / 2));
+        assert!(cache.get(2).is_none(), "2 was used longest ago");
+        assert!(cache.get(1).is_some() && cache.get(3).is_some());
+        // (the same asset again takes no more room; one over the limit is not kept
+        // and does not evict existing cached clips)
+        cache.put(3, clip(limit / 2));
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
+        cache.put(4, clip(limit + 1));
+        assert!(cache.get(4).is_none());
+        assert_eq!((cache.clips.len(), cache.keys), (2, limit / 2 * 2));
     }
 
     #[test]

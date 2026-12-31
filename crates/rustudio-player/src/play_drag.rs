@@ -23,6 +23,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
+/// The DragDetector being dragged (a server ref), if any.
+pub(super) fn active_detector() -> Option<Ref> {
+    ACTIVE.with(|a| a.borrow().map(|a| a.det))
+}
+
 /// The face normal of `part`'s box nearest the point `p`.
 fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     let Some(x) = rustudio_render::scene::xform_of(d, part) else { return Vec3::Y };
@@ -166,6 +171,175 @@ impl Game {
 
     /// The player's character position (for MaxActivationDistance).
     fn character_pos_for_drag(&self) -> Option<Vec3> {
-        self.play.as_ref()?.character.as_ref().filter(|c| !c.dead).map(|c| c.body.pos)
+        let s = self.play.as_ref()?;
+        if let Some(c) = s.character.as_ref().filter(|c| !c.dead) {
+            return Some(c.body.pos);
+        }
+        if s.server.is_none() {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let root = cd
+                .find_named(model, "HumanoidRootPart")
+                .or_else(|| match cd.prop(model, "PrimaryPart") {
+                    Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                    _ => None,
+                })?;
+            return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
+        }
+        None
+    }
+
+    /// Guest-side DragDetector input: fires client events locally and emits
+    /// `GuestAction::Drag*` for the host server.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn guest_drag_detectors(
+        &mut self,
+        buttons: &[(u8, bool)],
+        out_actions: &mut Vec<crate::play::network::wire::GuestAction>,
+    ) {
+        let Some(pointer) = self.play.as_ref().and_then(|s| s.game.last_pointer) else {
+            ACTIVE.with(|a| *a.borrow_mut() = None);
+            return;
+        };
+        let mut edges = buttons.iter().filter_map(|(b, down)| (*b == 1).then_some(*down)).peekable();
+        if edges.peek().is_none() {
+            self.guest_drag_step(Some(pointer), false, false, out_actions);
+        } else {
+            for down in edges {
+                self.guest_drag_step(Some(pointer), down, !down, out_actions);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn guest_drag_step(
+        &mut self,
+        pointer: Option<super::game::Pointer>,
+        pressed: bool,
+        released: bool,
+        out_actions: &mut Vec<crate::play::network::wire::GuestAction>,
+    ) {
+        use crate::play::network::wire::GuestAction;
+        let mode = self.mode_key_down();
+        let active = ACTIVE.with(|a| *a.borrow());
+        if let Some(a) = active {
+            if !self.doc.exists(a.det) {
+                ACTIVE.with(|x| *x.borrow_mut() = None);
+            }
+        }
+        let active = ACTIVE.with(|a| *a.borrow());
+        match (active, pointer) {
+            (None, Some(p)) if pressed => {
+                let Some((hit_ref, hit)) = p.hit else { return };
+                let Some(part) = self.drag_s(p.side, hit_ref) else { return };
+                let Some(det) = drag::detector_for(&self.doc, part) else { return };
+                let reach = rustudio_render::scene::f32_of(self.doc.prop(det, "MaxActivationDistance")).unwrap_or(32.0);
+                if let (Some(at), Some(x)) = (self.character_pos_for_drag(), rustudio_render::scene::xform_of(&self.doc, part)) {
+                    if (x.pos - at).length() > reach {
+                        return;
+                    }
+                }
+                let normal = face_normal(&self.doc, part, hit);
+                let view = self.client_view((p.origin, p.dir));
+                let ray = drag::cursor_ray(p.origin, p.dir);
+                self.drag_client_event(det, "DragStart", &ray, view, Some((drag::hit_frame(hit, normal), part)), mode);
+                out_actions.push(GuestAction::DragStart {
+                    part,
+                    origin: p.origin.to_array(),
+                    dir: p.dir.to_array(),
+                    hit: hit.to_array(),
+                    normal: normal.to_array(),
+                    view,
+                    mode,
+                });
+                ACTIVE.with(|a| *a.borrow_mut() = Some(Active { det, server: true, part, last: (p.origin, p.dir), view }));
+            }
+            (Some(a), p) => {
+                if let Some(p) = p {
+                    let view = self.client_view((p.origin, p.dir));
+                    let moved = (p.origin - a.last.0).length() > 1e-5
+                        || (p.dir.normalize_or_zero() - a.last.1.normalize_or_zero()).length() > 1e-6
+                        || (view.pos - a.view.pos).length() > 1e-5;
+                    if moved {
+                        let ray = drag::cursor_ray(p.origin, p.dir);
+                        self.drag_client_event(a.det, "DragContinue", &ray, view, None, mode);
+                        out_actions.push(GuestAction::DragContinue {
+                            origin: p.origin.to_array(),
+                            dir: p.dir.to_array(),
+                            view,
+                            mode,
+                        });
+                        ACTIVE.with(|x| *x.borrow_mut() = Some(Active { last: (p.origin, p.dir), view, ..a }));
+                    }
+                }
+                if released {
+                    let ray = drag::cursor_ray(a.last.0, a.last.1);
+                    self.drag_client_event(a.det, "DragEnd", &ray, a.view, None, mode);
+                    out_actions.push(GuestAction::DragEnd);
+                    ACTIVE.with(|x| *x.borrow_mut() = None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Host-side execution of a guest's DragDetector actions on the server VM.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply_peer_drag_start(
+        &mut self,
+        wire_part: Ref,
+        origin: Vec3,
+        dir: Vec3,
+        hit: Vec3,
+        normal: Vec3,
+        view: Xform,
+        mode: bool,
+    ) {
+        if !(origin.is_finite() && dir.is_finite() && hit.is_finite() && normal.is_finite()
+            && view.pos.is_finite() && view.rot.is_finite())
+        {
+            return;
+        }
+        let Some((player, part)) = self.play.as_ref().and_then(|s| {
+            let p = *s.map.c2s.get(&wire_part)?;
+            Some((s.player, p))
+        }) else {
+            return;
+        };
+        let Some(det) = drag::detector_for(&self.doc, part) else { return };
+        let reach = rustudio_render::scene::f32_of(self.doc.prop(det, "MaxActivationDistance")).unwrap_or(32.0);
+        if let (Some(at), Some(x)) = (self.character_pos_for_drag(), rustudio_render::scene::xform_of(&self.doc, part)) {
+            if (x.pos - at).length() > reach + 4.0 {
+                return;
+            }
+        }
+        let ray = drag::cursor_ray(origin, dir);
+        let view = view.orthonormalized();
+        self.with_side(Side::Server, |rt, _, _| {
+            let _ = drag::start(&rt.lua, part, player, &ray, view, hit, normal, mode);
+            rt.dispatch();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply_peer_drag_continue(&mut self, origin: Vec3, dir: Vec3, view: Xform, mode: bool) {
+        if !(origin.is_finite() && dir.is_finite() && view.pos.is_finite() && view.rot.is_finite()) {
+            return;
+        }
+        let ray = drag::cursor_ray(origin, dir);
+        let view = view.orthonormalized();
+        self.with_side(Side::Server, |rt, _, _| {
+            let _ = drag::motion(&rt.lua, &ray, view, mode);
+            rt.dispatch();
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply_peer_drag_end(&mut self) {
+        self.with_side(Side::Server, |rt, _, _| {
+            let _ = drag::end(&rt.lua);
+            rt.dispatch();
+        });
     }
 }

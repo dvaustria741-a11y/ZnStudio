@@ -287,7 +287,16 @@ fn walk(doc: &Document, s: &Snap, r: Ref, parent_in: bool, scope: &Scope, known:
                         continue;
                     }
                 }
-                let snap = if opts.code_only { code_only_copy(c) } else { clone_snap(c) };
+                if c.dom.is_none() && !rustudio_core::doc::is_creatable_class(&c.class) {
+                    p.notes.push(format!(
+                        "{}: class {} is not creatable and cannot be created",
+                        child_path(doc, r, &c.name),
+                        c.class
+                    ));
+                    continue;
+                }
+                let mut snap = if opts.code_only { code_only_copy(c) } else { clone_snap(c) };
+                prune_uncreatable(&mut snap, &child_path(doc, r, &c.name), &mut p.notes);
                 p.steps.push(Step::Create { parent: r, snap: Box::new(snap), replace, file: c_file });
             }
         }
@@ -306,6 +315,26 @@ fn walk(doc: &Document, s: &Snap, r: Ref, parent_in: bool, scope: &Scope, known:
             p.steps.push(Step::Delete { r: k, why: Why::Unknown, file: None });
         }
     }
+}
+
+/// Drops non-creatable descendants from a newly planned snapshot subtree so
+/// invalid `$className` / `.model.json` entries cannot reach the document or
+/// Team Create server, recording a note for each skipped node.
+fn prune_uncreatable(s: &mut Snap, base_path: &str, notes: &mut Vec<String>) {
+    if s.dom.is_some() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(s.children.len());
+    for mut c in std::mem::take(&mut s.children) {
+        let cp = format!("{base_path}.{}", c.name);
+        if c.dom.is_none() && !rustudio_core::doc::is_creatable_class(&c.class) {
+            notes.push(format!("{cp}: class {} is not creatable and cannot be created", c.class));
+            continue;
+        }
+        prune_uncreatable(&mut c, &cp, notes);
+        kept.push(c);
+    }
+    s.children = kept;
 }
 
 fn child_path(doc: &Document, parent: Ref, name: &str) -> String {
@@ -448,11 +477,34 @@ pub enum Target {
     Made(usize),
 }
 
-/// One item of a live apply sent in batches (Team Create dropped the
-/// session on big single-frame applies): a create without its children
-/// (they follow as their own items, parents first), a set or a delete.
+/// Approximate payload byte weight of a single property value for live batch
+/// budgeting.
+fn variant_payload_bytes(v: &Variant) -> usize {
+    match v {
+        Variant::String(s) => s.len() + 16,
+        Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(b).len() + 16,
+        Variant::SharedString(s) => s.data().len() + 24,
+        Variant::Attributes(a) => {
+            let mut tmp = Vec::new();
+            a.to_writer(&mut tmp).map_or(64, |_| tmp.len() + 16)
+        }
+        Variant::Tags(t) => t.iter().map(|s| s.len() + 4).sum::<usize>() + 16,
+        _ => 32,
+    }
+}
+
+/// Approximate payload byte weight of one `Snap` (without descending into
+/// already-split children).
+fn snap_payload_bytes(s: &Snap) -> usize {
+    64 + s.name.len() + s.class.len() + s.props.iter().map(|(k, v)| k.len() + variant_payload_bytes(v)).sum::<usize>()
+}
+
+/// One item of a live apply sent in batches (Team Create drops oversized
+/// bursts): a create without its children (they follow as their own items,
+/// parents first), a deferred internal `Ref` property fixup, a set or a delete.
 pub enum Queued {
     Create { parent: Target, slot: usize, snap: Box<Snap>, replace: Option<Ref>, file: Option<PathBuf>, top: bool },
+    SetRef { owner: Target, prop: String, target: Target },
     Set { r: Ref, prop: String, value: Variant, file: Option<PathBuf> },
     Delete { r: Ref, why: Why, file: Option<PathBuf> },
 }
@@ -463,6 +515,11 @@ pub struct LiveQueue {
     pub made: Vec<Option<Ref>>,
     /// Instances touched by the latest batch (including non-top child creates).
     pub touched: Vec<Ref>,
+    /// Newly created `(Ref, Origin)` pairs from the latest batch (for
+    /// incremental map updates without rescanning the entire place DOM).
+    pub created_origins: Vec<(Ref, Origin)>,
+    /// Deleted `Ref`s from the latest batch (for incremental map cleanup).
+    pub deleted_refs: Vec<Ref>,
     /// Instances in the whole queue, and sent so far.
     pub total: usize,
     pub sent: usize,
@@ -471,8 +528,18 @@ pub struct LiveQueue {
 
 impl LiveQueue {
     pub fn new(plan: Plan) -> LiveQueue {
-        let mut q = LiveQueue { items: Default::default(), made: Vec::new(), touched: Vec::new(), total: 0, sent: 0, last: None };
-        // Sets first (the scripts already there), creates, deletes last.
+        let mut q = LiveQueue {
+            items: Default::default(),
+            made: Vec::new(),
+            touched: Vec::new(),
+            created_origins: Vec::new(),
+            deleted_refs: Vec::new(),
+            total: 0,
+            sent: 0,
+            last: None,
+        };
+        // Sets first (the scripts already there), creates, deferred Ref fixups, deletes last.
+        let mut deferred_refs: Vec<(usize, String, Target)> = Vec::new();
         let mut later = Vec::new();
         for step in plan.steps {
             match step {
@@ -480,25 +547,185 @@ impl LiveQueue {
                     q.total += 1;
                     q.items.push_back(Queued::Set { r, prop, value, file });
                 }
-                Step::Create { parent, snap, replace, file } => q.push_create(Target::Ref(parent), *snap, replace, file, true),
+                Step::Create { parent, snap, replace, file } => {
+                    q.push_create(Target::Ref(parent), *snap, replace, file, true, &mut deferred_refs);
+                }
                 Step::Delete { r, why, file } => later.push(Queued::Delete { r, why, file }),
             }
+        }
+        for (owner_slot, prop, target) in deferred_refs {
+            q.items.push_back(Queued::SetRef { owner: Target::Made(owner_slot), prop, target });
         }
         q.total += later.len();
         q.items.extend(later);
         q
     }
 
-    fn push_create(&mut self, parent: Target, mut snap: Snap, replace: Option<Ref>, file: Option<PathBuf>, top: bool) {
+    fn push_create(
+        &mut self,
+        parent: Target,
+        mut snap: Snap,
+        replace: Option<Ref>,
+        file: Option<PathBuf>,
+        top: bool,
+        deferred_refs: &mut Vec<(usize, String, Target)>,
+    ) {
+        if let Some((dom, kids)) = snap.dom.take() {
+            self.push_model_dom(parent, &dom, &kids, &snap, replace, file, top, deferred_refs);
+            return;
+        }
         let slot = self.made.len();
         self.made.push(None);
-        // A model file goes whole; a folder's children follow it.
-        let children = if snap.dom.is_some() { Vec::new() } else { std::mem::take(&mut snap.children) };
-        self.total += count(&snap);
+        let children = std::mem::take(&mut snap.children);
+        self.total += 1;
         self.items.push_back(Queued::Create { parent, slot, snap: Box::new(snap), replace, file, top });
         for c in children {
             let f = origin_file(c.origin.as_ref());
-            self.push_create(Target::Made(slot), c, None, f, false);
+            self.push_create(Target::Made(slot), c, None, f, false, deferred_refs);
+        }
+    }
+
+    /// Expands a `.rbxm` / `.rbxmx` model `WeakDom` parent-first into normal
+    /// per-instance `Queued::Create` items so large models obey live batch
+    /// instance/byte budgets, deferring internal `Ref` properties until every
+    /// instance in the model has been created.
+    #[allow(clippy::too_many_arguments)]
+    fn push_model_dom(
+        &mut self,
+        parent: Target,
+        dom: &rbx_dom_weak::WeakDom,
+        kids: &[Ref],
+        model_snap: &Snap,
+        replace: Option<Ref>,
+        file: Option<PathBuf>,
+        top: bool,
+        deferred_refs: &mut Vec<(usize, String, Target)>,
+    ) {
+        let model_file = model_snap.origin.as_ref().and_then(|o| o.key()).map(Path::to_path_buf);
+        let mut dom_to_slot: HashMap<Ref, usize> = HashMap::new();
+        let mut raw_refs: Vec<(usize, String, Ref)> = Vec::new();
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_dom(
+            q: &mut LiveQueue,
+            dom: &rbx_dom_weak::WeakDom,
+            r: Ref,
+            parent: Target,
+            override_name: Option<&str>,
+            extra_props: &[(String, Variant)],
+            origin: Option<Origin>,
+            replace: Option<Ref>,
+            file: Option<PathBuf>,
+            top: bool,
+            model_file: Option<&PathBuf>,
+            dom_to_slot: &mut HashMap<Ref, usize>,
+            raw_refs: &mut Vec<(usize, String, Ref)>,
+        ) {
+            let Some(inst) = dom.get_by_ref(r) else { return };
+            if !rustudio_core::doc::is_creatable_class(inst.class.as_str()) {
+                return;
+            }
+            let slot = q.made.len();
+            q.made.push(None);
+            dom_to_slot.insert(r, slot);
+            let mut props = Vec::with_capacity(inst.properties.len() + extra_props.len());
+            for (k, v) in &inst.properties {
+                if let Variant::Ref(target) = v {
+                    if !target.is_none() {
+                        raw_refs.push((slot, k.to_string(), *target));
+                        continue;
+                    }
+                }
+                props.push((k.to_string(), v.clone()));
+            }
+            for (k, v) in extra_props {
+                props.retain(|(n, _)| n != k);
+                props.push((k.clone(), v.clone()));
+            }
+            let node = Snap {
+                name: override_name.map(String::from).unwrap_or_else(|| inst.name.clone()),
+                class: inst.class.to_string(),
+                props,
+                children: Vec::new(),
+                origin,
+                keep_unknowns: false,
+                dom: None,
+            };
+            q.total += 1;
+            q.items.push_back(Queued::Create { parent, slot, snap: Box::new(node), replace, file, top });
+            for &child in inst.children() {
+                let child_origin = model_file.map(|f| Origin::InModel { file: f.clone() });
+                walk_dom(
+                    q,
+                    dom,
+                    child,
+                    Target::Made(slot),
+                    None,
+                    &[],
+                    child_origin,
+                    None,
+                    model_file.cloned(),
+                    false,
+                    model_file,
+                    dom_to_slot,
+                    raw_refs,
+                );
+            }
+        }
+
+        if kids.len() == 1 {
+            walk_dom(
+                self,
+                dom,
+                kids[0],
+                parent,
+                Some(&model_snap.name),
+                &model_snap.props,
+                model_snap.origin.clone(),
+                replace,
+                file,
+                top,
+                model_file.as_ref(),
+                &mut dom_to_slot,
+                &mut raw_refs,
+            );
+        } else {
+            let slot = self.made.len();
+            self.made.push(None);
+            let wrapper = Snap {
+                name: model_snap.name.clone(),
+                class: "Folder".into(),
+                props: model_snap.props.clone(),
+                children: Vec::new(),
+                origin: model_snap.origin.clone(),
+                keep_unknowns: model_snap.keep_unknowns,
+                dom: None,
+            };
+            self.total += 1;
+            self.items.push_back(Queued::Create { parent, slot, snap: Box::new(wrapper), replace, file: file.clone(), top });
+            for &k in kids {
+                let child_origin = model_file.as_ref().map(|f| Origin::InModel { file: f.clone() });
+                walk_dom(
+                    self,
+                    dom,
+                    k,
+                    Target::Made(slot),
+                    None,
+                    &[],
+                    child_origin,
+                    None,
+                    file.clone(),
+                    false,
+                    model_file.as_ref(),
+                    &mut dom_to_slot,
+                    &mut raw_refs,
+                );
+            }
+        }
+        for (owner_slot, prop, target_dom_ref) in raw_refs {
+            if let Some(&target_slot) = dom_to_slot.get(&target_dom_ref) {
+                deferred_refs.push((owner_slot, prop, Target::Made(target_slot)));
+            }
         }
     }
 
@@ -506,22 +733,39 @@ impl LiveQueue {
         self.items.is_empty()
     }
 
-    /// Applies items until about `budget` instances went (at least one
-    /// item). Returns what was applied, for the log (creates inside a new
-    /// folder are folded into its line).
+    /// Applies items until about `budget` instances went (at least one item).
     pub fn apply_batch(&mut self, doc: &mut Document, budget: usize) -> Vec<Applied> {
+        self.apply_batch_with_bytes(doc, budget, usize::MAX)
+    }
+
+    /// Applies items until either `budget` instances or `byte_budget` payload
+    /// bytes have been applied (always making progress with at least one item).
+    /// Returns what was applied, for the log (creates inside a new folder are
+    /// folded into its line).
+    pub fn apply_batch_with_bytes(
+        &mut self,
+        doc: &mut Document,
+        budget: usize,
+        byte_budget: usize,
+    ) -> Vec<Applied> {
         let mut out = Vec::new();
-        let mut used = 0;
+        let mut used = 0usize;
+        let mut used_bytes = 0usize;
         let mut sets: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
+        let max_inst = budget.max(1);
+        let max_bytes = byte_budget.max(1);
         while let Some(item) = self.items.front() {
-            let weight = match item {
-                Queued::Create { snap, .. } => count(snap),
-                _ => 1,
+            let (weight, item_bytes) = match item {
+                Queued::Create { snap, .. } => (count(snap), snap_payload_bytes(snap)),
+                Queued::Set { prop, value, .. } => (1, 32 + prop.len() + variant_payload_bytes(value)),
+                Queued::SetRef { prop, .. } => (0, 32 + prop.len()),
+                Queued::Delete { .. } => (1, 24),
             };
-            if used > 0 && used + weight > budget.max(1) {
+            if used > 0 && (used + weight > max_inst || used_bytes + item_bytes > max_bytes) {
                 break;
             }
             used += weight;
+            used_bytes += item_bytes;
             self.sent += weight;
             match self.items.pop_front().unwrap() {
                 Queued::Set { r, prop, value, file } => {
@@ -534,11 +778,24 @@ impl LiveQueue {
                     out.push(Applied { path: tree::path(doc, r), what, file, source_set: source, refs: vec![r], error: None });
                     sets.push((r, ustr(&prop), value));
                 }
+                Queued::SetRef { owner, prop, target } => {
+                    let resolve = |t: Target| match t {
+                        Target::Ref(r) => Some(r),
+                        Target::Made(i) => self.made.get(i).copied().flatten(),
+                    };
+                    if let (Some(owner_ref), Some(target_ref)) = (resolve(owner), resolve(target)) {
+                        if doc.dom.get_by_ref(owner_ref).is_some() && doc.dom.get_by_ref(target_ref).is_some() {
+                            self.touched.push(owner_ref);
+                            sets.push((owner_ref, ustr(&prop), Variant::Ref(target_ref)));
+                        }
+                    }
+                }
                 Queued::Delete { r, why, file } => {
                     let path = tree::path(doc, r);
                     let refs = doc.subtree(r);
                     let n = refs.len();
                     self.touched.extend(refs.iter().copied());
+                    self.deleted_refs.extend(refs.iter().copied());
                     let gone = doc.remove(&[r]);
                     let what = format!("deleted ({n} instance(s){})", if why == Why::Unknown { ", no file describes it" } else { ", its file is gone" });
                     out.push(Applied { path, what, file, source_set: None, refs, error: (gone == 0).then(|| "it couldn't be deleted".into()) });
@@ -555,12 +812,18 @@ impl LiveQueue {
                     let path = child_path(doc, parent, &snap.name);
                     let mut refs = Vec::new();
                     if let Some(old) = replace {
-                        refs.extend(doc.subtree(old));
+                        let old_sub = doc.subtree(old);
+                        self.deleted_refs.extend(old_sub.iter().copied());
+                        refs.extend(old_sub);
                         doc.remove(&[old]);
                     }
+                    let origin = snap.origin.clone();
                     match create(doc, parent, &snap) {
                         Ok(r) => {
                             self.made[slot] = Some(r);
+                            if let Some(o) = origin {
+                                self.created_origins.push((r, o));
+                            }
                             refs.extend(doc.subtree(r));
                             self.touched.extend(refs.iter().copied());
                             if top {
@@ -817,5 +1080,179 @@ mod tests {
         assert!(again.is_empty(), "{:?}", kinds(&f.doc, &again));
         assert!(tree::resolve(&f.doc, "ServerScriptService.Game.Lib.Sub2.M11").is_ok());
         let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn stress_1000_instances_with_nested_packages_and_byte_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-filesync-stress1k-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Packages")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages")).unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages/init.meta.json"),
+            r#"{"ignoreUnknownInstances": true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages/GoodSignal.lua"),
+            "return {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{
+              "name": "Stress1K",
+              "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {
+                  "$path": "src/ReplicatedStorage",
+                  "Packages": { "$path": "Packages" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        // Create 20 groups × 50 scripts = 1,000 ModuleScripts (~4 KiB each in group 0 to exercise byte budgeting).
+        let big_body = "-- stress payload line\n".repeat(200);
+        for g in 0..20 {
+            let group_dir = dir.join(format!("Packages/Group{g:02}"));
+            std::fs::create_dir_all(&group_dir).unwrap();
+            for i in 0..50 {
+                let body = if g == 0 {
+                    format!("{big_body}return {i}\n")
+                } else {
+                    format!("return {g} * 100 + {i}\n")
+                };
+                std::fs::write(group_dir.join(format!("Mod{i:02}.luau")), body).unwrap();
+            }
+        }
+
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let tree = read(&dir);
+        let p = plan(&doc, &tree, &Scope::All, &HashMap::new(), ALL_IN);
+        let mut q = LiveQueue::new(p);
+        assert!(q.total >= 1020, "expected >=1020 items, got {}", q.total);
+
+        let mut batches = 0usize;
+        let mut byte_limited_batches = 0usize;
+        while !q.is_done() {
+            let before = q.sent;
+            let out = q.apply_batch_with_bytes(&mut doc, 40, 16 * 1024);
+            let sent_now = q.sent - before;
+            assert!(sent_now <= 40, "instance budget exceeded: {sent_now}");
+            if sent_now < 40 && !q.is_done() {
+                byte_limited_batches += 1;
+            }
+            assert!(
+                out.iter().all(|a| a.error.is_none()),
+                "errors: {:?}",
+                out.iter().filter_map(|a| a.error.as_deref()).collect::<Vec<_>>()
+            );
+            batches += 1;
+        }
+        assert!(byte_limited_batches > 0, "expected large scripts to trigger byte budget");
+        assert!(batches > 25, "expected many batches, got {batches}");
+
+        // Nested Packages folders must be Folders, never the Packages service.
+        let pkgs = tree::resolve(&doc, "ReplicatedStorage.Packages").unwrap();
+        assert_eq!(doc.class_of(pkgs).unwrap().as_str(), "Folder");
+        let icon_pkgs = tree::resolve(&doc, "ReplicatedStorage.TopbarPlus.Icon.Packages").unwrap();
+        assert_eq!(doc.class_of(icon_pkgs).unwrap().as_str(), "Folder");
+        assert!(tree::resolve(&doc, "ReplicatedStorage.Packages.Group19.Mod49").is_ok());
+
+        // Zero drift after streaming completes.
+        let again = plan(&doc, &tree, &Scope::All, &HashMap::new(), ALL_IN);
+        assert!(again.is_empty(), "{:?}", kinds(&doc, &again));
+
+        // Rapid churn: edit, rename, delete, recreate.
+        let map = match_map(&doc, &tree);
+        std::fs::write(dir.join("Packages/Group00/Mod00.luau"), "return 'edited'\n").unwrap();
+        std::fs::rename(
+            dir.join("Packages/Group00/Mod01.luau"),
+            dir.join("Packages/Group00/Mod01Renamed.luau"),
+        )
+        .unwrap();
+        std::fs::remove_file(dir.join("Packages/Group00/Mod02.luau")).unwrap();
+        let tree2 = read(&dir);
+        let p2 = plan(&doc, &tree2, &Scope::All, &map, ALL_IN);
+        let mut q2 = LiveQueue::new(p2);
+        while !q2.is_done() {
+            let out = q2.apply_batch_with_bytes(&mut doc, 40, 16 * 1024);
+            assert!(out.iter().all(|a| a.error.is_none()));
+        }
+        let m0 = tree::resolve(&doc, "ReplicatedStorage.Packages.Group00.Mod00").unwrap();
+        assert_eq!(doc.prop(m0, "Source"), Some(Variant::String("return 'edited'\n".into())));
+        assert!(tree::resolve(&doc, "ReplicatedStorage.Packages.Group00.Mod01").is_err());
+        assert!(tree::resolve(&doc, "ReplicatedStorage.Packages.Group00.Mod01Renamed").is_ok());
+        assert!(tree::resolve(&doc, "ReplicatedStorage.Packages.Group00.Mod02").is_err());
+        let again2 = plan(&doc, &tree2, &Scope::All, &match_map(&doc, &tree2), ALL_IN);
+        assert!(again2.is_empty(), "{:?}", kinds(&doc, &again2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_queue_splits_rbxm_model_and_resolves_internal_refs_across_batches() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-filesync-model-split-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{"name": "M", "tree": {"$className": "DataModel", "Workspace": {"$path": "src"}}}"#,
+        )
+        .unwrap();
+
+        // Build a 4-instance model with internal Ref properties (PrimaryPart, Part0, Part1).
+        let mut model_dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = model_dom.root_ref();
+        let rig = model_dom.insert(root, InstanceBuilder::new("Model").with_name("Rig"));
+        let p0 = model_dom.insert(rig, InstanceBuilder::new("Part").with_name("RootPart"));
+        let p1 = model_dom.insert(rig, InstanceBuilder::new("Part").with_name("Torso"));
+        let joint = model_dom.insert(p0, InstanceBuilder::new("Motor6D").with_name("Waist"));
+        model_dom
+            .get_by_ref_mut(rig)
+            .unwrap()
+            .properties
+            .insert(ustr("PrimaryPart"), Variant::Ref(p0));
+        let j = model_dom.get_by_ref_mut(joint).unwrap();
+        j.properties.insert(ustr("Part0"), Variant::Ref(p0));
+        j.properties.insert(ustr("Part1"), Variant::Ref(p1));
+        let mut rbxm = Vec::new();
+        rustudio_core::doc::binary_to_writer(&mut rbxm, &model_dom, &[rig]).unwrap();
+        std::fs::write(dir.join("src/Rig.rbxm"), rbxm).unwrap();
+
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let tree = read(&dir);
+        let p = plan(&doc, &tree, &Scope::All, &HashMap::new(), ALL_IN);
+        let mut q = LiveQueue::new(p);
+        assert_eq!(q.total, 4, "model should expand into 4 per-instance create items");
+
+        let mut batches = 0usize;
+        while !q.is_done() {
+            let out = q.apply_batch_with_bytes(&mut doc, 2, usize::MAX);
+            assert!(out.iter().all(|a| a.error.is_none()));
+            batches += 1;
+        }
+        assert!(batches >= 2, "expected model to span multiple batches, got {batches}");
+
+        let new_rig = tree::resolve(&doc, "Workspace.Rig").unwrap();
+        let new_p0 = tree::resolve(&doc, "Workspace.Rig.RootPart").unwrap();
+        let new_p1 = tree::resolve(&doc, "Workspace.Rig.Torso").unwrap();
+        let new_joint = tree::resolve(&doc, "Workspace.Rig.RootPart.Waist").unwrap();
+        assert_eq!(doc.prop(new_rig, "PrimaryPart"), Some(Variant::Ref(new_p0)));
+        assert_eq!(doc.prop(new_joint, "Part0"), Some(Variant::Ref(new_p0)));
+        assert_eq!(doc.prop(new_joint, "Part1"), Some(Variant::Ref(new_p1)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

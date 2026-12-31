@@ -205,6 +205,14 @@ pub struct WgpuSetupCreateNew {
     /// Configuration passed on device request, given an adapter
     pub device_descriptor:
         Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>,
+
+    /// Optional runtime health probe run after initializing an Android primary
+    /// backend (e.g. a 16x16 offscreen 3D Reverse-Z render check on GLES). If
+    /// it returns `Err(reason)`, Android falls back to the alternate backend on
+    /// the same launch instead of presenting a silently blank 3D viewport.
+    pub android_device_probe: Option<
+        Arc<dyn Fn(&wgpu::Adapter, &wgpu::Device, &wgpu::Queue) -> Result<(), String> + Send + Sync>,
+    >,
 }
 
 impl WgpuSetupCreateNew {
@@ -275,6 +283,8 @@ impl WgpuSetupCreateNew {
                     ..Default::default()
                 }
             }),
+
+            android_device_probe: None,
         }
     }
 }
@@ -294,6 +304,7 @@ impl Clone for WgpuSetupCreateNew {
             power_preference: self.power_preference,
             native_adapter_selector: self.native_adapter_selector.clone(),
             device_descriptor: Arc::clone(&self.device_descriptor),
+            android_device_probe: self.android_device_probe.clone(),
         }
     }
 }
@@ -306,6 +317,7 @@ impl core::fmt::Debug for WgpuSetupCreateNew {
             power_preference,
             native_adapter_selector,
             device_descriptor: _,
+            android_device_probe,
         } = self;
         f.debug_struct("WgpuSetupCreateNew")
             .field("instance_descriptor", instance_descriptor)
@@ -315,6 +327,7 @@ impl core::fmt::Debug for WgpuSetupCreateNew {
                 "native_adapter_selector",
                 &native_adapter_selector.is_some(),
             )
+            .field("android_device_probe", &android_device_probe.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -870,6 +870,12 @@ pub(super) struct Guest {
 }
 
 impl Guest {
+    /// Whether delegated bodies are pending or active, so the guest needs its
+    /// mirror's collider world.
+    pub(super) fn needs_world(&self) -> bool {
+        !self.pending.is_empty() || !self.active.is_empty()
+    }
+
     pub(super) fn deliver_with_mirror(
         &mut self,
         s: &mut PlaySession,
@@ -1043,7 +1049,7 @@ impl Guest {
         });
     }
 
-    pub(super) fn send(&mut self, s: &mut PlaySession, link: &Link) -> Result<(), String> {
+    pub(super) fn send(&mut self, s: &mut PlaySession, link: &GuestLink) -> Result<(), String> {
         if self.active.is_empty() && self.waiting.is_empty() {
             return Ok(());
         }
@@ -1051,6 +1057,7 @@ impl Guest {
             return Ok(());
         };
         let mut states = Vec::new();
+        let mut wake_host = false;
         self.check_waiting(doc, &mut states);
         let writes = s
             .client
@@ -1086,6 +1093,11 @@ impl Guest {
                             .zip(extra.iter())
                             .any(|(eb, &s)| Some(s) != eb.last);
                     if changed {
+                        let impulse_edge = match active.primary.last {
+                            None => primary.linear.length_squared() > 0.25,
+                            Some(prev) => (primary.linear - prev.linear).length_squared() > 0.25,
+                        };
+                        wake_host |= impulse_edge;
                         active.primary.last = Some(primary);
                         let mut extra_samples = Vec::with_capacity(extra.len());
                         for (eb, s) in active.extra_bodies.iter_mut().zip(extra) {
@@ -1149,7 +1161,7 @@ impl Guest {
             }
         });
         for chunk in states.chunks(1024) {
-            link.send(encode(&ToHost::Simulated(chunk.to_vec()))?, false)?;
+            link.send_with_host_wake(ToHost::Simulated(chunk.to_vec()), false, wake_host)?;
         }
         Ok(())
     }

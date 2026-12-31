@@ -74,6 +74,8 @@ impl RunType {
 /// The Insert Object popup (Explorer row "+", Window > Insert Object).
 pub struct InsertPopup {
     pub parent: rbx_dom_weak::types::Ref,
+    /// The Play client `parent` is an instance of (None: the main document).
+    pub client: Option<u64>,
     pub at: egui::Pos2,
     pub query: String,
     pub opened_frame: u64,
@@ -157,6 +159,8 @@ pub struct UiState {
     pub play_server_clicked: bool,
     /// Dock panels to open / close at the end of the frame (None = toggle).
     pub panel_requests: Vec<(Tab, Option<bool>)>,
+    /// Tracks the last applied preference so cleanup only runs on the transition.
+    pub(crate) ai_hidden: bool,
     /// Panels open in the dock last frame (their menu checkmarks).
     pub panels_open: HashSet<&'static str>,
     /// Pop out / dock back / move between panel windows, done at the end
@@ -171,6 +175,10 @@ pub struct UiState {
     pub viewport_group: Vec<Tab>,
     /// Another tab (a script) was in front of the 3D view last frame.
     pub viewport_hidden: bool,
+    /// The Client inspected in Explorer was pinned from its tab's context
+    /// menu, so clicking the Server Viewport leaves it inspected until an
+    /// explicit client/server switch or that client closes.
+    pub play_inspect_pinned: bool,
     /// How the panel windows were shown last frame (`Immediate`: real OS
     /// windows; `EmbeddedWindow`: the backend can't, so inside the main one).
     pub popped_class: Option<egui::ViewportClass>,
@@ -203,6 +211,12 @@ pub struct UiState {
     pub beta_features: Option<crate::beta_features::Dialog>,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
+    /// File > Import Studio Settings… (src/studio_import.rs).
+    pub studio_import: crate::studio_import::ImportDialog,
+    /// Imported Roblox Studio custom tool tabs shown after the built-in ribbon tabs.
+    pub custom_tabs: Vec<crate::studio_import::CustomRibbonTab>,
+    /// Index into `custom_tabs` when an imported custom tool tab is currently active.
+    pub active_custom_tab: Option<usize>,
     /// File > Customize Shortcuts (src/shortcuts.rs).
     pub shortcuts: crate::shortcuts::ShortcutBindings,
     /// File > Manage Addons… (src/addons/ui.rs).
@@ -264,12 +278,14 @@ impl Default for UiState {
             play_server_drawn: false,
             play_server_clicked: false,
             panel_requests: Vec::new(),
+            ai_hidden: false,
             panels_open: HashSet::new(),
             dock_moves: Vec::new(),
             floating_tabs: Vec::new(),
             popped: Vec::new(),
             viewport_group: Vec::new(),
             viewport_hidden: false,
+            play_inspect_pinned: false,
             popped_class: None,
             zoom: default_ui_zoom(),
             desktop_zoom: default_ui_zoom(),
@@ -288,6 +304,9 @@ impl Default for UiState {
             setup_open: false,
             beta_features: None,
             studio_settings: Default::default(),
+            studio_import: Default::default(),
+            custom_tabs: Vec::new(),
+            active_custom_tab: None,
             shortcuts: Default::default(),
             manage_addons: Default::default(),
             theme_customizer: Default::default(),
@@ -332,47 +351,93 @@ impl UiState {
     }
 }
 
+/// Maximum local files/folders kept in `recent.txt` for File > Recent and the
+/// Start Page's Recent Files section (enough to fill two wide rows + Show more).
+pub const MAX_RECENT_FILES: usize = 100;
+
 fn recent_file() -> PathBuf {
     let base = rustudio_core::paths::config();
     base.join("rustudio").join("recent.txt")
 }
 
-fn load_recent() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file())
-        .unwrap_or_default()
-        .lines()
+fn parse_recent_lines(text: &str) -> Vec<PathBuf> {
+    text.lines()
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
-        .take(10)
+        .take(MAX_RECENT_FILES)
         .collect()
 }
 
-/// Remembers an opened file or folder for File > Recent (newest first).
+fn load_recent() -> Vec<PathBuf> {
+    parse_recent_lines(&std::fs::read_to_string(recent_file()).unwrap_or_default())
+}
+
+fn insert_recent(recent: &mut Vec<PathBuf>, p: PathBuf) -> Option<PathBuf> {
+    recent.retain(|r| *r != p);
+    recent.insert(0, p);
+    (recent.len() > MAX_RECENT_FILES).then(|| recent.remove(MAX_RECENT_FILES))
+}
+
+/// Remembers an opened file or folder for File > Recent and the Start Page's
+/// Recent Files section (newest first).
 /// Test runs (RUSTUDIO_NO_RECENT; the harness sets it) don't.
 /// Returns the displaced entry so its cached preview can be discarded.
 pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
         return None;
     }
-    let p = p.to_path_buf();
-    ui.recent.retain(|r| *r != p);
-    ui.recent.insert(0, p);
-    let evicted = (ui.recent.len() > 10).then(|| ui.recent.remove(10));
-    save_recent(ui);
-    evicted
+    update_recent(&mut ui.recent, |recent| insert_recent(recent, p.to_path_buf()))
 }
 
-/// Writes File > Recent (the Start Page's Remove from Recent too).
-pub fn save_recent(ui: &UiState) {
-    if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
-        return;
+pub fn forget_recent(ui: &mut UiState, p: &std::path::Path) {
+    update_recent(&mut ui.recent, |recent| {
+        recent.retain(|r| r != p);
+        None
+    });
+}
+
+fn update_recent(
+    recent: &mut Vec<PathBuf>,
+    edit: impl Fn(&mut Vec<PathBuf>) -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::var_os("RUSTUDIO_NO_RECENT").is_none() {
+        match edit_recent_file(&recent_file(), &edit) {
+            Ok((updated, evicted)) => {
+                *recent = updated;
+                return evicted;
+            }
+            Err(err) => log::warn!("Could not update recent files: {err}"),
+        }
     }
-    let f = recent_file();
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
+    edit(recent)
+}
+
+// Lock a stable sibling because atomic replacement changes the file's inode.
+// Apply only this window's edit to the latest list, including explicit removals.
+#[cfg(not(target_arch = "wasm32"))]
+fn edit_recent_file(
+    path: &std::path::Path,
+    edit: impl Fn(&mut Vec<PathBuf>) -> Option<PathBuf>,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    use std::fs::{self, File};
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
     }
-    let text: String = ui.recent.iter().map(|p| format!("{}\n", p.display())).collect();
-    let _ = std::fs::write(f, text);
+    let lock = File::options().create(true).truncate(false).write(true)
+        .open(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut recent = match fs::read_to_string(path) {
+        Ok(text) => parse_recent_lines(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let evicted = edit(&mut recent);
+    let text: String = recent.iter().map(|p| format!("{}\n", p.display())).collect();
+    crate::autosave::atomic_write_file(path, text.as_bytes())?;
+    Ok((recent, evicted))
 }
 
 /// A menu entry: (label, shortcut, action), a separator, or a submenu.
@@ -414,6 +479,7 @@ pub const FILE: &[M] = &[
     I("Open Configs", "", "open_configs"),
     S,
     I("Studio Settings", "", "studio_settings"),
+    I("Import Studio Settings…", "", "import_studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
     I("Customize Theme…", "", "customize_theme"),
@@ -549,6 +615,10 @@ pub const TEST: &[M] = &[
     I("Stop", "Shift+F5", "stop"),
     I("End Session", "", "end_session"),
     I("Exit Client", "", "exit_client"),
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    S,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    I("Test on Another Device…", "", "test_phone"),
 ];
 
 pub const WINDOW: &[M] = &[
@@ -569,6 +639,9 @@ pub const WINDOW: &[M] = &[
         I("Collision Groups", "", "collision_groups"),
         I("Material", "", "material_manager"),
         I("Material Generator", "", "material_generator"),
+        I("Generate Mesh", "", "generate_mesh"),
+        I("Generate Texture", "", "generate_texture"),
+        I("ReShade Effects", "", "panel_reshade"),
         I("Terrain", "", "terrain_editor"),
     ]),
     Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
@@ -736,6 +809,12 @@ pub fn run_type_key(t: RunType) -> &'static str {
     }
 }
 
+/// The same action IDs feed menus, the palette, and user-remappable shortcuts.
+pub(crate) fn is_ai_action(action: &str) -> bool {
+    matches!(action, "panel_assistant" | "panel_generator" | "material_generator"
+        | "generate_mesh" | "generate_texture")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +884,62 @@ mod tests {
         assert!(ui.sync_zoom_for_mode(false));
         assert!((ui.zoom - 0.72).abs() < 1e-5);
         assert!((ui.mobile_zoom - 1.16).abs() < 1e-5);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recent_files_preserve_concurrent_opens_and_removals() {
+        let dir = std::env::temp_dir().join(format!("rustudio-recent-{}", std::process::id()));
+        let path = dir.join("recent.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "keep\nremove\n").unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let path = &path;
+                scope.spawn(move || {
+                    edit_recent_file(path, |list| insert_recent(list, format!("{i}.rbxl").into())).unwrap();
+                });
+            }
+            edit_recent_file(&path, |list| {
+                list.retain(|p| p != std::path::Path::new("remove"));
+                None
+            }).unwrap();
+        });
+        let list = parse_recent_lines(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(list.len(), 17);
+        assert_eq!(list.last().unwrap(), std::path::Path::new("keep"));
+        for i in 0..16 {
+            assert!(list.contains(&PathBuf::from(format!("{i}.rbxl"))));
+        }
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(edit_recent_file(&path, |_| None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recent_files_keep_more_than_ten_up_to_cap() {
+        let mut recent = Vec::new();
+        for i in 0..MAX_RECENT_FILES {
+            assert_eq!(insert_recent(&mut recent, PathBuf::from(format!("/tmp/place_{i}.rbxl"))), None);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert!(MAX_RECENT_FILES > 25);
+        // Re-opening an existing file moves it to the front without eviction.
+        assert_eq!(insert_recent(&mut recent, PathBuf::from("/tmp/place_5.rbxl")), None);
+        assert_eq!(recent[0], PathBuf::from("/tmp/place_5.rbxl"));
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        // One more distinct file evicts the oldest entry (place_0.rbxl).
+        assert_eq!(
+            insert_recent(&mut recent, PathBuf::from("/tmp/place_extra.rbxl")),
+            Some(PathBuf::from("/tmp/place_0.rbxl"))
+        );
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+
+        let lines: String = (0..(MAX_RECENT_FILES + 5))
+            .map(|i| format!("/tmp/file_{i}.rbxl\n"))
+            .collect();
+        let parsed = parse_recent_lines(&lines);
+        assert_eq!(parsed.len(), MAX_RECENT_FILES);
     }
 }

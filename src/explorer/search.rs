@@ -211,8 +211,13 @@ impl Editor {
         }
         let enter = was_focused && ui.input(|i| i.key_pressed(Key::Enter));
         let painter = ui.painter();
-        painter.rect_filled(field, 6, theme::panel_alt());
-        painter.rect_filled(more, 6, theme::panel_alt());
+        use rustudio_addons::chrome::Role;
+        if !crate::editor_chrome::paint(painter, field, Role::Field) {
+            painter.rect_filled(field, 6, theme::panel_alt());
+        }
+        if !crate::editor_chrome::paint(painter, more, Role::Control) {
+            painter.rect_filled(more, 6, theme::panel_alt());
+        }
         let mut input = field;
         input.min.x += 5.;
         input.max.x = if text.is_empty() {

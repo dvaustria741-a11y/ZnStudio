@@ -18,7 +18,7 @@ where
 {
     std::thread::Builder::new()
         .name(name.to_owned())
-        .spawn(f)
+        .spawn(crate::loading::counted(f))
         .map(|_| ())
         .map_err(|e| format!("failed to spawn thread '{name}': {e}"))
 }

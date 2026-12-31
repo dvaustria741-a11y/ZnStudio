@@ -36,7 +36,8 @@ enum Request {
 enum Reply {
     Experiences(Vec<Experience>),
     Places(Vec<CloudPlace>),
-    Created(Target),
+    /// The new destination, and why it could not be named.
+    Created(Target, Option<String>),
 }
 
 impl Request {
@@ -44,22 +45,22 @@ impl Request {
     fn execute(self, client: Client) -> rustudio_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
-                let (universe, place) = client.create_experience(&name, &description, group)?;
+                let (universe, place, warning) = client.create_experience(&name, &description, group)?;
                 Ok(Reply::Created(Target {
                     universe,
                     place,
                     experience_name: name.clone(),
                     place_name: name,
-                }))
+                }, warning))
             }
             Self::CreatePlace(experience, name) => {
-                let place = client.create_place(experience.id, &name)?;
+                let (place, warning) = client.create_place(experience.id, &name)?;
                 Ok(Reply::Created(Target {
                     universe: experience.id,
                     place,
                     experience_name: experience.name,
                     place_name: name,
-                }))
+                }, warning))
             }
             request => {
                 let api = CloudApi::new(client.session, Default::default(), None);
@@ -87,7 +88,7 @@ impl Request {
     async fn execute_async(self, client: Client) -> rustudio_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
-                let (universe, place) = client
+                let (universe, place, warning) = client
                     .create_experience_async(&name, &description, group)
                     .await?;
                 Ok(Reply::Created(Target {
@@ -95,16 +96,16 @@ impl Request {
                     place,
                     experience_name: name.clone(),
                     place_name: name,
-                }))
+                }, warning))
             }
             Self::CreatePlace(experience, name) => {
-                let place = client.create_place_async(experience.id, &name).await?;
+                let (place, warning) = client.create_place_async(experience.id, &name).await?;
                 Ok(Reply::Created(Target {
                     universe: experience.id,
                     place,
                     experience_name: experience.name,
                     place_name: name,
-                }))
+                }, warning))
             }
             request => {
                 let api = CloudApi::new(client.session, Default::default(), None);
@@ -145,6 +146,8 @@ pub(crate) struct Picker {
     description: String,
     error: Option<String>,
     submitted: Option<(u64, u64)>,
+    /// Why the destination just created has not the name asked for.
+    unnamed: Option<String>,
     worker: Option<Receiver<rustudio_account::Result<Reply>>>,
     creating: bool,
     show_sign_in: bool,
@@ -170,6 +173,7 @@ impl Picker {
             description: String::new(),
             error: None,
             submitted: None,
+            unnamed: None,
             worker: None,
             creating: false,
             show_sign_in: false,
@@ -321,7 +325,8 @@ impl Picker {
                 self.fetch_place_thumbnails(ctx, ids);
                 self.places = Some(rows);
             }
-            Ok(Reply::Created(target)) => {
+            Ok(Reply::Created(target, warning)) => {
+                self.unnamed = warning;
                 let back = match std::mem::replace(&mut self.page, Page::Experiences) {
                     Page::NewPlace(experience) => Page::Places(experience),
                     _ => Page::Experiences,
@@ -532,6 +537,9 @@ impl Editor {
             .unwrap_or_else(|| Picker::new(mode, self.game.doc.id));
         picker.owner = owner;
         let created_target = picker.poll(ctx);
+        if let Some(warning) = picker.unnamed.take() {
+            self.warn(format!("{warning}. Your place goes there; set the name in Experience Settings."));
+        }
         let save_error = self
             .cloud_upload_result()
             .and_then(|result| result.as_ref().err())
@@ -1461,6 +1469,27 @@ mod tests {
             updated: String::new(),
             team_create: Some(true),
         }
+    }
+
+    #[test]
+    fn an_experience_created_without_its_name_is_published_to_and_not_created_again() {
+        let ctx = egui::Context::default();
+        let mut picker = Picker::new(VersionType::Published, 1);
+        picker.page = Page::NewExperience;
+        let (tx, rx) = mpsc::channel();
+        picker.worker = Some(rx);
+        let target = Target {
+            universe: 42,
+            place: 100,
+            experience_name: "Bad name".into(),
+            place_name: "Bad name".into(),
+        };
+        tx.send(Ok(Reply::Created(target, Some("Name rejected".into())))).unwrap();
+        let target = picker.poll(&ctx).expect("the place goes on to the new experience");
+        assert_eq!((target.universe, target.place), (42, 100));
+        assert!(matches!(picker.page, Page::Created { .. }), "Retry uploads there, not to another experience");
+        assert_eq!(picker.unnamed.as_deref(), Some("Name rejected"));
+        assert!(picker.error.is_none());
     }
 
     #[test]

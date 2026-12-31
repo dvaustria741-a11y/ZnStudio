@@ -201,6 +201,44 @@ impl From<&str> for CompileConstant {
 #[cfg(any(feature = "luau", doc))]
 type LibraryMemberConstantMap = HashMap<(String, String), CompileConstant>;
 
+/// rustudio: the bytecode of sources compiled before, shared by every clone of
+/// the [`Compiler`] it was given to ([`Compiler::set_memo`]) and so by every VM
+/// that compiler is set on. Keyed by the whole source; it never grows past the
+/// byte limit it was made with.
+#[cfg(any(feature = "luau", doc))]
+#[cfg_attr(docsrs, doc(cfg(feature = "luau")))]
+#[derive(Clone, Debug)]
+pub struct BytecodeMemo(std::sync::Arc<std::sync::Mutex<MemoEntries>>);
+
+#[cfg(any(feature = "luau", doc))]
+#[derive(Debug)]
+struct MemoEntries {
+    compiled: HashMap<Box<[u8]>, std::sync::Arc<[u8]>>,
+    room: usize,
+}
+
+#[cfg(any(feature = "luau", doc))]
+impl BytecodeMemo {
+    /// A memo that keeps at most `limit` bytes of sources and bytecode.
+    pub fn new(limit: usize) -> Self {
+        let entries = MemoEntries { compiled: HashMap::new(), room: limit };
+        Self(std::sync::Arc::new(std::sync::Mutex::new(entries)))
+    }
+
+    fn get(&self, source: &[u8]) -> Option<std::sync::Arc<[u8]>> {
+        self.0.lock().ok()?.compiled.get(source).cloned()
+    }
+
+    fn insert(&self, source: &[u8], bytecode: &[u8]) {
+        let Ok(mut entries) = self.0.lock() else { return };
+        if let Some(room) = entries.room.checked_sub(source.len() + bytecode.len()) {
+            if entries.compiled.insert(source.into(), bytecode.into()).is_none() {
+                entries.room = room;
+            }
+        }
+    }
+}
+
 /// Luau compiler
 #[cfg(any(feature = "luau", doc))]
 #[cfg_attr(docsrs, doc(cfg(feature = "luau")))]
@@ -218,6 +256,7 @@ pub struct Compiler {
     libraries_with_known_members: Vec<String>,
     library_constants: Option<LibraryMemberConstantMap>,
     disabled_builtins: Vec<String>,
+    memo: Option<BytecodeMemo>,
 }
 
 #[cfg(any(feature = "luau", doc))]
@@ -245,6 +284,7 @@ impl Compiler {
             libraries_with_known_members: Vec::new(),
             library_constants: None,
             disabled_builtins: Vec::new(),
+            memo: None,
         }
     }
 
@@ -392,10 +432,29 @@ impl Compiler {
         self
     }
 
+    /// rustudio: looks sources up in `memo` before compiling them. Set it last:
+    /// it must only be shared by compilers with the same options.
+    #[must_use]
+    pub fn set_memo(mut self, memo: BytecodeMemo) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
     /// Compiles the `source` into bytecode.
     ///
     /// Returns [`Error::SyntaxError`] if the source code is invalid.
     pub fn compile(&self, source: impl AsRef<[u8]>) -> Result<Vec<u8>> {
+        let source = source.as_ref();
+        let Some(memo) = self.memo.as_ref() else { return self.compile_new(source) };
+        if let Some(bytecode) = memo.get(source) {
+            return Ok(bytecode.to_vec());
+        }
+        let bytecode = self.compile_new(source)?;
+        memo.insert(source, &bytecode);
+        Ok(bytecode)
+    }
+
+    fn compile_new(&self, source: &[u8]) -> Result<Vec<u8>> {
         #[cfg(feature = "luau-jit")]
         crate::luau::init_jit_flags();
 
@@ -488,7 +547,7 @@ impl Compiler {
                 options.libraryMemberConstantCallback = Some(library_member_constant_callback);
             }
             options.disabledBuiltins = disabled_builtins_ptr;
-            ffi::luau_compile(source.as_ref(), options)
+            ffi::luau_compile(source, options)
         };
 
         if bytecode.first() == Some(&0) {

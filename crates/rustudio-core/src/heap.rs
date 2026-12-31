@@ -54,7 +54,8 @@ pub fn trim() {
     }
 }
 
-/// Runs [`trim`] on a background thread (at most one in flight at a time).
+/// Runs [`trim`] on a background thread (one at a time; asked for again
+/// meanwhile, it runs once more, for what was freed after it had begun).
 /// `malloc_trim(0)`, `mallopt(M_PURGE_ALL, 0)`, and
 /// `malloc_zone_pressure_relief(NULL, 0)` walk allocator arenas/zones
 /// synchronously and can stall the main thread for tens of ms whenever a burst
@@ -67,19 +68,45 @@ pub fn trim_async() {
         target_os = "macos",
     ))]
     {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static RUNNING: AtomicBool = AtomicBool::new(false);
-        if RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 0: none runs, 1: one runs, 2: one runs and another is wanted
+        static RUNS: AtomicU8 = AtomicU8::new(0);
+        let asked = |runs: u8| Some((runs + 1).min(2));
+        if RUNS.fetch_update(Ordering::AcqRel, Ordering::Acquire, asked).is_ok_and(|runs| runs > 0) {
             return;
         }
         let spawned = std::thread::Builder::new()
             .name("rustudio-heap-trim".into())
-            .spawn(|| {
+            .spawn(|| loop {
                 trim();
-                RUNNING.store(false, Ordering::Release);
+                if RUNS.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    return;
+                }
             });
         if spawned.is_err() {
-            RUNNING.store(false, Ordering::Release);
+            RUNS.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// [`trim_async`] for what a stopped Play freed, once the editor is back: a
+/// trim holds the allocator's locks, and the editor's first frame after Stop,
+/// which rebuilds the scene, waited for it.
+pub fn trim_after_stop() {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static IS_ASKED: AtomicBool = AtomicBool::new(false);
+        if IS_ASKED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wait = || {
+            std::thread::sleep(crate::mech::TRIM_AFTER_STOP);
+            IS_ASKED.store(false, Ordering::Release);
+            trim_async();
+        };
+        if std::thread::Builder::new().name("rustudio-heap-wait".into()).spawn(wait).is_err() {
+            IS_ASKED.store(false, Ordering::Release);
         }
     }
 }

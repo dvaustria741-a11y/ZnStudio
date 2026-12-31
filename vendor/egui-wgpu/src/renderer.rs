@@ -325,6 +325,10 @@ pub struct Renderer {
     next_user_texture_id: u64,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
+    /// rustudio: shared GPU mipmap generator for textures with `TextureOptions::mipmap_mode`.
+    mipgen: crate::mipgen::MipGenerator,
+    pending_mips: Vec<crate::mipgen::MipJob>,
+
     options: RendererOptions,
 
     /// Storage for resources shared with all invocations of [`CallbackTrait`]'s methods.
@@ -543,6 +547,8 @@ impl Renderer {
             retired_textures_prev: Vec::new(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
+            mipgen: crate::mipgen::MipGenerator::new(device),
+            pending_mips: Vec::new(),
             options,
             callback_resources: CallbackResources::default(),
         }
@@ -1032,14 +1038,22 @@ impl Renderer {
             // allocate a new texture
             let (texture, upload_data, upload_w, upload_h) = {
                 profiling::scope!("create_texture");
-                let usage = wgpu::TextureUsages::TEXTURE_BINDING
+                let mip_level_count = if image_delta.options.mipmap_mode.is_some() {
+                    crate::mipgen::mip_level_count(width, height)
+                } else {
+                    1
+                };
+                let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_DST
                     | wgpu::TextureUsages::COPY_SRC;
+                if mip_level_count > 1 {
+                    usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+                }
                 let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
                 let t = device.create_texture(&wgpu::TextureDescriptor {
                     label,
                     size,
-                    mip_level_count: 1,
+                    mip_level_count,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -1179,6 +1193,22 @@ impl Renderer {
 
         if origin.x + width <= texture.width() && origin.y + height <= texture.height() {
             queue_write_data_to_texture(&texture, origin);
+            if texture.mip_level_count() > 1 {
+                let mode = if crate::mipgen::is_straight_alpha(id) {
+                    crate::mipgen::MipMode::StraightSrgb
+                } else {
+                    crate::mipgen::MipMode::PremulSrgb
+                };
+                let dirty = image_delta
+                    .pos
+                    .map(|_| [origin.x, origin.y, origin.x + width, origin.y + height]);
+                self.pending_mips.push(crate::mipgen::MipJob {
+                    texture: texture.clone(),
+                    array_layer: 0,
+                    mode,
+                    dirty,
+                });
+            }
         } else {
             log::warn!(
                 "egui_wgpu: skipping out-of-bounds partial write to {id:?} ({}+{}x{}+{} > {}x{})",
@@ -1208,16 +1238,43 @@ impl Renderer {
                 options: Some(image_delta.options),
             },
         );
-        #[cfg(target_arch = "wasm32")]
         if let Some(old_tex) = replaced.and_then(|t| t.texture) {
+            self.pending_mips.retain(|job| job.texture != old_tex);
+            #[cfg(target_arch = "wasm32")]
             self.retired_textures.push(old_tex);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = replaced;
+    }
+
+    /// rustudio: encodes all queued GPU mipmap generation jobs into `encoder`.
+    pub fn encode_pending_mips(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        for job in self.pending_mips.drain(..) {
+            self.mipgen.encode_job(device, encoder, &job, None);
+        }
+    }
+
+    /// rustudio: submits any queued GPU mipmap generation jobs immediately.
+    pub fn flush_pending_mips(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_mips.is_empty() {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("egui gpu mipgen flush"),
+        });
+        self.encode_pending_mips(device, &mut enc);
+        queue.submit([enc.finish()]);
     }
 
     pub fn free_texture(&mut self, id: &epaint::TextureId) {
+        crate::mipgen::unmark_straight_alpha(*id);
         if let Some(texture) = self.textures.remove(id).and_then(|t| t.texture) {
+            self.pending_mips.retain(|job| job.texture != texture);
             texture.destroy();
         }
     }
@@ -1228,6 +1285,21 @@ impl Renderer {
     /// [`epaint::Context::load_texture`](https://docs.rs/egui/latest/egui/struct.Context.html#method.load_texture).
     pub fn texture(&self, id: &epaint::TextureId) -> Option<&Texture> {
         self.textures.get(id)
+    }
+
+    /// Runs a callback with mutable access to `callback_resources` and a
+    /// read-only `TextureLookup` over egui's uploaded textures (used to
+    /// composite offscreen world-GUI `CanvasGroup` targets before the 3D world
+    /// GUI pass runs).
+    pub fn with_callback_textures<R>(
+        &mut self,
+        f: impl FnOnce(&mut CallbackResources, &TextureLookup<'_>) -> R,
+    ) -> R {
+        let lookup = TextureLookup {
+            textures: &self.textures,
+            layout: &self.texture_bind_group_layout,
+        };
+        f(&mut self.callback_resources, &lookup)
     }
 
     /// Registers a [`wgpu::Texture`] with a [`epaint::TextureId`].
@@ -1385,6 +1457,7 @@ impl Renderer {
         screen_descriptor: &ScreenDescriptor,
     ) -> Vec<wgpu::CommandBuffer> {
         profiling::function_scope!();
+        self.encode_pending_mips(device, encoder);
         #[cfg(target_arch = "wasm32")]
         {
             // Destroy textures retired in the *previous* frame (not this frame's
@@ -1644,12 +1717,17 @@ fn create_sampler(
         epaint::textures::TextureWrapMode::Repeat => wgpu::AddressMode::Repeat,
         epaint::textures::TextureWrapMode::MirroredRepeat => wgpu::AddressMode::MirrorRepeat,
     };
+    let mipmap_filter = match options.mipmap_mode {
+        Some(epaint::textures::TextureFilter::Linear) => wgpu::MipmapFilterMode::Linear,
+        _ => wgpu::MipmapFilterMode::Nearest,
+    };
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(&format!(
-            "egui sampler (mag: {mag_filter:?}, min {min_filter:?})"
+            "egui sampler (mag: {mag_filter:?}, min {min_filter:?}, mip {mipmap_filter:?})"
         )),
         mag_filter,
         min_filter,
+        mipmap_filter,
         address_mode_u: address_mode,
         address_mode_v: address_mode,
         ..Default::default()
@@ -1719,7 +1797,7 @@ impl ScissorRect {
 /// `BrowserWebGpu`'s `GPUDevice.popErrorScope()` returns an async JS Promise
 /// that cannot resolve while the main thread blocks — so poll once and return
 /// `None` if pending instead of spinning forever.
-fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+pub(crate) fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     let mut fut = std::pin::pin!(scope.pop());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     #[cfg(target_arch = "wasm32")]

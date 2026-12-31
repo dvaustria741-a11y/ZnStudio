@@ -1,6 +1,5 @@
 //! Per-DataModel EditableService accounting. The renderer's image store also
 //! contains video frames and other worlds, so its size cannot answer this.
-//! Studio 0.750 evidence and feature switches in .
 use super::*;
 use rustudio_core::{client_flags::Flags, engine_flags::engine_variable};
 
@@ -18,7 +17,7 @@ impl Rates {
             flags
                 .and_then(|f| f.int(name, place))
                 .or_else(|| engine_variable(name)?.parse().ok())
-                .expect("editable budget flag in engine-flag-defaults.json")
+                .expect("editable budget default")
         };
         let int = |name| setting(name).max(0) as u64;
         let flag = |name| {

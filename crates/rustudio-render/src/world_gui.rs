@@ -1582,6 +1582,9 @@ pub struct WorldGuiPass {
     // Keep their uniforms separate for wasm's direct queue.write_buffer.
     tone_buf: [wgpu::Buffer; 2],
     staging: wgpu::util::StagingBelt,
+    /// Use `queue.write_buffer` directly instead of `StagingBelt` (`wasm32`
+    /// WebKit and legacy PowerVR Rogue Vulkan drivers).
+    direct_queue: bool,
     /// The sun's shadow cascades (sun_shadow.rs): the EVSM atlas.
     pub sun_atlas: wgpu::TextureView,
     sun_sampler: wgpu::Sampler,
@@ -1593,9 +1596,13 @@ pub struct WorldGuiPass {
     pub gui_lighting: GuiLighting,
     pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     depth_binding: [Option<DepthBinding>; 2],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// For images with `ResampleMode` Pixelated: nearest neighbour at any
+    /// size, as Roblox documents it, so without a mip copy.
+    sampler_nearest: wgpu::Sampler,
     /// Repeating, for beams' and trails' tiled textures (round 25).
     sampler_wrap: wgpu::Sampler,
     /// Effects' textures with mip levels (Studio samples particle, beam and
@@ -1608,9 +1615,9 @@ pub struct WorldGuiPass {
     mips_making: std::collections::HashMap<wgpu::Texture, (std::sync::mpsc::Receiver<(wgpu::Texture, wgpu::TextureView)>, usize)>,
     /// they may be destroyed).
     mips_release: std::collections::VecDeque<(wgpu::Texture, bool)>,
+    mip_copy_pipeline: wgpu::RenderPipeline,
     mip_pipeline: wgpu::RenderPipeline,
     mip_bgl: wgpu::BindGroupLayout,
-    mip_sampler: wgpu::Sampler,
     sampler_mip: wgpu::Sampler,
     sampler_mip_wrap: wgpu::Sampler,
     frame: u64,
@@ -1889,35 +1896,97 @@ fn fill_existing(
     }
 }
 
-/// Downsamples one mip level into the next (each texel the average of the
-/// 2 × 2 under it: a bilinear tap at their shared corner).
+/// Copies level 0 (`fs_copy`) or downsamples one mip level into the next
+/// (`fs_down`: premultiplied sRGB -> linear -> NPOT polyphase box -> premultiplied sRGB).
+/// Used only for 1-mip dynamic sources such as the egui font atlas or native
+/// 3D render targets; static GUI and FX textures already carry native GPU
+/// mipmaps from `egui-wgpu`.
 const MIP_SHADER: &str = r#"
 @group(0) @binding(0) var src: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
 @vertex
-fn vs(@builtin(vertex_index) i: u32) -> VOut {
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var o: VOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-    o.uv = vec2<f32>(p.x, 1.0 - p.y);
-    return o;
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
+
+struct AxisTaps { idx: vec3<i32>, w: vec3<f32>, count: i32 }
+
+fn axis_taps(dst_i: i32, src_len: i32, dst_len: i32) -> AxisTaps {
+    if src_len <= 1 {
+        return AxisTaps(vec3<i32>(0, 0, 0), vec3<f32>(1.0, 0.0, 0.0), 1);
+    }
+    if (src_len & 1) == 0 {
+        return AxisTaps(vec3<i32>(dst_i * 2, dst_i * 2 + 1, 0), vec3<f32>(0.5, 0.5, 0.0), 2);
+    }
+    let n = f32(dst_len);
+    let s = f32(src_len);
+    let fi = f32(dst_i);
+    return AxisTaps(
+        vec3<i32>(dst_i * 2, dst_i * 2 + 1, dst_i * 2 + 2),
+        vec3<f32>((n - fi) / s, n / s, (fi + 1.0) / s),
+        3,
+    );
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let s = max(c, vec3<f32>(0.0));
+    let lo = s / 12.92;
+    let hi = pow((s + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, s <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let l = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = l * 12.92;
+    let hi = 1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, l <= vec3<f32>(0.0031308));
+}
+
 @fragment
-fn fs(in: VOut) -> @location(0) vec4<f32> {
-    return textureSampleLevel(src, samp, in.uv, 0.0);
+fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), src_size - vec2<i32>(1));
+    return textureLoad(src, p, 0);
+}
+
+@fragment
+fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let dst_size = max(src_size / 2, vec2<i32>(1));
+    let dst = vec2<i32>(pos.xy);
+    let tx = axis_taps(dst.x, src_size.x, dst_size.x);
+    let ty = axis_taps(dst.y, src_size.y, dst_size.y);
+    var a_sum = 0.0;
+    var rgb_lin_sum = vec3<f32>(0.0);
+    for (var j = 0; j < ty.count; j++) {
+        let wy = ty.w[j];
+        let sy = ty.idx[j];
+        for (var i = 0; i < tx.count; i++) {
+            let w = tx.w[i] * wy;
+            let c = textureLoad(src, vec2<i32>(tx.idx[i], sy), 0);
+            let straight = select(vec3<f32>(0.0), clamp(c.rgb / max(c.a, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), c.a > 1e-6);
+            let lin = srgb_to_linear(straight);
+            let wa = w * c.a;
+            a_sum += wa;
+            rgb_lin_sum += lin * wa;
+        }
+    }
+    let out_lin = select(vec3<f32>(0.0), rgb_lin_sum / max(a_sum, 1e-6), a_sum > 1e-6);
+    return vec4<f32>(linear_to_srgb(out_lin) * a_sum, a_sum);
 }
 "#;
 
 /// Draws `mipped`'s levels from `tex` (level 0 a copy, each next level the
-/// 2 x 2 average of the one before), only inside `dirty` (level-0 texels)
-/// when given, else whole (cleared first).
+/// linear-light premultiplied polyphase average of the one before), only inside
+/// `dirty` (level-0 texels) when given, else whole (cleared first).
+#[allow(clippy::too_many_arguments)]
 fn draw_mips(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::RenderPipeline,
+    copy_pipeline: &wgpu::RenderPipeline,
+    down_pipeline: &wgpu::RenderPipeline,
     bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
     tex: &wgpu::Texture,
     mipped: &wgpu::Texture,
     mut dirty: Option<[u32; 4]>,
@@ -1939,10 +2008,9 @@ fn draw_mips(
         let src = if l == 0 { tex.create_view(&Default::default()) } else { level_view(l - 1) };
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world gui mips"),
-            layout: &bgl,
+            layout: bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             ],
         });
         let dst = level_view(l);
@@ -1971,14 +2039,14 @@ fn draw_mips(
                 pass.set_scissor_rect(l, t, r - l, b - t);
             }
         }
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(if l == 0 { copy_pipeline } else { down_pipeline });
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
     }
 }
 
 /// The mip-chain copy `WorldGuiPass` makes of a `width` x `height` egui
-/// texture (every level is drawn when it is first used).
+/// texture (every level is drawn when it is first ).
 pub fn mip_copy_key(width: u32, height: u32) -> egui_wgpu::prewarm::Key {
     egui_wgpu::prewarm::Key {
         width,
@@ -2020,6 +2088,46 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
     let r = upper(rect[2], l, src_x, max_x);
     let b = upper(rect[3], t, src_y, max_y);
     [l, t, r, b]
+}
+
+#[cfg(test)]
+pub(crate) fn gles_shader_source_for_test(storage_buffers: bool) -> String {
+    let mut source = SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d");
+    if !storage_buffers {
+        source = source
+            .replace(
+                "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
+                "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
+                "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
+                "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
+            )
+            .replace(
+                "@group(0) @binding(8) var<storage, read> places: array<Place>;",
+                "@group(0) @binding(8) var<uniform> places: array<Place, 128>;",
+            )
+            .replace(
+                "let n = u32(tone.amb.w);",
+                "let n = min(u32(tone.amb.w), 64u);",
+            )
+            .replace(
+                "let g = glass[glass_idx[list.x + i]];",
+                "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
+            );
+    }
+    format!(
+        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\nconst EVSM_SHADOW_BIAS: f32 = {:?};\nconst EVSM_BLEED_CUT: f32 = {:?};\n{}{source}",
+        rustudio_core::mech::EVSM_POS_EXP,
+        rustudio_core::mech::EVSM_NEG_EXP,
+        rustudio_core::mech::EVSM_SHADOW_BIAS,
+        rustudio_core::mech::EVSM_BLEED_CUT,
+        fx_constants(),
+    )
 }
 
 impl WorldGuiPass {
@@ -2079,74 +2187,80 @@ impl WorldGuiPass {
         } else {
             wgpu::BufferBindingType::Uniform
         };
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut depth_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+            },
+            // The frame's local lights (render.rs lights_buf).
+            wgpu::BindGroupLayoutEntry {
+                binding: 5, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // Effects: the glass in view, and each effect's list of it.
+            wgpu::BindGroupLayoutEntry {
+                binding: 6, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 7, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // SurfaceGuis' placements (SurfacePlace) by slot.
+            wgpu::BindGroupLayoutEntry {
+                binding: 8, visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+            },
+            // Studio LightMapTexture (s6): 3D voxel local light radiance.
+            wgpu::BindGroupLayoutEntry {
+                binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 10, visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                }, count: None,
+            },
+        ];
+        let depth_sampler = gl.then(|| {
+            depth_entries.push(crate::gpu_caps::depth_sampler_layout_entry(11));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui depth"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
-                },
-                // The frame's local lights (render.rs lights_buf).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // Effects: the glass in view, and each effect's list of it.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // SurfaceGuis' placements (SurfacePlace) by slot.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
-                },
-                // Studio LightMapTexture (s6): 3D voxel local light radiance.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D3, multisampled: false }, count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    }, count: None,
-                },
-            ],
+            entries: &depth_entries,
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui texture"),
@@ -2229,6 +2343,11 @@ impl WorldGuiPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // (wgpu's default filters are nearest)
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world gui nearest"),
+            ..Default::default()
+        });
         let sampler_wrap = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world gui wrap"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -2254,47 +2373,57 @@ impl WorldGuiPass {
         };
         let sampler_mip = device.create_sampler(&mip_sampler_desc(false));
         let sampler_mip_wrap = device.create_sampler(&mip_sampler_desc(true));
-        let mip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("world gui mip build"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         let mip_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui mips"),
             source: wgpu::ShaderSource::Wgsl(MIP_SHADER.into()),
         });
-        let mip_bgl = tex_bgl.clone();
+        let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world gui mips"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
         let mip_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world gui mips"),
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world gui mips"),
-            layout: Some(&mip_layout),
-            vertex: wgpu::VertexState {
-                module: &mip_module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &mip_module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
+        let make_mip_pipeline = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world gui mips"),
+                layout: Some(&mip_layout),
+                vertex: wgpu::VertexState {
+                    module: &mip_module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &mip_module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        };
+        let mip_copy_pipeline = make_mip_pipeline("fs_copy");
+        let mip_pipeline = make_mip_pipeline("fs_down");
         // Effects share the scene's read-only depth attachment, sample count
         // and color target. World GUIs still draw into the resolved scene.
         let fx_into = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
@@ -2458,22 +2587,29 @@ impl WorldGuiPass {
             gui_lighting: Default::default(),
             tone_buf,
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
+            direct_queue: cfg!(target_arch = "wasm32"),
             pipeline,
             depth_bgl,
+            depth_sampler,
             depth_binding: [None, None],
             tex_bgl,
             sampler,
+            sampler_nearest,
             sampler_wrap,
             mips: Default::default(),
             mips_making: Default::default(),
             mips_release: Default::default(),
+            mip_copy_pipeline,
             mip_pipeline,
             mip_bgl,
-            mip_sampler,
             sampler_mip,
             sampler_mip_wrap,
             frame: 0,
         }
+    }
+
+    pub fn set_direct_queue(&mut self, direct: bool) {
+        self.direct_queue = direct || cfg!(target_arch = "wasm32");
     }
 
     /// Copy and downsample a texture when its uploaded contents change.
@@ -2632,7 +2768,7 @@ impl WorldGuiPass {
                 }
             }
         };
-        draw_mips(device, encoder, &self.mip_pipeline, &self.mip_bgl, &self.mip_sampler, tex, &mipped, dirty);
+        draw_mips(device, encoder, &self.mip_copy_pipeline, &self.mip_pipeline, &self.mip_bgl, tex, &mipped, dirty);
         if let Some((_, view)) = reuse {
             return view;
         }
@@ -2779,14 +2915,20 @@ impl WorldGuiPass {
         // same one: making the bind groups again each frame was most of
         // this pass's CPU time)
         let mut group = |this: &mut Self, id: egui::TextureId, wrap: bool| -> Option<wgpu::BindGroup> {
-            let (tex, native_gen) = match egui.texture(&id).and_then(|t| t.texture.clone()) {
+            let entry = egui.texture(&id);
+            let nearest = !wrap
+                && entry.and_then(|t| t.options).is_some_and(|o| o.magnification == egui::TextureFilter::Nearest);
+            let (tex, native_gen) = match entry.and_then(|t| t.texture.clone()) {
                 Some(t) => (t, None),
                 None => {
                     let (t, g) = native(id)?;
                     (t, Some(g))
                 }
             };
-            let mipped = tex.size().width.max(tex.size().height) > 1
+            let native_mipped = tex.mip_level_count() > 1;
+            let mipped = !native_mipped
+                && !nearest
+                && tex.size().width.max(tex.size().height) > 1
                 && crate::gpu_caps::world_gui_mips_budget() > 0;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)
@@ -2832,13 +2974,13 @@ impl WorldGuiPass {
                     None => {
                         let (tx, rx) = std::sync::mpsc::channel();
                         let (device, queue) = (device.clone(), rs.queue.clone());
-                        let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
+                        let (copy_pipeline, pipeline, bgl) = (this.mip_copy_pipeline.clone(), this.mip_pipeline.clone(), this.mip_bgl.clone());
                         let source = tex.clone();
                         let need = mip_tex_bytes(&tex);
-                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(rustudio_core::loading::counted(move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                            let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
+                            let (device, queue, copy_pipeline, pipeline, bgl, source, tx) = (device, queue, copy_pipeline, pipeline, bgl, source, tx);
                             let size = source.size();
                             let key = mip_copy_key(size.width, size.height);
                             let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -2857,11 +2999,11 @@ impl WorldGuiPass {
                                 return;
                             }
                             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui mips") });
-                            draw_mips(&device, &mut enc, &pipeline, &bgl, &sampler, &source, &copy, None);
+                            draw_mips(&device, &mut enc, &copy_pipeline, &pipeline, &bgl, &source, &copy, None);
                             queue.submit([enc.finish()]);
                             let view = copy.create_view(&Default::default());
                             let _ = tx.send((copy, view));
-                        });
+                        }));
                         if made.is_ok() {
                             this.mips_making.insert(tex.clone(), (rx, need));
                             return None;
@@ -2870,7 +3012,11 @@ impl WorldGuiPass {
                 }
             }
             let val = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let (view, sampler) = if mipped {
+            let (view, sampler) = if nearest {
+                (tex.create_view(&Default::default()), &this.sampler_nearest)
+            } else if native_mipped {
+                (tex.create_view(&Default::default()), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
+            } else if mipped {
                 (this.mipped(device, encoder, &tex, revision), if wrap { &this.sampler_mip_wrap } else { &this.sampler_mip })
             } else {
                 (tex.create_view(&Default::default()), if wrap { &this.sampler_wrap } else { &this.sampler })
@@ -3087,15 +3233,18 @@ impl WorldGuiPass {
                 *start < *end
             }
         });
-        if self.scratch_draws.is_empty() {
+        if self.scratch_draws.is_empty() || crate::gpu_health::lost().is_some() {
+            self.scratch_draws.clear();
             return None;
         }
         // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
         // `Validation failure.` when a `StagingBelt` encodes multiple
         // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
-        // chunk and schedules `map_buffer_on_submit`. Use `queue.write_buffer`
-        // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
-        let direct_queue = cfg!(target_arch = "wasm32");
+        // chunk and schedules `map_buffer_on_submit`, and PowerVR Rogue /
+        // A/B-Series Vulkan drivers can trip `DeviceLost` on multi-offset
+        // staging copies / `map_async`. Use `queue.write_buffer` directly when
+        // `self.direct_queue` is set.
+        let direct_queue = self.direct_queue;
         let queue = &rs.queue;
         let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else {
             self.scratch_draws.clear();
@@ -3131,25 +3280,32 @@ impl WorldGuiPass {
             if self.depth_binding[slot].as_ref().is_none_or(|cached| {
                 !cached.views.iter().eq(views) || !cached.buffers.iter().eq(buffers)
             }) {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf[slot].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_atlas) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sun_sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sun_grid) },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
+                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
+                ];
+                if let Some(ref depth_sampler) = self.depth_sampler {
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::Sampler(depth_sampler),
+                    });
+                }
                 self.depth_binding[slot] = Some(DepthBinding {
                     views: views.map(Clone::clone),
                     buffers: buffers.map(Clone::clone),
                     group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("world gui depth"),
                         layout: &self.depth_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) },
-                            wgpu::BindGroupEntry { binding: 1, resource: self.tone_buf[slot].as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.sun_atlas) },
-                            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sun_sampler) },
-                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.sun_grid) },
-                            wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
-                            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
-                        ],
+                        entries: &entries,
                     }),
                 });
             }

@@ -1,5 +1,7 @@
 //! Audio engine for Roblox `Sound` instances, built on rodio (symphonia decoders: Ogg Vorbis,
-//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves).
+//! MP3, WAV, FLAC; output through cpal/ALSA, which PipeWire serves). In the browser this is
+//! the mixer and the decoders only: `audio_web.rs` gives it an output and is what the rest
+//! of the program sees as `audio`.
 //!
 //! Every sound is keyed by a caller-chosen `u64` (normally the Sound instance's id). Each key
 //! owns one rodio `Player` connected to a shared mixer. The output device is opened lazily on
@@ -16,13 +18,20 @@
 //! small slack so it does not cut off audio that is still buffered).
 #![allow(dead_code)] // parts of the API are not wired into the app yet
 
-use crate::audio_dsp::{self as dsp, Control, Process, Resample, Settings};
-use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::audio_graph::{graph_channels, GraphFeed};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use crate::audio_graph::TEST_CHANNELS;
+use crate::audio_dsp::{self as dsp, Control, MasterOut, Process, Resample, Settings};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::FRAC_1_SQRT_2;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use rodio::mixer::Mixer;
 use rodio::source::SeekError;
@@ -35,6 +44,17 @@ const OPEN_WAIT: Duration = Duration::from_millis(1500);
 /// the player draining (the real end) normally wins.
 const DEVICE_SLACK: f64 = 0.25;
 const MAX_SPEED: f32 = 100.0;
+
+/// Maximum source duration (seconds) eligible for the decoded-PCM short-sound cache.
+/// Long BGM tracks stay on the streaming decoder path.
+const PCM_CACHE_MAX_SECS: f64 =
+    if cfg!(target_arch = "wasm32") { rustudio_core::mech::AUDIO_WEB_SHORT_SOUND_S } else { 10.0 };
+/// Maximum decoded stereo f32 PCM size per cached sound (~4 MiB ≈ 10.9 s at 48 kHz stereo).
+const PCM_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+/// Total decoded-PCM cache memory budget across all cached short sounds (48 MiB).
+const PCM_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum number of tracked cache entries (decoded + stream-only markers).
+const PCM_CACHE_MAX_ENTRIES: usize = 1024;
 
 /// Roblox volume is linear amplitude (individual properties clamp at the caller).
 pub fn volume_gain(volume: f32) -> f32 {
@@ -173,7 +193,7 @@ struct Ctl {
 
 /// Decoder wrapper whose looping can be switched while it plays (Sound.Looped
 /// is mutable); it stops at the playback region's end and wraps over the loop
-/// region.
+/// region on whole-frame boundaries so stereo channels never swap.
 struct LoopSource {
     inner: Dec,
     bytes: Arc<Vec<u8>>,
@@ -181,8 +201,9 @@ struct LoopSource {
     region: Region,
     /// Interleaved samples from the start of the file.
     pos: u64,
-    /// Samples per second (rate × channels) of this file.
-    per_sec: f64,
+    /// Source sample rate (Hz) and channel count.
+    rate: f64,
+    channels: u64,
 }
 
 impl LoopSource {
@@ -214,7 +235,8 @@ impl Iterator for LoopSource {
             self.region.play_range()
         }
         .map(|r| r.1);
-        if end.is_some_and(|e| self.pos as f64 >= e * self.per_sec) {
+        if end.is_some_and(|e| self.pos >= (e * self.rate).round().max(0.0) as u64 * self.channels)
+        {
             return self.wrap_or_end();
         }
         match self.inner.next() {
@@ -224,6 +246,50 @@ impl Iterator for LoopSource {
             }
             None => self.wrap_or_end(),
         }
+    }
+}
+
+/// Scales mono sources by 1/sqrt(2) before rodio's 1->2 channel duplication,
+/// matching Studio's constant-power mono-to-stereo upmix (instead of +3 dB).
+struct ConstantPowerMono<S> {
+    inner: S,
+    scale: f32,
+}
+
+impl<S: Source> ConstantPowerMono<S> {
+    fn new(inner: S) -> Self {
+        let scale = if inner.channels().get() == 1 {
+            FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        Self { inner, scale }
+    }
+}
+
+impl<S: Source> Iterator for ConstantPowerMono<S> {
+    type Item = rodio::Sample;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|s| s * self.scale)
+    }
+}
+
+impl<S: Source> Source for ConstantPowerMono<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.inner.current_span_len()
+    }
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.inner.try_seek(pos)
     }
 }
 
@@ -250,6 +316,428 @@ impl Source for LoopSource {
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.inner.try_seek(pos)
     }
+}
+
+/// Continuous single-span decoder adapter for eager PCM decoding.
+/// Keeps `current_span_len() == None` so `UniformSourceIterator` does not treat
+/// Ogg Vorbis's initial 0-frame setup packet as end-of-stream, and optionally
+/// stops at an exact sample count (e.g., Ogg Vorbis last granule position).
+struct ContinuousDec {
+    inner: Dec,
+    remaining_samples: Option<usize>,
+}
+
+impl Iterator for ContinuousDec {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(rem) = &mut self.remaining_samples {
+            if *rem == 0 {
+                return None;
+            }
+            *rem -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl Source for ContinuousDec {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Decoded interleaved stereo PCM at [`dsp::RATE`] (48 kHz) shared across
+/// repeated and overlapping plays of short sound effects.
+struct DecodedPcm {
+    samples: Arc<[f32]>,
+    duration_secs: f64,
+}
+
+impl DecodedPcm {
+    fn byte_len(&self) -> usize {
+        self.samples.len().saturating_mul(std::mem::size_of::<f32>())
+    }
+}
+
+#[inline]
+fn time_to_stereo_sample(t: f64) -> usize {
+    if !t.is_finite() || t <= 0.0 {
+        return 0;
+    }
+    let frames = (t * dsp::RATE as f64).round();
+    if frames <= 0.0 {
+        0
+    } else if frames >= (usize::MAX / 2) as f64 {
+        usize::MAX & !1
+    } else {
+        (frames as usize).saturating_mul(2)
+    }
+}
+
+/// Lightweight playback voice reading directly from a shared [`DecodedPcm`]
+/// buffer (zero probe/decoder/resampler setup on cache hit).
+struct PcmLoopSource {
+    samples: Arc<[f32]>,
+    ctl: Arc<Ctl>,
+    pos: usize,
+    play_end: usize,
+    loop_start: usize,
+    loop_end: usize,
+}
+
+impl PcmLoopSource {
+    fn new(pcm: &DecodedPcm, start: f64, ctl: Arc<Ctl>, region: Region) -> Self {
+        let len = pcm.samples.len() & !1;
+        let play_end = region
+            .play_range()
+            .map_or(len, |r| time_to_stereo_sample(r.1))
+            .min(len);
+        let loop_start = region
+            .loop_range()
+            .map_or(0, |r| time_to_stereo_sample(r.0))
+            .min(len);
+        let loop_end = region
+            .loop_range()
+            .map_or(len, |r| time_to_stereo_sample(r.1))
+            .min(len);
+        let pos = time_to_stereo_sample(start).min(len);
+        Self {
+            samples: pcm.samples.clone(),
+            ctl,
+            pos,
+            play_end,
+            loop_start,
+            loop_end,
+        }
+    }
+}
+
+impl Iterator for PcmLoopSource {
+    type Item = rodio::Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // Only check end/wrap on stereo frame boundaries (even sample index) so a live
+        // `Looped` toggle between Left and Right samples never inverts L/R channels.
+        if self.pos & 1 == 0 {
+            let looped = self.ctl.looped.load(Ordering::Relaxed);
+            let end = if looped { self.loop_end } else { self.play_end };
+            if self.pos >= end {
+                if !looped || self.loop_start >= end {
+                    return None;
+                }
+                self.pos = self.loop_start;
+                self.ctl.loops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let s = *self.samples.get(self.pos)?;
+        self.pos += 1;
+        Some(s)
+    }
+}
+
+impl Source for PcmLoopSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(dsp::RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let len = self.samples.len() & !1;
+        self.pos = time_to_stereo_sample(pos.as_secs_f64()).min(len);
+        Ok(())
+    }
+}
+
+/// Content-addressed key for encoded audio buffers (length + 128-bit hash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PcmContentKey {
+    len: usize,
+    h0: u64,
+    h1: u64,
+}
+
+impl PcmContentKey {
+    fn of(bytes: &[u8]) -> Self {
+        // Two independent 64-bit FNV-1a / splitmix passes over 8-byte chunks
+        // for fast, collision-resistant content keying without extra crates.
+        const FNV_OFFSET_0: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_OFFSET_1: u64 = 0x8422_2325_cbf2_9ce4;
+        const PRIME_0: u64 = 0x0000_0100_0000_01b3;
+        const PRIME_1: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut h0 = FNV_OFFSET_0 ^ (bytes.len() as u64);
+        let mut h1 = FNV_OFFSET_1 ^ (bytes.len() as u64).rotate_left(29);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h0 = (h0 ^ word).wrapping_mul(PRIME_0);
+            h1 = (h1.rotate_left(13) ^ word.wrapping_mul(PRIME_1)).wrapping_mul(PRIME_0);
+        }
+        for &b in chunks.remainder() {
+            h0 = (h0 ^ b as u64).wrapping_mul(PRIME_0);
+            h1 = (h1.rotate_left(7) ^ b as u64).wrapping_mul(PRIME_1);
+        }
+        Self {
+            len: bytes.len(),
+            h0,
+            h1,
+        }
+    }
+}
+
+enum PcmCacheEntry {
+    Decoded(Arc<DecodedPcm>),
+    /// Sound exceeds the short-sound duration or byte cap; always stream.
+    StreamOnly,
+}
+
+struct PcmCacheSlot {
+    entry: PcmCacheEntry,
+    bytes_used: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of decoded stereo 48 kHz PCM buffers for short sounds.
+/// Uses a pointer fast-index (`by_ptr`) for O(1) zero-hash lookup on repeated
+/// plays of the same `Arc<Vec<u8>>` and falls back to `PcmContentKey` so
+/// identical bytes in distinct `Arc` allocations still share one PCM buffer.
+struct PcmCache {
+    by_ptr: HashMap<usize, (Weak<Vec<u8>>, PcmContentKey)>,
+    entries: HashMap<PcmContentKey, PcmCacheSlot>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    max_secs: f64,
+    tick: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    evictions: u64,
+    #[cfg(test)]
+    stream_only_marks: u64,
+}
+
+impl PcmCache {
+    fn new() -> Self {
+        Self::with_limits(PCM_CACHE_MAX_BYTES, PCM_CACHE_MAX_ENTRY_BYTES, PCM_CACHE_MAX_SECS)
+    }
+
+    fn with_limits(max_bytes: usize, max_entry_bytes: usize, max_secs: f64) -> Self {
+        Self {
+            by_ptr: HashMap::new(),
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entry_bytes,
+            max_secs,
+            tick: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            evictions: 0,
+            #[cfg(test)]
+            stream_only_marks: 0,
+        }
+    }
+
+    fn content_key(&mut self, bytes: &Arc<Vec<u8>>) -> PcmContentKey {
+        let ptr = Arc::as_ptr(bytes) as usize;
+        if let Some((w, key)) = self.by_ptr.get(&ptr) {
+            if w.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bytes)) {
+                return *key;
+            }
+        }
+        if self.by_ptr.len() >= 512 {
+            self.by_ptr.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        let key = PcmContentKey::of(bytes);
+        self.by_ptr.insert(ptr, (Arc::downgrade(bytes), key));
+        key
+    }
+
+    /// Looks up a previously resolved entry:
+    /// - `Some(Some(pcm))` => cached short sound ready for zero-decode playback
+    /// - `Some(None)` => known oversized sound (skip PCM decode, stream directly)
+    /// - `None` => cache miss
+    fn lookup(&mut self, key: PcmContentKey) -> Option<Option<Arc<DecodedPcm>>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let slot = self.entries.get_mut(&key)?;
+        slot.last_used = tick;
+        match &slot.entry {
+            PcmCacheEntry::Decoded(pcm) => {
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                Some(Some(pcm.clone()))
+            }
+            PcmCacheEntry::StreamOnly => Some(None),
+        }
+    }
+
+    fn insert_decoded(&mut self, key: PcmContentKey, pcm: Arc<DecodedPcm>) {
+        let bytes_used = pcm.byte_len();
+        if bytes_used > self.max_entry_bytes || bytes_used > self.max_bytes {
+            self.insert_stream_only(key);
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+        }
+        self.entries.insert(
+            key,
+            PcmCacheSlot {
+                entry: PcmCacheEntry::Decoded(pcm),
+                bytes_used,
+                last_used: self.tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes_used);
+        self.evict_if_needed(key);
+    }
+
+    fn insert_stream_only(&mut self, key: PcmContentKey) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+        }
+        #[cfg(test)]
+        {
+            self.stream_only_marks += 1;
+        }
+        self.entries.insert(
+            key,
+            PcmCacheSlot {
+                entry: PcmCacheEntry::StreamOnly,
+                bytes_used: 0,
+                last_used: self.tick,
+            },
+        );
+        self.evict_if_needed(key);
+    }
+
+    fn evict_if_needed(&mut self, keep: PcmContentKey) {
+        while self.total_bytes > self.max_bytes || self.entries.len() > PCM_CACHE_MAX_ENTRIES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, slot)| {
+                    **k != keep
+                        && (self.total_bytes <= self.max_bytes || slot.bytes_used > 0)
+                })
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(k, _)| *k);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+                #[cfg(test)]
+                {
+                    self.evictions += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of attempting to decode a short sound into stereo 48 kHz PCM.
+enum DecodeShort {
+    Cached(Arc<DecodedPcm>),
+    /// Sound exceeds the cache cap; carries the untouched decoder when rejected
+    /// from headers alone so the streaming path avoids probing a second time.
+    TooLong(Option<Dec>),
+}
+
+/// Attempts to decode an already-opened [`Dec`] into a stereo [`dsp::RATE`]
+/// [`DecodedPcm`] if it fits within `max_secs` and `max_entry_bytes`.
+fn try_decode_short_pcm(
+    bytes: &Arc<Vec<u8>>,
+    dec: Dec,
+    max_secs: f64,
+    max_entry_bytes: usize,
+) -> Result<DecodeShort, String> {
+    let src_rate = dec.sample_rate().get().max(1) as f64;
+    let src_ch = dec.channels().get().max(1) as usize;
+    let ogg_frames = ogg_vorbis_frames(bytes);
+    let header_secs = if let Some(frames) = ogg_frames {
+        Some(frames as f64 / src_rate)
+    } else {
+        dec.total_duration()
+            .map(|d| (d.as_secs_f64() * src_rate).round() / src_rate)
+    };
+    if header_secs.is_some_and(|s| s > max_secs) {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let max_samples = (max_entry_bytes / std::mem::size_of::<f32>()) & !1;
+    if max_samples < 2 {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let est_samples = header_secs
+        .map(|s| ((s * dsp::RATE as f64).ceil() as usize).saturating_mul(2).min(max_samples))
+        .unwrap_or(0);
+    if header_secs.is_some_and(|s| (s * dsp::RATE as f64 * 2.0) > max_samples as f64 + 64.0) {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let remaining_samples = ogg_frames.map(|f| f.saturating_mul(src_ch));
+    let mut conv = rodio::source::UniformSourceIterator::new(
+        ConstantPowerMono::new(ContinuousDec {
+            inner: dec,
+            remaining_samples,
+        }),
+        ChannelCount::new(2).unwrap(),
+        SampleRate::new(dsp::RATE).unwrap(),
+    );
+    let mut samples = Vec::with_capacity(est_samples);
+    for s in &mut conv {
+        if samples.len() >= max_samples {
+            return Ok(DecodeShort::TooLong(None));
+        }
+        samples.push(s);
+    }
+    // Keep even stereo framing.
+    if samples.len() & 1 != 0 {
+        samples.pop();
+    }
+    if samples.is_empty() {
+        return Err(format!(
+            "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
+            bytes.len(),
+            sniff(bytes)
+        ));
+    }
+    let decoded_secs = (samples.len() / 2) as f64 / dsp::RATE as f64;
+    if decoded_secs > max_secs {
+        return Ok(DecodeShort::TooLong(None));
+    }
+    let duration_secs = header_secs.filter(|s| *s > 0.0).unwrap_or(decoded_secs);
+    Ok(DecodeShort::Cached(Arc::new(DecodedPcm {
+        samples: Arc::from(samples.into_boxed_slice()),
+        duration_secs,
+    })))
 }
 
 /// A stream with its first sample already pulled (to check it plays).
@@ -280,16 +768,27 @@ impl<S: Source> Source for Primed<S> {
     }
 }
 
+/// What the device thread says: a device opened, or there is none (for now).
+pub(crate) type DeviceNews = Result<Mixer, String>;
+
 enum Output {
     /// RUSTUDIO_NO_AUDIO or a test: silent forever.
     Disabled,
     Unopened,
     Opening {
-        rx: Receiver<Result<Mixer, String>>,
+        rx: Receiver<DeviceNews>,
         waited: bool,
     },
-    Ready(Mixer),
-    Failed(String),
+    /// `rx`: the device thread goes on watching it (none for a capture).
+    Ready {
+        mixer: Mixer,
+        rx: Option<Receiver<DeviceNews>>,
+    },
+    /// No device; `rx` hears of one that comes later.
+    Failed {
+        why: String,
+        rx: Option<Receiver<DeviceNews>>,
+    },
 }
 
 struct Sound {
@@ -390,12 +889,12 @@ impl Sound {
         !self.looped && self.end().is_some_and(|e| self.raw(now) >= e)
     }
 
-    fn apply(&self, gain: f32) {
+    fn apply(&self) {
         if let Some(sc) = &self.speed_ctl {
             sc.store(self.speed.max(0.01).to_bits(), Ordering::Relaxed);
         }
         if let Some(p) = &self.player {
-            p.set_volume(volume_gain(self.volume) * gain);
+            p.set_volume(volume_gain(self.volume));
             if self.paused || self.speed <= 0.0 {
                 p.pause();
             } else {
@@ -439,7 +938,7 @@ pub fn set_studio_main(v: f32) {
 
 /// What every sound's own volume is multiplied by: 0 when muted, else the
 /// master volume times Studio's Main Volume.
-fn out_gain() -> f32 {
+pub(crate) fn out_gain() -> f32 {
     if muted() {
         0.0
     } else {
@@ -447,23 +946,39 @@ fn out_gain() -> f32 {
     }
 }
 
+struct Bus {
+    mixer: Mixer,
+    control: Control,
+    parent: u64,
+    stop: Arc<AtomicBool>,
+}
+
 pub struct Audio {
     sounds: HashMap<u64, Sound>,
     out: Output,
+    /// Post-bus master mixer feeding `out` through `MasterOut` (live master volume + limiter).
+    master: Option<Mixer>,
+    /// True for live speakers, false for unclipped offline WAV capture.
+    limit_output: bool,
     /// Keeps the device thread (and its output stream) alive; dropped with `Audio`.
     hold: Option<Sender<()>>,
     /// Length cache keyed by the byte buffer's address (validated through the `Weak`).
     lengths: HashMap<usize, (Weak<Vec<u8>>, Arc<LenCell>)>,
+    /// Bounded LRU decoded-PCM cache for short sounds (eliminates per-play Symphonia probe/decode).
+    pcm_cache: PcmCache,
     capture_thread: Option<std::thread::JoinHandle<()>>,
     routes: HashMap<u64, (u64, Control)>,
-    buses: HashMap<u64, (Mixer, Control)>,
+    buses: HashMap<u64, Bus>,
     /// Per-instance mute (multi-client: non-viewed clients keep exact timing
     /// and playback state without outputting audible audio).
-    local_muted: bool,
+    local_muted: Arc<AtomicBool>,
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
+        for bus in self.buses.values() {
+            bus.stop.store(true, Ordering::Relaxed);
+        }
         self.hold.take();
         if let Some(t) = self.capture_thread.take() {
             let _ = t.join();
@@ -471,6 +986,7 @@ impl Drop for Audio {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Audio {
     fn default() -> Self {
         Self::new()
@@ -479,6 +995,7 @@ impl Default for Audio {
 
 impl Audio {
     /// Never blocks or panics: the device is opened on the first `play()`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Audio {
         let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
         let mut a = Audio::silent();
@@ -489,7 +1006,8 @@ impl Audio {
             );
             let (tx, rx) = mpsc::channel();
             a.hold = Some(tx);
-            a.out = Output::Ready(m);
+            a.out = Output::Ready { mixer: m, rx: None };
+            a.limit_output = false;
             a.capture_thread = Some(std::thread::spawn(move || {
                 if let Err(e) = crate::audio_capture::run(path.into(), source, rx) {
                     eprintln!("audio capture: {e}");
@@ -497,6 +1015,7 @@ impl Audio {
             }));
         } else if !off {
             a.out = Output::Unopened;
+            a.limit_output = true;
         }
         a
     }
@@ -506,20 +1025,15 @@ impl Audio {
         Audio {
             sounds: HashMap::new(),
             out: Output::Disabled,
+            master: None,
+            limit_output: true,
             hold: None,
             lengths: HashMap::new(),
+            pcm_cache: PcmCache::new(),
             capture_thread: None,
             routes: HashMap::new(),
             buses: HashMap::new(),
-            local_muted: false,
-        }
-    }
-
-    fn effective_gain(&self) -> f32 {
-        if self.local_muted {
-            0.0
-        } else {
-            out_gain()
+            local_muted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -527,156 +1041,161 @@ impl Audio {
     /// global `View > Mute` state (used so non-viewed multi-client slots stay
     /// silent while preserving sound timing, `IsPlaying`, `Ended` and `DidLoop`).
     pub fn set_local_muted(&mut self, on: bool) {
-        if self.local_muted == on {
-            return;
-        }
-        self.local_muted = on;
-        let gain = self.effective_gain();
-        for s in self.sounds.values() {
-            s.apply(gain);
-        }
+        self.local_muted.store(on, Ordering::Relaxed);
     }
 
     pub fn is_local_muted(&self) -> bool {
-        self.local_muted
+        self.local_muted.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     fn with_mixer(mixer: Mixer) -> Audio {
         let mut a = Audio::silent();
-        a.out = Output::Ready(mixer);
+        a.out = Output::Ready { mixer, rx: None };
         a
+    }
+
+    /// Plays into `mixer` from now on; whoever holds its source pulls it.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn set_output(&mut self, mixer: Mixer) {
+        self.out = Output::Ready { mixer, rx: None };
+    }
+
+    /// `secs` went by that nobody pulled samples for (the browser stopped the
+    /// page): the sounds' clocks leave it out, as their audio did.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn hold(&mut self, secs: f64) {
+        let gap = Duration::from_secs_f64(secs);
+        for s in self.sounds.values_mut() {
+            s.anchor += gap;
+        }
+    }
+
+    /// The post-bus master mixer feeding the output sink through `MasterOut`.
+    fn master_mixer(&mut self) -> Option<Mixer> {
+        if let Some(m) = &self.master {
+            return Some(m.clone());
+        }
+        let dev = self.mixer()?;
+        let (m, source) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        dev.add(MasterOut::new(
+            source,
+            self.local_muted.clone(),
+            out_gain,
+            self.limit_output,
+        ));
+        self.master = Some(m.clone());
+        Some(m)
     }
 
     /// False when audio is disabled or the device failed to open. Before the first `play()`
     /// the device has not been tried yet, so this is optimistic.
     pub fn available(&self) -> bool {
-        !matches!(self.out, Output::Disabled | Output::Failed(_))
+        !matches!(self.out, Output::Disabled | Output::Failed { .. })
     }
 
     /// Why output is unavailable, if it failed to open.
     pub fn output_error(&self) -> Option<&str> {
         match &self.out {
-            Output::Failed(e) => Some(e),
+            Output::Failed { why, .. } => Some(why),
             _ => None,
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_open(&mut self) -> Output {
+        Output::Disabled
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn_open(&mut self) -> Output {
         let (tx, rx) = mpsc::channel();
-        #[cfg(target_os = "android")]
-        {
-            // Android's legacy AAudio backend (`AudioStreamLegacy`) can abort with
-            // `__cxa_pure_virtual` in `AudioTrackThread` when `AAudioStream_close`
-            // races an active callback on Play/Stop or place teardown. Keep one
-            // process-wide output sink alive for the lifetime of the app; dropping
-            // an `Audio` instance still drops all its `Player`s and buses cleanly.
-            static ANDROID_SINK: OnceLock<Mutex<Option<Result<Mixer, String>>>> = OnceLock::new();
-            if let Some(Ok(mixer)) = ANDROID_SINK
-                .get()
-                .and_then(|m| m.lock().ok())
-                .and_then(|g| g.clone())
-            {
-                return Output::Ready(mixer);
+        let (hold, held) = mpsc::channel::<()>();
+        match crate::audio_output::spawn_mixer(tx, held) {
+            Ok(Some(mixer)) => Output::Ready { mixer, rx: None },
+            Ok(None) => {
+                self.hold = Some(hold);
+                Output::Opening { rx, waited: false }
             }
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-audio".into())
-                .spawn(move || {
-                    let slot = ANDROID_SINK.get_or_init(|| Mutex::new(None));
-                    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(res) = guard.as_ref() {
-                        let _ = tx.send(res.clone());
-                        return;
-                    }
-                    match rodio::DeviceSinkBuilder::open_default_sink() {
-                        Ok(mut sink) => {
-                            sink.log_on_drop(false);
-                            let mixer = sink.mixer().clone();
-                            *guard = Some(Ok(mixer.clone()));
-                            drop(guard);
-                            let _ = tx.send(Ok(mixer));
-                            // Park the thread forever so `sink` (and its AAudio stream)
-                            // stays alive for the process lifetime.
-                            loop {
-                                std::thread::park();
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("no audio output device: {e}");
-                            *guard = Some(Err(msg.clone()));
-                            drop(guard);
-                            let _ = tx.send(Err(msg));
-                        }
-                    }
-                });
-            return match spawned {
-                Ok(_) => Output::Opening { rx, waited: false },
-                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
-            };
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let (hold_tx, hold_rx) = mpsc::channel::<()>();
-            let spawned = std::thread::Builder::new()
-                .name("rustudio-audio".into())
-                .spawn(move || {
-                    match rodio::DeviceSinkBuilder::open_default_sink() {
-                        Ok(mut sink) => {
-                            sink.log_on_drop(false);
-                            if tx.send(Ok(sink.mixer().clone())).is_ok() {
-                                let _ = hold_rx.recv(); // returns when `Audio` is dropped
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(format!("no audio output device: {e}")));
-                        }
-                    }
-                });
-            match spawned {
-                Ok(_) => {
-                    self.hold = Some(hold_tx);
-                    Output::Opening { rx, waited: false }
-                }
-                Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
-            }
+            Err(why) => Output::Failed { why, rx: None },
         }
     }
 
     /// The device mixer if it is (or becomes) ready; `None` means time the sound silently.
     fn mixer(&mut self) -> Option<Mixer> {
-        loop {
-            let next = match &mut self.out {
-                Output::Disabled | Output::Failed(_) => return None,
-                Output::Ready(m) => return Some(m.clone()),
-                Output::Unopened => self.spawn_open(),
-                Output::Opening { rx, waited } => {
-                    let got = if *waited {
-                        match rx.try_recv() {
-                            Ok(r) => r,
-                            Err(TryRecvError::Empty) => return None,
-                            Err(TryRecvError::Disconnected) => Err("audio thread exited".into()),
-                        }
-                    } else {
-                        *waited = true;
-                        match rx.recv_timeout(OPEN_WAIT) {
-                            Ok(r) => r,
-                            Err(RecvTimeoutError::Timeout) => return None,
-                            Err(RecvTimeoutError::Disconnected) => {
-                                Err("audio thread exited".into())
-                            }
-                        }
-                    };
-                    match got {
-                        Ok(m) => Output::Ready(m),
-                        Err(e) => {
-                            eprintln!("rustudio: {e}; sounds will be silent");
-                            self.hold = None;
-                            Output::Failed(e)
-                        }
-                    }
-                }
+        if matches!(self.out, Output::Unopened) {
+            self.out = self.spawn_open();
+        }
+        if let Output::Opening { rx, waited } = &mut self.out {
+            let got = if std::mem::replace(waited, true) {
+                rx.try_recv().map_err(|e| matches!(e, TryRecvError::Empty))
+            } else {
+                rx.recv_timeout(OPEN_WAIT).map_err(|e| matches!(e, RecvTimeoutError::Timeout))
             };
-            self.out = next;
+            self.device_news(match got {
+                Ok(news) => Ok(Some(news)),
+                Err(true) => Ok(None),
+                Err(false) => Err("audio thread exited".into()),
+            });
+        }
+        match &self.out {
+            Output::Ready { mixer, .. } => Some(mixer.clone()),
+            _ => None,
+        }
+    }
+
+    /// Takes what the device thread said (`Ok(None)`: nothing).
+    fn device_news(&mut self, news: Result<Option<DeviceNews>, String>) {
+        let rx = |out: &mut Output| match std::mem::replace(out, Output::Disabled) {
+            Output::Opening { rx, .. } => Some(rx),
+            Output::Ready { rx, .. } | Output::Failed { rx, .. } => rx,
+            _ => None,
+        };
+        match news {
+            Ok(None) => {}
+            Ok(Some(Ok(mixer))) => self.out = Output::Ready { mixer, rx: rx(&mut self.out) },
+            Ok(Some(Err(why))) => {
+                eprintln!("rustudio: {why}; sounds are silent until there is one");
+                self.detach();
+                self.out = Output::Failed { why, rx: rx(&mut self.out) };
+            }
+            Err(why) => {
+                self.detach();
+                self.hold = None;
+                self.out = Output::Failed { why, rx: None };
+            }
+        }
+    }
+
+    /// Follows the device once a frame: a lost one leaves the sounds running
+    /// on their clocks, and a new one picks them up where they are.
+    fn follow_device(&mut self) {
+        while let Output::Ready { rx: Some(rx), .. } | Output::Failed { rx: Some(rx), .. } = &self.out {
+            match rx.try_recv() {
+                Ok(news) => self.device_news(Ok(Some(news))),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.device_news(Err("audio thread exited".into())),
+            }
+        }
+    }
+
+    /// Takes every sound off a device that is gone.
+    fn detach(&mut self) {
+        let now = rustudio_core::sim_clock::now();
+        self.master = None;
+        for bus in self.buses.drain() {
+            bus.1.stop.store(true, Ordering::Relaxed);
+        }
+        for route in self.routes.values_mut() {
+            // (`configure` makes its bus again and moves the sound there)
+            route.0 = 0;
+        }
+        for s in self.sounds.values_mut() {
+            s.rebase(now);
+            (s.player, s.ctl, s.speed_ctl) = (None, None, None);
         }
     }
 
@@ -710,6 +1229,21 @@ impl Audio {
         start: f64,
         region: Region,
     ) -> Result<(), String> {
+        self.play_inner(key, bytes, volume, speed, looped, start, region, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_inner(
+        &mut self,
+        key: u64,
+        bytes: Arc<Vec<u8>>,
+        volume: f32,
+        speed: f32,
+        looped: bool,
+        start: f64,
+        region: Region,
+        paused: bool,
+    ) -> Result<(), String> {
         self.sounds.remove(&key);
         let start = if start.is_finite() {
             start.max(0.0)
@@ -723,18 +1257,38 @@ impl Audio {
             _ => start,
         };
         let speed = sane_speed(speed);
-        let mut dec = decoder(&bytes)?;
         let len = self.length_cell(&bytes);
-        if let Some(d) = dec.total_duration() {
-            let _ = len.secs.set(d.as_secs_f64());
-        }
+        let content_key = self.pcm_cache.content_key(&bytes);
+        let (cached_pcm, reusable_dec) = match self.pcm_cache.lookup(content_key) {
+            Some(hit) => (hit, None),
+            None => {
+                #[cfg(test)]
+                {
+                    self.pcm_cache.misses += 1;
+                }
+                let dec = decoder(&bytes)?;
+                if let Some(d) = dec.total_duration() {
+                    let _ = len.secs.set(d.as_secs_f64());
+                }
+                match try_decode_short_pcm(
+                    &bytes,
+                    dec,
+                    self.pcm_cache.max_secs,
+                    self.pcm_cache.max_entry_bytes,
+                )? {
+                    DecodeShort::Cached(pcm) => {
+                        let _ = len.secs.set(pcm.duration_secs);
+                        self.pcm_cache.insert_decoded(content_key, pcm.clone());
+                        (Some(pcm), None)
+                    }
+                    DecodeShort::TooLong(untouched) => {
+                        self.pcm_cache.insert_stream_only(content_key);
+                        (None, untouched)
+                    }
+                }
+            }
+        };
 
-        // The same stream (decoder, seek, loop wrapper, resampler, effects)
-        // is opened with or without a device and must yield audio, so a
-        // sound that would play nothing fails here, and headless runs
-        // (RUSTUDIO_NO_AUDIO) fail the same way a real run does.
-        let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
-        let pos = seek_to(&mut dec, start);
         let ctl = Arc::new(Ctl {
             looped: AtomicBool::new(looped),
             loops: AtomicU64::new(0),
@@ -744,72 +1298,112 @@ impl Audio {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| (0, Arc::new(Mutex::new(Settings::default()))));
-        let mut source = rodio::source::UniformSourceIterator::new(
-            LoopSource {
-                inner: dec,
-                bytes: bytes.clone(),
-                ctl: ctl.clone(),
-                region,
-                pos,
-                per_sec,
-            },
-            ChannelCount::new(2).unwrap(),
-            SampleRate::new(dsp::RATE).unwrap(),
-        );
-        let first = source.next();
-        if first.is_none() && start <= 0.0 {
-            return Err(format!(
-                "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
-                bytes.len(),
-                sniff(&bytes)
-            ));
-        }
 
-        let (player, ctl, speed_ctl) = match self.mixer() {
-            None => {
-                if len.secs.get().is_none() {
-                    // Silent timing needs the length now: count the decoded frames.
-                    match decoder(&bytes).ok().and_then(length_of) {
-                        Some(l) => {
-                            let _ = len.secs.set(l);
-                        }
-                        None => {
-                            return Err(format!(
-                                "cannot decode sound ({} bytes, looks like {}): no audio frames",
-                                bytes.len(),
-                                sniff(&bytes)
-                            ))
+        let (player, ctl, speed_ctl) = if let Some(pcm) = cached_pcm {
+            let _ = len.secs.set(pcm.duration_secs);
+            match self.master_mixer() {
+                None => (None, None, None),
+                Some(mixer) => {
+                    let target = self.buses.get(&bus).map(|b| &b.mixer).unwrap_or(&mixer);
+                    let (player, output) = Player::new();
+                    let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
+                    player.set_volume(volume_gain(volume));
+                    if paused || speed <= 0.0 {
+                        player.pause();
+                    }
+                    let source = PcmLoopSource::new(&pcm, start, ctl.clone(), region);
+                    let resampled = Resample::new(source, speed_ctl.clone());
+                    player.append(Process::new(resampled, control, false).tagged(key));
+                    target.add(output);
+                    (Some(player), Some(ctl), Some(speed_ctl))
+                }
+            }
+        } else {
+            let mut dec = match reusable_dec {
+                Some(d) => d,
+                None => decoder(&bytes)?,
+            };
+            if let Some(frames) = ogg_vorbis_frames(&bytes) {
+                let rate = dec.sample_rate().get().max(1) as f64;
+                let _ = len.secs.set(frames as f64 / rate);
+            } else if let Some(d) = dec.total_duration() {
+                let _ = len.secs.set(d.as_secs_f64());
+            }
+            // The same stream (decoder, seek, loop wrapper, resampler, effects)
+            // is opened with or without a device and must yield audio, so a
+            // sound that would play nothing fails here, and headless runs
+            // (RUSTUDIO_NO_AUDIO) fail the same way a real run does.
+            let rate = dec.sample_rate().get() as f64;
+            let channels = dec.channels().get() as u64;
+            let pos = seek_to(&mut dec, start);
+            let mut source = rodio::source::UniformSourceIterator::new(
+                ConstantPowerMono::new(LoopSource {
+                    inner: dec,
+                    bytes: bytes.clone(),
+                    ctl: ctl.clone(),
+                    region,
+                    pos,
+                    rate,
+                    channels,
+                }),
+                ChannelCount::new(2).unwrap(),
+                SampleRate::new(dsp::RATE).unwrap(),
+            );
+            let first = source.next();
+            if first.is_none() && start <= 0.0 {
+                return Err(format!(
+                    "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
+                    bytes.len(),
+                    sniff(&bytes)
+                ));
+            }
+            match self.master_mixer() {
+                None => {
+                    if len.secs.get().is_none() {
+                        // Silent timing needs the length now: count the decoded frames.
+                        match decoder(&bytes).ok().and_then(length_of) {
+                            Some(l) => {
+                                let _ = len.secs.set(l);
+                            }
+                            None => {
+                                return Err(format!(
+                                    "cannot decode sound ({} bytes, looks like {}): no audio frames",
+                                    bytes.len(),
+                                    sniff(&bytes)
+                                ))
+                            }
                         }
                     }
+                    (None, None, None)
                 }
-                (None, None, None)
-            }
-            Some(mixer) => {
-                if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
-                    let (cell, data) = (len.clone(), bytes.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("rustudio-audio-len".into())
-                        .spawn(move || {
-                            if let Some(l) = decoder(&data).ok().and_then(length_of) {
-                                let _ = cell.secs.set(l);
-                            }
-                        });
+                Some(mixer) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
+                        let (cell, data) = (len.clone(), bytes.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("rustudio-audio-len".into())
+                            .spawn(move || {
+                                if let Some(l) = decoder(&data).ok().and_then(length_of) {
+                                    let _ = cell.secs.set(l);
+                                }
+                            });
+                    }
+                    let target = self.buses.get(&bus).map(|b| &b.mixer).unwrap_or(&mixer);
+                    let (player, output) = Player::new();
+                    let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
+                    player.set_volume(volume_gain(volume));
+                    if paused || speed <= 0.0 {
+                        player.pause();
+                    }
+                    let source = Primed {
+                        first,
+                        inner: source,
+                    };
+                    let resampled = Resample::new(source, speed_ctl.clone());
+                    player.append(Process::new(resampled, control, false).tagged(key));
+                    target.add(output);
+                    (Some(player), Some(ctl), Some(speed_ctl))
                 }
-                let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
-                let (player, output) = Player::new();
-                let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
-                player.set_volume(volume_gain(volume) * self.effective_gain());
-                if speed <= 0.0 {
-                    player.pause();
-                }
-                let source = Primed {
-                    first,
-                    inner: source,
-                };
-                let resampled = Resample::new(source, speed_ctl.clone());
-                player.append(Process::new(resampled, control, false).tagged(key));
-                target.add(output);
-                (Some(player), Some(ctl), Some(speed_ctl))
             }
         };
 
@@ -819,7 +1413,7 @@ impl Audio {
             volume,
             speed,
             looped,
-            paused: false,
+            paused,
             base: start,
             anchor: rustudio_core::sim_clock::now(),
             wraps: 0,
@@ -829,9 +1423,83 @@ impl Audio {
             ctl,
             speed_ctl,
         };
-        sound.apply(self.effective_gain());
+        sound.apply();
         self.sounds.insert(key, sound);
         Ok(())
+    }
+
+    /// Retires bus `root` and any descendant buses so topology changes (e.g. toggling
+    /// AmbientReverb or reparenting a SoundGroup) never leave stale buses attached.
+    fn retire_bus_subtree(&mut self, root: u64, retired: &mut HashSet<u64>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !retired.insert(id) {
+                continue;
+            }
+            if let Some(b) = self.buses.remove(&id) {
+                b.stop.store(true, Ordering::Relaxed);
+            }
+            let children: Vec<u64> = self
+                .buses
+                .iter()
+                .filter_map(|(&cid, b)| (b.parent == id).then_some(cid))
+                .collect();
+            stack.extend(children);
+        }
+    }
+
+    fn prune_unused_buses(&mut self) {
+        loop {
+            let used_as_parent: HashSet<u64> = self.buses.values().map(|b| b.parent).collect();
+            let used_by_route: HashSet<u64> = self.routes.values().map(|(b, _)| *b).collect();
+            let stale: Vec<u64> = self
+                .buses
+                .keys()
+                .copied()
+                .filter(|id| !used_as_parent.contains(id) && !used_by_route.contains(id))
+                .collect();
+            if stale.is_empty() {
+                break;
+            }
+            for id in stale {
+                if let Some(b) = self.buses.remove(&id) {
+                    b.stop.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn reattach_sound(&mut self, key: u64) {
+        let now = rustudio_core::sim_clock::now();
+        let Some((bytes, volume, speed, looped, position, region, paused, wraps, wraps_reported)) =
+            self.sounds.get(&key).map(|s| {
+                (
+                    s.bytes.clone(),
+                    s.volume,
+                    s.speed,
+                    s.looped,
+                    s.position(now),
+                    s.region,
+                    s.paused,
+                    s.clock_wraps(now),
+                    s.wraps_reported,
+                )
+            })
+        else {
+            return;
+        };
+        if self
+            .play_inner(key, bytes, volume, speed, looped, position, region, paused)
+            .is_ok()
+        {
+            if let Some(s) = self.sounds.get_mut(&key) {
+                s.wraps = wraps;
+                s.wraps_reported = wraps_reported;
+                if let Some(ctl) = &s.ctl {
+                    ctl.loops.store(wraps, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Configure buses root-first, then the sound; shared buses process the sum once.
@@ -848,23 +1516,38 @@ impl Audio {
                 }
             }
         }
-        let mut parent = self.mixer();
-        let mut bus = 0;
-        for (id, settings) in groups {
+        let mut parent = self.master_mixer();
+        let mut parent_id = 0u64;
+        let mut bus = 0u64;
+        let mut retired = HashSet::new();
+        for (id, g_settings) in groups {
+            if self.buses.get(&id).is_some_and(|b| b.parent != parent_id) {
+                self.retire_bus_subtree(id, &mut retired);
+            }
             if !self.buses.contains_key(&id) {
                 if let Some(target) = &parent {
                     let (m, source) = rodio::mixer::mixer(
                         ChannelCount::new(2).unwrap(),
                         SampleRate::new(dsp::RATE).unwrap(),
                     );
-                    let ctl = Arc::new(Mutex::new(settings.clone()));
-                    target.add(Process::new(source, ctl.clone(), true));
-                    self.buses.insert(id, (m, ctl));
+                    let ctl = Arc::new(Mutex::new(g_settings.clone()));
+                    let stop = Arc::new(AtomicBool::new(false));
+                    target.add(Process::new(source, ctl.clone(), true).stoppable(stop.clone()));
+                    self.buses.insert(
+                        id,
+                        Bus {
+                            mixer: m,
+                            control: ctl,
+                            parent: parent_id,
+                            stop,
+                        },
+                    );
                 }
             }
-            if let Some((m, c)) = self.buses.get(&id) {
-                *c.lock().unwrap() = settings;
-                parent = Some(m.clone());
+            if let Some(b) = self.buses.get(&id) {
+                *b.control.lock().unwrap_or_else(|e| e.into_inner()) = g_settings;
+                parent = Some(b.mixer.clone());
+                parent_id = id;
                 bus = id;
             }
         }
@@ -874,26 +1557,23 @@ impl Audio {
             .entry(key)
             .or_insert_with(|| (bus, Arc::new(Mutex::new(Settings::default()))));
         entry.0 = bus;
-        *entry.1.lock().unwrap() = settings;
-        if previous_bus.is_some_and(|previous| previous != bus) {
-            if let Some((bytes, volume, speed, looped, position, region, paused)) =
-                self.sounds.get(&key).map(|s| {
-                    (
-                        s.bytes.clone(),
-                        s.volume,
-                        s.speed,
-                        s.looped,
-                        s.position(rustudio_core::sim_clock::now()),
-                        s.region,
-                        s.paused,
-                    )
-                })
-            {
-                let _ = self.play(key, bytes, volume, speed, looped, position, region);
-                if paused {
-                    self.pause(key);
+        *entry.1.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+        let mut to_reattach: Vec<u64> = Vec::new();
+        if !retired.is_empty() {
+            for (&k, &(b, _)) in &self.routes {
+                if retired.contains(&b) {
+                    to_reattach.push(k);
                 }
             }
+        }
+        if previous_bus.is_some_and(|previous| previous != bus) && !to_reattach.contains(&key) {
+            to_reattach.push(key);
+        }
+        for k in to_reattach {
+            self.reattach_sound(k);
+        }
+        if !retired.is_empty() || previous_bus.is_some_and(|p| p != 0 && p != bus) {
+            self.prune_unused_buses();
         }
     }
 
@@ -907,11 +1587,7 @@ impl Audio {
         else {
             return false;
         };
-        let ok = self.play(key, bytes, volume, speed, looped, t, region).is_ok();
-        if ok && paused {
-            self.pause(key);
-        }
-        ok
+        self.play_inner(key, bytes, volume, speed, looped, t, region, paused).is_ok()
     }
 
     pub fn stop(&mut self, key: u64) {
@@ -920,62 +1596,50 @@ impl Audio {
     }
 
     /// View > Mute: silences every sound now and later (they keep time).
-    /// The menu's Volume: every sound, playing or not, follows it at once.
+    /// The menu's Volume: every sound, playing or not, follows it at once via `MasterOut`.
     pub fn set_master(&mut self, v: f32) {
         set_master_global(v);
-        let gain = self.effective_gain();
-        for s in self.sounds.values() {
-            s.apply(gain);
-        }
     }
 
     pub fn set_muted(&mut self, on: bool) {
         MUTED.store(on, Ordering::Relaxed);
-        let gain = self.effective_gain();
-        for s in self.sounds.values() {
-            s.apply(gain);
-        }
     }
 
     pub fn pause(&mut self, key: u64) {
-        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             if !s.paused {
                 s.rebase(rustudio_core::sim_clock::now());
                 s.paused = true;
-                s.apply(gain);
+                s.apply();
             }
         }
     }
 
     /// Resume a paused sound. Unknown keys are ignored (use `play`).
     pub fn resume(&mut self, key: u64) {
-        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             if s.paused {
                 s.rebase(rustudio_core::sim_clock::now());
                 s.paused = false;
-                s.apply(gain);
+                s.apply();
             }
         }
     }
 
     /// Roblox Sound.Volume (0..10); see [`volume_gain`] for the gain mapping.
     pub fn set_volume(&mut self, key: u64, v: f32) {
-        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             s.volume = v;
-            s.apply(gain);
+            s.apply();
         }
     }
 
     /// Roblox Sound.PlaybackSpeed (also shifts pitch, like Roblox). 0 holds the sound in place.
     pub fn set_speed(&mut self, key: u64, sp: f32) {
-        let gain = self.effective_gain();
         if let Some(s) = self.sounds.get_mut(&key) {
             s.rebase(rustudio_core::sim_clock::now());
             s.speed = sane_speed(sp);
-            s.apply(gain);
+            s.apply();
         }
     }
 
@@ -1025,6 +1689,7 @@ impl Audio {
     /// Keys of sounds that reached their end (not looped) since the last call, for
     /// Sound.Ended. Finished sounds are dropped, so they read as stopped afterwards.
     pub fn poll_finished(&mut self) -> Vec<u64> {
+        self.follow_device();
         let now = rustudio_core::sim_clock::now();
         let mut done: Vec<u64> = self
             .sounds
@@ -1036,6 +1701,38 @@ impl Audio {
         for k in &done {
             self.sounds.remove(k);
             self.routes.remove(k);
+        }
+        // A slow device may have missed OPEN_WAIT. Rejoin the live timeline
+        // when it opens, including when another sound picked up the mixer.
+        if matches!(self.out, Output::Opening { waited: true, .. } | Output::Ready { .. })
+            && self.sounds.values().any(|s| s.player.is_none())
+            && self.mixer().is_some()
+        {
+            let pending: Vec<_> = self.sounds.iter()
+                .filter_map(|(&k, s)| s.player.is_none().then_some(k))
+                .collect();
+            let mut pushed = false;
+            for key in pending {
+                let old = self.sounds.remove(&key).unwrap();
+                let position = old.position(now);
+                let wraps = old.clock_wraps(now);
+                if self.play_inner(key, old.bytes, old.volume, old.speed, old.looped, position, old.region, old.paused).is_ok() {
+                    let s = self.sounds.get_mut(&key).unwrap();
+                    s.wraps = wraps;
+                    s.wraps_reported = old.wraps_reported;
+                    if let Some(ctl) = &s.ctl {
+                        ctl.loops.store(wraps, Ordering::Relaxed);
+                    }
+                    s.apply();
+                } else {
+                    self.routes.remove(&key);
+                    done.push(key);
+                    pushed = true;
+                }
+            }
+            if pushed {
+                done.sort_unstable();
+            }
         }
         done
     }
@@ -1074,6 +1771,10 @@ impl Audio {
     pub fn stop_all(&mut self) {
         self.sounds.clear();
         self.routes.clear();
+        for bus in self.buses.values() {
+            bus.stop.store(true, Ordering::Relaxed);
+        }
+        self.buses.clear();
     }
 }
 
@@ -1350,6 +2051,87 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn audio_late_device_resumes_live_sounds_only() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = Audio::silent();
+        a.out = Output::Opening { rx, waited: true };
+        for key in 1..=3 {
+            a.play(key, wav(2.0, 8000), 0.5, 1.0, true, 0.5, Region::default()).unwrap();
+        }
+        a.pause(2);
+        a.stop(3);
+        assert!(a.poll_finished().is_empty());
+        assert!(a.sounds[&1].player.is_none());
+        let (mixer, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap(),
+        );
+        assert!(tx.send(Ok(mixer)).is_ok());
+        assert!(a.poll_finished().is_empty());
+        assert!(a.sounds[&1].player.is_some());
+        assert!(a.position(1) >= 0.5);
+        assert!(a.sounds[&2].paused);
+        assert!(!a.sounds.contains_key(&3));
+        assert!(out.by_ref().take(2048).any(|v| v.abs() > 0.001));
+    }
+
+    /// A compressor with a SideChain turns its sound down by how loud the
+    /// other one is, whatever its own level, and lets go when that stops.
+    #[test]
+    fn audio_side_chain_ducks_under_another_sound() {
+        let (mixer, mut out) = rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let mut a = Audio::with_mixer(mixer);
+        let sound = |meter: u64, pan: f32, effects| Settings { pan: Some(pan), meter: Some(meter), effects, gain: 1.0 };
+        let duck = dsp::Effect {
+            id: 1,
+            kind: "CompressorSoundEffect".into(),
+            p: vec![-40.0, 40.0, 0.01, 0.01, 0.0],
+            side: Some(7702),
+        };
+        // The music on the left, the voice on the right.
+        for (key, effects, pan) in [(7701, vec![duck], -1.0), (7702, vec![], 1.0)] {
+            a.configure(key, vec![], sound(key, pan, effects));
+            let secs = if key == 7702 { 0.5 } else { 3.0 };
+            a.play(key, wav(secs, 8000), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let mut left = |secs: f64| -> f32 {
+            let block: Vec<f32> = out.by_ref().take((secs * 48000.0) as usize * 2).collect();
+            block.chunks(2).skip(block.len() / 4).map(|f| f[0].abs()).fold(0.0, f32::max)
+        };
+        let ducked = left(0.4);
+        left(0.4);
+        let free = left(0.4);
+        assert!(free > 0.02 && ducked < free * 0.2, "{ducked} while the voice plays, {free} after");
+    }
+
+    /// An unplugged device leaves the sounds running silently, and the next
+    /// one plays them from where they are, through their group again.
+    #[test]
+    fn audio_moves_to_the_next_device() {
+        let speakers = || rodio::mixer::mixer(ChannelCount::new(2).unwrap(), SampleRate::new(dsp::RATE).unwrap());
+        let loud = |out: &mut rodio::mixer::MixerSource| out.by_ref().take(4096).any(|v| v.abs() > 0.001);
+        let (tx, rx) = mpsc::channel();
+        let mut a = Audio::silent();
+        a.out = Output::Opening { rx, waited: true };
+        let (first, mut first_out) = speakers();
+        tx.send(Ok(first)).unwrap();
+        a.play(1, wav(2.0, 8000), 0.5, 1.0, true, 0.5, Region::default()).unwrap();
+        let group = |gain: f32| vec![(7, Settings { gain, ..Default::default() })];
+        a.configure(1, group(1.0), Settings::default());
+        assert!(loud(&mut first_out));
+        tx.send(Err("unplugged".into())).unwrap();
+        assert!(a.poll_finished().is_empty());
+        assert!(a.sounds[&1].player.is_none() && a.is_playing(1) && !a.available());
+        let (next, mut next_out) = speakers();
+        tx.send(Ok(next)).unwrap();
+        assert!(a.poll_finished().is_empty());
+        a.configure(1, group(1.0), Settings::default());
+        assert!(a.position(1) >= 0.5 && loud(&mut next_out));
+        a.configure(1, group(0.0), Settings::default());
+        next_out.by_ref().take(9600).for_each(drop);
+        assert!(!loud(&mut next_out), "its group still turns it down");
+    }
+
+    #[test]
     fn audio_device_path_with_test_mixer() {
         let rate = 8000u32;
         let (mixer, mut out) = rodio::mixer::mixer(
@@ -1472,7 +2254,9 @@ pub(crate) mod tests {
         let bytes = wav(2.0, 8000);
         let make = |looped: bool, region: Region| {
             let mut dec = decoder(&bytes).unwrap();
-            let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
+            let rate = dec.sample_rate().get() as f64;
+            let channels = dec.channels().get() as u64;
+            let per_sec = rate * channels as f64;
             let start = region.play_range().map_or(0.0, |r| r.0);
             let pos = seek_to(&mut dec, start);
             let ctl = Arc::new(Ctl {
@@ -1486,7 +2270,8 @@ pub(crate) mod tests {
                     ctl: ctl.clone(),
                     region,
                     pos,
-                    per_sec,
+                    rate,
+                    channels,
                 },
                 ctl,
                 per_sec,
@@ -1510,6 +2295,325 @@ pub(crate) mod tests {
             3,
             "3 wraps in 0.35 s of a 0.1 s loop"
         );
+    }
+
+    /// Stereo WAV with constant +0.25 on L and -0.5 on R for channel-alignment testing.
+    fn stereo_wav(secs: f64, rate: u32) -> Arc<Vec<u8>> {
+        let n = (secs * rate as f64).round() as u32;
+        let data_len = n * 4;
+        let mut b = Vec::with_capacity(44 + data_len as usize);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 4).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        let l: i16 = 8192;
+        let r: i16 = -16384;
+        for _ in 0..n {
+            b.extend_from_slice(&l.to_le_bytes());
+            b.extend_from_slice(&r.to_le_bytes());
+        }
+        Arc::new(b)
+    }
+
+    #[test]
+    fn audio_loop_source_stereo_wrap_preserves_channels() {
+        let bytes = stereo_wav(1.0, 8000);
+        let mut dec = decoder(&bytes).unwrap();
+        let rate = dec.sample_rate().get() as f64;
+        let channels = dec.channels().get() as u64;
+        // Choose a region end whose raw `e * rate * channels` would be odd (0.0100625 * 16000 = 161).
+        let region = Region {
+            play: Some((0.0, 0.0100625)),
+            looped: Some((0.0, 0.0100625)),
+        };
+        let pos = seek_to(&mut dec, 0.0);
+        let ctl = Arc::new(Ctl {
+            looped: AtomicBool::new(true),
+            loops: AtomicU64::new(0),
+        });
+        let mut src = LoopSource {
+            inner: dec,
+            bytes,
+            ctl: ctl.clone(),
+            region,
+            pos,
+            rate,
+            channels,
+        };
+        for frame in 0..400 {
+            let l = src.next().unwrap();
+            let r = src.next().unwrap();
+            assert!(
+                l > 0.1 && r < -0.2,
+                "stereo channels swapped at frame {frame}: L={l} R={r}"
+            );
+        }
+        assert!(ctl.loops.load(Ordering::Relaxed) >= 4);
+    }
+
+    #[test]
+    fn audio_mono_constant_power_and_centered_3d_matches_2d() {
+        let (m, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut a = Audio::with_mixer(m);
+        // 2D mono sound: constant-power upmix is s / sqrt(2) per channel (~0.0647).
+        a.play(1, wav(0.5, dsp::RATE), 1.0, 1.0, false, 0.0, Region::default())
+            .unwrap();
+        let mut peak_2d = 0.0f32;
+        for _ in 0..512 {
+            peak_2d = peak_2d.max(out.next().unwrap().abs());
+            let _ = out.next().unwrap();
+        }
+        let expected = (3000.0 / 32768.0) * FRAC_1_SQRT_2;
+        assert!(
+            (peak_2d - expected).abs() < 0.002,
+            "2D mono peak {peak_2d} should match constant-power {expected}"
+        );
+        a.stop(1);
+        // Drain past rodio::Player's 5 ms (480 stereo samples) PeriodicAccess poll so voice 1 stops.
+        for _ in 0..1024 {
+            let _ = out.next();
+        }
+        // Centered 3D mono sound (pan = 0.0) should match 2D level (0 dB difference).
+        a.configure(
+            2,
+            vec![],
+            Settings {
+                gain: 1.0,
+                pan: Some(0.0),
+                effects: vec![], meter: None },
+        );
+        a.play(2, wav(0.5, dsp::RATE), 1.0, 1.0, false, 0.0, Region::default())
+            .unwrap();
+        let mut peak_3d = 0.0f32;
+        for _ in 0..512 {
+            peak_3d = peak_3d.max(out.next().unwrap().abs());
+            let _ = out.next().unwrap();
+        }
+        assert!(
+            (peak_3d - peak_2d).abs() < 0.002,
+            "centered 3D mono peak {peak_3d} should match 2D {peak_2d}"
+        );
+    }
+
+    #[test]
+    fn audio_master_limiter_and_bus_reparent_cleanup() {
+        let (m, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut a = Audio::with_mixer(m);
+        // 4 overlapping voices at Volume = 5.0 would sum well past 1.0 without limiting.
+        for key in 1..=4 {
+            a.play(key, wav(0.5, dsp::RATE), 5.0, 1.0, false, 0.0, Region::default())
+                .unwrap();
+        }
+        let mut peak = 0.0f32;
+        for _ in 0..1024 {
+            peak = peak.max(out.next().unwrap().abs());
+        }
+        assert!(
+            peak > 0.5 && peak <= dsp::LIMITER_CEILING + 1e-4,
+            "master limiter must prevent clipping: peak={peak}"
+        );
+        a.stop_all();
+        assert!(a.buses.is_empty());
+
+        // Bus topology change: attach SoundGroup 20 under AmbientReverb 10, then turn AmbientReverb off.
+        let amb = (
+            10,
+            Settings {
+                gain: 1.0,
+                pan: None,
+                effects: vec![dsp::Effect {
+                    id: 99,
+                    kind: "ReverbSoundEffect".into(),
+                    p: vec![2.0, 1.0, 1.0, -6.0, 0.0], side: None }], meter: None },
+        );
+        let grp = (20, Settings { gain: 0.5, pan: None, effects: vec![], meter: None });
+        a.configure(7, vec![amb, grp.clone()], Settings::default());
+        assert_eq!(a.buses[&20].parent, 10);
+        // Disable AmbientReverb: group 20 reparents to master (0) and unused reverb bus 10 is retired.
+        a.configure(7, vec![grp], Settings::default());
+        assert_eq!(a.buses[&20].parent, 0);
+        assert!(!a.buses.contains_key(&10), "unused AmbientReverb bus must be pruned");
+        a.stop_all();
+        assert!(a.buses.is_empty(), "stop_all must retire all buses");
+    }
+
+    #[test]
+    fn pcm_cache_hits_supports_overlapping_plays_and_preserves_timing_and_regions() {
+        let ogg = Arc::new(include_bytes!("../../../tests/fixtures/tail-padded-22050.ogg").to_vec());
+        let (mixer, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut a = Audio::with_mixer(mixer);
+
+        // First play misses and populates the PCM cache; repeated and overlapping
+        // plays (same Arc and cloned identical bytes) must hit O(1).
+        a.play(1, ogg.clone(), 0.8, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.hits, 0);
+        let len1 = a.length_cached(&ogg).expect("cached length");
+        assert!((len1 - (2212.0 / 22050.0)).abs() < 0.002, "len1={len1}");
+
+        // Overlapping simultaneous play with non-zero start + looped, plus cloned Arc.
+        let ogg_clone = Arc::new((*ogg).clone());
+        a.play(2, ogg.clone(), 0.6, 1.25, true, 0.03, Region::default()).unwrap();
+        a.play(3, ogg_clone, 0.5, 1.0, false, 0.02, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.hits, 2);
+        assert!(a.is_playing(1) && a.is_playing(2) && a.is_playing(3));
+        assert!(a.position(2) >= 0.03);
+        assert!(a.position(3) >= 0.02);
+
+        // Pull 0.25 s of stereo 48 kHz output: non-looped keys 1 & 3 drain cleanly,
+        // looped key 2 keeps playing and records wraps.
+        let mut loud = 0usize;
+        for _ in 0..(dsp::RATE as usize / 4) * 2 {
+            if out.next().is_some_and(|s| s.abs() > 1e-4) {
+                loud += 1;
+            }
+        }
+        assert!(loud > 0, "cached PCM voice produced only silence");
+        let done = a.poll_finished();
+        assert!(done.contains(&1) && done.contains(&3), "expected 1 and 3 finished, got {done:?}");
+        assert!(a.is_playing(2), "looped cached voice must keep playing");
+        let wraps = a.looped_since_poll();
+        assert!(!wraps.is_empty(), "looped cached voice must report wraps");
+
+        // Region clamping & wrapping on PcmLoopSource directly.
+        let wav_buf = wav(1.0, 8000);
+        let dec = decoder(&wav_buf).unwrap();
+        let DecodeShort::Cached(pcm) =
+            try_decode_short_pcm(&wav_buf, dec, PCM_CACHE_MAX_SECS, PCM_CACHE_MAX_ENTRY_BYTES).unwrap()
+        else {
+            panic!("1 s wav must fit in PCM cache");
+        };
+        let r = Region {
+            play: Some((0.2, 0.3)),
+            looped: None,
+        };
+        let ctl_once = Arc::new(Ctl {
+            looped: AtomicBool::new(false),
+            loops: AtomicU64::new(0),
+        });
+        let n_once = PcmLoopSource::new(&pcm, 0.2, ctl_once, r).count();
+        let expected_samples = (0.1 * dsp::RATE as f64 * 2.0) as usize;
+        assert!(
+            n_once.abs_diff(expected_samples) <= 4,
+            "region samples {n_once} vs expected {expected_samples}"
+        );
+        let ctl_loop = Arc::new(Ctl {
+            looped: AtomicBool::new(true),
+            loops: AtomicU64::new(0),
+        });
+        let take_n = (0.35 * dsp::RATE as f64 * 2.0) as usize;
+        let pulled = PcmLoopSource::new(&pcm, 0.2, ctl_loop.clone(), r).take(take_n).count();
+        assert_eq!(pulled, take_n);
+        assert_eq!(ctl_loop.loops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn pcm_cache_evicts_lru_within_budget_and_skips_oversized_tracks() {
+        let mut a = Audio::silent();
+        // Tight 200 KiB total cache cap and 1.0 s max duration for deterministic testing.
+        a.pcm_cache = PcmCache::with_limits(200 * 1024, 150 * 1024, 1.0);
+
+        // Oversized track (> 1.0 s) must skip PCM caching and stream cleanly.
+        let long_bgm = wav(1.5, 8000);
+        a.play(10, long_bgm.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.total_bytes, 0, "oversized track must not consume PCM cache");
+        assert_eq!(a.pcm_cache.stream_only_marks, 1);
+        assert!(a.is_playing(10));
+        // Second play of the oversized track hits StreamOnly without re-attempting PCM decode.
+        a.play(11, long_bgm, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.total_bytes, 0);
+
+        // Three distinct 0.25 s clips (~96 KiB decoded stereo 48 kHz each) exceed the 200 KiB cap:
+        // clip 1 is touched again so clip 2 becomes the LRU victim when clip 3 is inserted.
+        let s1 = wav(0.25, 8000);
+        let mut s2_raw = (*wav(0.25, 8000)).clone();
+        s2_raw[44] ^= 0x55;
+        let s2 = Arc::new(s2_raw);
+        let mut s3_raw = (*wav(0.25, 8000)).clone();
+        s3_raw[44] ^= 0xaa;
+        let s3 = Arc::new(s3_raw);
+
+        a.play(1, s1.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        a.play(2, s2.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert!(a.pcm_cache.total_bytes <= 200 * 1024);
+        // Touch s1 so s2 is LRU.
+        a.play(3, s1.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        let hits_before = a.pcm_cache.hits;
+        a.play(4, s3.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert!(a.pcm_cache.total_bytes <= 200 * 1024, "cache exceeded budget: {}", a.pcm_cache.total_bytes);
+        assert!(a.pcm_cache.evictions >= 1, "expected LRU eviction");
+
+        // s1 must still be cached (hit), while evicted s2 misses when replayed.
+        a.play(5, s1, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.hits, hits_before + 1, "MRU s1 must remain cached");
+        let misses_before = a.pcm_cache.misses;
+        a.play(6, s2, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, misses_before + 1, "LRU s2 must have been evicted");
+    }
+
+    #[test]
+    fn pcm_cache_repeated_ogg_play_microbenchmark() {
+        let ogg = Arc::new(include_bytes!("../../../tests/fixtures/tail-padded-22050.ogg").to_vec());
+        const ITERS: u64 = 50;
+
+        // Baseline: uncached (streaming decode path: max_secs = 0.0 forces StreamOnly).
+        let (mixer_uncached, _out_u) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut uncached = Audio::with_mixer(mixer_uncached);
+        uncached.pcm_cache = PcmCache::with_limits(0, 0, 0.0);
+        let t_uncached = Instant::now();
+        for i in 0..ITERS {
+            uncached.play(100 + i, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let uncached_us = t_uncached.elapsed().as_micros();
+        uncached.stop_all();
+
+        // Cached: 1 warm-up play + 50 cached plays.
+        let (mixer_cached, _out_c) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut cached = Audio::with_mixer(mixer_cached);
+        cached.play(0, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        let t_cached = Instant::now();
+        for i in 0..ITERS {
+            cached.play(100 + i, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let cached_us = t_cached.elapsed().as_micros();
+        assert_eq!(cached.pcm_cache.misses, 1);
+        assert_eq!(cached.pcm_cache.hits, ITERS);
+        eprintln!(
+            "audio pcm_cache bench ({ITERS} OGG plays): uncached={uncached_us}us ({:.1}us/play) vs cached={cached_us}us ({:.1}us/play), speedup={:.1}x",
+            uncached_us as f64 / ITERS as f64,
+            cached_us as f64 / ITERS as f64,
+            uncached_us as f64 / cached_us.max(1) as f64,
+        );
+        assert!(
+            cached_us < uncached_us,
+            "cached OGG plays ({cached_us}us) should be faster than uncached ({uncached_us}us)"
+        );
+        cached.stop_all();
     }
 }
 
@@ -1548,21 +2652,54 @@ pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.
 pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
-    let dec = decoder(bytes)?;
-    let ch = dec.channels().get() as usize;
-    let rate = dec.sample_rate().get();
-    let mut chans = vec![Vec::new(); ch.max(1)];
-    for (i, s) in dec.enumerate() {
-        chans[i % ch.max(1)].push(s);
+    let mut d = PcmDecode::new(bytes)?;
+    while !d.advance(usize::MAX) {}
+    Ok(d.finish())
+}
+
+/// `decode_pcm` a slice at a time: the browser has no thread to do it on.
+pub struct PcmDecode {
+    dec: Dec,
+    rate: u32,
+    chans: Vec<Vec<f32>>,
+    /// Where an Ogg Vorbis stream ends, in frames.
+    end: Option<usize>,
+}
+
+impl PcmDecode {
+    pub fn new(bytes: &Arc<Vec<u8>>) -> Result<PcmDecode, String> {
+        let dec = decoder(bytes)?;
+        let rate = dec.sample_rate().get();
+        let end = ogg_vorbis_frames(bytes);
+        // What the headers say, but no more than an 8 kbit/s file of this
+        // size holds: they can claim anything.
+        let frames = end
+            .or_else(|| dec.total_duration().map(|d| (d.as_secs_f64() * rate as f64).ceil() as usize))
+            .unwrap_or(0)
+            .min(bytes.len().saturating_mul(64));
+        let chans = (0..dec.channels().get()).map(|_| Vec::with_capacity(frames)).collect();
+        Ok(PcmDecode { dec, rate, chans, end })
     }
-    let mut n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
-    if let Some(end) = ogg_vorbis_frames(bytes) {
-        n = n.min(end);
+
+    /// Decodes up to `frames` more frames; true once there are no more.
+    pub fn advance(&mut self, frames: usize) -> bool {
+        for _ in 0..frames {
+            for c in &mut self.chans {
+                let Some(s) = self.dec.next() else { return true };
+                c.push(s);
+            }
+        }
+        false
     }
-    for c in chans.iter_mut() {
-        c.truncate(n);
+
+    pub fn finish(mut self) -> Pcm {
+        let n = self.chans.iter().map(|c| c.len()).min().unwrap_or(0);
+        let n = self.end.map_or(n, |end| n.min(end));
+        for c in &mut self.chans {
+            c.truncate(n);
+        }
+        Pcm { rate: self.rate, chans: self.chans }
     }
-    Ok(Pcm { rate, chans })
 }
 
 /// Ogg Vorbis: the last page's granule position is the stream's length in
@@ -1590,29 +2727,6 @@ fn ogg_vorbis_frames(b: &[u8]) -> Option<usize> {
     None
 }
 
-/// AudioDeviceOutput's device: the Audio* graph's interleaved stereo 48 kHz
-/// blocks, played on the default device (opened on first use from a helper
-/// thread) or, with RUSTUDIO_GRAPH_CAPTURE=path.wav, written to a float WAV
-/// by a thread that pulls them in real time like a device (silent; for
-/// parity captures). Never opened with RUSTUDIO_NO_AUDIO and no capture.
-/// Muted / master volume apply as for Sounds.
-///
-/// The graph runs on the device's clock, as Studio's mixer thread does: each
-/// game frame asks [`graph_demand`] how much to render (the queue is kept
-/// [`GRAPH_LATENCY`] ahead of the device), so slow or uneven frames neither
-/// starve the device (dropouts and clicks every period) nor slow the sound
-/// down. Time the device played as silence while the game stalled is
-/// rendered and dropped, so a sound resumes where Studio's would be.
-struct GraphDevice {
-    q: Mutex<std::collections::VecDeque<f32>>,
-    /// Samples the device took from an empty queue since the last demand.
-    starved: AtomicU64,
-    /// The game has fed the queue since it opened (startup silence isn't a stall).
-    fed: AtomicBool,
-    /// (last demand, recent peak frame time).
-    last: Mutex<(Option<Instant>, f64)>,
-}
-
 /// How far ahead of the device the graph renders: at least FMOD's default
 /// mixer buffer (4 × 1024 frames at 48 kHz, 85 ms; Roblox's mixer is FMOD),
 /// so an ordinary hitch (equipping spawns a viewmodel: ~90 ms frames) plays
@@ -1621,98 +2735,20 @@ struct GraphDevice {
 /// peak decays over about a second, so the render-ahead (and with it when
 /// Ended fires) stays steady through ordinary jitter.
 pub const GRAPH_LATENCY: f64 = 4.0 * 1024.0 / 48000.0;
-const GRAPH_LATENCY_CAP: f64 = 0.2;
+pub(crate) const GRAPH_LATENCY_CAP: f64 = 0.2;
 /// The longest stall made up for by rendering and dropping (and the queue's
 /// bound when the device stalls).
-const GRAPH_LATENCY_MAX: f64 = 0.25;
-
-fn graph_device() -> Option<&'static Arc<GraphDevice>> {
-    static DEV: OnceLock<Option<Arc<GraphDevice>>> = OnceLock::new();
-    DEV.get_or_init(|| {
-        let capture = std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").filter(|v| !v.is_empty());
-        let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
-        // Unit tests never open the speakers.
-        if (off || cfg!(test)) && capture.is_none() {
-            return None;
-        }
-        let dev = Arc::new(GraphDevice {
-            q: Mutex::new(std::collections::VecDeque::new()),
-            starved: AtomicU64::new(0),
-            fed: AtomicBool::new(false),
-            last: Mutex::new((None, 0.0)),
-        });
-        let src = GraphSource { dev: dev.clone(), buf: Vec::new(), at: 0 };
-        let ok = match capture {
-            Some(path) => {
-                let (tx, rx) = mpsc::channel::<()>();
-                // The sender lives as long as the process: the capture runs until exit
-                // and the WAV header is rewritten every second.
-                std::mem::forget(tx);
-                std::thread::Builder::new()
-                    .name("rustudio-graph-capture".into())
-                    .spawn(move || {
-                        if let Err(e) = crate::audio_capture::run(path.into(), src, rx) {
-                            eprintln!("graph capture: {e}");
-                        }
-                    })
-                    .is_ok()
-            }
-            None => std::thread::Builder::new()
-                .name("rustudio-graph-audio".into())
-                .spawn(move || {
-                    if let Ok(mut sink) = rodio::DeviceSinkBuilder::open_default_sink() {
-                        sink.log_on_drop(false);
-                        sink.mixer().add(src);
-                        // The sink lives as long as the process.
-                        loop {
-                            std::thread::park();
-                        }
-                    }
-                })
-                .is_ok(),
-        };
-        ok.then_some(dev)
-    })
-    .as_ref()
-}
-
-/// How many frames the graph renders this game frame for the device:
-/// `(drop, keep)`: render `drop + keep` frames, discard the first `drop`
-/// (the device already played that time as silence during a stall) and queue
-/// the rest. `None` without a device: the caller renders by game time.
-pub fn graph_demand() -> Option<(usize, usize)> {
-    let dev = graph_device()?;
-    let now = Instant::now();
-    let (frame, peak) = {
-        let mut last = dev.last.lock().ok()?;
-        let f = last.0.map_or(0.0, |l| now.duration_since(l).as_secs_f64());
-        last.1 = graph_peak(last.1, f);
-        last.0 = Some(now);
-        (f, last.1)
-    };
-    let queued = dev.q.lock().ok()?.len() / 2;
-    let starved = dev.starved.swap(0, Ordering::Relaxed) as usize / 2;
-    let fill = graph_fill(queued, starved, dev.fed.load(Ordering::Relaxed), frame, peak);
-    if fill.0 > 0 && std::env::var_os("RUSTUDIO_GRAPH_CAPTURE").is_some() {
-        // Parity captures: say where a gap comes from (a game-thread stall).
-        eprintln!(
-            "graph audio: the game stalled {:.0} ms; {:.1} ms the device played as silence were dropped",
-            frame * 1000.0,
-            fill.0 as f64 / dsp::RATE as f64 * 1000.0
-        );
-    }
-    Some(fill)
-}
+pub(crate) const GRAPH_LATENCY_MAX: f64 = 0.25;
 
 /// The recent peak frame time: jumps to a longer frame, decays ~2 %/frame.
-fn graph_peak(peak: f64, frame: f64) -> f64 {
+pub(crate) fn graph_peak(peak: f64, frame: f64) -> f64 {
     (peak * 0.98).max(frame.min(1.0))
 }
 
-/// [`graph_demand`]'s arithmetic: `queued` frames waiting, `starved` frames
+/// [`GraphFeed::demand`]'s arithmetic: `queued` frames waiting, `starved` frames
 /// the device played from an empty queue, `frame` seconds since the last
 /// call, `peak` the recent peak frame time ([`graph_peak`]).
-fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {
+pub(crate) fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {
     let target = (1.5 * peak).clamp(GRAPH_LATENCY, GRAPH_LATENCY_CAP);
     let target = (target * dsp::RATE as f64) as usize;
     // A gap over a second is a new session (or a paused one), not a stall.
@@ -1724,62 +2760,38 @@ fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -
     (drop, target.saturating_sub(queued))
 }
 
-/// Queues interleaved stereo for the device (see [`graph_demand`]).
-pub fn graph_output(stereo: &[f32]) {
-    let Some(dev) = graph_device() else { return };
-    dev.fed.store(true, Ordering::Relaxed);
-    if let Ok(mut q) = dev.q.lock() {
-        let g = out_gain();
-        q.extend(stereo.iter().map(|s| s * g));
-        // A stalled device must not grow it without bound.
-        let max = (GRAPH_LATENCY_MAX * 2.0 * dsp::RATE as f64) as usize * 2;
-        let extra = q.len().saturating_sub(max);
-        if extra > 0 {
-            q.drain(..extra);
-        }
-    }
-}
+#[cfg(test)]
+mod pcm_loop_source_tests {
+    use super::*;
 
-struct GraphSource {
-    dev: Arc<GraphDevice>,
-    /// Samples taken from the queue in one lock (the device pulls per sample).
-    buf: Vec<f32>,
-    at: usize,
-}
-
-impl Iterator for GraphSource {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if self.at >= self.buf.len() {
-            self.buf.clear();
-            self.at = 0;
-            if let Ok(mut q) = self.dev.q.lock() {
-                let n = q.len().min(256) & !1;
-                self.buf.extend(q.drain(..n));
-            }
-            if self.buf.is_empty() {
-                // Starved: a stereo frame of silence.
-                self.dev.starved.fetch_add(2, Ordering::Relaxed);
-                self.buf.extend([0.0, 0.0]);
-            }
-        }
-        let s = self.buf[self.at];
-        self.at += 1;
-        Some(s)
-    }
-}
-
-impl Source for GraphSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(48000).unwrap()
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        None
+    #[test]
+    fn live_looped_toggle_mid_frame_preserves_stereo_channel_alignment() {
+        // 4 stereo frames: Left = +1.0, Right = -1.0.
+        let samples: Arc<[f32]> = Arc::from([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
+        let ctl = Arc::new(Ctl {
+            looped: AtomicBool::new(false),
+            loops: AtomicU64::new(0),
+        });
+        // play_end = 8 (4 frames), loop region = frames 0..2 (samples 0..4).
+        let mut src = PcmLoopSource {
+            samples,
+            ctl: ctl.clone(),
+            pos: 4, // start at frame 2 (past loop_end=4, before play_end=8)
+            play_end: 8,
+            loop_start: 0,
+            loop_end: 4,
+        };
+        // Pull Left sample of frame 2 (pos 4 -> 5, now odd!).
+        assert_eq!(src.next(), Some(1.0));
+        // Toggle Looped ON mid-frame while pos == 5 >= loop_end (4).
+        ctl.looped.store(true, Ordering::Relaxed);
+        // Must finish Right sample of frame 2 (-1.0) before wrapping to loop_start (0),
+        // rather than wrapping immediately and emitting Left (+1.0) in the Right slot!
+        assert_eq!(src.next(), Some(-1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 0);
+        // Next frame boundary wraps cleanly to loop_start=0: Left (+1.0), Right (-1.0).
+        assert_eq!(src.next(), Some(1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 1);
+        assert_eq!(src.next(), Some(-1.0));
     }
 }

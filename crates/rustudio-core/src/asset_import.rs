@@ -15,6 +15,8 @@ use rbx_dom_weak::types::{CFrame, Color3, Content, ContentId, Enum, Matrix3, Ref
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 use crate::{assets, doc, fbx, fbx_anim, mesh, texture};
+mod avatar;
+pub use avatar::{import_avatar_glb, import_avatar_glb_without_register};
 
 /// All file extensions supported by the local asset importer.
 pub const ALL_IMPORT_EXTENSIONS: &[&str] = &[
@@ -67,7 +69,7 @@ pub(crate) const IMPORT_PREFIX: &str = "rbxtemp://rustudio/import/";
 
 /// A process-local counter would let the first import after a restart replace
 /// geometry from a different saved place. Bind each URI to its exact bytes.
-fn register_uri(slot: &str, bytes: Vec<u8>) -> String {
+pub fn register_uri(slot: &str, bytes: Vec<u8>) -> String {
     let uri = format!("{IMPORT_PREFIX}{}/{slot}", blake3::hash(&bytes));
     assets::register_generated(&uri, bytes);
     uri
@@ -80,6 +82,44 @@ fn imported_uri(value: &Variant) -> Option<&str> {
         _ => return None,
     };
     uri.starts_with(IMPORT_PREFIX).then_some(uri)
+}
+
+/// A property of an imported instance that names bytes only this device has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalReference {
+    pub instance: Ref,
+    pub property: String,
+    pub uri: String,
+}
+
+/// The imported meshes, textures and sounds `roots` and their descendants
+/// use, each once per instance (`MeshId`, not `MeshContent`, its other view).
+pub fn local_references(dom: &WeakDom, roots: &[Ref]) -> Vec<LocalReference> {
+    let mut out: Vec<LocalReference> = Vec::new();
+    for inst in roots.iter().flat_map(|&r| dom.descendants_of(r)) {
+        let mut used: Vec<(&str, &str)> = inst
+            .properties
+            .iter()
+            .filter(|(key, _)| !doc::shadowed_decal_view(inst, key.as_str()))
+            .filter_map(|(key, value)| Some((key.as_str(), imported_uri(value)?)))
+            .collect();
+        used.sort_by_key(|(key, _)| (key.ends_with("Content"), *key));
+        let first = out.len();
+        for (property, uri) in used {
+            // Skip Content twins of a legacy property already recorded for this
+            // instance with the same URI (e.g. MeshId + MeshContent), while
+            // keeping distinct PBR slots that happen to share an image URI.
+            let is_recorded_twin = out[first..].iter().any(|l| {
+                l.uri == uri
+                    && (doc::content_twin(&l.property) == Some(property)
+                        || doc::content_twin(property) == Some(l.property.as_str()))
+            });
+            if !is_recorded_twin {
+                out.push(LocalReference { instance: inst.referent(), property: property.into(), uri: uri.into() });
+            }
+        }
+    }
+    out
 }
 
 /// Local files carry each referenced payload once, as a BinaryStringValue
@@ -248,15 +288,57 @@ pub fn import_local_file(path: &Path, target: TargetKind) -> Result<WeakDom, Str
 // FBX (meshes + embedded/sibling textures, or animation-only KeyframeSequence)
 // ---------------------------------------------------------------------------
 
+/// Reads an FBX animation clip, preferring Roblox's R15 skeleton mode and
+/// falling back to generic node animation mode when R15 mode finds no bones
+/// (common for custom Blender armatures).
+fn read_fbx_animation(bytes: &[u8]) -> Option<fbx_anim::Clip> {
+    if let Ok(clip) = fbx_anim::read(bytes, true) {
+        if !clip.bones.is_empty() && !clip.times.is_empty() {
+            return Some(clip);
+        }
+    }
+    if let Ok(clip) = fbx_anim::read(bytes, false) {
+        if !clip.bones.is_empty() && !clip.times.is_empty() {
+            return Some(clip);
+        }
+    }
+    None
+}
+
 fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
     let nodes = match fbx::import(bytes) {
         Ok(n) if n.iter().any(|x| x.mesh.is_some()) => n,
         mesh_res => {
             // Animation-only FBX: import as a KeyframeSequence so it can be
             // loaded into the Animation Editor or played on a rig.
-            if let Ok(clip) = fbx_anim::read(bytes, true) {
-                if !clip.bones.is_empty() && !clip.times.is_empty() {
-                    return build_keyframe_sequence_dom(stem, &clip);
+            if let Some(clip) = read_fbx_animation(bytes) {
+                return build_keyframe_sequence_dom(stem, &clip);
+            }
+            // Skeleton-only FBX (no meshes and no animations): still import
+            // its Bone hierarchy under a RootPart instead of failing.
+            if let Ok(n) = &mesh_res {
+                if n.iter().any(|x| x.kind == fbx::NodeKind::Bone) {
+                    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+                    let root = dom.root_ref();
+                    let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
+                    populate_fbx_model(
+                        &mut dom,
+                        model,
+                        stem,
+                        n,
+                        |i, g| register_uri(&format!("fbx_{i}.mesh"), fbx::encode_mesh(g)),
+                        |i, n| {
+                            n.texture.as_ref().and_then(|(tex_name, data)| {
+                                if !data.is_empty() {
+                                    Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
+                                } else {
+                                    read_sibling(src, tex_name)
+                                        .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
+                                }
+                            })
+                        },
+                    );
+                    return Ok(dom);
                 }
             }
             return Err(match mesh_res {
@@ -269,22 +351,119 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
-    let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
+    populate_fbx_model(
+        &mut dom,
+        model,
+        stem,
+        &nodes,
+        |i, g| register_uri(&format!("fbx_{i}.mesh"), fbx::encode_mesh(g)),
+        |i, n| {
+            n.texture.as_ref().and_then(|(tex_name, data)| {
+                if !data.is_empty() {
+                    Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
+                } else {
+                    read_sibling(src, tex_name)
+                        .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
+                }
+            })
+        },
+    );
+    let has_fbx_bones = nodes.iter().any(|n| n.kind == fbx::NodeKind::Bone);
+    let fbx_clip = read_fbx_animation(bytes);
+    if has_fbx_bones || fbx_clip.is_some() {
+        let ctrl = dom.insert(
+            model,
+            InstanceBuilder::new("AnimationController").with_name("AnimationController"),
+        );
+        dom.insert(ctrl, InstanceBuilder::new("Animator").with_name("Animator"));
+    }
+    // If the FBX also carries animation tracks, attach a KeyframeSequence under
+    // AnimSaves so the Animation Editor can load it straight away.
+    if let Some(clip) = fbx_clip {
+        let saves = dom.insert(model, InstanceBuilder::new("Model").with_name("AnimSaves"));
+        insert_fbx_keyframe_sequence(&mut dom, saves, stem, &clip);
+    }
+    Ok(dom)
+}
 
+/// Populates `model` in `dom` from parsed FBX `nodes`, turning mesh nodes into
+/// `MeshPart`s (skinned v4.00 when skin clusters exist), skeleton/limb nodes
+/// into `Bone` instances with exact rest-pose `CFrame`s parented under their
+/// host `MeshPart` (or fallback `RootPart`), adding `WeldConstraint`s for
+/// multi-mesh skinned rigs sharing one skeleton, and keeping non-bone empty
+/// group nodes as `Model`s.
+pub fn populate_fbx_model<FM, FT>(
+    dom: &mut WeakDom,
+    model: Ref,
+    stem: &str,
+    nodes: &[fbx::ImportNode],
+    mut mesh_uri_for: FM,
+    mut tex_uri_for: FT,
+) where
+    FM: FnMut(usize, &fbx::Geometry) -> String,
+    FT: FnMut(usize, &fbx::ImportNode) -> Option<String>,
+{
+    use std::collections::HashSet;
+    use crate::math::Xform;
+
+    let count = nodes.len();
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); count];
     for (i, n) in nodes.iter().enumerate() {
-        let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
+        if let Some(p) = n.parent {
+            if p < count {
+                children_of[p].push(i);
+            }
+        }
+    }
+
+    // Bottom-up: detect which Group nodes are pure armature containers (have
+    // bone descendants and no kept non-bone Group children) so Blender's
+    // `Armature` Null wrapper doesn't leave an empty Model behind.
+    let mut has_bone_desc = vec![false; count];
+    let mut elided_group = vec![false; count];
+    for i in (0..count).rev() {
+        if nodes[i].kind == fbx::NodeKind::Bone {
+            has_bone_desc[i] = true;
+        }
+        for &c in &children_of[i] {
+            if has_bone_desc[c] {
+                has_bone_desc[i] = true;
+            }
+        }
+        if nodes[i].kind == fbx::NodeKind::Group && has_bone_desc[i] {
+            let only_bones_meshes_or_elided = children_of[i].iter().all(|&c| {
+                nodes[c].kind != fbx::NodeKind::Group || elided_group[c]
+            });
+            elided_group[i] = only_bones_meshes_or_elided;
+        }
+    }
+
+    let mut made: Vec<Option<Ref>> = vec![None; count];
+    let mut mesh_centres: Vec<Option<Vec3>> = vec![None; count];
+
+    // Pass 1: create MeshParts and kept non-bone Model groups.
+    for (i, n) in nodes.iter().enumerate() {
+        if n.kind == fbx::NodeKind::Bone || elided_group[i] {
+            continue;
+        }
+        let mut p = n.parent;
+        let parent_ref = loop {
+            match p {
+                Some(pi) if pi < count => {
+                    if let Some(r) = made[pi] {
+                        break r;
+                    }
+                    p = nodes[pi].parent;
+                }
+                _ => break model,
+            }
+        };
         let r = match &n.mesh {
             Some(g) => {
-                let mesh_uri = register_uri(&format!("fbx_{i}.mesh"), fbx::mesh_v2(g));
-                let tex_uri = n.texture.as_ref().and_then(|(tex_name, data)| {
-                    if !data.is_empty() {
-                        Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
-                    } else {
-                        read_sibling(src, tex_name)
-                            .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
-                    }
-                });
                 let (centre, size) = bounds_of(&g.positions);
+                let local = recenter_geometry(g, centre);
+                let mesh_uri = mesh_uri_for(i, &local);
+                let tex_uri = tex_uri_for(i, n);
                 let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
                 let name = if n.name.is_empty() {
                     format!("{stem}_{i}")
@@ -292,10 +471,11 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
                     n.name.clone()
                 };
                 let b = mesh_part_builder(&name, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0);
-                dom.insert(parent, b)
+                mesh_centres[i] = Some(centre);
+                dom.insert(parent_ref, b)
             }
             None => dom.insert(
-                parent,
+                parent_ref,
                 InstanceBuilder::new("Model").with_name(if n.name.is_empty() {
                     format!("Group_{i}")
                 } else {
@@ -303,17 +483,163 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
                 }),
             ),
         };
-        made.push(r);
+        made[i] = Some(r);
     }
-    // If the FBX also carries animation tracks, attach a KeyframeSequence under
-    // AnimSaves so the Animation Editor can load it straight away.
-    if let Ok(clip) = fbx_anim::read(bytes, true) {
-        if !clip.bones.is_empty() && !clip.times.is_empty() {
-            let saves = dom.insert(model, InstanceBuilder::new("Model").with_name("AnimSaves"));
-            insert_fbx_keyframe_sequence(&mut dom, saves, stem, &clip);
+
+    // Helper: nearest Bone ancestor of a bone node (skipping any intervening non-bone).
+    let bone_parent = |i: usize| -> Option<usize> {
+        let mut p = nodes[i].parent;
+        while let Some(pi) = p {
+            if pi >= count {
+                break;
+            }
+            if nodes[pi].kind == fbx::NodeKind::Bone {
+                return Some(pi);
+            }
+            p = nodes[pi].parent;
+        }
+        None
+    };
+
+    // Map each bone to its root bone index.
+    let mut bone_root: Vec<Option<usize>> = vec![None; count];
+    let mut root_bone_names: HashMap<usize, HashSet<String>> = HashMap::new();
+    for i in 0..count {
+        if nodes[i].kind != fbx::NodeKind::Bone {
+            continue;
+        }
+        let rb = match bone_parent(i) {
+            Some(pb) => bone_root[pb].unwrap_or(pb),
+            None => i,
+        };
+        bone_root[i] = Some(rb);
+        let bname = if nodes[i].name.is_empty() {
+            format!("Bone_{i}")
+        } else {
+            nodes[i].name.clone()
+        };
+        root_bone_names.entry(rb).or_default().insert(bname);
+    }
+
+    // Pass 2: pick a host MeshPart (or fallback RootPart) for each root bone.
+    let first_mesh = (0..count).find(|&i| nodes[i].mesh.is_some() && made[i].is_some());
+    let mut fallback_root_part: Option<(Ref, Vec3)> = None;
+    let mut root_bone_host: HashMap<usize, (Ref, Vec3)> = HashMap::new();
+
+    for (&rb, names) in &root_bone_names {
+        let skin_host = (0..count).find(|&mi| {
+            made[mi].is_some()
+                && nodes[mi]
+                    .mesh
+                    .as_ref()
+                    .and_then(|g| g.skin.as_ref())
+                    .is_some_and(|s| s.bones.iter().any(|b| names.contains(&b.name)))
+        });
+        let anc_mesh = {
+            let mut p = nodes[rb].parent;
+            let mut found = None;
+            while let Some(pi) = p {
+                if pi >= count {
+                    break;
+                }
+                if nodes[pi].mesh.is_some() && made[pi].is_some() {
+                    found = Some(pi);
+                    break;
+                }
+                p = nodes[pi].parent;
+            }
+            found
+        };
+        let host = if let Some(mi) = skin_host.or(anc_mesh).or(first_mesh) {
+            (made[mi].unwrap(), mesh_centres[mi].unwrap_or(Vec3::ZERO))
+        } else {
+            *fallback_root_part.get_or_insert_with(|| {
+                let pos = nodes[rb].world_pos;
+                let r = dom.insert(
+                    model,
+                    InstanceBuilder::new("Part")
+                        .with_name("RootPart")
+                        .with_property("Size", Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)))
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(CFrame::new(
+                                Vector3::new(pos.x, pos.y, pos.z),
+                                Matrix3::identity(),
+                            )),
+                        )
+                        .with_property("Transparency", Variant::Float32(1.0))
+                        .with_property("CanCollide", Variant::Bool(false))
+                        .with_property("Anchored", Variant::Bool(true)),
+                );
+                (r, pos)
+            })
+        };
+        root_bone_host.insert(rb, host);
+    }
+
+    // Pass 3: create Bone instances in parent-before-child order with rest-pose CFrames.
+    let mut bone_name_host: HashMap<String, Ref> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.kind != fbx::NodeKind::Bone {
+            continue;
+        }
+        let (parent_ref, parent_xf) = match bone_parent(i) {
+            Some(pb) => (
+                made[pb].unwrap(),
+                Xform { pos: nodes[pb].world_pos, rot: nodes[pb].world_rot },
+            ),
+            None => {
+                let (href, hcentre) = root_bone_host[&i];
+                (href, Xform { pos: hcentre, rot: Mat3::IDENTITY })
+            }
+        };
+        let inv_rot = parent_xf.rot.transpose();
+        let local_xf = Xform {
+            pos: inv_rot * (n.world_pos - parent_xf.pos),
+            rot: inv_rot * n.world_rot,
+        };
+        let name = if n.name.is_empty() {
+            format!("Bone_{i}")
+        } else {
+            n.name.clone()
+        };
+        let r = dom.insert(
+            parent_ref,
+            InstanceBuilder::new("Bone")
+                .with_name(name.clone())
+                .with_property("CFrame", Variant::CFrame(local_xf.to_cframe())),
+        );
+        made[i] = Some(r);
+        if let Some(rb) = bone_root[i] {
+            if let Some(&(href, _)) = root_bone_host.get(&rb) {
+                bone_name_host.entry(name).or_insert(href);
+            }
         }
     }
-    Ok(dom)
+
+    // Pass 4: weld sibling skinned MeshParts that share a skeleton hosted on
+    // another part so skin.rs joins them in one assembly.
+    let mut welded: HashSet<(Ref, Ref)> = HashSet::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let (Some(part_ref), Some(skin)) = (made[i], n.mesh.as_ref().and_then(|g| g.skin.as_ref())) else {
+            continue;
+        };
+        for sb in &skin.bones {
+            let Some(&host_ref) = bone_name_host.get(&sb.name) else {
+                continue;
+            };
+            if host_ref != part_ref && welded.insert((host_ref, part_ref)) {
+                dom.insert(
+                    part_ref,
+                    InstanceBuilder::new("WeldConstraint")
+                        .with_name("WeldConstraint")
+                        .with_property("Part0", Variant::Ref(host_ref))
+                        .with_property("Part1", Variant::Ref(part_ref))
+                        .with_property("Enabled", Variant::Bool(true)),
+                );
+            }
+        }
+    }
 }
 
 fn build_keyframe_sequence_dom(stem: &str, clip: &fbx_anim::Clip) -> Result<WeakDom, String> {
@@ -372,50 +698,111 @@ fn insert_fbx_keyframe_sequence(dom: &mut WeakDom, parent: Ref, stem: &str, clip
 // ---------------------------------------------------------------------------
 
 fn import_obj_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
-    let parsed = mesh::parse(bytes)?;
-    let mesh_uri = register_uri("model.obj", bytes.to_vec());
-    let (mut color, mut tex_uri) = ([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0], None);
-    if !src.is_empty() {
-        if let Some((kd, map_kd)) = parse_obj_mtl(bytes, src) {
-            if let Some(c) = kd {
-                color = c;
-            }
-            if let Some(tex_bytes) = map_kd {
-                tex_uri = Some(register_uri("albedo.tex", tex_bytes));
-            }
-        }
-    }
-    let size = (parsed.max - parsed.min).max(Vec3::splat(0.001));
-    let centre = (parsed.min + parsed.max) * 0.5;
+    let groups = mesh::parse_obj_groups(bytes)?;
+    let mtls = if !src.is_empty() {
+        parse_obj_mtl_map(bytes, src)
+    } else {
+        HashMap::new()
+    };
+    let mut reg_tex: HashMap<String, String> = HashMap::new();
+    let default_color = [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0];
+    let mut resolve_mat = |mat_name: Option<&str>| -> ([f32; 3], Option<String>) {
+        let entry = mat_name
+            .and_then(|m| mtls.get(m))
+            .or_else(|| mtls.values().next());
+        let Some((kd, map_kd)) = entry else {
+            return (default_color, None);
+        };
+        let color = kd.unwrap_or(default_color);
+        let tex = map_kd.as_ref().map(|(rel, data)| {
+            reg_tex
+                .entry(rel.clone())
+                .or_insert_with(|| register_uri("albedo.tex", data.clone()))
+                .clone()
+        });
+        (color, tex)
+    };
+
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
-    dom.insert(
-        root,
-        mesh_part_builder(stem, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0),
-    );
+    if groups.len() == 1 {
+        let g = &groups[0];
+        let mesh_uri = register_uri("model.obj", bytes.to_vec());
+        let (color, tex_uri) = resolve_mat(g.material.as_deref());
+        let size = (g.mesh.max - g.mesh.min).max(Vec3::splat(0.001));
+        let centre = (g.mesh.min + g.mesh.max) * 0.5;
+        dom.insert(
+            root,
+            mesh_part_builder(stem, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0),
+        );
+        return Ok(dom);
+    }
+
+    let container = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
+    for (i, g) in groups.into_iter().enumerate() {
+        let size = (g.mesh.max - g.mesh.min).max(Vec3::splat(0.001));
+        let centre = (g.mesh.min + g.mesh.max) * 0.5;
+        let geom = fbx::Geometry {
+            positions: g.mesh.positions.into_iter().map(|p| p - centre).collect(),
+            normals: g.mesh.normals,
+            uvs: g.mesh.uvs,
+            skin: None,
+        };
+        let mesh_uri = register_uri(&format!("obj_{i}.mesh"), fbx::mesh_v2(&geom));
+        let (color, tex_uri) = resolve_mat(g.material.as_deref());
+        let name = if !g.name.is_empty() {
+            g.name
+        } else if let Some(mat) = g.material {
+            format!("{stem}_{mat}")
+        } else {
+            format!("{stem}_{i}")
+        };
+        dom.insert(
+            container,
+            mesh_part_builder(&name, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0),
+        );
+    }
     Ok(dom)
 }
 
-fn parse_obj_mtl(obj_bytes: &[u8], src: SiblingSource<'_>) -> Option<(Option<[f32; 3]>, Option<Vec<u8>>)> {
-    let text = std::str::from_utf8(obj_bytes).ok()?;
-    let mtl_rel = text.lines().find_map(|line| {
+#[allow(clippy::type_complexity)]
+fn parse_obj_mtl_map(
+    obj_bytes: &[u8],
+    src: SiblingSource<'_>,
+) -> HashMap<String, (Option<[f32; 3]>, Option<(String, Vec<u8>)>)> {
+    let mut out: HashMap<String, (Option<[f32; 3]>, Option<(String, Vec<u8>)>)> = HashMap::new();
+    let Ok(text) = std::str::from_utf8(obj_bytes) else {
+        return out;
+    };
+    let Some(mtl_rel) = text.lines().find_map(|line| {
         let l = line.trim();
         l.strip_prefix("mtllib ").map(str::trim)
-    })?;
-    let mtl_bytes = read_sibling(src, mtl_rel)?;
-    let mtl_text = std::str::from_utf8(&mtl_bytes).ok()?;
-    let mut kd = None;
-    let mut map_kd = None;
+    }) else {
+        return out;
+    };
+    let Some(mtl_bytes) = read_sibling(src, mtl_rel) else {
+        return out;
+    };
+    let Ok(mtl_text) = std::str::from_utf8(&mtl_bytes) else {
+        return out;
+    };
+    let mut current = String::new();
     for line in mtl_text.lines() {
         let l = line.trim();
-        if kd.is_none() {
+        if let Some(rest) = l.strip_prefix("newmtl ") {
+            current = rest.trim().to_string();
+            out.entry(current.clone()).or_insert((None, None));
+            continue;
+        }
+        let entry = out.entry(current.clone()).or_insert((None, None));
+        if entry.0.is_none() {
             if let Some(rest) = l.strip_prefix("Kd ") {
                 let nums: Vec<f32> = rest
                     .split_whitespace()
                     .filter_map(|t| t.parse::<f32>().ok())
                     .collect();
                 if nums.len() >= 3 {
-                    kd = Some([
+                    entry.0 = Some([
                         nums[0].clamp(0.0, 1.0),
                         nums[1].clamp(0.0, 1.0),
                         nums[2].clamp(0.0, 1.0),
@@ -423,26 +810,28 @@ fn parse_obj_mtl(obj_bytes: &[u8], src: SiblingSource<'_>) -> Option<(Option<[f3
                 }
             }
         }
-        if map_kd.is_none() {
+        if entry.1.is_none() {
             if let Some(rest) = l.strip_prefix("map_Kd ") {
                 // Skip optional MTL texture flags (-s, -o, etc.) and take the path.
                 let tex_rel = rest.split_whitespace().last().unwrap_or("").trim();
                 if let Some(b) = read_sibling(src, tex_rel) {
                     if texture::is_supported_image(&b) {
-                        map_kd = Some(b);
+                        entry.1 = Some((tex_rel.to_string(), b));
                     }
                 }
             }
         }
     }
-    Some((kd, map_kd))
+    out
 }
 
 fn import_roblox_mesh_dom(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
     let parsed = mesh::parse(bytes)?;
     let mesh_uri = register_uri("model.mesh", bytes.to_vec());
     let size = (parsed.max - parsed.min).max(Vec3::splat(0.001));
-    let centre = (parsed.min + parsed.max) * 0.5;
+    // Raw `.mesh` bytes retain their own vertex coordinates; `scene.rs`
+    // (`union_offset_for_initial`) already applies any off-center mesh origin,
+    // so keep `CFrame` at the origin to avoid double-translating.
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     dom.insert(
@@ -451,7 +840,7 @@ fn import_roblox_mesh_dom(stem: &str, bytes: &[u8]) -> Result<WeakDom, String> {
             stem,
             &mesh_uri,
             None,
-            centre,
+            Vec3::ZERO,
             size,
             [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0],
             0.0,
@@ -607,15 +996,144 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
             .unwrap_or_default()
     } else {
-        (0..nodes.len()).collect()
+        let mut referenced = std::collections::HashSet::new();
+        for node in &nodes {
+            if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+                for c in children {
+                    if let Some(ci) = c.as_u64() {
+                        referenced.insert(ci as usize);
+                    }
+                }
+            }
+        }
+        (0..nodes.len()).filter(|i| !referenced.contains(i)).collect()
+    };
+
+    let skins_json = json
+        .get("skins")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Parent map and world transforms (in Roblox studs) for every glTF node.
+    let mut node_parent: Vec<Option<usize>> = vec![None; nodes.len()];
+    for (p, node) in nodes.iter().enumerate() {
+        if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+            for c in children {
+                if let Some(ci) = c.as_u64().map(|x| x as usize) {
+                    if ci < node_parent.len() {
+                        node_parent[ci] = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let root_scale = Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER));
+    let mut node_world: Vec<Option<Mat4>> = vec![None; nodes.len()];
+    {
+        let mut wstack: Vec<(usize, Mat4)> = scene_roots
+            .iter()
+            .rev()
+            .copied()
+            .map(|i| (i, root_scale))
+            .collect();
+        while let Some((ni, pm)) = wstack.pop() {
+            let Some(node) = nodes.get(ni) else { continue };
+            if node_world[ni].is_some() {
+                continue;
+            }
+            let w = pm * gltf_node_matrix(node);
+            node_world[ni] = Some(w);
+            if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+                for c in children.iter().rev() {
+                    if let Some(ci) = c.as_u64().map(|x| x as usize) {
+                        if ci < nodes.len() {
+                            wstack.push((ci, w));
+                        }
+                    }
+                }
+            }
+        }
+        // Resolve any nodes outside the active scene (e.g. standalone skin joints).
+        fn resolve_world(
+            ni: usize,
+            nodes: &[serde_json::Value],
+            parents: &[Option<usize>],
+            cache: &mut [Option<Mat4>],
+            root_scale: Mat4,
+            depth: usize,
+        ) -> Mat4 {
+            if let Some(w) = cache[ni] {
+                return w;
+            }
+            let pm = if depth < nodes.len() {
+                match parents[ni] {
+                    Some(p) => resolve_world(p, nodes, parents, cache, root_scale, depth + 1),
+                    None => root_scale,
+                }
+            } else {
+                root_scale
+            };
+            let w = pm * gltf_node_matrix(&nodes[ni]);
+            cache[ni] = Some(w);
+            w
+        }
+        for ni in 0..nodes.len() {
+            if node_world[ni].is_none() {
+                resolve_world(ni, &nodes, &node_parent, &mut node_world, root_scale, 0);
+            }
+        }
+    }
+    let node_world: Vec<Mat4> = node_world.into_iter().map(|m| m.unwrap_or(root_scale)).collect();
+
+    struct ParsedSkin {
+        joints: Vec<usize>,
+        ibms: Vec<Mat4>,
+    }
+    let mut parsed_skins: Vec<ParsedSkin> = Vec::with_capacity(skins_json.len());
+    let mut all_skin_joints: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for s in &skins_json {
+        let joints: Vec<usize> = s
+            .get("joints")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64().map(|x| x as usize))
+                    .filter(|&ni| ni < nodes.len())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for &j in &joints {
+            all_skin_joints.insert(j);
+        }
+        let ibms = s
+            .get("inverseBindMatrices")
+            .and_then(|v| v.as_u64())
+            .and_then(|idx| gltf_read_mat4(&buffers, &buffer_views, &accessors, idx as usize))
+            .unwrap_or_default();
+        parsed_skins.push(ParsedSkin { joints, ibms });
+    }
+
+    let gltf_node_name = |ni: usize| -> String {
+        nodes
+            .get(ni)
+            .and_then(|n| n.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Bone_{ni}"))
     };
 
     struct PrimOut {
         name: String,
+        node_idx: usize,
+        prim_idx: usize,
         geom: fbx::Geometry,
+        skin_joints: Option<Vec<usize>>,
         color: [f32; 3],
         alpha: f32,
         alpha_mode: u32,
+        double_sided: bool,
         base_tex: Option<String>,
         normal_tex: Option<String>,
         rough_tex: Option<String>,
@@ -628,7 +1146,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
     let mut stack: Vec<(usize, Mat4)> = scene_roots
         .into_iter()
         .rev()
-        .map(|i| (i, Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER))))
+        .map(|i| (i, root_scale))
         .collect();
 
     while let Some((node_idx, parent_xform)) = stack.pop() {
@@ -643,6 +1161,11 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             .and_then(|n| n.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let node_skin = node
+            .get("skin")
+            .and_then(|v| v.as_u64())
+            .and_then(|si| parsed_skins.get(si as usize))
+            .filter(|s| !s.joints.is_empty());
 
         if let Some(mesh_idx) = node.get("mesh").and_then(|v| v.as_u64()).map(|v| v as usize) {
             if let Some(m) = meshes.get(mesh_idx) {
@@ -676,6 +1199,18 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                             .get("TEXCOORD_0")
                             .and_then(|v| v.as_u64())
                             .and_then(|i| gltf_read_vec2(&buffers, &buffer_views, &accessors, i as usize));
+                        let raw_joints = node_skin.and_then(|_| {
+                            attrs
+                                .get("JOINTS_0")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|i| gltf_read_joints(&buffers, &buffer_views, &accessors, i as usize))
+                        });
+                        let raw_weights = node_skin.and_then(|_| {
+                            attrs
+                                .get("WEIGHTS_0")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|i| gltf_read_weights(&buffers, &buffer_views, &accessors, i as usize))
+                        });
                         let indices: Vec<usize> = match prim.get("indices").and_then(|v| v.as_u64()) {
                             Some(i) => gltf_read_indices(&buffers, &buffer_views, &accessors, i as usize)
                                 .unwrap_or_default(),
@@ -684,48 +1219,223 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                         if indices.len() < 3 {
                             continue;
                         }
-                        let flip_winding = world.determinant() < 0.0;
+
+                        // Build skin bind data if this primitive is skinned.
+                        let skin_ctx = match (node_skin, raw_joints.as_deref(), raw_weights.as_deref()) {
+                            (Some(skin), Some(j_arr), Some(w_arr))
+                                if j_arr.len() == raw_pos.len() && w_arr.len() == raw_pos.len() =>
+                            {
+                                // Collect all skin joints plus any joint ancestors so parent < child.
+                                let mut included: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+                                for &jni in &skin.joints {
+                                    let mut cur = Some(jni);
+                                    while let Some(ci) = cur {
+                                        if all_skin_joints.contains(&ci) {
+                                            included.insert(ci);
+                                        }
+                                        cur = node_parent.get(ci).copied().flatten();
+                                    }
+                                }
+                                let mut ordered: Vec<usize> = Vec::with_capacity(included.len());
+                                let mut visited_j: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                                fn topo_joint(
+                                    ni: usize,
+                                    inc: &std::collections::BTreeSet<usize>,
+                                    parents: &[Option<usize>],
+                                    vis: &mut std::collections::HashSet<usize>,
+                                    out: &mut Vec<usize>,
+                                ) {
+                                    if !vis.insert(ni) {
+                                        return;
+                                    }
+                                    if let Some(p) = parents.get(ni).copied().flatten() {
+                                        if inc.contains(&p) {
+                                            topo_joint(p, inc, parents, vis, out);
+                                        }
+                                    }
+                                    out.push(ni);
+                                }
+                                for &ni in &included {
+                                    topo_joint(ni, &included, &node_parent, &mut visited_j, &mut ordered);
+                                }
+                                let slot_of: HashMap<usize, usize> = ordered
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(s, &ni)| (ni, s))
+                                    .collect();
+                                let skin_bones: Vec<fbx::MeshSkinBone> = ordered
+                                    .iter()
+                                    .map(|&ni| {
+                                        let (pos, rot) = gltf_rigid_from_mat4(node_world[ni]);
+                                        let mut p = node_parent[ni];
+                                        let parent = loop {
+                                            match p {
+                                                Some(pi) => {
+                                                    if let Some(&ps) = slot_of.get(&pi) {
+                                                        break Some(ps);
+                                                    }
+                                                    p = node_parent[pi];
+                                                }
+                                                None => break None,
+                                            }
+                                        };
+                                        fbx::MeshSkinBone {
+                                            name: gltf_node_name(ni),
+                                            parent,
+                                            pos,
+                                            rot,
+                                        }
+                                    })
+                                    .collect();
+                                // Per-joint bind matrix transforming mesh-space vertices into world bind pose (studs).
+                                let joint_mats: Vec<Mat4> = skin
+                                    .joints
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(ji, &jni)| {
+                                        let ibm = skin.ibms.get(ji).copied().unwrap_or(Mat4::IDENTITY);
+                                        node_world[jni] * ibm
+                                    })
+                                    .collect();
+                                let joint_to_slot: Vec<u16> = skin
+                                    .joints
+                                    .iter()
+                                    .map(|&jni| slot_of.get(&jni).copied().unwrap_or(0) as u16)
+                                    .collect();
+
+                                // Precompute world bind position, normal matrix, and quantized weights per vertex.
+                                let mut v_pos = Vec::with_capacity(raw_pos.len());
+                                let mut v_nrm = Vec::with_capacity(raw_pos.len());
+                                let mut v_bones = Vec::with_capacity(raw_pos.len());
+                                let mut v_weights = Vec::with_capacity(raw_pos.len());
+                                let mut det_sum = 0.0_f32;
+                                for vi in 0..raw_pos.len() {
+                                    let js = j_arr[vi];
+                                    let ws = w_arr[vi];
+                                    let mut blended = Mat4::ZERO;
+                                    let mut wsum = 0.0_f32;
+                                    let mut infs: [(u16, f32); 4] = [(0, 0.0); 4];
+                                    for k in 0..4 {
+                                        let w = ws[k];
+                                        let ji = js[k] as usize;
+                                        if w.is_finite() && w > 0.0 && ji < joint_mats.len() {
+                                            blended += joint_mats[ji] * w;
+                                            wsum += w;
+                                            infs[k] = (joint_to_slot[ji], w);
+                                        }
+                                    }
+                                    let m = if wsum > 1e-6 {
+                                        blended * (1.0 / wsum)
+                                    } else {
+                                        root_scale
+                                    };
+                                    det_sum += m.determinant();
+                                    v_pos.push(m.transform_point3(raw_pos[vi]));
+                                    let nm = Mat3::from_mat4(m).inverse().transpose();
+                                    let n = raw_nrm
+                                        .as_ref()
+                                        .and_then(|ns| ns.get(vi).copied())
+                                        .map(|v| (nm * v).normalize_or_zero())
+                                        .unwrap_or(Vec3::ZERO);
+                                    v_nrm.push(n);
+                                    let (qb, qw) = gltf_quantize_weights(&infs);
+                                    v_bones.push(qb);
+                                    v_weights.push(qw);
+                                }
+                                Some((ordered, skin_bones, v_pos, v_nrm, v_bones, v_weights, det_sum < 0.0))
+                            }
+                            _ => None,
+                        };
+
+                        let flip_winding = skin_ctx
+                            .as_ref()
+                            .map(|c| c.6)
+                            .unwrap_or_else(|| world.determinant() < 0.0);
                         let mut positions = Vec::with_capacity(indices.len());
                         let mut normals = Vec::with_capacity(indices.len());
                         let mut uvs = Vec::with_capacity(indices.len());
+                        let mut corner_bones: Vec<[u16; 4]> = Vec::new();
+                        let mut corner_weights: Vec<[u8; 4]> = Vec::new();
+                        if skin_ctx.is_some() {
+                            corner_bones.reserve(indices.len());
+                            corner_weights.reserve(indices.len());
+                        }
                         for tri in indices.chunks_exact(3) {
                             let tri = if flip_winding {
                                 [tri[0], tri[2], tri[1]]
                             } else {
                                 [tri[0], tri[1], tri[2]]
                             };
-                            let (Some(&a), Some(&b), Some(&c)) =
-                                (raw_pos.get(tri[0]), raw_pos.get(tri[1]), raw_pos.get(tri[2]))
-                            else {
-                                continue;
-                            };
-                            let pa = world.transform_point3(a);
-                            let pb = world.transform_point3(b);
-                            let pc = world.transform_point3(c);
-                            let flat = (pb - pa).cross(pc - pa).normalize_or_zero();
-                            for (idx, p) in [(tri[0], pa), (tri[1], pb), (tri[2], pc)] {
-                                positions.push(p);
-                                let n = raw_nrm
-                                    .as_ref()
-                                    .and_then(|ns| ns.get(idx).copied())
-                                    .map(|v| (normal_mat * v).normalize_or_zero())
-                                    .filter(|v| v.length_squared() > 1e-6)
-                                    .unwrap_or(flat);
-                                normals.push(n);
-                                uvs.push(
-                                    raw_uv
+                            if let Some((_, _, ref v_pos, ref v_nrm, ref v_bones, ref v_weights, _)) = skin_ctx {
+                                let (Some(&pa), Some(&pb), Some(&pc)) =
+                                    (v_pos.get(tri[0]), v_pos.get(tri[1]), v_pos.get(tri[2]))
+                                else {
+                                    continue;
+                                };
+                                let flat = (pb - pa).cross(pc - pa).normalize_or_zero();
+                                for (idx, p) in [(tri[0], pa), (tri[1], pb), (tri[2], pc)] {
+                                    positions.push(p);
+                                    let n = v_nrm
+                                        .get(idx)
+                                        .copied()
+                                        .filter(|v| v.length_squared() > 1e-6)
+                                        .unwrap_or(flat);
+                                    normals.push(n);
+                                    uvs.push(
+                                        raw_uv
+                                            .as_ref()
+                                            .and_then(|us| us.get(idx).copied())
+                                            .unwrap_or(Vec2::ZERO),
+                                    );
+                                    corner_bones.push(v_bones[idx]);
+                                    corner_weights.push(v_weights[idx]);
+                                }
+                            } else {
+                                let (Some(&a), Some(&b), Some(&c)) =
+                                    (raw_pos.get(tri[0]), raw_pos.get(tri[1]), raw_pos.get(tri[2]))
+                                else {
+                                    continue;
+                                };
+                                let pa = world.transform_point3(a);
+                                let pb = world.transform_point3(b);
+                                let pc = world.transform_point3(c);
+                                let flat = (pb - pa).cross(pc - pa).normalize_or_zero();
+                                for (idx, p) in [(tri[0], pa), (tri[1], pb), (tri[2], pc)] {
+                                    positions.push(p);
+                                    let n = raw_nrm
                                         .as_ref()
-                                        .and_then(|us| us.get(idx).copied())
-                                        .unwrap_or(Vec2::ZERO),
-                                );
+                                        .and_then(|ns| ns.get(idx).copied())
+                                        .map(|v| (normal_mat * v).normalize_or_zero())
+                                        .filter(|v| v.length_squared() > 1e-6)
+                                        .unwrap_or(flat);
+                                    normals.push(n);
+                                    uvs.push(
+                                        raw_uv
+                                            .as_ref()
+                                            .and_then(|us| us.get(idx).copied())
+                                            .unwrap_or(Vec2::ZERO),
+                                    );
+                                }
                             }
                         }
                         if positions.is_empty() {
                             continue;
                         }
+                        let (skin_data, skin_joints) = match skin_ctx {
+                            Some((ordered, bones, ..)) if !bones.is_empty() => (
+                                Some(fbx::MeshSkin {
+                                    bones,
+                                    corner_bones,
+                                    corner_weights,
+                                }),
+                                Some(ordered),
+                            ),
+                            _ => (None, None),
+                        };
                         let mut color = [1.0f32; 3];
                         let mut alpha = 1.0f32;
                         let mut alpha_mode = 0u32;
+                        let mut double_sided = false;
                         let mut base_tex = None;
                         let mut normal_tex = None;
                         let mut rough_tex = None;
@@ -789,6 +1499,10 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                                     Some("BLEND") | Some("MASK") => 1,
                                     _ => 0,
                                 };
+                                double_sided = mat
+                                    .get("doubleSided")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
                             }
                         }
                         let prim_name = if prims.len() == 1 {
@@ -798,12 +1512,16 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                         };
                         out_prims.push(PrimOut {
                             name: prim_name,
-                            geom: fbx::Geometry { positions, normals, uvs },
+                            node_idx,
+                            prim_idx: pi,
+                            geom: fbx::Geometry { positions, normals, uvs, skin: skin_data },
+                            skin_joints,
                             color,
                             // glTF 2.0 OPAQUE (also the default) ignores
                             // baseColorFactor.a, even when it is zero.
                             alpha: if alpha_mode == 0 { 1.0 } else { alpha },
                             alpha_mode,
+                            double_sided,
                             base_tex,
                             normal_tex,
                             rough_tex,
@@ -825,7 +1543,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         }
     }
 
-    let animations = gltf_parse_animations(&json, &nodes, &buffers, &buffer_views, &accessors, stem);
+    let animations = gltf_parse_animations(&json, &nodes, &node_world, &buffers, &buffer_views, &accessors, stem);
 
     if out_prims.is_empty() && animations.is_empty() {
         return Err("glTF file contains no triangle meshes or animations".into());
@@ -840,25 +1558,94 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         return Ok(dom);
     }
 
-    let container = if out_prims.len() > 1 || !animations.is_empty() {
+    let has_any_skin = out_prims.iter().any(|p| p.skin_joints.is_some());
+    let container = if out_prims.len() > 1 || !animations.is_empty() || has_any_skin {
         dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()))
     } else {
         root
     };
 
+    // For unskinned animated rigid rigs, identify nodes targeted by animation
+    // channels so rigid MeshParts inherit their animated control node's name
+    // and pivot for Motor6D binding against KeyframeSequence Poses.
+    let animated_nodes: std::collections::HashSet<usize> = if !has_any_skin && !animations.is_empty() {
+        let mut set = std::collections::HashSet::new();
+        if let Some(anims) = json.get("animations").and_then(|v| v.as_array()) {
+            for anim in anims {
+                if let Some(channels) = anim.get("channels").and_then(|v| v.as_array()) {
+                    for ch in channels {
+                        if let Some(ni) = ch
+                            .get("target")
+                            .and_then(|t| t.get("node"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            set.insert(ni as usize);
+                        }
+                    }
+                }
+            }
+        }
+        set
+    } else {
+        std::collections::HashSet::new()
+    };
+    let mesh_nodes: std::collections::HashSet<usize> = out_prims.iter().map(|p| p.node_idx).collect();
+    let control_node_for = |ni: usize| -> usize {
+        if animated_nodes.contains(&ni) {
+            return ni;
+        }
+        let mut cur = node_parent.get(ni).copied().flatten();
+        while let Some(pi) = cur {
+            if mesh_nodes.contains(&pi) {
+                break;
+            }
+            if animated_nodes.contains(&pi) {
+                return pi;
+            }
+            cur = node_parent.get(pi).copied().flatten();
+        }
+        ni
+    };
+
+    let mut created_parts: Vec<(Ref, Vec3, usize, usize, Option<Vec<usize>>)> = Vec::with_capacity(out_prims.len());
     for (i, p) in out_prims.into_iter().enumerate() {
-        let mesh_uri = register_uri(&format!("gltf_{i}.mesh"), fbx::mesh_v2(&p.geom));
         let (centre, size) = bounds_of(&p.geom.positions);
+        let local = recenter_geometry(&p.geom, centre);
+        let mesh_uri = register_uri(&format!("gltf_{i}.mesh"), fbx::encode_mesh(&local));
         let needs_sa = p.normal_tex.is_some()
             || p.rough_tex.is_some()
             || p.metal_tex.is_some()
             || p.emissive_tex.is_some()
             || (p.base_tex.is_some() && p.alpha_mode != 0);
         let direct_tex = (!needs_sa).then_some(p.base_tex.as_deref()).flatten();
-        let part_ref = dom.insert(
-            container,
-            mesh_part_builder(&p.name, &mesh_uri, direct_tex, centre, size, p.color, 1.0 - p.alpha),
+        let ctrl_node = if !has_any_skin && !animations.is_empty() {
+            control_node_for(p.node_idx)
+        } else {
+            p.node_idx
+        };
+        let part_name = if !has_any_skin
+            && !animations.is_empty()
+            && p.prim_idx == 0
+            && animated_nodes.contains(&ctrl_node)
+        {
+            gltf_node_name(ctrl_node)
+        } else {
+            p.name
+        };
+        let mut part_builder = mesh_part_builder(
+            &part_name,
+            &mesh_uri,
+            direct_tex,
+            centre,
+            size,
+            p.color,
+            1.0 - p.alpha,
         );
+        if p.double_sided {
+            part_builder = part_builder.with_property("DoubleSided", Variant::Bool(true));
+        }
+        let part_ref = dom.insert(container, part_builder);
+        created_parts.push((part_ref, centre, p.node_idx, ctrl_node, p.skin_joints));
         if needs_sa {
             let mut sa = InstanceBuilder::new("SurfaceAppearance")
                 .with_name("SurfaceAppearance")
@@ -894,6 +1681,274 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             dom.insert(part_ref, sa);
         }
     }
+
+    // Emit Bone hierarchy for skinned glTF/GLB meshes (in global topological
+    // parent-before-child order across all skins/primitives) and weld sibling
+    // skinned MeshParts sharing the same skeleton so skin.rs deforms the whole rig.
+    let mut model_primary_part: Option<Ref> = None;
+    if has_any_skin {
+        use crate::math::Xform;
+        use std::collections::{BTreeSet, HashSet};
+
+        let mut joint_set: BTreeSet<usize> = BTreeSet::new();
+        let mut joint_owner: HashMap<usize, (Ref, Vec3)> = HashMap::new();
+        for (part_ref, centre, _, _, sj) in &created_parts {
+            if let Some(js) = sj {
+                for &ni in js {
+                    joint_set.insert(ni);
+                    joint_owner.entry(ni).or_insert((*part_ref, *centre));
+                }
+            }
+        }
+        let nearest_joint_parent = |ni: usize| -> Option<usize> {
+            let mut p = node_parent.get(ni).copied().flatten();
+            while let Some(pi) = p {
+                if joint_set.contains(&pi) {
+                    return Some(pi);
+                }
+                p = node_parent.get(pi).copied().flatten();
+            }
+            None
+        };
+
+        // Topologically sort all joints so every parent Bone exists before any
+        // of its child Bones, even when skin.joints is unsorted or split across
+        // multiple primitives.
+        let mut ordered_joints: Vec<usize> = Vec::with_capacity(joint_set.len());
+        let mut visited: HashSet<usize> = HashSet::new();
+        fn visit_joint(
+            ni: usize,
+            joint_set: &BTreeSet<usize>,
+            parents: &[Option<usize>],
+            visited: &mut HashSet<usize>,
+            out: &mut Vec<usize>,
+        ) {
+            if !visited.insert(ni) {
+                return;
+            }
+            let mut p = parents.get(ni).copied().flatten();
+            while let Some(pi) = p {
+                if joint_set.contains(&pi) {
+                    visit_joint(pi, joint_set, parents, visited, out);
+                    break;
+                }
+                p = parents.get(pi).copied().flatten();
+            }
+            out.push(ni);
+        }
+        for &ni in &joint_set {
+            visit_joint(ni, &joint_set, &node_parent, &mut visited, &mut ordered_joints);
+        }
+
+        let mut bone_refs: HashMap<usize, Ref> = HashMap::new();
+        let mut joint_host: HashMap<usize, Ref> = HashMap::new();
+        for &ni in &ordered_joints {
+            let (owner_ref, owner_centre) = joint_owner[&ni];
+            let (bpos, brot) = gltf_rigid_from_mat4(node_world[ni]);
+            let (parent_ref, parent_xf, host_ref) = match nearest_joint_parent(ni)
+                .and_then(|pi| bone_refs.get(&pi).copied().map(|br| (pi, br)))
+            {
+                Some((pi, br)) => {
+                    let (ppos, prot) = gltf_rigid_from_mat4(node_world[pi]);
+                    let href = joint_host.get(&pi).copied().unwrap_or(owner_ref);
+                    (br, Xform { pos: ppos, rot: prot }, href)
+                }
+                None => (
+                    owner_ref,
+                    Xform { pos: owner_centre, rot: Mat3::IDENTITY },
+                    owner_ref,
+                ),
+            };
+            let inv_rot = parent_xf.rot.transpose();
+            let local_xf = Xform {
+                pos: inv_rot * (bpos - parent_xf.pos),
+                rot: inv_rot * brot,
+            };
+            let r = dom.insert(
+                parent_ref,
+                InstanceBuilder::new("Bone")
+                    .with_name(gltf_node_name(ni))
+                    .with_property("CFrame", Variant::CFrame(local_xf.to_cframe())),
+            );
+            bone_refs.insert(ni, r);
+            joint_host.insert(ni, host_ref);
+            model_primary_part.get_or_insert(host_ref);
+        }
+
+        let mut welded: HashSet<(Ref, Ref)> = HashSet::new();
+        for (part_ref, _, _, _, sj) in &created_parts {
+            let Some(joints) = sj else { continue };
+            for &ni in joints {
+                if let Some(&existing_host) = joint_host.get(&ni) {
+                    if existing_host != *part_ref && welded.insert((existing_host, *part_ref)) {
+                        dom.insert(
+                            *part_ref,
+                            InstanceBuilder::new("WeldConstraint")
+                                .with_name("WeldConstraint")
+                                .with_property("Part0", Variant::Ref(existing_host))
+                                .with_property("Part1", Variant::Ref(*part_ref))
+                                .with_property("Enabled", Variant::Bool(true)),
+                        );
+                    }
+                }
+            }
+        }
+    } else if !animations.is_empty() && !created_parts.is_empty() {
+        // Unskinned animated rigid hierarchy (e.g. R6-style / Blender
+        // parent-to-bone rigs): connect child MeshParts to their nearest
+        // ancestor MeshPart with Motor6D joints pivoted at the child's
+        // animated glTF node transform so KeyframeSequence Poses drive them.
+        // If a top-level MeshPart itself is animated (e.g. `root` -> `body`),
+        // anchor a transparent root Part and drive the top MeshPart via Motor6D
+        // so root/body motion plays and the rig passes Animation Editor validation.
+        use crate::math::Xform;
+
+        let mut primary_for_node: HashMap<usize, (Ref, Vec3)> = HashMap::new();
+        let mut part_by_node: HashMap<usize, (Ref, Vec3)> = HashMap::new();
+        let mut used_part_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for &(part_ref, centre, node_idx, ctrl_node, _) in &created_parts {
+            primary_for_node.entry(node_idx).or_insert((part_ref, centre));
+            part_by_node.entry(node_idx).or_insert((part_ref, centre));
+            part_by_node.entry(ctrl_node).or_insert((part_ref, centre));
+            if let Some(inst) = dom.get_by_ref(part_ref) {
+                used_part_names.insert(inst.name.clone());
+            }
+        }
+
+        let mut synthetic_root: Option<(Ref, Vec3)> = None;
+        let mut driven_parts: std::collections::HashSet<Ref> = std::collections::HashSet::new();
+        let mut welded_siblings: Vec<(Ref, Ref)> = Vec::new();
+
+        for &(child_ref, child_centre, node_idx, ctrl_node, _) in &created_parts {
+            // Multi-material primitives on the same glTF node weld to its primary part.
+            if let Some(&(primary_ref, _)) = primary_for_node.get(&node_idx) {
+                if primary_ref != child_ref {
+                    dom.insert(
+                        child_ref,
+                        InstanceBuilder::new("WeldConstraint")
+                            .with_name("WeldConstraint")
+                            .with_property("Part0", Variant::Ref(primary_ref))
+                            .with_property("Part1", Variant::Ref(child_ref))
+                            .with_property("Enabled", Variant::Bool(true)),
+                    );
+                    welded_siblings.push((primary_ref, child_ref));
+                    continue;
+                }
+            }
+            // Walk up from `ctrl_node` to find the nearest ancestor MeshPart.
+            let mut cur = node_parent.get(ctrl_node).copied().flatten();
+            let parent_part = loop {
+                match cur {
+                    Some(pi) => {
+                        if let Some(&(pr, pc)) = part_by_node.get(&pi) {
+                            if pr != child_ref {
+                                break Some((pr, pc));
+                            }
+                        }
+                        cur = node_parent.get(pi).copied().flatten();
+                    }
+                    None => break None,
+                }
+            };
+            let driver = if let Some(pp) = parent_part {
+                Some(pp)
+            } else if animated_nodes.contains(&ctrl_node) {
+                // Top-level MeshPart is itself animated: attach under a shared
+                // transparent anchored root Part (named after its animated parent
+                // bone, e.g. `root`, so `(Part0.Name, Part1.Name)` matches Pose hierarchy).
+                let root = *synthetic_root.get_or_insert_with(|| {
+                    let mut anc_anim = None;
+                    let mut p = node_parent.get(ctrl_node).copied().flatten();
+                    while let Some(pi) = p {
+                        if animated_nodes.contains(&pi) {
+                            anc_anim = Some(pi);
+                            break;
+                        }
+                        p = node_parent.get(pi).copied().flatten();
+                    }
+                    let anc = anc_anim.or_else(|| node_parent.get(ctrl_node).copied().flatten());
+                    let root_name = anc
+                        .map(&gltf_node_name)
+                        .filter(|n| !used_part_names.contains(n))
+                        .unwrap_or_else(|| "RootPart".to_string());
+                    used_part_names.insert(root_name.clone());
+                    let root_pos = anc
+                        .map(|a| gltf_rigid_from_mat4(node_world[a]).0)
+                        .unwrap_or_else(|| gltf_rigid_from_mat4(node_world[ctrl_node]).0);
+                    let r = dom.insert(
+                        container,
+                        InstanceBuilder::new("Part")
+                            .with_name(root_name)
+                            .with_property("Size", Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)))
+                            .with_property(
+                                "CFrame",
+                                Variant::CFrame(CFrame::new(
+                                    Vector3::new(root_pos.x, root_pos.y, root_pos.z),
+                                    Matrix3::identity(),
+                                )),
+                            )
+                            .with_property("Transparency", Variant::Float32(1.0))
+                            .with_property("CanCollide", Variant::Bool(false))
+                            .with_property("Anchored", Variant::Bool(true)),
+                    );
+                    (r, root_pos)
+                });
+                model_primary_part = Some(root.0);
+                Some(root)
+            } else {
+                model_primary_part.get_or_insert(child_ref);
+                None
+            };
+            if let Some((parent_ref, parent_centre)) = driver {
+                let (jpos, jrot) = gltf_rigid_from_mat4(node_world[ctrl_node]);
+                let c0 = Xform { pos: jpos - parent_centre, rot: jrot };
+                let c1 = Xform { pos: jpos - child_centre, rot: jrot };
+                dom.insert(
+                    parent_ref,
+                    InstanceBuilder::new("Motor6D")
+                        .with_name(gltf_node_name(ctrl_node))
+                        .with_property("Part0", Variant::Ref(parent_ref))
+                        .with_property("Part1", Variant::Ref(child_ref))
+                        .with_property("C0", Variant::CFrame(c0.to_cframe()))
+                        .with_property("C1", Variant::CFrame(c1.to_cframe()))
+                        .with_property("Enabled", Variant::Bool(true)),
+                );
+                driven_parts.insert(child_ref);
+            }
+        }
+
+        // Unanchor Motor6D-driven parts (and multi-material siblings welded to
+        // them) so only the root part stays anchored — required by both Studio's
+        // physics/Animator and the Animation Editor rig validator.
+        for (primary_ref, sib_ref) in welded_siblings {
+            if driven_parts.contains(&primary_ref) {
+                driven_parts.insert(sib_ref);
+            }
+        }
+        for part_ref in driven_parts {
+            if let Some(inst) = dom.get_by_ref_mut(part_ref) {
+                inst.properties
+                    .insert(rbx_dom_weak::ustr("Anchored"), Variant::Bool(false));
+            }
+        }
+    }
+
+    if container != root {
+        if let Some(primary) = model_primary_part {
+            if let Some(m) = dom.get_by_ref_mut(container) {
+                m.properties
+                    .insert(rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(primary));
+            }
+        }
+        if has_any_skin || !animations.is_empty() {
+            let ctrl = dom.insert(
+                container,
+                InstanceBuilder::new("AnimationController").with_name("AnimationController"),
+            );
+            dom.insert(ctrl, InstanceBuilder::new("Animator").with_name("Animator"));
+        }
+    }
+
     if !animations.is_empty() {
         let saves = dom.insert(container, InstanceBuilder::new("Model").with_name("AnimSaves"));
         for clip in &animations {
@@ -928,6 +1983,9 @@ fn gltf_read_quat(
     idx: usize,
 ) -> Option<Vec<Quat>> {
     let acc = accessors.get(idx)?;
+    if acc.get("type").and_then(|v| v.as_str()) != Some("VEC4") {
+        return None;
+    }
     let comp_type = acc.get("componentType")?.as_u64()?;
     let elem = match comp_type {
         5126 => 16,
@@ -979,6 +2037,10 @@ fn gltf_read_quat(
 
 fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
     let m = gltf_node_matrix(node);
+    if !m.is_finite() || m.determinant().abs() <= 1e-12 {
+        let t = m.w_axis.truncate();
+        return (if t.is_finite() { t } else { Vec3::ZERO }, Quat::IDENTITY);
+    }
     let (_, r, t) = m.to_scale_rotation_translation();
     (t, if r.length_squared() > 1e-12 { r.normalize() } else { Quat::IDENTITY })
 }
@@ -986,6 +2048,7 @@ fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
 fn gltf_parse_animations(
     json: &serde_json::Value,
     nodes: &[serde_json::Value],
+    node_world: &[Mat4],
     buffers: &[Vec<u8>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
@@ -1172,12 +2235,21 @@ fn gltf_parse_animations(
                 .copied()
                 .flatten()
                 .and_then(|p| index_of.get(&p).copied());
+            let parent_scale = node_parent
+                .get(ni)
+                .copied()
+                .flatten()
+                .and_then(|pi| node_world.get(pi))
+                .map(|m| Vec3::new(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()))
+                .filter(|s| s.x.is_finite() && s.y.is_finite() && s.z.is_finite() && s.min_element() > 1e-6)
+                .unwrap_or(Vec3::splat(GLTF_STUDS_PER_METER));
             let mut poses = Vec::with_capacity(times.len());
             for &t in &times {
                 let tf = t as f32;
                 let cur_t = t_tracks.get(&ni).map(|tr| sample_vec3(tr, tf)).unwrap_or(rest_t);
                 let cur_r = r_tracks.get(&ni).map(|tr| sample_quat(tr, tf)).unwrap_or(rest_r);
-                let delta_p = (cur_t - rest_t) * GLTF_STUDS_PER_METER;
+                // Convert translation delta from parent-local units to bone-local studs.
+                let delta_p = rest_r_inv * ((cur_t - rest_t) * parent_scale);
                 let delta_r = (rest_r_inv * cur_r).normalize();
                 let m3 = glam::DMat3::from_quat(glam::DQuat::from_xyzw(
                     delta_r.x as f64,
@@ -1424,6 +2496,169 @@ fn gltf_read_indices(
     Some(out)
 }
 
+fn gltf_read_joints(
+    buffers: &[Vec<u8>],
+    views: &[serde_json::Value],
+    accessors: &[serde_json::Value],
+    idx: usize,
+) -> Option<Vec<[u16; 4]>> {
+    let acc = accessors.get(idx)?;
+    if acc.get("type").and_then(|v| v.as_str()) != Some("VEC4") {
+        return None;
+    }
+    let comp_type = acc.get("componentType")?.as_u64()?;
+    let elem = match comp_type {
+        5121 => 4, // UNSIGNED_BYTE
+        5123 => 8, // UNSIGNED_SHORT
+        _ => return None,
+    };
+    let (data, count, stride, _) = gltf_accessor_layout(buffers, views, accessors, idx, elem)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * stride;
+        let j = match comp_type {
+            5121 => [
+                data[o] as u16,
+                data[o + 1] as u16,
+                data[o + 2] as u16,
+                data[o + 3] as u16,
+            ],
+            5123 => [
+                u16::from_le_bytes(data[o..o + 2].try_into().ok()?),
+                u16::from_le_bytes(data[o + 2..o + 4].try_into().ok()?),
+                u16::from_le_bytes(data[o + 4..o + 6].try_into().ok()?),
+                u16::from_le_bytes(data[o + 6..o + 8].try_into().ok()?),
+            ],
+            _ => return None,
+        };
+        out.push(j);
+    }
+    Some(out)
+}
+
+fn gltf_read_weights(
+    buffers: &[Vec<u8>],
+    views: &[serde_json::Value],
+    accessors: &[serde_json::Value],
+    idx: usize,
+) -> Option<Vec<[f32; 4]>> {
+    let acc = accessors.get(idx)?;
+    if acc.get("type").and_then(|v| v.as_str()) != Some("VEC4") {
+        return None;
+    }
+    let comp_type = acc.get("componentType")?.as_u64()?;
+    let elem = match comp_type {
+        5126 => 16, // FLOAT
+        5123 => 8,  // UNSIGNED_SHORT
+        5121 => 4,  // UNSIGNED_BYTE
+        _ => return None,
+    };
+    let (data, count, stride, _) = gltf_accessor_layout(buffers, views, accessors, idx, elem)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * stride;
+        let w = match comp_type {
+            5126 => [
+                f32::from_le_bytes(data[o..o + 4].try_into().ok()?),
+                f32::from_le_bytes(data[o + 4..o + 8].try_into().ok()?),
+                f32::from_le_bytes(data[o + 8..o + 12].try_into().ok()?),
+                f32::from_le_bytes(data[o + 12..o + 16].try_into().ok()?),
+            ],
+            5123 => [
+                u16::from_le_bytes(data[o..o + 2].try_into().ok()?) as f32 / 65535.0,
+                u16::from_le_bytes(data[o + 2..o + 4].try_into().ok()?) as f32 / 65535.0,
+                u16::from_le_bytes(data[o + 4..o + 6].try_into().ok()?) as f32 / 65535.0,
+                u16::from_le_bytes(data[o + 6..o + 8].try_into().ok()?) as f32 / 65535.0,
+            ],
+            5121 => [
+                data[o] as f32 / 255.0,
+                data[o + 1] as f32 / 255.0,
+                data[o + 2] as f32 / 255.0,
+                data[o + 3] as f32 / 255.0,
+            ],
+            _ => return None,
+        };
+        out.push(w);
+    }
+    Some(out)
+}
+
+fn gltf_read_mat4(
+    buffers: &[Vec<u8>],
+    views: &[serde_json::Value],
+    accessors: &[serde_json::Value],
+    idx: usize,
+) -> Option<Vec<Mat4>> {
+    let acc = accessors.get(idx)?;
+    if acc.get("type").and_then(|v| v.as_str()) != Some("MAT4") {
+        return None;
+    }
+    let (data, count, stride, comp_type) = gltf_accessor_layout(buffers, views, accessors, idx, 64)?;
+    if comp_type != 5126 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = i * stride;
+        let mut cols = [0.0f32; 16];
+        for k in 0..16 {
+            cols[k] = f32::from_le_bytes(data[o + k * 4..o + k * 4 + 4].try_into().ok()?);
+        }
+        out.push(Mat4::from_cols_array(&cols));
+    }
+    Some(out)
+}
+
+fn gltf_rigid_from_mat4(m: Mat4) -> (Vec3, Mat3) {
+    let pos = m.w_axis.truncate();
+    let pos = if pos.is_finite() { pos } else { Vec3::ZERO };
+    let c0 = m.x_axis.truncate();
+    let c1 = m.y_axis.truncate();
+    let x = if c0.length_squared() > 1e-12 { c0.normalize() } else { Vec3::X };
+    let y_raw = c1 - x * c1.dot(x);
+    let y = if y_raw.length_squared() > 1e-12 {
+        y_raw.normalize()
+    } else {
+        let fallback = if x.abs().y < 0.9 { Vec3::Y } else { Vec3::Z };
+        (fallback - x * fallback.dot(x)).normalize()
+    };
+    let z = x.cross(y);
+    let z = if z.length_squared() > 1e-12 { z.normalize() } else { Vec3::Z };
+    (pos, Mat3::from_cols(x, y, z))
+}
+
+fn gltf_quantize_weights(infs: &[(u16, f32); 4]) -> ([u16; 4], [u8; 4]) {
+    let mut merged: Vec<(u16, f32)> = Vec::with_capacity(4);
+    for &(b, w) in infs {
+        if !w.is_finite() || w <= 0.0 {
+            continue;
+        }
+        if let Some(slot) = merged.iter_mut().find(|(id, _)| *id == b) {
+            slot.1 += w;
+        } else {
+            merged.push((b, w));
+        }
+    }
+    merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum: f32 = merged.iter().map(|(_, w)| *w).sum();
+    if merged.is_empty() || sum <= 0.0 {
+        return ([0, 0, 0, 0], [255, 0, 0, 0]);
+    }
+    let mut ids = [0u16; 4];
+    let mut ws = [0u8; 4];
+    let mut rem = 255i32;
+    for (i, &(b, w)) in merged.iter().enumerate() {
+        ids[i] = b;
+        let q = ((w / sum) * 255.0).round() as i32;
+        ws[i] = q.clamp(0, rem) as u8;
+        rem -= ws[i] as i32;
+    }
+    if rem != 0 {
+        ws[0] = (ws[0] as i32 + rem).clamp(0, 255) as u8;
+    }
+    (ids, ws)
+}
+
 fn encode_channel_png(img: &texture::Rgba, channel: usize) -> Option<Vec<u8>> {
     use image::ImageEncoder;
     let mut gray = Vec::with_capacity(img.pixels.len());
@@ -1447,7 +2682,8 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+/// The content of a base64 `data:` URI.
+pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     if !meta.ends_with(";base64") {
@@ -1456,16 +2692,27 @@ fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     decode_base64(payload)
 }
 
-fn decode_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+/// Base64 in the standard or URL alphabet, white space allowed.
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let non_ws = input.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let mut out = Vec::with_capacity(non_ws / 4 * 3 + 3);
     let mut buf = 0u32;
     let mut bits = 0u32;
+    let mut data_chars = 0usize;
+    let mut pad_chars = 0usize;
     for b in input.bytes() {
         if b.is_ascii_whitespace() {
             continue;
         }
         if b == b'=' {
-            break;
+            pad_chars += 1;
+            if pad_chars > 2 {
+                return None;
+            }
+            continue;
+        }
+        if pad_chars > 0 {
+            return None;
         }
         let v = match b {
             b'A'..=b'Z' => (b - b'A') as u32,
@@ -1475,12 +2722,20 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             _ => return None,
         };
+        data_chars += 1;
         buf = (buf << 6) | v;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
         }
+    }
+    let rem = data_chars % 4;
+    if rem == 1 {
+        return None;
+    }
+    if pad_chars > 0 && (rem == 0 || rem + pad_chars != 4) {
+        return None;
     }
     Some(out)
 }
@@ -1569,6 +2824,39 @@ fn bounds_of(positions: &[Vec3]) -> (Vec3, Vec3) {
     ((hi + lo) * 0.5, (hi - lo).max(Vec3::splat(0.001)))
 }
 
+/// Recenters `g`'s vertices and skin bind bone positions around the local origin
+/// by subtracting `centre` so encoded `.mesh` files have zero bounding-box
+/// offset relative to `MeshPart.CFrame = centre` (preventing double-translation
+/// by `mesh_bvh::union_offset_for_initial` and Roblox's MeshPart origin rules).
+fn recenter_geometry(g: &fbx::Geometry, centre: Vec3) -> fbx::Geometry {
+    let positions = g.positions.iter().map(|&p| p - centre).collect();
+    let skin = g.skin.as_ref().map(|s| fbx::MeshSkin {
+        bones: s
+            .bones
+            .iter()
+            .map(|b| fbx::MeshSkinBone {
+                pos: b.pos - centre,
+                ..b.clone()
+            })
+            .collect(),
+        corner_bones: s.corner_bones.clone(),
+        corner_weights: s.corner_weights.clone(),
+    });
+    fbx::Geometry {
+        positions,
+        normals: g.normals.clone(),
+        uvs: g.uvs.clone(),
+        skin,
+    }
+}
+
+/// Recenters an FBX mesh geometry around its own bounding-box centre, matching
+/// the local geometry `populate_fbx_model` passes to its mesh URI callback.
+pub fn recenter_fbx_geometry(g: &fbx::Geometry) -> fbx::Geometry {
+    let (centre, _) = bounds_of(&g.positions);
+    recenter_geometry(g, centre)
+}
+
 fn mesh_part_builder(
     name: &str,
     mesh_uri: &str,
@@ -1594,7 +2882,12 @@ fn mesh_part_builder(
         )
         .with_property("Color", Variant::Color3(Color3::new(color[0], color[1], color[2])))
         .with_property("Transparency", Variant::Float32(transparency.clamp(0.0, 1.0)))
-        .with_property("Anchored", Variant::Bool(true));
+        .with_property("Anchored", Variant::Bool(true))
+        // Roblox's 3D importer creates MeshParts at CollisionFidelity.Default (0),
+        // not Box. Without this property, missing PhysicalConfigData falls back to
+        // TriangleMeshPart's class-default BLOCK blob, turning sloped ramps/hulls
+        // into solid axis-aligned bounding boxes for raycasts and overlaps.
+        .with_property("CollisionFidelity", Variant::Enum(Enum::from_u32(0)));
     if let Some(t) = tex_uri {
         b = b
             .with_property("TextureID", Variant::ContentId(ContentId::from(t)))
@@ -2048,6 +3341,12 @@ pub fn exportable_assets_of(doc: &doc::Document, r: Ref) -> Vec<ExportableAsset>
         "AudioPlayer" => add("Export Audio…", "ogg", false, &["Asset", "AudioContent", "AssetId"]),
         "Animation" => add("Export Animation…", "rbxm", false, &["AnimationId", "AnimationContent"]),
         "VideoFrame" => add("Export Video…", "mp4", false, &["Video", "VideoContent"]),
+        "WrapLayer" | "WrapTarget" => {
+            add("Export Outer Cage…", "mesh", false, &["CageMeshId", "CageMeshContent"]);
+            if class == "WrapLayer" {
+                add("Export Inner Cage…", "mesh", false, &["ReferenceMeshId", "ReferenceMeshContent"]);
+            }
+        }
         "MeshPart" | "SpecialMesh" | "FileMesh" | "CharacterMesh" => {
             add("Export Raw Mesh…", "mesh", false, &["MeshId", "MeshContent"]);
             if class == "CharacterMesh" {
@@ -2645,5 +3944,627 @@ mod tests {
         let disk_dom = import_local_file(&tmp.join("scene.gltf"), TargetKind::Workspace).unwrap();
         assert!(disk_dom.descendants().any(|i| i.class == "MeshPart"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_fbx_rig_creates_bones_with_hierarchy_transforms_and_skinning() {
+        let bytes = fbx::sample_rigged(false);
+        let dom = import_local_bytes("Hero.fbx", &bytes, None, TargetKind::Workspace)
+            .expect("import rigged FBX");
+        let by_name = |name: &str| {
+            dom.descendants()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("missing instance {name}"))
+        };
+
+        // Skeleton nodes must be Bone instances, never Models.
+        let body = by_name("Body");
+        let hips = by_name("Hips");
+        let spine = by_name("Spine");
+        let head = by_name("Head");
+        assert_eq!(body.class, "MeshPart");
+        assert_eq!(hips.class, "Bone");
+        assert_eq!(spine.class, "Bone");
+        assert_eq!(head.class, "Bone");
+
+        // Parent hierarchy: Body (MeshPart) -> Hips -> Spine -> Head.
+        assert_eq!(hips.parent(), body.referent());
+        assert_eq!(spine.parent(), hips.referent());
+        assert_eq!(head.parent(), spine.referent());
+
+        // Armature Null container is elided (no empty Model("Armature")),
+        // while non-bone group Props stays a Model holding Crate.
+        assert!(dom.descendants().all(|i| i.name != "Armature"));
+        let props = by_name("Props");
+        let crate_part = by_name("Crate");
+        assert_eq!(props.class, "Model");
+        assert_eq!(crate_part.class, "MeshPart");
+        assert_eq!(crate_part.parent(), props.referent());
+
+        // Verify Body's generated mesh is skinned v4.00 and every Bone's composed
+        // world CFrame equals its SkinBone bind pose (zero rest-pose drift).
+        let mesh_uri = doc::content_string(body.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let mesh_bytes = assets::generated(&mesh_uri).expect("registered Body mesh");
+        let parsed = mesh::parse(&mesh_bytes).expect("parse Body mesh");
+        assert!(
+            ((parsed.min + parsed.max) * 0.5).length() < 1e-4,
+            "encoded Body mesh must be centered at origin, got min={:?} max={:?}",
+            parsed.min,
+            parsed.max
+        );
+        let skin = parsed.skin.expect("Body mesh has Skin");
+
+        let xf_of = |inst: &rbx_dom_weak::Instance| -> crate::math::Xform {
+            match inst.properties.get(&"CFrame".into()) {
+                Some(Variant::CFrame(cf)) => crate::math::Xform::from_cframe(cf),
+                other => panic!("expected CFrame on {}, got {other:?}", inst.name),
+            }
+        };
+        let mul = |a: crate::math::Xform, b: crate::math::Xform| crate::math::Xform {
+            pos: a.pos + a.rot * b.pos,
+            rot: a.rot * b.rot,
+        };
+        let body_w = xf_of(body);
+        let hips_w = mul(body_w, xf_of(hips));
+        let spine_w = mul(hips_w, xf_of(spine));
+        let head_w = mul(spine_w, xf_of(head));
+
+        for (w, sb) in [(hips_w, &skin.bones[0]), (spine_w, &skin.bones[1]), (head_w, &skin.bones[2])] {
+            let bind_world = mul(body_w, crate::math::Xform { pos: sb.pos, rot: sb.rot });
+            assert!(
+                (w.pos - bind_world.pos).length() < 1e-4,
+                "{}: bone world pos {:?} != skin bind world pos {:?}",
+                sb.name, w.pos, bind_world.pos
+            );
+            assert!(
+                w.rot.abs_diff_eq(bind_world.rot, 1e-4),
+                "{}: bone world rot {:?} != skin bind rot {:?}",
+                sb.name, w.rot, bind_world.rot
+            );
+        }
+    }
+
+    #[test]
+    fn multipart_glb_centers_meshes_and_avoids_double_translation() {
+        // Two-part GLB: Body centered at origin and Ear child offset +2m in Y.
+        let mut bin = Vec::new();
+        for f in [
+            -0.14f32, -0.14, 0.0,
+             0.14,    -0.14, 0.0,
+             0.0,      0.14, 0.0,
+        ] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let make_glb = |json: &serde_json::Value| {
+            let mut jb = serde_json::to_vec(json).unwrap();
+            while jb.len() % 4 != 0 {
+                jb.push(b' ');
+            }
+            let mut b = bin.clone();
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            let total = 12 + 8 + jb.len() + 8 + b.len();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2u32.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            out.extend_from_slice(&jb);
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            out.extend_from_slice(&b);
+            out
+        };
+        // Intentionally omit `scenes` to verify child node 1 is not duplicated as a root.
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "nodes": [
+                {"name": "Body", "mesh": 0, "children": [1]},
+                {"name": "Ear", "mesh": 0, "translation": [0.0, 0.56, 0.0]}
+            ],
+            "meshes": [{"name": "Tri", "primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": bin.len()}],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        let dom = import_local_bytes("Mascot.glb", &make_glb(&json), None, TargetKind::Workspace)
+            .expect("import multi-part GLB");
+        let parts: Vec<_> = dom.descendants().filter(|i| i.class == "MeshPart").collect();
+        assert_eq!(parts.len(), 2, "child node must not be duplicated when `scenes` is absent");
+        let ear = parts[1];
+        let Variant::CFrame(cf) = ear.properties.get(&"CFrame".into()).unwrap() else { panic!() };
+        assert!((cf.position.y - 2.0).abs() < 1e-3, "expected Ear at y=2 studs, got {:?}", cf.position);
+        let ear_uri = doc::content_string(ear.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let ear_mesh = mesh::parse(&assets::generated(&ear_uri).unwrap()).unwrap();
+        let ear_center = (ear_mesh.min + ear_mesh.max) * 0.5;
+        assert!(ear_center.length() < 1e-4, "encoded GLB mesh must be centered at origin, got {ear_center:?}");
+        let offset = crate::mesh_bvh::union_offset_for_initial(&ear_uri, Some(ear_mesh.max - ear_mesh.min), false);
+        assert!(offset.length() < 1e-4, "union_offset_for_initial must be zero for centered mesh, got {offset:?}");
+    }
+
+    #[test]
+    fn multipart_obj_preserves_submeshes_and_materials() {
+        let obj = b"\
+mtllib mascot.mtl
+o Torso
+usemtl BodyMat
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+o Ear
+usemtl EarMat
+v 0 4 0
+v 1 4 0
+v 0 5 0
+f 4 5 6
+";
+        let mtl = b"\
+newmtl BodyMat
+Kd 0.8 0.5 0.1
+newmtl EarMat
+Kd 0.9 0.2 0.6
+";
+        let mut siblings = HashMap::new();
+        siblings.insert("mascot.mtl".to_string(), mtl.to_vec());
+        let dom = import_local_bytes_with_siblings(
+            "Mascot.obj",
+            obj,
+            None,
+            Some(&siblings),
+            TargetKind::Workspace,
+        )
+        .expect("import multi-part OBJ");
+        let parts: Vec<_> = dom.descendants().filter(|i| i.class == "MeshPart").collect();
+        assert_eq!(parts.len(), 2, "multi-object OBJ must not collapse into 1 MeshPart");
+        assert_eq!(parts[0].name, "Torso");
+        assert_eq!(parts[1].name, "Ear");
+        let Variant::Color3(ear_col) = parts[1].properties.get(&"Color".into()).unwrap() else { panic!() };
+        assert!((ear_col.r - 0.9).abs() < 1e-3 && (ear_col.b - 0.6).abs() < 1e-3);
+        let ear_uri = doc::content_string(parts[1].properties.get(&"MeshId".into()).cloned()).unwrap();
+        let ear_mesh = mesh::parse(&assets::generated(&ear_uri).unwrap()).unwrap();
+        assert!(((ear_mesh.min + ear_mesh.max) * 0.5).length() < 1e-4);
+    }
+
+    #[test]
+    fn import_fbx_multi_mesh_rig_welds_shared_skeleton() {
+        let bytes = fbx::sample_rigged(true);
+        let dom = import_local_bytes("Knight.fbx", &bytes, None, TargetKind::Workspace)
+            .expect("import multi-mesh rigged FBX");
+        let body = dom.descendants().find(|i| i.name == "Body").expect("Body");
+        let armor = dom.descendants().find(|i| i.name == "Armor").expect("Armor");
+        let hips = dom.descendants().find(|i| i.name == "Hips").expect("Hips");
+        assert_eq!(body.class, "MeshPart");
+        assert_eq!(armor.class, "MeshPart");
+        assert_eq!(hips.class, "Bone");
+        assert_eq!(hips.parent(), body.referent());
+
+        // Armor shares the skeleton hosted on Body and must be welded to Body.
+        let weld = dom
+            .descendants_of(armor.referent())
+            .find(|i| i.class == "WeldConstraint")
+            .expect("WeldConstraint under Armor");
+        assert_eq!(weld.properties.get(&"Part0".into()), Some(&Variant::Ref(body.referent())));
+        assert_eq!(weld.properties.get(&"Part1".into()), Some(&Variant::Ref(armor.referent())));
+        assert_eq!(weld.properties.get(&"Enabled".into()), Some(&Variant::Bool(true)));
+
+        // Armor's own mesh must also carry valid v4.00 skinning data.
+        let armor_uri = doc::content_string(armor.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let armor_mesh = mesh::parse(&assets::generated(&armor_uri).unwrap()).unwrap();
+        assert!(armor_mesh.skin.is_some());
+    }
+
+    #[test]
+    fn import_glb_skinned_armature_emits_bones_v4_skin_and_animations() {
+        // Minimal rigged GLB: Armature (scale 0.01) -> RootBone -> TipBone,
+        // skinned MeshPart (with JOINTS_0, WEIGHTS_0, inverseBindMatrices),
+        // and an animation rotating + translating TipBone.
+        let mut bin = Vec::new();
+        let pad4 = |v: &mut Vec<u8>| {
+            while v.len() % 4 != 0 {
+                v.push(0);
+            }
+        };
+        let push_f32s = |v: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            pad4(v);
+            let off = v.len();
+            for &x in xs {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            (off, v.len() - off)
+        };
+        // 3 vertices in mesh space (meters)
+        let (pos_off, pos_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
+        // JOINTS_0 (u8 VEC4)
+        pad4(&mut bin);
+        let j_off = bin.len();
+        bin.extend_from_slice(&[0u8, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0]);
+        let j_len = bin.len() - j_off;
+        // WEIGHTS_0 (f32 VEC4)
+        let (w_off, w_len) = push_f32s(&mut bin, &[1.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // inverseBindMatrices (2 MAT4s): RootBone at (0,0,0), TipBone at (0,1,0) in meters
+        let ibm0 = Mat4::IDENTITY.to_cols_array();
+        let ibm1 = Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)).to_cols_array();
+        let mut ibms = Vec::with_capacity(32);
+        ibms.extend_from_slice(&ibm0);
+        ibms.extend_from_slice(&ibm1);
+        let (ibm_off, ibm_len) = push_f32s(&mut bin, &ibms);
+        // Animation input times (2 keyframes) and TipBone rotation (identity -> 90 deg Y)
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 0.5]);
+        let q90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let (r_off, r_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, q90.x, q90.y, q90.z, q90.w]);
+        pad4(&mut bin);
+
+        let json_val = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 3] }],
+            "nodes": [
+                { "name": "Armature", "children": [1] },
+                { "name": "RootBone", "children": [2], "translation": [0.0, 0.0, 0.0] },
+                { "name": "TipBone", "translation": [0.0, 1.0, 0.0] },
+                { "name": "HeroMesh", "mesh": 0, "skin": 0, "translation": [99.0, 99.0, 99.0] }
+            ],
+            "skins": [{ "joints": [1, 2], "inverseBindMatrices": 3 }],
+            "meshes": [{
+                "name": "HeroMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }
+                }]
+            }],
+            "animations": [{
+                "name": "Wave",
+                "samplers": [{ "input": 4, "output": 5, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 2, "path": "rotation" } }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": j_off, "byteLength": j_len },
+                { "buffer": 0, "byteOffset": w_off, "byteLength": w_len },
+                { "buffer": 0, "byteOffset": ibm_off, "byteLength": ibm_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": r_off, "byteLength": r_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4" },
+                { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let dom = import_local_bytes("Hero.glb", &glb, None, TargetKind::Workspace)
+            .expect("import rigged GLB");
+        let hero = dom
+            .descendants()
+            .find(|i| i.class == "MeshPart" && i.name == "HeroMesh")
+            .expect("HeroMesh MeshPart");
+        // Skinned mesh node's own translation (99,99,99) must be ignored per glTF 2.0 spec.
+        let Variant::CFrame(cf) = hero.properties.get(&"CFrame".into()).unwrap() else { panic!() };
+        assert!(cf.position.x.abs() < 5.0 && cf.position.z.abs() < 5.0, "skinned mesh node transform leaked into CFrame: {:?}", cf.position);
+
+        // Encoded mesh must carry v4.00 skinning data with both bones.
+        let mesh_uri = doc::content_string(hero.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let parsed = mesh::parse(&assets::generated(&mesh_uri).unwrap()).unwrap();
+        let skin = parsed.skin.as_ref().expect("GLB MeshPart must be skinned v4.00");
+        assert_eq!(skin.bones.len(), 2);
+        assert_eq!(skin.bones[0].name, "RootBone");
+        assert_eq!(skin.bones[1].name, "TipBone");
+
+        // Bone instances must be emitted under HeroMesh in parent->child order.
+        let root_bone = dom
+            .descendants_of(hero.referent())
+            .find(|i| i.class == "Bone" && i.name == "RootBone")
+            .expect("RootBone under HeroMesh");
+        let tip_bone = dom
+            .descendants_of(root_bone.referent())
+            .find(|i| i.class == "Bone" && i.name == "TipBone")
+            .expect("TipBone under RootBone");
+        assert_eq!(root_bone.parent(), hero.referent());
+        assert_eq!(tip_bone.parent(), root_bone.referent());
+
+        // Animation must be attached under AnimSaves with a matching TipBone Pose.
+        let ks = dom
+            .descendants()
+            .find(|i| i.class == "KeyframeSequence" && i.name == "Wave")
+            .expect("Wave KeyframeSequence");
+        assert!(dom
+            .descendants_of(ks.referent())
+            .any(|i| i.class == "Pose" && i.name == "TipBone"));
+    }
+
+    #[test]
+    fn import_glb_unsorted_and_split_skin_joints_preserve_bone_hierarchy() {
+        // Two skinned meshes: MeshA only binds ChildBone (listed before ParentBone),
+        // MeshB binds ParentBone. Global topological sort must still parent
+        // ChildBone under ParentBone and weld MeshA <-> MeshB.
+        let mut bin = Vec::new();
+        let pad4 = |v: &mut Vec<u8>| while v.len() % 4 != 0 { v.push(0); };
+        let push_f32s = |v: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            pad4(v);
+            let off = v.len();
+            for &x in xs { v.extend_from_slice(&x.to_le_bytes()); }
+            (off, v.len() - off)
+        };
+        let (pos_off, pos_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        pad4(&mut bin);
+        let j_off = bin.len();
+        bin.extend_from_slice(&[0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let j_len = bin.len() - j_off;
+        let (w_off, w_len) = push_f32s(&mut bin, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let ibm0 = Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)).to_cols_array();
+        let ibm1 = Mat4::IDENTITY.to_cols_array();
+        let (ibm_a_off, ibm_a_len) = push_f32s(&mut bin, &ibm0);
+        let (ibm_b_off, ibm_b_len) = push_f32s(&mut bin, &ibm1);
+        pad4(&mut bin);
+
+        let json_val = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2, 3] }],
+            "nodes": [
+                { "name": "ParentBone", "children": [1], "translation": [0.0, 0.0, 0.0] },
+                { "name": "ChildBone", "translation": [0.0, 1.0, 0.0] },
+                { "name": "MeshA", "mesh": 0, "skin": 0 },
+                { "name": "MeshB", "mesh": 0, "skin": 1 }
+            ],
+            "skins": [
+                { "joints": [1], "inverseBindMatrices": 3 },
+                { "joints": [0], "inverseBindMatrices": 4 }
+            ],
+            "meshes": [{
+                "name": "Tri",
+                "primitives": [{ "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 } }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": j_off, "byteLength": j_len },
+                { "buffer": 0, "byteOffset": w_off, "byteLength": w_len },
+                { "buffer": 0, "byteOffset": ibm_a_off, "byteLength": ibm_a_len },
+                { "buffer": 0, "byteOffset": ibm_b_off, "byteLength": ibm_b_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 1, "type": "MAT4" },
+                { "bufferView": 4, "componentType": 5126, "count": 1, "type": "MAT4" }
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let dom = import_local_bytes("SplitRig.glb", &glb, None, TargetKind::Workspace)
+            .expect("import split-skin GLB");
+        let parent_bone = dom.descendants().find(|i| i.class == "Bone" && i.name == "ParentBone").expect("ParentBone");
+        let child_bone = dom.descendants().find(|i| i.class == "Bone" && i.name == "ChildBone").expect("ChildBone");
+        assert_eq!(child_bone.parent(), parent_bone.referent(), "ChildBone must be parented under ParentBone even when MeshA appeared first");
+    }
+
+    #[test]
+    fn import_glb_rigid_animated_hierarchy_emits_motor6d_joints() {
+        // Unskinned rigid rig: Torso (mesh 0) -> ArmBone (animated empty) -> ArmMesh (mesh 0).
+        // Must emit a Motor6D from Torso to ArmBone with rest-pose C0/C1 matching
+        // the ArmBone pivot and a matching ArmBone Pose in AnimSaves.
+        let mut bin = Vec::new();
+        let pad4 = |v: &mut Vec<u8>| while v.len() % 4 != 0 { v.push(0); };
+        let push_f32s = |v: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            pad4(v);
+            let off = v.len();
+            for &x in xs { v.extend_from_slice(&x.to_le_bytes()); }
+            (off, v.len() - off)
+        };
+        let (pos_off, pos_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 0.5]);
+        let q90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let (r_off, r_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, q90.x, q90.y, q90.z, q90.w]);
+        pad4(&mut bin);
+
+        let json_val = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "Torso", "mesh": 0, "children": [1] },
+                { "name": "ArmBone", "translation": [2.0, 1.0, 0.0], "children": [2] },
+                { "name": "Cube.001", "mesh": 1, "translation": [0.5, 0.0, 0.0] }
+            ],
+            "meshes": [
+                { "name": "Torso", "primitives": [{ "attributes": { "POSITION": 0 } }] },
+                { "name": "Cube.001", "primitives": [{ "attributes": { "POSITION": 0 } }] }
+            ],
+            "animations": [{
+                "name": "Swing",
+                "samplers": [{ "input": 1, "output": 2, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 1, "path": "rotation" } }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": r_off, "byteLength": r_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let dom = import_local_bytes("Robot.glb", &glb, None, TargetKind::Workspace)
+            .expect("import rigid animated GLB");
+        let torso = dom.descendants().find(|i| i.class == "MeshPart" && i.name == "Torso").expect("Torso MeshPart");
+        let arm = dom.descendants().find(|i| i.class == "MeshPart" && i.name == "ArmBone").expect("ArmBone MeshPart");
+        let motor = dom
+            .descendants_of(torso.referent())
+            .find(|i| i.class == "Motor6D" && i.name == "ArmBone")
+            .expect("Motor6D ArmBone under Torso");
+        assert_eq!(motor.properties.get(&"Part0".into()), Some(&Variant::Ref(torso.referent())));
+        assert_eq!(motor.properties.get(&"Part1".into()), Some(&Variant::Ref(arm.referent())));
+
+        // Verify rest pose identity: Torso.CFrame * C0 == ArmBone.CFrame * C1.
+        let cf_of = |i: &rbx_dom_weak::Instance, k: &str| {
+            let Variant::CFrame(c) = i.properties.get(&k.into()).unwrap() else { panic!() };
+            crate::math::Xform::from_cframe(c)
+        };
+        let p0 = cf_of(torso, "CFrame");
+        let p1 = cf_of(arm, "CFrame");
+        let c0 = cf_of(motor, "C0");
+        let c1 = cf_of(motor, "C1");
+        let lhs = p0.pos + p0.rot * c0.pos;
+        let rhs = p1.pos + p1.rot * c1.pos;
+        assert!((lhs - rhs).length() < 1e-4, "Motor6D rest pivot mismatch: {lhs:?} vs {rhs:?}");
+
+        let ks = dom.descendants().find(|i| i.class == "KeyframeSequence" && i.name == "Swing").expect("Swing KeyframeSequence");
+        assert!(dom.descendants_of(ks.referent()).any(|i| i.class == "Pose" && i.name == "ArmBone"));
+        assert_eq!(torso.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+        assert_eq!(arm.properties.get(&"Anchored".into()), Some(&Variant::Bool(false)));
+        assert!(dom.descendants().any(|i| i.class == "AnimationController"));
+        assert!(dom.descendants().any(|i| i.class == "Animator"));
+    }
+
+    #[test]
+    fn import_glb_animated_root_bone_creates_root_part_controller_and_doublesided() {
+        // Blender parent-to-bone rig pattern (e.g. CandyDragon):
+        // Rig -> root (animated empty) -> body (animated empty) -> body_Part (doubleSided) + wing (animated) -> wing_Part.
+        let mut bin = Vec::new();
+        let pad4 = |v: &mut Vec<u8>| while v.len() % 4 != 0 { v.push(0); };
+        let push_f32s = |v: &mut Vec<u8>, xs: &[f32]| -> (usize, usize) {
+            pad4(v);
+            let off = v.len();
+            for &x in xs { v.extend_from_slice(&x.to_le_bytes()); }
+            (off, v.len() - off)
+        };
+        let (pos_off, pos_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let (t_off, t_len) = push_f32s(&mut bin, &[0.0, 0.5]);
+        let q30 = Quat::from_rotation_x(0.5);
+        let (r_off, r_len) = push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, q30.x, q30.y, q30.z, q30.w]);
+        pad4(&mut bin);
+
+        let json_val = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "DragonRig", "children": [1] },
+                { "name": "root", "children": [2] },
+                { "name": "body", "translation": [0.0, 1.0, 0.0], "children": [3, 4] },
+                { "name": "body_Part", "mesh": 0 },
+                { "name": "wing.L", "translation": [1.0, 0.5, 0.0], "children": [5] },
+                { "name": "wing.L_Part", "mesh": 0 }
+            ],
+            "materials": [{ "name": "WingMat", "doubleSided": true }],
+            "meshes": [
+                { "name": "PartMesh", "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }
+            ],
+            "animations": [{
+                "name": "Walk",
+                "samplers": [{ "input": 1, "output": 2, "interpolation": "LINEAR" }],
+                "channels": [
+                    { "sampler": 0, "target": { "node": 1, "path": "rotation" } },
+                    { "sampler": 0, "target": { "node": 2, "path": "rotation" } },
+                    { "sampler": 0, "target": { "node": 4, "path": "rotation" } }
+                ]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": r_off, "byteLength": r_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ]
+        });
+        let mut json_bytes = serde_json::to_vec(&json_val).unwrap();
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let dom = import_local_bytes("Dragon.glb", &glb, None, TargetKind::Workspace)
+            .expect("import animated root-bone GLB");
+        let model = dom.descendants().find(|i| i.class == "Model" && i.name == "Dragon").expect("Dragon Model");
+        let root_part = dom.descendants().find(|i| i.class == "Part" && i.name == "root").expect("synthetic root Part");
+        let body = dom.descendants().find(|i| i.class == "MeshPart" && i.name == "body").expect("body MeshPart");
+        let wing = dom.descendants().find(|i| i.class == "MeshPart" && i.name == "wing.L").expect("wing.L MeshPart");
+
+        assert_eq!(model.properties.get(&"PrimaryPart".into()), Some(&Variant::Ref(root_part.referent())));
+        assert_eq!(root_part.properties.get(&"Anchored".into()), Some(&Variant::Bool(true)));
+        assert_eq!(body.properties.get(&"Anchored".into()), Some(&Variant::Bool(false)));
+        assert_eq!(wing.properties.get(&"Anchored".into()), Some(&Variant::Bool(false)));
+        assert_eq!(body.properties.get(&"DoubleSided".into()), Some(&Variant::Bool(true)));
+
+        let root_to_body = dom
+            .descendants_of(root_part.referent())
+            .find(|i| i.class == "Motor6D" && i.name == "body")
+            .expect("root -> body Motor6D");
+        assert_eq!(root_to_body.properties.get(&"Part0".into()), Some(&Variant::Ref(root_part.referent())));
+        assert_eq!(root_to_body.properties.get(&"Part1".into()), Some(&Variant::Ref(body.referent())));
+
+        let body_to_wing = dom
+            .descendants_of(body.referent())
+            .find(|i| i.class == "Motor6D" && i.name == "wing.L")
+            .expect("body -> wing.L Motor6D");
+        assert_eq!(body_to_wing.properties.get(&"Part0".into()), Some(&Variant::Ref(body.referent())));
+        assert_eq!(body_to_wing.properties.get(&"Part1".into()), Some(&Variant::Ref(wing.referent())));
+
+        let ctrl = dom.descendants().find(|i| i.class == "AnimationController").expect("AnimationController");
+        assert!(dom.descendants_of(ctrl.referent()).any(|i| i.class == "Animator"));
     }
 }

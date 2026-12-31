@@ -114,7 +114,7 @@ pub fn note_play_laid(r: Ref) {
 
 /// The client's game GUI laid out anew (`new`): the plugin widgets' boxes
 /// of the last layout (`old`) stay in it.
-pub fn keep_play_layout(old: &HashMap<Ref, GuiBox>, new: &mut HashMap<Ref, GuiBox>) {
+pub fn keep_play_layout(old: &rustudio_engine::gui::GuiLayoutMap, new: &mut rustudio_engine::gui::GuiLayoutMap) {
     let g = play_laid();
     let Some(set) = g.as_ref() else { return };
     for r in set {
@@ -488,7 +488,7 @@ pub struct PluginUi {
     queue: Vec<In>,
     play_q: [Vec<In>; 2],
     /// The Play widgets' boxes last given to the server / client world.
-    play_sent: [HashMap<Ref, GuiBox>; 2],
+    play_sent: [rustudio_engine::gui::GuiLayoutMap; 2],
     view: ViewIn,
     frame: u64,
     /// The widget the keyboard is in (a TextBox in it has focus).
@@ -509,7 +509,7 @@ pub struct PluginUi {
     uis_left_held: bool,
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
-    layout_sent: HashMap<Ref, GuiBox>,
+    layout_sent: rustudio_engine::gui::GuiLayoutMap,
     ui_rev_seen: u64,
     had_play: bool,
     /// workspace.CurrentCamera as last written from the editor's view
@@ -642,13 +642,14 @@ impl PluginUi {
     }
 
     /// Feeds rendered ViewportFrame textures back to edit plugin widgets and CoreGui.
-    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) {
-        self.core.set_vf_textures(&tex);
+    pub fn set_vf_textures(&mut self, tex: impl Fn(Ref) -> Option<(egui::TextureId, [u32; 2])>) -> bool {
+        let mut changed = self.core.set_vf_textures(&tex);
         for s in &mut self.slots {
             if s.at == Where::Edit && s.enabled && s.open {
-                s.gui.set_vf_textures(&tex);
+                changed |= s.gui.set_vf_textures(&tex);
             }
         }
+        changed
     }
 
     /// The input queue of the VM a widget of `at` lives in.
@@ -1275,7 +1276,15 @@ impl Editor {
     pub fn plugin_ui_note_open(&mut self, is_open: impl Fn(&Tab) -> bool) {
         let mut native_updates: Vec<(&'static str, bool, bool)> = Vec::new();
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
-            let open = is_open(&Tab::Plugin(i as u32));
+            // A collapsed dock widget is still enabled. An explicit plugin
+            // close or a restored tab ends the temporary hidden state.
+            let id = i as u32;
+            let visible = is_open(&Tab::Plugin(id));
+            let collapsed = &mut self.ui.space.collapsed_widgets;
+            if visible || !s.want {
+                collapsed.retain(|n| *n != id);
+            }
+            let open = visible || collapsed.contains(&id);
             let was_open = s.open;
             if open != s.open || s.asked == Some(open) {
                 s.asked = None;
@@ -1293,6 +1302,33 @@ impl Editor {
             if was_open && !open {
                 self.plugins.native_mut().request_widget_close(nid);
             }
+        }
+    }
+
+    /// A widget tab can cover the 3D view. In that layout a new ViewportFrame
+    /// stayed blank until switching to the place tab and back. Use this pass
+    /// only when the main viewport didn't already render the previews.
+    pub(crate) fn render_widget_previews(&mut self, ctx: &egui::Context) {
+        if self.hud.viewport_drawn || self.game.play.is_some() {
+            return;
+        }
+        let mut requests = HashMap::new();
+        for slot in &self.plugin_ui.slots {
+            if slot.at == Where::Edit && slot.enabled && slot.open && slot.drawn == self.plugin_ui.frame {
+                requests.extend(slot.gui.vf_requests(&self.game.doc));
+            }
+        }
+        if requests.is_empty() && !self.game.has_widget_vf_state() {
+            return;
+        }
+        self.game.render_widget_viewport_frames(&requests);
+        let changed = self
+            .game
+            .renderer
+            .as_ref()
+            .is_some_and(|r| self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf)));
+        if changed {
+            ctx.request_repaint();
         }
     }
 
@@ -1320,6 +1356,22 @@ impl Editor {
         let at = self.plugin_ui.slots[n].at;
         let _ch = rustudio_engine::gui::share_channel(channel(at));
         let state = self.plugin_ui.slots[n].state.clone();
+        // Match Gui::input_pointer on touch-only presses and on release frames
+        // where PointerGone already cleared the hover position.
+        let (any_pressed, pointer_pos) = ctx.input(|i| {
+            let button = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::PointerButton { pos, .. } => Some(pos),
+                _ => None,
+            });
+            let touch = i.events.iter().rev().find_map(|e| match *e {
+                egui::Event::Touch { pos, phase, .. } => Some((pos, phase)),
+                _ => None,
+            });
+            (
+                i.pointer.any_pressed() || touch.is_some_and(|(_, phase)| phase == egui::TouchPhase::Start),
+                button.or_else(|| touch.map(|(p, _)| p)).or_else(|| i.pointer.latest_pos()),
+            )
+        });
         // Explorer instances dragged over the widget (see explorer_drag_widget).
         let xd = crate::explorer::explorer_drag_active(&ctx);
         {
@@ -1330,8 +1382,7 @@ impl Editor {
             // `0 <= p.x < size.x && 0 <= p.y < size.y` accurately detect when
             // the pointer moved out to the 3D viewport). Only falls back to
             // `(0, 0)` when no pointer position exists yet (F47).
-            let rel = ctx
-                .input(|i| i.pointer.latest_pos())
+            let rel = pointer_pos
                 .map(|p| [(p.x - rect.min.x).floor(), (p.y - rect.min.y).floor()]);
             g.live.insert(
                 r,
@@ -1400,10 +1451,9 @@ impl Editor {
         // Window focus: a press in the panel focuses it; elsewhere releases.
         // On touchscreens `resp.hovered()` can be false on touch-down, so also
         // check `is_pointer_button_down_on` and `interact_pos` inside `rect`.
-        let (any_pressed, interact_pos) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.interact_pos()));
         let in_panel = resp.hovered()
             || resp.is_pointer_button_down_on()
-            || interact_pos.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p) == Some(resp.layer_id));
+            || pointer_pos.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p) == Some(resp.layer_id));
         let pressed_in = any_pressed && in_panel;
         let pressed_out = any_pressed && !in_panel;
         if pressed_in && !slot.focused {
@@ -1429,7 +1479,7 @@ impl Editor {
         }
         // (UserInputService hears nothing of input inside a widget: Studio
         // 0.747, captures/studio-widgets.txt)
-        if slot.gui.layout.len() > 0 || plugin_ui.drag_over.is_some() || xd {
+        if !q.is_empty() || typing || plugin_ui.drag_over.is_some() || xd {
             ctx.request_repaint();
         }
         plugin_ui.q(at).extend(q);
@@ -2034,7 +2084,7 @@ impl Editor {
                 None
             }
         } else {
-            let mut l: HashMap<Ref, GuiBox> = if world { self.game.gui.layout.clone() } else { HashMap::new() };
+            let mut l: rustudio_engine::gui::GuiLayoutMap = if world { self.game.gui.layout.clone() } else { Default::default() };
             l.extend(self.plugin_ui.core.layout.iter().map(|(k, v)| (*k, *v)));
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
                 if s.drawn + 2 >= frame || s.open || s.enabled {
@@ -2139,7 +2189,7 @@ impl Editor {
         for side in self.game.play_sides() {
             let at = Where::Play(side);
             let ix = side_ix(side);
-            let mut layout: HashMap<Ref, GuiBox> = HashMap::new();
+            let mut layout: rustudio_engine::gui::GuiLayoutMap = Default::default();
             let mut live = false;
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == at) {
                 live |= s.r.is_some();
@@ -2156,7 +2206,7 @@ impl Editor {
             let old = if changed {
                 std::mem::replace(&mut self.plugin_ui.play_sent[ix], layout.clone())
             } else {
-                HashMap::new()
+                Default::default()
             };
             if changed {
                 let mut g = play_laid();
@@ -2214,7 +2264,7 @@ impl Editor {
 }
 
 pub(super) struct PluginUiFlush {
-    layout: Option<HashMap<Ref, GuiBox>>,
+    layout: Option<rustudio_engine::gui::GuiLayoutMap>,
     queue: Vec<In>,
     view: ViewIn,
     active_mouse: Option<Ref>,
@@ -2363,7 +2413,9 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
     let lua = &rt.lua;
     for ev in queue {
         match ev {
-            In::Gui(evs) => crate::play::game::fire_gui_events(rt, evs, gui_service),
+            In::Gui(evs) => {
+                let _ = crate::play::game::fire_gui_events(rt, evs, gui_service);
+            }
             In::Uis {
                 state,
                 uit,
@@ -3172,6 +3224,55 @@ mod tests {
     }
 
     #[test]
+    fn widget_viewport_frame_syncs_without_the_place_tab() {
+        use rbx_dom_weak::types::{UDim, UDim2, Vector3};
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = Document::new_place();
+        let doc = &mut ed.game.doc;
+        let widget = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("DockWidgetPluginGui"));
+        let size = UDim2::new(UDim::new(0.0, 140), UDim::new(0.0, 152));
+        let vf = doc.insert(widget, InstanceBuilder::new("ViewportFrame").with_property("Size", size));
+        let part = doc.insert(vf, InstanceBuilder::new("Part").with_property("Size", Vector3::new(2.0, 2.0, 2.0)));
+        let mut gui = plugin_gui();
+        gui.sync_widget(doc, &rustudio_core::doc::Marks::All);
+        let index = ed.plugin_ui.slots.len();
+        ed.plugin_ui.slots.push(Slot {
+            key: "preview".into(), at: Where::Edit, r: widget, native_id: None, plugin: None,
+            state: "Left".into(), gui, open: true, want: true, enabled: true, asked: None,
+            drawn: 0, rect: None, focused: false, fix_left: 0, win: None, last_fix_rect: None,
+            hover_stale: false, synced_visible: true,
+        });
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| ed.plugin_widget_ui(ui, index as u32));
+        out.textures_delta.clear();
+        assert!(ed.plugin_ui.slots[index].gui.viewport_frames().contains(&vf));
+        ed.hud.viewport_drawn = true;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "the normal viewport owns this pass");
+        ed.hud.viewport_drawn = false;
+        ed.plugin_ui.frame += 1;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "skip a widget hidden behind another tab");
+        let frame = ed.plugin_ui.frame;
+        ed.plugin_ui.slots[index].drawn = frame;
+        ed.render_widget_previews(&ctx);
+        assert_eq!(ed.game.vf_scene.get(part).unwrap().layer, Some(vf));
+        assert!(ed.game.scene.get(part).is_none());
+        // Hiding the widget while the place tab stays hidden clears vf_scene.
+        ed.plugin_ui.frame += 1;
+        ed.render_widget_previews(&ctx);
+        assert!(ed.game.vf_scene.get(part).is_none(), "hiding the last preview clears vf_scene");
+    }
+
+    #[test]
     fn unchanged_view_is_sent_again_for_a_new_document() {
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(
@@ -3210,8 +3311,8 @@ mod tests {
         let (w, game) = (Ref::new(), Ref::new());
         note_play_laid(w);
         let b = GuiBox { size: [10.0, 20.0], ..Default::default() };
-        let old: HashMap<Ref, GuiBox> = [(w, b), (game, b)].into_iter().collect();
-        let mut new: HashMap<Ref, GuiBox> = HashMap::new();
+        let old: rustudio_engine::gui::GuiLayoutMap = [(w, b), (game, b)].into_iter().collect();
+        let mut new: rustudio_engine::gui::GuiLayoutMap = Default::default();
         keep_play_layout(&old, &mut new);
         assert!(new.contains_key(&w) && !new.contains_key(&game));
     }
@@ -3348,14 +3449,48 @@ mod tests {
         assert!(!widget_alive(&doc, w));
     }
 
+    /// Closing a DockWidgetPluginGui via × must run its BindToClose callback at
+    /// the registrant plugin's security identity (5 for user/cloud plugins) so
+    /// cleanup that touches CoreGui (e.g. Archimedes unmounting Roact and
+    /// destroying a SurfaceSelection in CoreGui) succeeds instead of failing
+    /// with "lacking capability Plugin".
+    #[test]
+    fn bind_to_close_runs_at_registrant_plugin_identity() {
+        let (mut h, mut doc) = host_with(
+            r#"
+            local CoreGui = game:GetService("CoreGui")
+            local ss = Instance.new("SurfaceSelection")
+            ss.Name = "CloseTestSS"
+            ss.Parent = CoreGui
+            local w = plugin:CreateDockWidgetPluginGui("C", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 200, 200))
+            w:BindToClose(function()
+                printidentity("[T] id")
+                ss:Destroy()
+                w.Enabled = false
+                print("[T] done", ss.Parent)
+            end)
+            "#,
+        );
+        run(&mut h, &mut doc, 4);
+        let items = h.ui_items();
+        let w = items.iter().find(|u| matches!(&u.kind, UiKind::DockWidget { id, .. } if id == "C")).map(|u| u.r).unwrap();
+        h.with_edit(&mut doc, |rt| W::close(rt, w));
+        let log = h.take_log();
+        assert!(!log.iter().any(|(l, _)| *l == rustudio_core::log::Level::Error), "{log:#?}");
+        assert!(log.iter().any(|(_, t)| t.starts_with("[T] id 5")), "{log:#?}");
+        assert!(log.iter().any(|(_, t)| t.starts_with("[T] done nil")), "{log:#?}");
+    }
+
     #[test]
     fn create_dock_widget_yields_a_frame() {
         let (mut h, mut doc) = host_with(
             r#"
-            local n = 0
-            game:GetService("RunService").Heartbeat:Connect(function() n += 1 end)
+            -- (the caller resumes at a later resumption point, before
+            -- that frame's Heartbeat: Studio 0.748 edit frames)
+            local deferred = false
+            task.defer(function() deferred = true end)
             local w = plugin:CreateDockWidgetPluginGui("Y", DockWidgetPluginGuiInfo.new())
-            print("[T] after", n > 0, w.ClassName)
+            print("[T] after", deferred, w.ClassName)
             "#,
         );
         let out = run(&mut h, &mut doc, 4);

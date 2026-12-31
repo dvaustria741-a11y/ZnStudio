@@ -45,6 +45,9 @@ struct Interp {
     focus_to: Xform,
     t: f64,
     dur: f64,
+    /// A script wrote Focus: the tween ends at the next step, firing
+    /// InterpolationFinished without moving the camera again.
+    ended: bool,
 }
 
 /// Per-document camera runtime state (adapted from roblox-engine-emulator
@@ -57,6 +60,10 @@ struct CamState {
     start_cam: Option<Ref>,
     screened: HashSet<Ref>,
     near_01: HashSet<Ref>,
+    /// Cameras the engine made because the CurrentCamera was destroyed or
+    /// left the Workspace: with no screen they read 800 x 600 (a nil write's
+    /// replacement reads 1 x 1; Studio 0.747, REE camera_headless).
+    replaced: HashSet<Ref>,
     /// (FieldOfView float32 bits, exact radians in float32)
     radians: HashMap<Ref, (u32, f32)>,
     rolls: HashMap<Ref, f32>,
@@ -111,10 +118,24 @@ fn near_plane(lua: &Lua, cam: Ref) -> mlua::Result<f32> {
 
 fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
     if !has_screen(lua, cam)? {
-        return Ok((1.0, 1.0));
+        let replaced = with_cams(lua, |st| st.replaced.contains(&cam))?;
+        // (a replacement on a client with a window has the window's size
+        // at once: REE camera_current_screen "made Made1[Workspace 1920
+        // 1080 -0.5]"; a headless one 800 x 600)
+        if !replaced {
+            return Ok((1.0, 1.0));
+        }
+        if !(world(lua)?.input.view_size[0] > 0.0) {
+            return Ok((800.0, 600.0));
+        }
     }
-    let v = world(lua)?.input.view_size;
+    let mut w = world(lua)?;
+    let v = w.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
+        if w.side == Side::Client {
+            let doc_id = w.d().id;
+            w.camera_screened = Some((doc_id, cam));
+        }
         Ok((v[0], v[1]))
     } else {
         Ok((1265.0, 836.0))
@@ -150,14 +171,11 @@ fn ortho_half(d: &rustudio_core::doc::Document, cam: Ref, (vw, vh): (f32, f32)) 
 }
 
 fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let a = width / height;
-    let t = (radians * 0.5).tan();
-    (t * t * (1.0 + a * a)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::diagonal_fov_deg(radians, width / height.max(1.0))
 }
 
 fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let t = (radians * 0.5).tan();
-    (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::max_axis_fov_deg(radians, width / height.max(1.0))
 }
 
 fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32) -> mlua::Result<()> {
@@ -578,7 +596,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 to
             };
             with_cams(lua, |st| {
-                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur });
+                st.interp.insert(this, Interp { from, to: target, focus_from, focus_to: focus, t: 0.0, dur, ended: false });
             })?;
             none()
         })(),
@@ -711,11 +729,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let vp = viewport_whole(lua, r)?;
             Value::Number(f64::from(max_axis_deg(rad, vp)))
         }
-        "ProjectionType" | "OrthographicMode" => {
-            let (ty, def) = if key == "ProjectionType" {
-                ("ProjectionType", "Perspective")
-            } else {
-                ("OrthographicMode", "Vertical")
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
+            let (ty, def) = match key {
+                "ProjectionType" => ("ProjectionType", "Perspective"),
+                "OrthographicMode" => ("OrthographicMode", "Vertical"),
+                _ => ("FieldOfViewMode", "Vertical"),
             };
             match rustudio_render::scene::enum_u32(world(lua)?.d().prop(r, key)).and_then(|v| LEnumItem::from_value(ty, v)) {
                 Some(e) => enum_value(lua, e)?,
@@ -724,6 +742,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         "OrthographicSize" => Value::Number(f32p(world(lua)?.d(), r, key, 35.0) as f64),
         "ViewStretch" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "HeadLocked" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => true,
+        }),
+        "HeadScale" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "VRTiltAndRollEnabled" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => false,
+        }),
         _ => return Ok(None),
     }))
 }
@@ -788,6 +815,14 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             if changed {
                 notify_prop_in(lua, r, "Focus");
             }
+            // (a Focus write ends a tween at the next render step: REE
+            // camera_interpolate "finished in the render step after the
+            // write true", "focus as written true")
+            with_cams(lua, |st| {
+                if let Some(it) = st.interp.get_mut(&r) {
+                    it.ended = true;
+                }
+            })?;
         }
         "FieldOfView" => {
             let d = number()?;
@@ -798,26 +833,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         "DiagonalFieldOfView" => {
             let d = view_written_f32(lua, value)?;
-            if !d.is_nan() {
+            if d.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let a = width / height;
-                let x = (d * PI / 180.0 * 0.5).tan();
-                let rad = (x / (1.0 + a * a)).sqrt().atan() * 2.0;
+                let rad = rustudio_render::camera::vertical_rad_from_diagonal_deg(d, width / height.max(1.0));
                 write_fov_radians(lua, r, Some("DiagonalFieldOfView"), rad)?;
             }
         }
         "MaxAxisFieldOfView" => {
             let m = view_written_f32(lua, value)?;
-            if !m.is_nan() {
+            if m.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let x = (m * PI / 180.0 * 0.5).tan();
-                let t = if width > height { x * (height / width) } else { x };
-                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), t.atan() * 2.0)?;
+                let rad = rustudio_render::camera::vertical_rad_from_max_axis_deg(m, width / height.max(1.0));
+                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), rad)?;
             }
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
-            store_prop(lua, r, key, Variant::Float32(number()?.clamp(0.001, 100000.0)))?;
+            let s = number()?;
+            if !s.is_nan() {
+                store_prop(lua, r, key, Variant::Float32(s.clamp(0.001, 100000.0)))?;
+            }
         }
         "ViewStretch" => {
             store_prop(lua, r, key, Variant::Float32(number()?))?;
@@ -865,28 +900,155 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 }
                 v => opt_inst(v).ok_or_else(|| {
                     rt_err(format!(
-                        "Unable to assign property CameraSubject. Object expected, got {}",
-                        v.type_name()
+                        "Unable to assign property CameraSubject. Instance expected, got {}",
+                        crate::cmeta::type_name(v)
                     ))
                 })?,
             };
             store_prop(lua, r, key, Variant::Ref(target))?;
         }
-        "ProjectionType" | "OrthographicMode" => {
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
             let v = enum_of(value, key).ok_or_else(|| {
                 rt_err(format!("Unable to assign property {key}. EnumItem expected, got {}", value.type_name()))
             })?;
             store_prop(lua, r, key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v)))?;
+        }
+        "HeadLocked" | "VRTiltAndRollEnabled" => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, key, Variant::Bool(b))?;
+        }
+        "HeadScale" => {
+            store_prop(lua, r, key, Variant::Float32(number()?.max(0.01)))?;
         }
         _ => return Ok(false),
     }
     Ok(true)
 }
 
+/// Points the client's camera at `humanoid`, the LocalPlayer's, when Studio's
+/// does [measured in Studio Play 2026-12-24 with plain models, R6 and R15 rigs;
+/// LoadCharacter for each camera type also in REE loopback camera_spawn and
+/// camera_respawn]:
+/// - `entered`: it came into the Workspace while its model was the Character.
+///   Attach, Track, Follow and Custom cameras follow it.
+/// - otherwise it is the first Humanoid of a new Character, wherever that is.
+///   A camera with no subject takes it and becomes Custom, also if a script had
+///   made it Scriptable (the subject first, then the type).
+///
+/// So a character that was parented before it was set leaves the camera on the
+/// old one, even a destroyed one.
+fn follow(lua: &Lua, humanoid: Ref, entered: bool) -> mlua::Result<()> {
+    let cam = {
+        let w = world(lua)?;
+        // (a host's copy of a networked guest, which has its own camera)
+        if w.play_peer.is_some() {
+            return Ok(());
+        }
+        let d = w.d();
+        let Some(cam) = d.workspace().and_then(|ws| refp(d, ws, "CurrentCamera")) else { return Ok(()) };
+        let follows = if entered {
+            // (Attach, Track, Follow, Custom)
+            matches!(d.prop(cam, "CameraType"), Some(Variant::Enum(t)) if matches!(t.to_u32(), 1 | 3 | 4 | 5))
+        } else {
+            !matches!(d.prop(cam, "CameraSubject"), Some(Variant::Ref(s)) if s.is_some())
+        };
+        if !follows {
+            return Ok(());
+        }
+        cam
+    };
+    store_prop(lua, cam, "CameraSubject", Variant::Ref(humanoid))?;
+    if !entered {
+        let custom = rbx_dom_weak::types::Enum::from_u32(rustudio_core::mech::CAMERA_TYPE_CUSTOM);
+        store_prop(lua, cam, "CameraType", Variant::Enum(custom))?;
+    }
+    Ok(())
+}
+
+/// `model` is the LocalPlayer's new Character (`follow`). If it has no Humanoid
+/// yet, its first one counts when it comes.
+pub fn character_set(lua: &Lua, model: Ref) -> mlua::Result<()> {
+    let humanoid = {
+        let mut w = world(lua)?;
+        let humanoid = w.d().find_child(model, "Humanoid");
+        w.awaits_humanoid = humanoid.is_none().then_some(model);
+        humanoid
+    };
+    humanoid.map_or(Ok(()), |h| follow(lua, h, false))
+}
+
+/// `moved` got a new parent on this client (`follow`, if it has the Humanoid of
+/// the LocalPlayer's Character).
+pub fn humanoid_moved(lua: &Lua, moved: &[Ref], entered: bool) -> mlua::Result<()> {
+    let (humanoid, first) = {
+        let mut w = world(lua)?;
+        let Some(model) = w.local_character() else { return Ok(()) };
+        let Some(humanoid) = w.d().find_child(model, "Humanoid").filter(|h| moved.contains(h)) else { return Ok(()) };
+        let first = w.awaits_humanoid == Some(model);
+        if first {
+            w.awaits_humanoid = None;
+        }
+        (humanoid, first)
+    };
+    if first {
+        follow(lua, humanoid, false)?;
+    }
+    if entered {
+        follow(lua, humanoid, true)?;
+    }
+    Ok(())
+}
+
+/// The server says the Humanoid of `model` came into the Workspace while that
+/// was the Character (`follow`, if it is this client's too). False if it isn't
+/// there on this client yet.
+pub fn character_entered(lua: &Lua, model: Ref) -> mlua::Result<bool> {
+    let (humanoid, own) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let humanoid = d.find_child(model, "Humanoid").filter(|_| in_workspace(d, model));
+        (humanoid, w.local_character() == Some(model))
+    };
+    let Some(humanoid) = humanoid else { return Ok(false) };
+    if own {
+        follow(lua, humanoid, true)?;
+    }
+    Ok(true)
+}
+
+/// The players' Characters whose Humanoid is in `moved`.
+pub fn characters_with_humanoid_in(d: &Document, moved: &[Ref]) -> Vec<Ref> {
+    let players = d.find_child(d.dom.root_ref(), "Players").and_then(|p| d.dom.get_by_ref(p));
+    players
+        .into_iter()
+        .flat_map(|p| p.children())
+        .filter_map(|&player| refp(d, player, "Character"))
+        .filter(|&model| d.find_child(model, "Humanoid").is_some_and(|h| moved.contains(&h)))
+        .collect()
+}
+
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
+        || (class == "Camera"
+            && matches!(
+                key,
+                "CameraSubject"
+                    | "DiagonalFieldOfView"
+                    | "MaxAxisFieldOfView"
+                    | "FieldOfView"
+                    | "FieldOfViewMode"
+                    | "ProjectionType"
+                    | "OrthographicMode"
+                    | "OrthographicSize"
+                    | "ViewStretch"
+                    | "CFrame"
+                    | "CoordinateFrame"
+            ))
 }
 
 /// Drops the state of cameras `Runtime::collect` freed (a script making a
@@ -896,45 +1058,79 @@ pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
     for r in freed {
         st.screened.remove(r);
         st.near_01.remove(r);
+        st.replaced.remove(r);
         st.radians.remove(r);
         st.rolls.remove(r);
         st.interp.remove(r);
     }
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    replenish_camera(lua)?;
-    // Admit newly parented parts into QueryCache on tree changes so they enter
-    // GetLargestCutoffDistance on the next frame without updating the spatial
-    // grid for CFrame-only frames when no spatial query is running.
-    crate::runtime::ext::warm_cutoff_queries(lua);
-    let cur_cam = {
-        let w = match world(lua) {
-            Ok(w) => w,
-            Err(_) => return Ok(()),
-        };
+/// The render step, once the PreRender handlers ran: a client's
+/// CurrentCamera gets the window and a near plane 0.1 out, for good wherever
+/// it goes (ViewportSize's Changed, then NearPlaneZ's; a camera the engine
+/// made has the window already, so only NearPlaneZ's). REE
+/// camera_current_screen "preRender: New Changed ViewportSize | preRender:
+/// New Changed NearPlaneZ". Studio's edit DataModel draws its view too, so
+/// its CurrentCamera is screened the same way; only a play server has none.
+/// Whether anything changed.
+pub fn screen_current(lua: &Lua) -> mlua::Result<bool> {
+    let cam = {
+        let w = world(lua)?;
         if w.side == Side::Server && w.mode != RunMode::Edit {
-            None
-        } else {
-            w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+            return Ok(false);
+        }
+        match w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera")) {
+            Some(c) => c,
+            None => return Ok(false),
         }
     };
-    if let Some(cam) = cur_cam {
-        let (added_screen, added_near) = with_cams(lua, |st| {
-            let s = st.start_cam != Some(cam) && st.screened.insert(cam);
-            let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
-            (s, n)
-        })?;
-        if added_screen {
-            notify_prop_in(lua, cam, "ViewportSize");
-        }
-        if added_near {
-            notify_prop_in(lua, cam, "NearPlaneZ");
-        }
+    let before = viewport_raw(lua, cam)?;
+    let (added_screen, added_near) = with_cams(lua, |st| {
+        let s = st.start_cam != Some(cam) && st.screened.insert(cam);
+        let n = st.start_cam != Some(cam) && st.near_01.insert(cam);
+        (s, n)
+    })?;
+    if added_screen && viewport_raw(lua, cam)? != before {
+        notify_prop_in(lua, cam, "ViewportSize");
     }
-    let mut moves: Vec<(Ref, Xform, Xform, bool)> = Vec::new();
+    if added_near {
+        notify_prop_in(lua, cam, "NearPlaneZ");
+    }
+    Ok(added_screen || added_near)
+}
+
+/// The spatial index takes in what came since its last step: parts newly
+/// parented enter QueryCache (GetLargestCutoffDistance) without updating
+/// the spatial grid for CFrame-only frames when no spatial query runs, and
+/// the grid's waiting parts go in (spatial_grid::take_in_all). Each side
+/// does this at the frame's start (`step`), a server again after its waits
+/// resumed, before Heartbeat (runtime step_timers; REE camera_cutoff,
+/// server: "new, at the Heartbeat true 14.000"; client "0.000").
+pub(crate) fn take_in(lua: &Lua) {
+    crate::runtime::ext::warm_cutoff_queries(lua);
+    if let Ok(w) = world(lua) {
+        crate::spatial_grid::take_in_all(lua, w.d());
+    }
+}
+
+pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    take_in(lua);
+    let mut moves: Vec<(Ref, Option<(Xform, Xform)>, bool)> = Vec::new();
+    // (only the CurrentCamera's tween runs, another's never reaches its end;
+    // a Focus write ends either: REE camera_interpolate "other fired 1")
+    let current = {
+        let w = world(lua)?;
+        w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera"))
+    };
     with_cams(lua, |st| {
         st.interp.retain(|cam, it| {
+            if it.ended {
+                moves.push((*cam, None, true));
+                return false;
+            }
+            if Some(*cam) != current {
+                return true;
+            }
             it.t += dt;
             let k = (it.t / it.dur).min(1.0) as f32;
             let qa = Quat::from_mat3(&it.from.rot).normalize();
@@ -942,16 +1138,18 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let cf = Xform { pos: it.from.pos.lerp(it.to.pos, k), rot: Mat3::from_quat(qa.slerp(qb, k)) };
             let focus = Xform { pos: it.focus_from.pos.lerp(it.focus_to.pos, k), rot: it.focus_to.rot };
             let done = k >= 1.0;
-            moves.push((*cam, cf, focus, done));
+            moves.push((*cam, Some((cf, focus)), done));
             !done
         });
     })?;
-    for (cam, cf, focus, done) in moves {
+    for (cam, pose, done) in moves {
         if !world(lua)?.d().exists(cam) {
             continue;
         }
-        write_camera_cframe(lua, cam, cf)?;
-        store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        if let Some((cf, focus)) = pose {
+            write_camera_cframe(lua, cam, cf)?;
+            store_prop(lua, cam, "Focus", Variant::CFrame(focus.to_cframe()))?;
+        }
         if done {
             world(lua)?.fire(cam, "InterpolationFinished", vec![]);
         }
@@ -959,22 +1157,45 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     Ok(())
 }
 
-fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
-    let (ws, cam, made) = {
+/// The simulation step's camera: with none current in the Workspace, its
+/// first Camera child becomes current (every other Camera child of the
+/// Workspace parented to nil, as a script's write does), else a new one is
+/// made. Runs after the PostSimulation handlers (runtime step_timers; REE
+/// camera_current "nil beside two Workspace cameras").
+pub(crate) fn replenish_camera(lua: &Lua) -> mlua::Result<()> {
+    let (ws, cam, made, replaced) = {
         let mut w = world(lua)?;
         let d = w.dm();
         let Some(ws) = d.workspace() else { return Ok(()) };
+        // (a CurrentCamera that was there but went, not one written nil)
+        let had = refp(d, ws, "CurrentCamera").is_some();
         let Some((cam, made)) = d.replenish_camera() else { return Ok(()) };
         if made {
             d.mark_tree(cam);
         }
         d.mark_prop(ws, rbx_dom_weak::ustr("CurrentCamera"));
-        (ws, cam, made)
+        (ws, cam, made, had)
     };
     if made {
+        if replaced {
+            with_cams(lua, |st| st.replaced.insert(cam))?;
+        }
         fire_parent_signals(lua, cam, Ref::none(), ws, vec![cam])?;
     }
     notify_prop_in(lua, ws, "CurrentCamera");
+    if !made {
+        let others: Vec<Ref> = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.dom
+                .get_by_ref(ws)
+                .map(|i| i.children().iter().copied().filter(|&c| c != cam && d.class_of(c).as_deref() == Some("Camera")).collect())
+                .unwrap_or_default()
+        };
+        for c in others {
+            crate::runtime::set_parent(lua, c, Ref::none())?;
+        }
+    }
     Ok(())
 }
 #[cfg(test)]

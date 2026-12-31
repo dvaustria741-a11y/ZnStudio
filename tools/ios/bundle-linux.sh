@@ -1,11 +1,32 @@
 #!/usr/bin/env bash
 # Build an unsigned device IPA with x86sim's installed Darwin SDK.
+#   tools/ios/bundle-linux.sh [--fast|--profile PROFILE] [--xtool-mobile]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-if (( $# > 1 )) || [[ $# == 1 && $1 != --xtool-mobile ]]; then
-    echo "Usage: $0 [--xtool-mobile]" >&2
-    exit 2
-fi
+PROFILE="release"
+PKG_ARGS=()
+while (( $# > 0 )); do
+    case "$1" in
+        --xtool-mobile)
+            PKG_ARGS+=("$1")
+            ;;
+        --fast)
+            PROFILE="agent"
+            ;;
+        --profile)
+            shift
+            PROFILE="${1:?missing profile name}"
+            ;;
+        --profile=*)
+            PROFILE="${1#--profile=}"
+            ;;
+        *)
+            echo "Usage: $0 [--fast|--profile PROFILE] [--xtool-mobile]" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
 dev="${X86SIM_DEV_HOME:-$HOME/.local/share/x86sim-dev}"
 export PATH="$dev/bin:$PATH"
 for tool in cargo python3 clang clang++ llvm-ar llvm-ranlib ld64.lld magick flock; do
@@ -31,5 +52,10 @@ flock 9
 # Cargo tracks this value in build.rs even when Git packs the current branch.
 RUSTUDIO_IOS_HEAD=$(git rev-parse --verify HEAD 2>/dev/null || echo archive)
 export RUSTUDIO_IOS_HEAD
-cargo build --release --locked -p rustudio-ios --target aarch64-apple-ios
-python3 tools/ios/package-linux.py "$dev" "$@"
+export RUSTUDIO_IOS_PROFILE="$PROFILE"
+if [[ "$PROFILE" == "release" ]]; then
+    cargo build --release --locked -p rustudio-ios --target aarch64-apple-ios
+else
+    cargo build --profile "$PROFILE" --locked -p rustudio-ios --target aarch64-apple-ios
+fi
+python3 tools/ios/package-linux.py "$dev" "${PKG_ARGS[@]}"

@@ -274,6 +274,14 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Where a selection's end goes when the lines from `ls` became `out`. It stays on its
+/// line: what was removed after it doesn't pull it back into the line above, where the
+/// byte could fall inside a letter such as `é`.
+fn selection_end(b: usize, total_delta: isize, start: usize, ls: usize, out: &str) -> usize {
+    let last_line = ls + out.rfind('\n').map_or(0, |p| p + 1);
+    b.saturating_add_signed(total_delta).max(start).max(last_line)
+}
+
 /// Toggle `-- ` comments on lines spanning `a..b`. Returns new `(sec, pri)`.
 pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usize) {
     let (a, b) = (sec.min(pri), sec.max(pri));
@@ -284,9 +292,21 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
         b
     };
     let le = line_end(text, eff_b);
-    let block = text[ls..le].to_string();
+    let (out, first_delta, total_delta) = comment_replacement(&text[ls..le]);
+    text.replace_range(ls..le, &out);
+    if sec == pri {
+        let np = ((pri as isize + first_delta).max(ls as isize) as usize).min(text.len());
+        (np, np)
+    } else {
+        let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
+        let nb = selection_end(b, total_delta, na, ls, &out).min(text.len());
+        if sec <= pri { (na, nb) } else { (nb, na) }
+    }
+}
+
+pub(crate) fn comment_replacement(block: &str) -> (String, isize, isize) {
     let lines: Vec<&str> = block.split('\n').collect();
-    let all_commented = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
+    let all_commented = !block.trim().is_empty() && lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
         let t = l.trim_start_matches([' ', '\t']);
         t.starts_with("--")
     });
@@ -299,7 +319,7 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
         }
         let trimmed = l.trim_start_matches([' ', '\t']);
         let lead = l.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && lines.len() > 1 {
             out.push_str(l);
             continue;
         }
@@ -324,15 +344,7 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
             total_delta += 3;
         }
     }
-    text.replace_range(ls..le, &out);
-    if sec == pri {
-        let np = ((pri as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        (np, np)
-    } else {
-        let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
-        if sec <= pri { (na, nb) } else { (nb, na) }
-    }
+    (out, first_delta, total_delta)
 }
 
 /// Move selected lines up (`up = true`) or down (`up = false`).
@@ -434,7 +446,7 @@ pub fn indent_lines(text: &mut String, sec: usize, pri: usize, unit: &str, width
         (np, np, true)
     } else {
         let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
+        let nb = selection_end(b, total_delta, na, ls, &out).min(text.len());
         if sec <= pri { (na, nb, true) } else { (nb, na, true) }
     }
 }
@@ -667,6 +679,8 @@ pub struct GlobalFindState {
     pub whole_word: bool,
     pub focus: bool,
     pub hits: Vec<GlobalFindHit>,
+    /// (hit index, path header) for the virtualized results list.
+    pub rows: Vec<(usize, bool)>,
     pub last_query_key: String,
 }
 
@@ -899,8 +913,9 @@ pub fn search_all_scripts(
     query: &str,
     match_case: bool,
     whole_word: bool,
+    limit: usize,
 ) -> Vec<GlobalFindHit> {
-    if query.is_empty() {
+    if limit == 0 || query.is_empty() {
         return Vec::new();
     }
     let find = FindState {
@@ -949,7 +964,7 @@ pub fn search_all_scripts(
             }
         }
         for m in matches {
-            if hits.len() >= 300 {
+            if hits.len() >= limit {
                 return hits;
             }
             let li = match line_starts.binary_search(&m.start) {
@@ -1004,6 +1019,22 @@ mod tests {
     }
 
     #[test]
+    fn selection_end_stays_on_its_line_when_the_line_gets_shorter() {
+        // From the first line to just inside the second one's indent or `--`.
+        let mut t = "\tlocal café\n    x".to_string();
+        let end = t.len() - 3;
+        let (a, b, changed) = indent_lines(&mut t, 0, end, "\t", 4, true);
+        assert_eq!((t.as_str(), changed), ("local café\nx", true));
+        assert_eq!((a, char_of(&t, b)), (0, 11));
+
+        let mut t = "-- é\n-- x".to_string();
+        let end = t.len() - 3;
+        let (a, b) = toggle_comment(&mut t, end, 0);
+        assert_eq!(t, "é\nx");
+        assert_eq!((char_of(&t, a), b), (2, 0));
+    }
+
+    #[test]
     fn auto_close_block_detects_unmatched_openers_only() {
         let open = "local function foo()\n";
         assert_eq!(auto_close_block_keyword(open, open.len() - 1), Some("end"));
@@ -1011,6 +1042,17 @@ mod tests {
         assert_eq!(auto_close_block_keyword(closed, "local function foo()".len()), None);
         let rep = "repeat\n";
         assert_eq!(auto_close_block_keyword(rep, "repeat".len()), Some("until "));
+    }
+
+    #[test]
+    fn global_find_honors_limits_above_and_below_old_cap() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let script = dom.insert(dom.root_ref(), InstanceBuilder::new("Script"));
+        let texts = HashMap::from([(script, "needle\n".repeat(350))]);
+        for n in [0, 2, 320, 500] {
+            assert_eq!(search_all_scripts(&dom, &texts, "needle", false, false, n).len(), n.min(350));
+        }
     }
 
     #[test]

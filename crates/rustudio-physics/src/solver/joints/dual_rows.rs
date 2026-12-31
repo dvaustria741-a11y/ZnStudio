@@ -86,7 +86,7 @@ pub fn perp_pair_b(n: Vec3) -> (Vec3, Vec3) {
 // ---------------------------------------------------------------------------------
 // D3.1 BallInSocket — Studio (3 rows, mask 7)
 pub fn ball_in_socket(rows: &mut [DualRow], cx: &Ctx, p_a: Vec3, p_b: Vec3, use_com_a: bool) {
-    // 1. pA = conn ? cA : R_A·() + p_A; pB = R_B·() + p_B
+    // 1. pA = conn ? cA : R_A· + p_A; pB = R_B· + p_B
     let pa = if use_com_a { cx.ra.com } else { cx.pa.point(p_a) };
     let pb = cx.pb.point(p_b);
     // 2. lever point at the midpoint when cfg (live 1)
@@ -197,13 +197,13 @@ pub fn align2axes(rows: &mut [DualRow], cx: &Ctx, c: &mut Align2Axes) {
     let wb = cx.pb.rot(c.axis_b);
     let dw = cx.rb.w - cx.ra.w;
     if !c.servo {
-        // 1–2. warm starts re-projected from the old basis onto s1 = R_B·(), s2 = R_B·()
+        // 1–2. warm starts re-projected from the old basis onto s1 = R_B·, s2 = R_B·
         let s1 = cx.pb.rot(c.s1_b);
         let s2 = cx.pb.rot(c.s2_b);
         reproject(rows, c.s1_w, c.s2_w, s1, s2);
         c.s1_w = s1;
         c.s2_w = s2;
-        // 3. rows 0, 1: (0, s_k | 0, −s_k); row 2: (0, a | 0, −a), a = R_B·() (B's axis)
+        // 3. rows 0, 1: (0, s_k | 0, −s_k); row 2: (0, a | 0, −a), a = R_B· (B's axis)
         rows[0].set_j(Vec3::ZERO, s1, Vec3::ZERO, -s1);
         rows[1].set_j(Vec3::ZERO, s2, Vec3::ZERO, -s2);
         rows[2].set_j(Vec3::ZERO, wb, Vec3::ZERO, -wb);
@@ -286,7 +286,7 @@ pub struct Motor {
 
 pub fn motor(rows: &mut [DualRow], cx: &Ctx, m: &Motor) {
     let h = cx.h;
-    // 1. w = R_A·(); Ja = (0, −w); Jb = (0, w)
+    // 1. w = R_A·; Ja = (0, −w); Jb = (0, w)
     let w = cx.pa.rot(m.axis_a);
     rows[0].set_j(Vec3::ZERO, -w, Vec3::ZERO, w);
     // 2–3. t = ωref + clamp(target − ωref, ±h·maxAcc)

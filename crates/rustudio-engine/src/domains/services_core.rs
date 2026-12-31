@@ -40,6 +40,8 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
             inst_value(lua, r)
         })?,
     )?;
+    rs.set("voice_features", lua.create_function(|lua, ()| Ok(crate::runtime::domains::media::voice::chat::features(lua)))?)?;
+    rs.set("voice_available", lua.create_function(|lua, ()| Ok(crate::runtime::domains::media::voice::chat::is_available(lua)))?)?;
     rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
     rs.set(
         "app_storage_get",
@@ -123,10 +125,11 @@ fn guac_fill(bundle: &str) -> Option<String> {
     fetched
 }
 
-/// Fetches `bundle` on a thread of its own, so the CoreScripts' first read
-/// (AppChatMain reads `app-policy` as StarterScript starts it: a frame
-/// waited 145 ms on that request, measured) finds it in the cache. The
-/// answer is the one the read would have fetched.
+/// Fetches `bundle` on a thread of its own, so CoreScripts reading
+/// `app-policy` (SelfieViewPolicy, InGameMenuPolicy, TrustAndSafetyAppPolicy,
+/// AvatarEditorPromptsPolicy, etc.) find it in the cache without blocking a
+/// frame on the network request. The answer is the one the read would have
+/// fetched.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch_guac(bundle: &'static str) {
     if cfg!(test) {
@@ -347,7 +350,15 @@ fn studio_fast_flag(flag: &str) -> Option<bool> {
         | "EnableDeveloperAdsStatsApiMonetizationPageFix" => Some(true),
         "MenuButtonsUseGreyResumeButton"
         | "PeoplePageEnablePersonSignalStore"
-        | "ChatTranslationShowFTUX" => Some(false),
+        | "ChatTranslationShowFTUX"
+        // Studio disables in-experience AppChat, Squads/Party, and SocialContextToast
+        // (off/absent in PCStudioApp; enabled in PCDesktopClient). Keeping them off
+        // avoids mounting CoreScripts/AppChatMain (ApolloClient + Rodux + full chat
+        // modal) and its startup overhead during Play.
+        | "AppChatInExperienceEnabledV654NewIcon"
+        | "ForceEnableSquad"
+        | "LuaAppEnableSquadPage4"
+        | "EnableSocialContextToast" => Some(false),
         _ => None,
     }
 }
@@ -431,6 +442,27 @@ fn known_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> 
     match studio {
         Some(v) => Ok(Some(v)),
         None => served_flag(lua, name, like),
+    }
+}
+
+/// Queries a fast flag by name (DataModel-defined flags first, then Studio/served
+/// defaults, defaulting to `false`). Used by sibling domains (e.g. `web_social`).
+pub(crate) fn fast_flag(lua: &Lua, name: &str) -> bool {
+    if let Some(st) = lua.app_data_ref::<super::State>() {
+        if let Some(Fast::Flag(b)) = st.fast_flags.0.get(name) {
+            return *b;
+        }
+    }
+    matches!(
+        known_flag(lua, name, &Fast::Flag(false)),
+        Ok(Some(Fast::Flag(true)))
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_fast_flag_for_test(lua: &Lua, name: &str, value: bool) {
+    if let Ok(mut st) = super::state(lua) {
+        st.fast_flags.0.insert(name.to_string(), Fast::Flag(value));
     }
 }
 
@@ -538,7 +570,11 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
     }
     match name {
         "GetTextSize" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
+            // A play server measures no text for its game scripts; Studio's
+            // edit DataModel, on the server side too, does, and so does a
+            // plugin in any DataModel (plugins size their widgets with it:
+            // `security::plugin_caller`).
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) && !crate::runtime::security::plugin_caller(lua) {
                 let v2_new: Function = lua.globals().get::<Table>("Vector2")?.get("new")?;
                 return Ok(MultiValue::from_iter([v2_new.call::<Value>((0.0, 0.0))?]));
             }
@@ -568,11 +604,20 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextBoundsAsync" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
+            // The argument is checked first, a server's refusal after (REE
+            // text_bounds, server: "a Part: error Argument 1 is invalid").
+            let p = match arg(args, 1) {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
+            };
+            if world(lua)?.d().class_of(p).as_deref() != Some("GetTextBoundsParams") {
+                return Err(rt_err("Argument 1 is invalid: expected 'GetTextBoundsParams' instance type"));
+            }
+            // (only a play server refuses: Studio's edit DataModel measures
+            // for its plugins, the Rojo plugin's notifications size by it)
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) && !crate::runtime::security::plugin_caller(lua) {
                 return Err(rt_err("Typesetting is not enabled in this DataModel"));
             }
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetTextBoundsAsync: GetTextBoundsParams expected"))?;
             let (text, size, fk, width, rich) = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -747,7 +792,35 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         // "GetEngineFeature"
         _ => {
             let feat = name_arg(args, name)?;
-            Ok(MultiValue::from_iter([Value::Boolean(studio_engine_feature(&feat))]))
+            let has = match feat.as_str() {
+                // (asked for by Roblox's StarterScript, a CoreScript)
+                "SoundServiceControlsDefaultListenerLocation" => crate::runtime::domains::media::default_listener::is_core_scripts_job(lua),
+                "VoiceChatSupported"
+                | "UseNewVoiceChatService"
+                | "EnableMutedByLocalUser"
+                | "VoiceServiceEnableDefaultVoiceAvailable" => {
+                    crate::runtime::domains::media::voice::chat::is_supported(lua)
+                }
+                _ => studio_engine_feature(&feat),
+            };
+            Ok(MultiValue::from_iter([Value::Boolean(has)]))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::studio_fast_flag;
+
+    #[test]
+    fn studio_disables_in_experience_app_chat_and_squad_flags() {
+        for flag in [
+            "AppChatInExperienceEnabledV654NewIcon",
+            "ForceEnableSquad",
+            "LuaAppEnableSquadPage4",
+            "EnableSocialContextToast",
+        ] {
+            assert_eq!(studio_fast_flag(flag), Some(false), "{flag} should be false in Studio");
         }
     }
 }

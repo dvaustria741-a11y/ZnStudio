@@ -99,6 +99,187 @@ fn source(id: &str) -> Option<Source> {
 
 pub const LOCAL_SAVE_WARNING: &str = "This place uses local assets. Open Local Assets in Asset Manager to upload, replace or remove them before saving to Roblox.";
 
+/// Maximum `BasePart.Size` axis Roblox allows before silently clamping around
+/// the part's center `CFrame`.
+pub const ROBLOX_MAX_PART_SIZE: f32 = 2048.0;
+
+/// Non-blocking compatibility warning for publishing a place to Roblox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishWarning {
+    pub instance: Ref,
+    pub name: String,
+    pub message: String,
+}
+
+/// Extract project-local `rbxasset://...` URIs found inside non-comment Luau
+/// string literals (single-quoted, double-quoted, backtick interpolated, or
+/// long-bracket `[[...]]` / `[=[...]=]`). Stock Roblox/Studio `rbxasset://`
+/// assets (textures, fonts, sounds, etc.) are filtered out via `project_content`.
+fn script_local_rbxasset_uris(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let match_long_open = |pos: usize| -> Option<(usize, usize)> {
+        if bytes.get(pos) != Some(&b'[') {
+            return None;
+        }
+        let mut k = pos + 1;
+        while bytes.get(k) == Some(&b'=') {
+            k += 1;
+        }
+        if bytes.get(k) == Some(&b'[') {
+            Some((k - pos - 1, k + 1))
+        } else {
+            None
+        }
+    };
+
+    let skip_long_body = |mut pos: usize, eqs: usize| -> usize {
+        while pos < len {
+            if bytes[pos] == b']' {
+                let mut k = pos + 1;
+                let mut count = 0;
+                while count < eqs && bytes.get(k) == Some(&b'=') {
+                    k += 1;
+                    count += 1;
+                }
+                if count == eqs && bytes.get(k) == Some(&b']') {
+                    return k + 1;
+                }
+            }
+            pos += 1;
+        }
+        len
+    };
+
+    let mut scan_text = |text: &str| {
+        let mut rest = text;
+        while let Some(pos) = rest
+            .as_bytes()
+            .windows(11)
+            .position(|w| w.eq_ignore_ascii_case(b"rbxasset://"))
+        {
+            let tail = &rest[pos..];
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ')' | ']' | '}' | ',' | ';')
+                })
+                .unwrap_or(tail.len());
+            let uri = &tail[..end];
+            if assets::project_content(uri).is_some() && seen.insert(uri.to_owned()) {
+                found.push(uri.to_owned());
+            }
+            rest = &tail[end.max(11)..];
+        }
+    };
+
+    while i < len {
+        // Line or block comment: skip without scanning.
+        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            if let Some((eqs, body)) = match_long_open(i) {
+                i = skip_long_body(body, eqs);
+            } else {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Quoted or interpolated string literal.
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if let Ok(text) = std::str::from_utf8(&bytes[start..i]) {
+                scan_text(text);
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        // Long bracket string literal `[[...]]` / `[=[...]=]`.
+        if let Some((eqs, body)) = match_long_open(i) {
+            let end = skip_long_body(body, eqs);
+            let close_len = eqs + 2;
+            let content_end = end.saturating_sub(close_len).max(body);
+            if let Ok(text) = std::str::from_utf8(&bytes[body..content_end]) {
+                scan_text(text);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Inspect a place snapshot for common Roblox compatibility issues that pass
+/// local property scanning but break or distort once published to Roblox:
+/// 1. `BasePart`s (other than `Terrain`) larger than 2048 studs on any axis
+///    (Roblox hard-clamps `BasePart.Size <= 2048` around the part center).
+/// 2. Scripts referencing project-local `rbxasset://` URIs in `Source`, which
+///    cannot be resolved on Roblox clients/servers.
+pub fn publish_warnings(snapshot: &SaveSnapshot) -> Vec<PublishWarning> {
+    let mut warnings = Vec::new();
+    snapshot.for_each_instance(|inst| {
+        let class = inst.class.as_str();
+        if class != "Terrain" && doc::is_a(class, "BasePart") {
+            let size = inst
+                .properties
+                .get(&ustr("Size"))
+                .or_else(|| inst.properties.get(&ustr("size")));
+            if let Some(Variant::Vector3(v)) = size {
+                if v.x > ROBLOX_MAX_PART_SIZE
+                    || v.y > ROBLOX_MAX_PART_SIZE
+                    || v.z > ROBLOX_MAX_PART_SIZE
+                {
+                    warnings.push(PublishWarning {
+                        instance: inst.referent(),
+                        name: inst.name.clone(),
+                        message: format!(
+                            "{} ({class}) has Size ({:.1}, {:.1}, {:.1}) exceeding Roblox's 2048-stud limit and will be clamped around its center.",
+                            inst.name, v.x, v.y, v.z
+                        ),
+                    });
+                }
+            }
+        }
+        if doc::is_a(class, "LuaSourceContainer") {
+            if let Some(Variant::String(src)) = inst.properties.get(&ustr("Source")) {
+                let uris = script_local_rbxasset_uris(src);
+                if !uris.is_empty() {
+                    let preview = if uris.len() <= 2 {
+                        uris.join(", ")
+                    } else {
+                        format!("{}, {} (+{} more)", uris[0], uris[1], uris.len() - 2)
+                    };
+                    warnings.push(PublishWarning {
+                        instance: inst.referent(),
+                        name: inst.name.clone(),
+                        message: format!(
+                            "{} ({class}) references local content in code ({preview}) that will not load on Roblox.",
+                            inst.name
+                        ),
+                    });
+                }
+            }
+        }
+    });
+    warnings
+}
+
 pub fn validate_snapshot(snapshot: &SaveSnapshot) -> Result<(), String> {
     let mut pending = false;
     snapshot.for_each_instance(|inst| {
@@ -169,8 +350,10 @@ impl Kind {
             | "DisplayImage"
             | "CameraButtonIcon"
             | "CameraButtonIconContent" => Ok(Self::Image),
-            // MeshPart scales the mesh to its Size. Keep SpecialMesh (native
-            // scale), wrap cages and reference geometry out of this path.
+            // Wrap geometry requires native mesh delivery. Never let the
+            // static GLB packer recenter or rescale a cage.
+            "CageMeshContent" if matches!(class, "WrapLayer" | "WrapTarget") => Ok(Self::Mesh),
+            "ReferenceMeshContent" if class == "WrapLayer" => Ok(Self::Mesh),
             "MeshContent" if class == "MeshPart" => Ok(Self::Mesh),
             _ => Err(format!(
                 "Cannot publish local {class}.{property}. Upload it separately and assign a Roblox asset ID first."
@@ -228,8 +411,22 @@ pub struct LocalAsset {
 }
 
 impl LocalAsset {
+    fn is_cage(&self) -> bool {
+        self.kind == Ok(Kind::Mesh) && self.props.iter().any(|(_, key, _)| {
+            matches!(key.as_str(), "CageMeshId" | "CageMeshContent" | "ReferenceMeshId" | "ReferenceMeshContent")
+        })
+    }
+
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// All distinct content URIs referencing this local asset.
+    pub fn sources(&self) -> impl Iterator<Item = &str> {
+        let mut seen = std::collections::HashSet::new();
+        std::iter::once(self.source.as_str())
+            .chain(self.props.iter().map(|(_, _, uri)| uri.as_ref()))
+            .filter(move |s| seen.insert(*s))
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -252,7 +449,7 @@ impl LocalAsset {
             return Err("File changed. Refresh Local Assets and review it again.".into());
         }
         let data = assets::generated(self.source.trim()).ok_or("Missing imported file")?;
-        if blake3::hash(&data).to_hex().as_str() != self.key() {
+        if Some(blake3::hash(&data).to_hex().as_str()) != digest(self.source.trim()) {
             return Err("Imported asset checksum mismatch".into());
         }
         Ok(data)
@@ -409,21 +606,68 @@ fn scan_with(snapshot: &SaveSnapshot, dir: Option<&Path>, content: &Path) -> Vec
             row.props.push((id, *key, original));
         }
     });
+    // Never reuse an earlier GLB receipt for a mesh now used as a cage.
+    for row in &mut rows {
+        if row.is_cage() {
+            row.key.insert_str(0, "cage:");
+        }
+    }
     rows.sort_by(|a, b| a.name.cmp(&b.name).then(a.source.cmp(&b.source)));
     rows
+}
+
+/// Resolved mesh asset ID and the `InitialSize` Roblox assigned to its imported
+/// `MeshPart` inside the uploaded `Model`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedMesh {
+    pub id: u64,
+    pub initial_size: Option<[f32; 3]>,
+}
+
+/// One resolved local asset ready to be applied back to the place document.
+pub struct ResolvedAsset<'a> {
+    pub asset: &'a LocalAsset,
+    pub id: u64,
+    /// Uploaded mesh extent reported by Roblox (`InitialSize` / `MeshSize`).
+    pub uploaded_initial_size: Option<[f32; 3]>,
+    /// Original local mesh extent prior to upload, so any custom `Size / InitialSize`
+    /// scaling ratio is preserved if Roblox clamped an oversized mesh.
+    pub original_mesh_extent: Option<[f32; 3]>,
 }
 
 /// Only apply the exact properties the user approved. A change to a property
 /// during an upload must never overwrite the newer edit.
 pub fn apply(doc: &mut Document, resolved: &[(&LocalAsset, u64)]) -> usize {
+    let items: Vec<_> = resolved
+        .iter()
+        .map(|&(asset, id)| ResolvedAsset {
+            asset,
+            id,
+            uploaded_initial_size: None,
+            original_mesh_extent: None,
+        })
+        .collect();
+    apply_resolved(doc, &items)
+}
+
+/// Apply resolved local assets and sync `InitialSize` / `MeshSize` on updated
+/// `MeshPart`s so Roblox/Rustudio's `Size / InitialSize` scaling stays 1:1.
+pub fn apply_resolved(doc: &mut Document, resolved: &[ResolvedAsset<'_>]) -> usize {
+    use rbx_dom_weak::types::Vector3;
     let mut edits = Vec::new();
-    for &(asset, id) in resolved {
+    let mut ref_updates = 0usize;
+    for item in resolved {
+        let (asset, id) = (item.asset, item.id);
         if id == 0 || asset.kind.is_err() || !asset.current() {
             continue;
         }
         let remote = format!("rbxassetid://{id}");
+        let mut updated_mesh_parts = std::collections::HashSet::new();
         for &(r, k, ref original) in &asset.props {
-            let Some(v) = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&k)) else {
+            let Some(inst) = doc.dom.get_by_ref(r) else {
+                continue;
+            };
+            let Some(v) = inst.properties.get(&k) else {
                 continue;
             };
             if uri(v) != Some(original.as_ref()) {
@@ -434,19 +678,56 @@ pub fn apply(doc: &mut Document, resolved: &[(&LocalAsset, u64)]) -> usize {
                 _ => Variant::ContentId(remote.as_str().into()),
             };
             edits.push((r, k, value));
+            ref_updates += 1;
+            if asset.kind == Ok(Kind::Mesh) && inst.class == "MeshPart" {
+                updated_mesh_parts.insert(r);
+            }
+        }
+        if let Some([nx, ny, nz]) = item.uploaded_initial_size.filter(|s| s.iter().all(|v| v.is_finite() && *v > 1e-6)) {
+            let orig_ext = item
+                .original_mesh_extent
+                .filter(|s| s.iter().all(|v| v.is_finite() && *v > 1e-6));
+            for r in updated_mesh_parts {
+                let Some(inst) = doc.dom.get_by_ref(r) else {
+                    continue;
+                };
+                for prop_name in ["InitialSize", "MeshSize"] {
+                    let key = ustr(prop_name);
+                    let Some(Variant::Vector3(orig_init)) = inst.properties.get(&key) else {
+                        continue;
+                    };
+                    let next = if let Some([ox, oy, oz]) = orig_ext {
+                        let cand = Vector3::new(
+                            orig_init.x * (nx / ox),
+                            orig_init.y * (ny / oy),
+                            orig_init.z * (nz / oz),
+                        );
+                        if cand.x.is_finite()
+                            && cand.y.is_finite()
+                            && cand.z.is_finite()
+                            && cand.x > 1e-6
+                            && cand.y > 1e-6
+                            && cand.z > 1e-6
+                        {
+                            cand
+                        } else {
+                            Vector3::new(nx, ny, nz)
+                        }
+                    } else {
+                        Vector3::new(nx, ny, nz)
+                    };
+                    edits.push((r, key, Variant::Vector3(next)));
+                }
+            }
         }
     }
-    let n = edits.len();
-    if n > 0 {
+    if !edits.is_empty() {
         doc.set_props("Use uploaded assets", edits, None);
     }
-    n
+    ref_updates
 }
 
-/// A GLB upload creates a Model. Only the MeshPart inside that Model
-/// identifies the render mesh. Never guess from the first URL or from
-/// SourceAssetId, and reject a model Roblox split into multiple parts.
-pub fn model_mesh_id(bytes: &[u8], model: u64) -> Option<u64> {
+fn decode_model_dom(bytes: &[u8]) -> Option<rbx_dom_weak::WeakDom> {
     use std::io::Read;
     let mut inflated = Vec::new();
     let data = if bytes.starts_with(&[0x1f, 0x8b]) {
@@ -463,12 +744,21 @@ pub fn model_mesh_id(bytes: &[u8], model: u64) -> Option<u64> {
     {
         return None;
     }
-    let dom = Document::decode(data).ok()?;
-    let mut parts = dom.descendants().filter(|p| p.class == "MeshPart");
-    let part = parts.next()?;
-    if parts.next().is_some() {
-        return None;
+    Document::decode(data).ok()
+}
+
+fn mesh_part_initial_size(part: &rbx_dom_weak::Instance) -> Option<[f32; 3]> {
+    for name in ["InitialSize", "MeshSize", "size", "Size"] {
+        if let Some(Variant::Vector3(v)) = part.properties.get(&ustr(name)) {
+            if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.x > 1e-6 && v.y > 1e-6 && v.z > 1e-6 {
+                return Some([v.x, v.y, v.z]);
+            }
+        }
     }
+    None
+}
+
+fn mesh_part_id(part: &rbx_dom_weak::Instance, model: u64) -> Option<u64> {
     let mut target = None;
     for name in ["MeshContent", "MeshId"] {
         let Some(value) = part.properties.get(&ustr(name)) else {
@@ -492,6 +782,131 @@ pub fn model_mesh_id(bytes: &[u8], model: u64) -> Option<u64> {
         target = Some(parsed);
     }
     target
+}
+
+/// A GLB upload creates a Model. Only the MeshPart inside that Model
+/// identifies the render mesh. Never guess from the first URL or from
+/// SourceAssetId, and reject a model Roblox split into multiple parts.
+pub fn model_mesh_info(bytes: &[u8], model: u64) -> Option<ResolvedMesh> {
+    let dom = decode_model_dom(bytes)?;
+    let mut parts = dom.descendants().filter(|p| p.class == "MeshPart");
+    let part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let id = mesh_part_id(part, model)?;
+    Some(ResolvedMesh {
+        id,
+        initial_size: mesh_part_initial_size(part),
+    })
+}
+
+pub fn model_mesh_id(bytes: &[u8], model: u64) -> Option<u64> {
+    model_mesh_info(bytes, model).map(|m| m.id)
+}
+
+fn parse_asset_uri_id(raw: &str, exclude: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if let Some(a) = assets::cloud_asset_ref(trimmed) {
+        if a.version.is_some() {
+            return None;
+        }
+        a.id
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    (parsed > 0 && parsed != exclude).then_some(parsed)
+}
+
+/// Extracts the underlying Image asset ID from a downloaded Roblox Decal asset
+/// (supporting LZ4/Zstd-compressed binary `.rbxm`, XML `.rbxmx`, gzipped
+/// payloads, and raw text URL fallback).
+pub fn decal_image_id(bytes: &[u8], decal: u64) -> Option<u64> {
+    if let Some(dom) = decode_model_dom(bytes) {
+        for inst in dom.descendants() {
+            if !matches!(
+                inst.class.as_str(),
+                "Decal" | "Texture" | "ImageLabel" | "ImageButton" | "Shirt" | "Pants"
+            ) {
+                continue;
+            }
+            for prop in ["TextureContent", "Texture", "ColorMapContent", "Image"] {
+                let Some(val) = inst.properties.get(&ustr(prop)) else {
+                    continue;
+                };
+                if let Some(id) = uri(val).and_then(|s| parse_asset_uri_id(s, decal)) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    // Fallback for raw XML/uncompressed snippets that fail full DOM decode.
+    use std::io::Read;
+    let mut inflated = Vec::new();
+    let data = if bytes.starts_with(&[0x1f, 0x8b]) {
+        if flate2::read::GzDecoder::new(bytes)
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut inflated)
+            .is_ok()
+        {
+            inflated.as_slice()
+        } else {
+            bytes
+        }
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(data);
+    for needle in [
+        "roblox.com/asset/?id=",
+        "roblox.com/asset?id=",
+        "rbxassetid://",
+    ] {
+        let mut rest = text.as_ref();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = digits.parse::<u64>() {
+                if id > 0 && id != decal {
+                    return Some(id);
+                }
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+/// Extract `MeshPart` mesh IDs and `InitialSize`s by exact instance name from a
+/// multi-mesh Model uploaded from a packed GLB. Any name that appears more than
+/// once (e.g. if Roblox split one mesh into multiple parts) is excluded so it
+/// never maps ambiguously.
+pub fn model_mesh_infos(bytes: &[u8], model: u64) -> Option<HashMap<String, ResolvedMesh>> {
+    let dom = decode_model_dom(bytes)?;
+    let mut by_name: HashMap<String, Option<ResolvedMesh>> = HashMap::new();
+    for part in dom.descendants().filter(|p| p.class == "MeshPart") {
+        let resolved = mesh_part_id(part, model).map(|id| ResolvedMesh {
+            id,
+            initial_size: mesh_part_initial_size(part),
+        });
+        by_name
+            .entry(part.name.clone())
+            .and_modify(|existing| *existing = None)
+            .or_insert(resolved);
+    }
+    Some(
+        by_name
+            .into_iter()
+            .filter_map(|(name, info)| info.map(|info| (name, info)))
+            .collect(),
+    )
+}
+
+pub fn model_mesh_ids(bytes: &[u8], model: u64) -> Option<HashMap<String, u64>> {
+    model_mesh_infos(bytes, model).map(|m| m.into_iter().map(|(k, v)| (k, v.id)).collect())
 }
 
 /// A native Mesh create has no Model wrapper. Check the delivered file
@@ -532,40 +947,80 @@ pub struct Upload {
     bytes: Vec<u8>,
 }
 
+pub enum PreparedMesh {
+    /// Skinned or multi-LOD mesh: must be uploaded natively as FileMeshData.
+    Native(Upload),
+    /// Static single-LOD mesh: can be uploaded alone or packed into a multi-mesh GLB.
+    Static(mesh::MeshData),
+}
+
 impl Upload {
     pub fn native_mesh(&self) -> Option<NativeMesh> {
         self.native_mesh
     }
 
+    pub fn packed_mesh_glb(bytes: Vec<u8>) -> Self {
+        Self {
+            native_mesh: None,
+            kind: Kind::Mesh,
+            filename: "mesh.glb",
+            mime: "model/gltf-binary",
+            bytes,
+        }
+    }
+
+    pub fn prepare_mesh(asset: &LocalAsset) -> Result<PreparedMesh, String> {
+        let kind = asset.kind.clone()?;
+        if kind != Kind::Mesh {
+            return Err("Expected a local mesh asset.".into());
+        }
+        let data = asset.bytes()?;
+        let raw = mesh_bytes(data.as_slice())?;
+        let (mesh, lods) = mesh::parse_for_upload(&raw)?;
+        let cage = asset.is_cage();
+        if cage || mesh.skin.is_some() || !lods.face_offsets.is_empty() {
+            // Imported OBJ cages have no native envelope. Reuse the FBX
+            // writer so their stud coordinates and UV order survive.
+            let raw = if cage && !raw.starts_with(b"version ") && mesh.skin.is_none() && lods.face_offsets.is_empty() {
+                std::borrow::Cow::Owned(crate::fbx::mesh_v2(&crate::fbx::Geometry {
+                    positions: mesh.positions.clone(), normals: mesh.normals.clone(), uvs: mesh.uvs.clone(), skin: None,
+                }))
+            } else {
+                raw
+            };
+            // Studio mesh upload serializes FileMeshData
+            // (type 4). Keep the original envelopes, subset palettes,
+            // bind frames and LOD table together in one Mesh.
+            if !raw.starts_with(b"version ") || mesh.positions.is_empty()
+                || mesh.positions.iter().any(|p| !p.is_finite())
+                || mesh.normals.iter().any(|n| !n.is_finite())
+                || mesh.uvs.iter().any(|uv| !uv.is_finite())
+            {
+                return Err("Invalid native mesh geometry.".into());
+            }
+            return Ok(PreparedMesh::Native(Self {
+                native_mesh: Some(NativeMesh(blake3::hash(&raw))),
+                kind,
+                filename: "mesh.mesh",
+                mime: "model/x-file-mesh-data",
+                bytes: raw.into_owned(),
+            }));
+        }
+        Ok(PreparedMesh::Static(mesh))
+    }
+
     pub fn prepare(asset: &LocalAsset, mesh_glb: fn(&mesh::MeshData) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         let kind = asset.kind.clone()?;
+        if kind == Kind::Mesh {
+            return match Self::prepare_mesh(asset)? {
+                PreparedMesh::Native(upload) => Ok(upload),
+                PreparedMesh::Static(mesh) => Ok(Self::packed_mesh_glb(mesh_glb(&mesh)?)),
+            };
+        }
         let data = asset.bytes()?;
         let raw = data.as_slice();
         let (filename, mime, bytes) = match kind {
-            Kind::Mesh => {
-                let raw = mesh_bytes(raw)?;
-                let (mesh, lods) = mesh::parse_for_upload(&raw)?;
-                if mesh.skin.is_some() || !lods.face_offsets.is_empty() {
-                    // Studio 0.750 UploadMeshAsset serializes FileMeshData
-                    // (type 4). Keep the original envelopes, subset palettes,
-                    // bind frames and LOD table together in one Mesh.
-                    if !raw.starts_with(b"version ") || mesh.positions.is_empty()
-                        || mesh.positions.iter().any(|p| !p.is_finite())
-                        || mesh.normals.iter().any(|n| !n.is_finite())
-                        || mesh.uvs.iter().any(|uv| !uv.is_finite())
-                    {
-                        return Err("Invalid native mesh geometry.".into());
-                    }
-                    return Ok(Self {
-                        native_mesh: Some(NativeMesh(blake3::hash(&raw))),
-                        kind,
-                        filename: "mesh.mesh",
-                        mime: "model/x-file-mesh-data",
-                        bytes: raw.into_owned(),
-                    });
-                }
-                ("mesh.glb", "model/gltf-binary", mesh_glb(&mesh)?)
-            }
+            Kind::Mesh => unreachable!(),
             Kind::Image => {
                 // Some import formats (DDS, BMP, TGA) aren't upload formats.
                 let (img, _) = texture::decode_with_orig_size(raw, 0)?;
@@ -951,5 +1406,109 @@ mod tests {
         ] {
             assert!(matches!(source(id), Some(Source::Path)), "{id}");
         }
+    }
+
+    #[test]
+    fn publish_warnings_flags_oversized_parts_and_script_local_rbxasset() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        // Loaded .rbxl/.rbxlx files can carry raw `size` > 2048 directly in the DOM.
+        let big = d.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Lagoon")
+                .with_property("size", rbx_dom_weak::types::Vector3::new(2962.0, 0.2, 2626.0)),
+        );
+        d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("OkPart")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2048.0, 10.0, 2048.0)),
+        );
+        d.insert(
+            ws,
+            InstanceBuilder::new("Terrain")
+                .with_name("Terrain")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(4096.0, 256.0, 4096.0)),
+        );
+        let script = d.insert(
+            ws,
+            InstanceBuilder::new("LocalScript")
+                .with_name("Porto")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        r#"
+-- rbxasset://models/porto/comment_only.png
+--[[ rbxasset://models/porto/block_comment.png ]]
+local stock = "rbxasset://textures/face.png"
+local sound = 'rbxasset://models/porto/cove.ogg'
+local frame = string.format("rbxasset://models/porto/tide%03d.jpg", 0)
+"#
+                        .into(),
+                    ),
+                ),
+        );
+        d.insert(
+            ws,
+            InstanceBuilder::new("Script")
+                .with_name("CleanScript")
+                .with_property(
+                    "Source",
+                    Variant::String("local icon = 'rbxasset://textures/face.png'".into()),
+                ),
+        );
+        let warnings = publish_warnings(&d.save_snapshot_async());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.instance == big && w.message.contains("2048")));
+        let sw = warnings.iter().find(|w| w.instance == script).unwrap();
+        assert!(sw.message.contains("cove.ogg"), "{}", sw.message);
+        assert!(sw.message.contains("tide%03d.jpg"), "{}", sw.message);
+        assert!(!sw.message.contains("comment_only"), "{}", sw.message);
+        assert!(!sw.message.contains("block_comment"), "{}", sw.message);
+        assert!(!sw.message.contains("face.png"), "{}", sw.message);
+    }
+
+    #[test]
+    fn decal_image_id_decodes_lz4_compressed_binary_rbxm_and_xml() {
+        let mut dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let decal = dom.insert(
+            root,
+            InstanceBuilder::new("Decal")
+                .with_name("Decal")
+                .with_property(
+                    "Texture",
+                    Variant::ContentId(rbx_dom_weak::types::ContentId::from(
+                        "http://www.roblox.com/asset/?id=987654321",
+                    )),
+                ),
+        );
+        let decal2 = dom.insert(
+            root,
+            InstanceBuilder::new("Decal")
+                .with_name("Decal2")
+                .with_property(
+                    "Texture",
+                    Variant::ContentId(rbx_dom_weak::types::ContentId::from(
+                        "http://www.roblox.com/asset/?id=987654321",
+                    )),
+                ),
+        );
+        let mut binary = Vec::new();
+        crate::doc::binary_serializer()
+            .compression_type(rbx_binary::CompressionType::Zstd)
+            .serialize(&mut binary, &dom, &[decal, decal2])
+            .expect("serialize compressed binary decal");
+        // Verify raw text scan cannot find the URL inside the Zstd-compressed chunk.
+        assert!(
+            !String::from_utf8_lossy(&binary).contains("987654321"),
+            "test fixture should actually be compressed"
+        );
+        assert_eq!(decal_image_id(&binary, 111), Some(987654321));
+        assert_eq!(decal_image_id(&binary, 987654321), None);
+
+        let xml = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>rbxassetid://445566</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(decal_image_id(xml, 111), Some(445566));
     }
 }

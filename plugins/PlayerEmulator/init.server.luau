@@ -2,7 +2,7 @@
 --[[
     Rustudio Built-in Suite: Player Emulator (Luau / Vide)
 
-    parity recreation of Roblox Studio's PlayerEmulator built-in plugin
+    Built-in PlayerEmulator plugin
     (MainView, MakeTheme, MainSwitchSection, LanguageSection,
     PseudolocalizationSection, CountryRegionSection,
     CustomPolicySwitchSection, PolicySection with ToggleItemModule &

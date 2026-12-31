@@ -10,7 +10,7 @@ test-support = []
 
 [dependencies]
 rustudio-core = { path = "../rustudio-core" }
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"
 # The Studio solver port steps rapier's collision detection and its own
@@ -18,7 +18,7 @@ rustc-hash = "2"
 # out on, `profiler` the per-stage timing the bench reads.
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 # solver_ticks reads its scene files as JSON.
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # solver_ticks reads Studio's recorded ticks, physics_mesh its blob frames.
 flate2 = "1"

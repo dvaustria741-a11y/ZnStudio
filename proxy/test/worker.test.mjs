@@ -40,6 +40,40 @@ test("rejects untrusted browser Origin", async () => {
   assert.equal(res.status, 403);
 });
 
+test("rejects browser navigation and active resource loads before contacting upstream", async () => {
+  for (const headers of [
+    { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none" },
+    { "Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-site" },
+    { "Sec-Fetch-Dest": "script", "Sec-Fetch-Site": "same-origin" },
+    { "Sec-Fetch-Dest": "serviceworker" },
+  ]) {
+    const req = new Request("https://web.rustudio.org/__rbx/c0.rbxcdn.com/asset", { headers });
+    const res = await handleRequest(req, ENV, () => assert.fail("unexpected upstream request"));
+    assert.equal(res.status, 403);
+  }
+});
+
+test("proxy serves data only, including without Fetch Metadata and on auth passthrough", async () => {
+  for (const [path, type, expected, env] of [
+    ["roblox-gen.s3.us-east-1.amazonaws.com/file?X-Amz-Signature=test", "text/html; charset=utf-8", "application/octet-stream", ENV],
+    ["c0.rbxcdn.com/file", "image/svg+xml", "application/octet-stream", ENV],
+    ["auth.roblox.com/file", "text/html", "application/octet-stream", { ...ENV, PASSTHROUGH_AUTH_HOST: "web.rustudio.org" }],
+    ["users.roblox.com/file", "application/json; charset=utf-8", "application/json; charset=utf-8", ENV],
+    ["c0.rbxcdn.com/image", "image/png", "image/png", ENV],
+  ]) {
+    const req = new Request("https://web.rustudio.org/__rbx/" + path);
+    const res = await handleRequest(req, env, async () => new Response("bytes", {
+      headers: { "Content-Type": type, "Content-Disposition": "inline" },
+    }));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Content-Type"), expected);
+    assert.equal(res.headers.get("Content-Disposition"), "attachment");
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(res.headers.get("Content-Security-Policy"), "sandbox; default-src 'none'; frame-ancestors 'none'");
+    assert.equal(await res.text(), "bytes");
+  }
+});
+
 test("allows CORS preflight for allowed origin", async () => {
   const res = await handleRequest(
     new Request("https://proxy.rustudio.org/__rbx/users.roblox.com/v1/users/1", {
@@ -319,4 +353,191 @@ test("buffers JSON POST bodies into ArrayBuffer before forwarding upstream", asy
   assert.equal(res.status, 200);
   assert.equal(seenBody instanceof ArrayBuffer, true);
   assert.equal(new TextDecoder().decode(seenBody), payload);
+});
+
+test("allows unauthenticated presigned S3 GETs (stripping cookies) and rejects unsigned or POST S3", async () => {
+  let seenCookie = null;
+  const mockFetch = async (_url, init) => {
+    seenCookie = init.headers.get("Cookie");
+    return new Response("local m = {}", { status: 200 });
+  };
+
+  const ok = await handleRequest(
+    new Request(
+      "https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau?X-Amz-Signature=deadbeef",
+      {
+        headers: { Origin: "https://web.rustudio.org", "x-rbx-cookie": "should-never-leak" },
+      }
+    ),
+    ENV,
+    mockFetch
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(seenCookie, null);
+
+  const unsigned = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau", {
+      headers: { Origin: "https://web.rustudio.org" },
+    }),
+    ENV,
+    mockFetch
+  );
+  assert.equal(unsigned.status, 403);
+
+  const postS3 = await handleRequest(
+    new Request(
+      "https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau?X-Amz-Signature=deadbeef",
+      {
+        method: "POST",
+        headers: { Origin: "https://web.rustudio.org" },
+        body: "nope",
+      }
+    ),
+    ENV,
+    mockFetch
+  );
+  assert.equal(postS3.status, 403);
+
+  for (const badS3 of [
+    "roblox-gen.s3-website-us-east-1.amazonaws.com",
+    "roblox-gen.s3-control.us-east-1.amazonaws.com",
+    "roblox-gen.s3-accesspoint.us-east-1.amazonaws.com",
+  ]) {
+    const res = await handleRequest(
+      new Request(`https://web.rustudio.org/__rbx/${badS3}/out.luau?X-Amz-Signature=deadbeef`, {
+        headers: { Origin: "https://web.rustudio.org" },
+      }),
+      ENV,
+      mockFetch
+    );
+    assert.equal(res.status, 403, `expected 403 for ${badS3}`);
+  }
+});
+
+test("validates every manual redirect hop and strips credentials when leaving roblox.com", async () => {
+  // 1. Valid redirect from *.roblox.com -> *.rbxcdn.com strips Cookie and x-csrf-token
+  const seenHops = [];
+  const res = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v1/asset/?id=123", {
+      headers: {
+        Origin: "https://web.rustudio.org",
+        "x-rbx-cookie": "secret-cookie",
+        "x-csrf-token": "csrf-1",
+      },
+    }),
+    ENV,
+    async (targetUrl, init) => {
+      assert.equal(init.redirect, "manual");
+      seenHops.push({
+        url: targetUrl,
+        cookie: init.headers.get("Cookie"),
+        csrf: init.headers.get("x-csrf-token"),
+      });
+      if (seenHops.length === 1) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "https://c0.rbxcdn.com/asset-hash" },
+        });
+      }
+      return new Response("asset-bytes", { status: 200 });
+    }
+  );
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "asset-bytes");
+  assert.equal(seenHops.length, 2);
+  assert.equal(seenHops[0].cookie, ".ROBLOSECURITY=secret-cookie");
+  assert.equal(seenHops[0].csrf, "csrf-1");
+  assert.equal(seenHops[1].url, "https://c0.rbxcdn.com/asset-hash");
+  assert.equal(seenHops[1].cookie, null);
+  assert.equal(seenHops[1].csrf, null);
+
+  // 2. Redirect to non-allowed host is blocked with 403
+  let calls = 0;
+  const blockedHost = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v1/asset/?id=123"),
+    ENV,
+    async () => {
+      calls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://169.254.169.254/latest/meta-data/" },
+      });
+    }
+  );
+  assert.equal(blockedHost.status, 403);
+  assert.equal(calls, 1);
+
+  // 3. Downgrade redirect to http:// is blocked with 403
+  calls = 0;
+  const blockedHttp = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v1/asset/?id=123"),
+    ENV,
+    async () => {
+      calls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "http://c0.rbxcdn.com/asset-hash" },
+      });
+    }
+  );
+  assert.equal(blockedHttp.status, 403);
+  assert.equal(calls, 1);
+
+  // 4. Exceeding 5 redirect hops returns 502
+  calls = 0;
+  const tooMany = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/assetdelivery.roblox.com/v1/asset/?id=123"),
+    ENV,
+    async () => {
+      calls += 1;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: `https://c0.rbxcdn.com/hop-${calls}` },
+      });
+    }
+  );
+  assert.equal(tooMany.status, 502);
+  assert.equal(calls, 6);
+});
+
+test("sets Vary: Origin on cached/uncached GETs and attaches CORS + error handling on passthrough", async () => {
+  // Cached GET without Origin still includes Vary: Origin
+  const cachedRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/c0.rbxcdn.com/abcdef123456"),
+    ENV,
+    async () => new Response("mesh", { status: 200 })
+  );
+  assert.equal(cachedRes.status, 200);
+  assert.equal(cachedRes.headers.get("Vary"), "Origin");
+
+  // Passthrough attaches CORS headers and Vary: Origin
+  const env = { ...ENV, PASSTHROUGH_AUTH_HOST: "web.rustudio.org" };
+  const passOk = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/auth.roblox.com/v2/login", {
+      method: "POST",
+      headers: { Origin: "https://rustudio.org" },
+      body: "{}",
+    }),
+    env,
+    async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })
+  );
+  assert.equal(passOk.status, 200);
+  assert.equal(passOk.headers.get("Access-Control-Allow-Origin"), "https://rustudio.org");
+  assert.equal(passOk.headers.get("Vary"), "Origin");
+
+  // Passthrough fetch failure returns 502 with CORS headers and Vary: Origin
+  const passErr = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/auth.roblox.com/v2/login", {
+      method: "POST",
+      headers: { Origin: "https://rustudio.org" },
+      body: "{}",
+    }),
+    env,
+    async () => {
+      throw new Error("origin down");
+    }
+  );
+  assert.equal(passErr.status, 502);
+  assert.equal(passErr.headers.get("Access-Control-Allow-Origin"), "https://rustudio.org");
+  assert.equal(passErr.headers.get("Vary"), "Origin");
 });

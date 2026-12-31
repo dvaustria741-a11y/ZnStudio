@@ -60,10 +60,22 @@ pub unsafe fn init_wayland_display(display_ptr: *mut std::ffi::c_void) {
     linux::init_wayland_display(display_ptr);
 }
 
+/// Unit tests copy and paste in memory, never through the developer's own
+/// clipboard; only the ignored live test turns this on.
+#[cfg(test)]
+static LIVE_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn disabled() -> bool {
+    #[cfg(test)]
+    return !LIVE_IN_TESTS.load(Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
 /// Publishes raw `.rbxm` instance bytes to the OS clipboard under
 /// [`ROBLOX_STUDIO_MIME`]. Returns `true` if the OS clipboard accepted them.
 pub fn set_roblox_instances(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
+    if bytes.is_empty() || disabled() {
         return false;
     }
     imp::set_roblox_instances(bytes)
@@ -72,13 +84,16 @@ pub fn set_roblox_instances(bytes: &[u8]) -> bool {
 /// Reads raw `.rbxm` / `.rbxmx` bytes from the OS clipboard under
 /// [`ROBLOX_STUDIO_MIME`], if present.
 pub fn get_roblox_instances() -> Option<Vec<u8>> {
+    if disabled() {
+        return None;
+    }
     imp::get_roblox_instances()
 }
 
 /// Fast check for whether the OS clipboard currently advertises
 /// [`ROBLOX_STUDIO_MIME`]. Safe to call during UI frame rendering (cached).
 pub fn has_roblox_instances() -> bool {
-    imp::has_roblox_instances()
+    !disabled() && imp::has_roblox_instances()
 }
 
 /// Invalidates any short-lived probe cache (e.g. when the window regains focus
@@ -1687,6 +1702,7 @@ mod tests {
     #[ignore]
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
     fn live_os_clipboard_roundtrip() {
+        LIVE_IN_TESTS.store(true, Ordering::Relaxed);
         let mut doc = rustudio_core::doc::Document::new_place();
         let ws = doc.workspace().unwrap();
         let part = doc.insert(

@@ -66,8 +66,32 @@ fn member_claims() {
         code += "];\n";
     }
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("member_claims.rs");
-    std::fs::write(out, code).unwrap();
-    println!("cargo:rerun-if-changed=src");
+    write_if_changed(&out, &code);
+    // Watch only the trees and files actually scanned by CLAIMERS (plus src/lib.rs
+    // so newly declared runtime_ext_* / editable_* modules trigger a rescan).
+    println!("cargo:rerun-if-changed=src/domains");
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    if let Ok(rd) = std::fs::read_dir("src") {
+        let mut watched: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.ends_with(".rs")
+                            && (n == "runtime_ext.rs"
+                                || n.starts_with("runtime_ext_")
+                                || n == "editable.rs"
+                                || n.starts_with("editable_"))
+                    })
+            })
+            .collect();
+        watched.sort();
+        for p in watched {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
 }
 
 

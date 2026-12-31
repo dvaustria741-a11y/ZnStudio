@@ -143,10 +143,9 @@ impl Editor {
                 }
             }
         }
-        let suppress_ctrl = self.game.is_playing();
         for (r, ev, s) in targets {
             if let Some(ks) = parse(&s) {
-                if suppress_ctrl && (ks.modifiers.command || ks.modifiers.ctrl) {
+                if !self.ui.shortcuts.gate.allows(&ks, "plugin") {
                     continue;
                 }
                 if ctx.input_mut(|i| i.consume_shortcut(&ks)) {

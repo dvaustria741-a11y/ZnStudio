@@ -92,6 +92,33 @@ thread_local! {
     static SLOTS: RefCell<HashMap<(u64, Ref), HashMap<i64, (u8, String, [f32; 3])>>> = RefCell::new(HashMap::new());
 }
 
+/// Runs `f` with a read-only view of the terrain voxels without moving them
+/// into `World::terrain_edit` or triggering a `flush_terrain` re-encode.
+/// Prefers this frame's pending `terrain_edit` when present, otherwise reuses
+/// the decoded grid cached in `QueryCache`.
+fn with_read_voxels<R>(lua: &Lua, this: Ref, f: impl FnOnce(&Voxels) -> mlua::Result<R>) -> mlua::Result<R> {
+    let pending = {
+        let mut w = world(lua)?;
+        match w.terrain_edit.take() {
+            Some((r, v)) if r == this => Some(v),
+            other => {
+                w.terrain_edit = other;
+                None
+            }
+        }
+    };
+    if let Some(v) = pending {
+        let res = f(&v);
+        world(lua)?.terrain_edit = Some((this, v));
+        return res;
+    }
+    if let Some(shared) = crate::runtime::ext::cached_terrain_voxels(lua)? {
+        return f(&shared);
+    }
+    let empty = Voxels::empty();
+    f(&empty)
+}
+
 /// The voxels being edited this frame, else the saved grid (as runtime_ext).
 fn voxels(lua: &Lua, this: Ref) -> mlua::Result<Voxels> {
     let mut w = world(lua)?;
@@ -146,9 +173,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
     Some(match name {
         "GetCell" => (|| {
             let c = ints(args, 3)?;
-            let v = voxels(lua, this)?;
-            let (m, _) = v.get(c[0], c[1], c[2]);
-            put_back(lua, this, v)?;
+            let m = with_read_voxels(lua, this, |v| Ok(v.get(c[0], c[1], c[2]).0))?;
             Ok(MultiValue::from_iter([
                 cell_material(lua, m)?,
                 enum_item(lua, "CellBlock", "Solid")?,
@@ -157,9 +182,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         })(),
         "GetWaterCell" => (|| {
             let c = ints(args, 3)?;
-            let v = voxels(lua, this)?;
-            let (m, _) = v.get(c[0], c[1], c[2]);
-            put_back(lua, this, v)?;
+            let m = with_read_voxels(lua, this, |v| Ok(v.get(c[0], c[1], c[2]).0))?;
             Ok(MultiValue::from_iter([
                 Value::Boolean(terrain::is_water(m)),
                 enum_item(lua, "WaterForce", "None")?,
@@ -203,24 +226,30 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             let cm = enum_of(&arg(args, 2), "CellMaterial").ok_or_else(|| rt_err("Unable to cast value to CellMaterial"))?;
             let block = enum_of(&arg(args, 3), "CellBlock").unwrap_or(0);
             let mat = smooth_of(cm);
+            let occ_byte = terrain::occupancy_to_byte(block_share(block));
+            let raw = match occ_byte {
+                Some(b) if mat != 0 => (mat, b, 0u16),
+                _ => (0u8, 0u8, 0u16),
+            };
             let (lo, hi) = (reg.min.0, reg.max.0);
-            let mut cells = Vec::new();
+            let nx = (hi[0] as i32 - lo[0] as i32 + 1).max(0) as usize;
+            let ny = (hi[1] as i32 - lo[1] as i32 + 1).max(0) as usize;
+            let nz = (hi[2] as i32 - lo[2] as i32 + 1).max(0) as usize;
+            let mut cells = Vec::with_capacity(nx.saturating_mul(ny).saturating_mul(nz));
             for x in lo[0]..=hi[0] {
                 for y in lo[1]..=hi[1] {
                     for z in lo[2]..=hi[2] {
-                        cells.push(([x as i32, y as i32, z as i32], mat, block_share(block)));
+                        cells.push(([x as i32, y as i32, z as i32], raw));
                     }
                 }
             }
             let mut v = voxels(lua, this)?;
-            v.set_many(cells);
+            v.write_raw_cells(cells);
             put_back(lua, this, v)?;
             none()
         })(),
         "CountCells" => (|| {
-            let v = voxels(lua, this)?;
-            let n = v.count();
-            put_back(lua, this, v)?;
+            let n = with_read_voxels(lua, this, |v| Ok(v.count()))?;
             one(Value::Number(n as f64))
         })(),
         "AutowedgeCell" => (|| {
@@ -383,54 +412,59 @@ fn transform_material_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) 
     } else {
         (base_lo, base_hi)
     };
-    let mut v = voxels(lua, this)?;
     let mut edits = Vec::new();
-    for x in lo[0]..=hi[0] {
-        for y in lo[1]..=hi[1] {
-            for z in lo[2]..=hi[2] {
-                let c = glam::Vec3::from(terrain::voxel_center([x, y, z]));
-                let local = xf.rot.transpose() * (c - xf.pos);
-                if local.x.abs() > h.x + 1e-3 || local.y.abs() > h.y + 1e-3 || local.z.abs() > h.z + 1e-3 {
-                    continue;
+    let inv_rot = xf.rot.transpose();
+    with_read_voxels(lua, this, |v| {
+        let sampler = v.sampler();
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    let c = glam::Vec3::from(terrain::voxel_center([x, y, z]));
+                    let local = inv_rot * (c - xf.pos);
+                    if local.x.abs() > h.x + 1e-3 || local.y.abs() > h.y + 1e-3 || local.z.abs() > h.z + 1e-3 {
+                        continue;
+                    }
+                    let (m, occ) = sampler.get(x, y, z);
+                    let new_occ = match src_mat {
+                        None => {
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        Some(0) => {
+                            if m != 0 && occ > 0.0 {
+                                continue;
+                            }
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        Some(src) => {
+                            if m != src || occ <= 0.0 {
+                                continue;
+                            }
+                            if dst_mat == 0 {
+                                0.0
+                            } else {
+                                occ
+                            }
+                        }
+                    };
+                    edits.push(([x, y, z], dst_mat, new_occ));
                 }
-                let (m, occ) = v.get(x, y, z);
-                let new_occ = match src_mat {
-                    None => {
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        }
-                    }
-                    Some(0) => {
-                        if m != 0 && occ > 0.0 {
-                            continue;
-                        }
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            1.0
-                        }
-                    }
-                    Some(src) => {
-                        if m != src || occ <= 0.0 {
-                            continue;
-                        }
-                        if dst_mat == 0 {
-                            0.0
-                        } else {
-                            occ
-                        }
-                    }
-                };
-                edits.push(([x, y, z], dst_mat, new_occ));
             }
         }
-    }
+        Ok(())
+    })?;
     if !edits.is_empty() {
+        let mut v = voxels(lua, this)?;
         v.edit(edits);
+        put_back(lua, this, v)?;
     }
-    put_back(lua, this, v)?;
     none()
 }
 
@@ -497,53 +531,62 @@ fn smooth_region_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> ml
     let a = (rg.min / terrain::VOXEL).round().as_ivec3().to_array();
     let b = (rg.max / terrain::VOXEL).round().as_ivec3().to_array();
     let dims = [0, 1, 2].map(|k| (b[k] - a[k]).max(0) as usize);
-    let v = voxels(lua, this)?;
-    let mats = lua.create_table()?;
-    let occs = lua.create_table()?;
-    let size = LVector3(glam::Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32)).into_value();
-    mats.set("Size", size.clone())?;
-    occs.set("Size", size)?;
     let use_slots = name == "SmoothRegionMaterialSlots";
-    for ix in 0..dims[0] {
-        let mx = lua.create_table()?;
-        let ox = lua.create_table()?;
-        for iy in 0..dims[1] {
-            let my = lua.create_table()?;
-            let oy = lua.create_table()?;
-            for iz in 0..dims[2] {
-                let (cx, cy, cz) = (a[0] + ix as i32, a[1] + iy as i32, a[2] + iz as i32);
-                let (m0, o0) = v.get(cx, cy, cz);
-                let mut sum = 0.0f32;
-                let mut best_m = m0;
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            let (mn, on) = v.get(cx + dx, cy + dy, cz + dz);
-                            sum += on;
-                            if best_m == 0 && mn != 0 && on > 0.0 {
-                                best_m = mn;
+    let mat_vals = if use_slots {
+        None
+    } else {
+        Some(crate::runtime::ext::material_enum_values(lua)?)
+    };
+    with_read_voxels(lua, this, |v| {
+        let sampler = v.sampler();
+        let mats = lua.create_table_with_capacity(dims[0], 1)?;
+        let occs = lua.create_table_with_capacity(dims[0], 1)?;
+        let size = LVector3(glam::Vec3::new(dims[0] as f32, dims[1] as f32, dims[2] as f32)).into_value();
+        mats.raw_set("Size", size.clone())?;
+        occs.raw_set("Size", size)?;
+        for ix in 0..dims[0] {
+            let mx = lua.create_table_with_capacity(dims[1], 0)?;
+            let ox = lua.create_table_with_capacity(dims[1], 0)?;
+            let cx = a[0] + ix as i32;
+            for iy in 0..dims[1] {
+                let my = lua.create_table_with_capacity(dims[2], 0)?;
+                let oy = lua.create_table_with_capacity(dims[2], 0)?;
+                let cy = a[1] + iy as i32;
+                for iz in 0..dims[2] {
+                    let cz = a[2] + iz as i32;
+                    let (m0, o0) = sampler.get(cx, cy, cz);
+                    let mut sum = 0.0f32;
+                    let mut best_m = m0;
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                let (mn, on) = sampler.get(cx + dx, cy + dy, cz + dz);
+                                sum += on;
+                                if best_m == 0 && mn != 0 && on > 0.0 {
+                                    best_m = mn;
+                                }
                             }
                         }
                     }
+                    let avg = sum / 27.0;
+                    let occ = (o0 + (avg - o0) * strength).clamp(0.0, 1.0);
+                    let m_out = if occ <= 0.0 { 0 } else { best_m };
+                    if use_slots {
+                        my.raw_set(iz + 1, m_out as i64)?;
+                    } else {
+                        let mv = mat_vals.as_ref().unwrap();
+                        my.raw_set(iz + 1, mv.get(m_out as usize).unwrap_or(&Value::Nil))?;
+                    }
+                    oy.raw_set(iz + 1, occ as f64)?;
                 }
-                let avg = sum / 27.0;
-                let occ = (o0 + (avg - o0) * strength).clamp(0.0, 1.0);
-                let m_out = if occ <= 0.0 { 0 } else { best_m };
-                if use_slots {
-                    my.set(iz + 1, m_out as i64)?;
-                } else {
-                    my.set(iz + 1, enum_item(lua, "Material", terrain::material_name(m_out))?)?;
-                }
-                oy.set(iz + 1, occ as f64)?;
+                mx.raw_set(iy + 1, my)?;
+                ox.raw_set(iy + 1, oy)?;
             }
-            mx.set(iy + 1, my)?;
-            ox.set(iy + 1, oy)?;
+            mats.raw_set(ix + 1, mx)?;
+            occs.raw_set(ix + 1, ox)?;
         }
-        mats.set(ix + 1, mx)?;
-        occs.set(ix + 1, ox)?;
-    }
-    put_back(lua, this, v)?;
-    Ok(MultiValue::from_iter([Value::Table(mats), Value::Table(occs)]))
+        Ok(MultiValue::from_iter([Value::Table(mats), Value::Table(occs)]))
+    })
 }
 
 /// The smooth material index a CellMaterial value writes.

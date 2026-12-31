@@ -155,6 +155,20 @@ pub fn set_pointer_capture_active(active: bool) {
     let _ = active;
 }
 
+/// rustudio: returns true when the most recent Android `AInputQueue` motion
+/// event came from a genuine hardware mouse (`Source::Mouse` or
+/// `ToolType::Mouse`), distinguishing real mouse hover from stylus hover.
+pub fn last_motion_is_mouse() -> bool {
+    #[cfg(android_platform)]
+    {
+        crate::platform_impl::last_motion_is_mouse()
+    }
+    #[cfg(not(android_platform))]
+    {
+        false
+    }
+}
+
 /// Re-export of the `android_activity` API
 ///
 /// Winit re-exports the `android_activity` API for convenience so that most

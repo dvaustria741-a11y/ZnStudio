@@ -34,6 +34,29 @@ pub(crate) enum ToolExec {
         asset_type: Option<String>,
         parent_path: Option<String>,
     },
+    /// Runs Roblox `/generate_procedural_model` (`primitive-generations`) on background worker.
+    BgGenerateProceduralModel {
+        request: rustudio_account::generation::PrimitiveGenRequest,
+        fallback_name: Option<String>,
+    },
+    /// Runs Roblox `/generate_mesh` (`model-generations` + `asset-upload`) on background worker.
+    BgGenerateMesh {
+        request: rustudio_account::generation::ModelGenRequest,
+        target_box: Option<(glam::Vec3, glam::Vec3)>,
+    },
+    /// Runs Roblox `/generate_material` (`material-generation/v2/*`) on background worker.
+    BgGenerateMaterial {
+        request: rustudio_account::generation::MaterialGenRequest,
+        base_material: Option<String>,
+        material_pattern: Option<String>,
+        material_id: Option<String>,
+        apply_to_selection: bool,
+    },
+    /// Runs Roblox `/generate_texture` (`texture-generations`) on background worker.
+    BgGenerateTexture {
+        request: rustudio_account::generation::TextureGenRequest,
+        target_ref: Ref,
+    },
     /// Pauses for the user to answer interactive questions in the chat panel.
     AwaitUserQuestions { questions: Vec<AskQuestion> },
 }
@@ -63,7 +86,14 @@ impl ToolExec {
 pub fn is_mutating_tool(name: &str) -> bool {
     if matches!(
         name,
-        "execute_luau" | "multi_edit" | "insert_asset" | "start_stop_play"
+        "execute_luau"
+            | "multi_edit"
+            | "insert_asset"
+            | "start_stop_play"
+            | "generate_procedural_model"
+            | "generate_mesh"
+            | "generate_material"
+            | "generate_texture"
     ) {
         return true;
     }
@@ -104,8 +134,14 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
     // Add Assistant-native helpers that aren't in MCP (multi_edit, planning, ask_questions, Creator Store).
     for extra in tool_definitions(plan_mode) {
         let include = match extra.name.as_str() {
-            "multi_edit" | "update_plan" | "complete_todo_items" | "finalize_plan" | "ask_questions" => true,
-            "search_asset" | "insert_asset" => has_roblox_session,
+            "multi_edit" | "update_plan" | "complete_todo_items" | "finalize_plan" | "ask_questions"
+            | super::skills::TOOL_NAME => true,
+            "search_asset"
+            | "insert_asset"
+            | "generate_procedural_model"
+            | "generate_mesh"
+            | "generate_material"
+            | "generate_texture" => has_roblox_session,
             _ => false,
         };
         if include && seen.insert(extra.name.clone()) {
@@ -377,7 +413,11 @@ pub fn tool_definitions(plan_mode: bool) -> Vec<ToolDefinition> {
                 }),
             },
         ]);
+        tools.extend(super::gen_tools::generation_tool_definitions());
     }
+
+    // Read-only, so Plan mode keeps it too.
+    tools.extend(super::skills::tool_definition(&super::skills::enabled()));
 
     tools
 }
@@ -455,30 +495,41 @@ pub fn build_studio_context_reminder(ed: &Editor) -> String {
 }
 
 /// Executes one Assistant tool call against `Editor`.
-pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
+pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, args: &J) -> ToolExec {
     match name {
         "get_studio_state" => exec_get_studio_state(ed),
         "search_game_tree" => exec_search_game_tree(&ed.game.doc, args),
-        "inspect_instance" => exec_inspect_instance(ed, args),
-        "script_read" => exec_script_read(ed, args),
+        "inspect_instance" => exec_inspect_instance(ed, ctx, args),
+        "script_read" => exec_script_read(ed, ctx, args),
         "script_search" => exec_script_search(&ed.game.doc, args),
-        "script_grep" => exec_script_grep(ed, args),
+        "script_grep" => exec_script_grep(ed, ctx, args),
         "multi_edit" => exec_multi_edit(ed, args),
-        "execute_luau" => exec_luau(ed, args),
-        "get_console_output" => exec_console_output(ed, args),
-        "start_stop_play" => exec_start_stop_play(ed, args),
-        "screen_capture" => exec_screen_capture(ed),
+        "execute_luau" => exec_luau(ed, ctx, args),
+        "get_console_output" => exec_console_output(ed, ctx, args),
+        "start_stop_play" => exec_start_stop_play(ed, ctx, args),
+        "screen_capture" => exec_screen_capture(ed, ctx),
         "search_asset" => exec_search_asset(args),
         "insert_asset" => exec_insert_asset(args),
+        "generate_procedural_model" => exec_generate_procedural_model(ed, args),
+        "generate_mesh" => exec_generate_mesh(ed, args),
+        "generate_material" => exec_generate_material(ed, args),
+        "generate_texture" => exec_generate_texture(ed, args),
         "update_plan" => exec_update_plan(ed, args),
         "complete_todo_items" => exec_complete_todo_items(ed, args),
         "finalize_plan" => exec_finalize_plan(ed, args),
         "ask_questions" => exec_ask_questions(args),
+        super::skills::TOOL_NAME => match str_arg(args, &["skill_name"]) {
+            Some(name) => match super::skills::load(name) {
+                Ok(text) => ToolExec::ok_text(text),
+                Err(e) => ToolExec::err(e),
+            },
+            None => ToolExec::err("Error: skill_name is required."),
+        },
         other => {
             // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
             if crate::mcp::tools::find(other).is_some() {
                 let is_screenshot = other == "screenshot";
-                match ed.mcp_call(other, args) {
+                match ed.agent_call(ctx, other, args) {
                     Step::Done(r) => {
                         let (content, is_error) = mcp_result_to_content(r, is_screenshot);
                         ToolExec::Done { content, is_error }
@@ -673,7 +724,7 @@ fn exec_search_game_tree(doc: &Document, args: &J) -> ToolExec {
     ToolExec::ok_text(text)
 }
 
-fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_inspect_instance(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(path) = str_arg(args, &["path"]) else {
         return ToolExec::err("Error: missing required 'path' argument.");
     };
@@ -681,7 +732,7 @@ fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
         .strip_prefix("game.")
         .or_else(|| path.strip_prefix("DataModel."))
         .unwrap_or(path);
-    match ed.mcp_call("get_properties", &json!({ "path": clean })) {
+    match ed.agent_call(ctx, "get_properties", &json!({ "path": clean })) {
         Step::Done(r) => {
             // Also append immediate children summary like Roblox's InspectInstanceTool
             if !r.is_error {
@@ -725,7 +776,7 @@ fn exec_inspect_instance(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_script_read(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_script_read(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(path) = str_arg(args, &["target_file", "file_path", "path"]) else {
         return ToolExec::err("Error: missing required 'target_file' argument.");
     };
@@ -733,20 +784,26 @@ fn exec_script_read(ed: &mut Editor, args: &J) -> ToolExec {
         .strip_prefix("game.")
         .or_else(|| path.strip_prefix("DataModel."))
         .unwrap_or(path);
+    let start_arg = args.get("start_line_one_indexed").or_else(|| args.get("start_line"));
+    let end_arg = args.get("end_line_one_indexed_inclusive").or_else(|| args.get("end_line"));
+    let has_line_bounds = start_arg.is_some() || end_arg.is_some();
     let entire = args
         .get("should_read_entire_file")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let mut mcp_args = json!({ "path": clean });
-    if !entire {
-        if let Some(s) = args.get("start_line_one_indexed").or_else(|| args.get("start_line")) {
+        .unwrap_or(!has_line_bounds);
+    let mut mcp_args = json!({
+        "path": clean,
+        "max_bytes": super::MAX_TOOL_RESULT_CHARS,
+    });
+    if !entire || has_line_bounds {
+        if let Some(s) = start_arg {
             mcp_args["start_line"] = s.clone();
         }
-        if let Some(e) = args.get("end_line_one_indexed_inclusive").or_else(|| args.get("end_line")) {
+        if let Some(e) = end_arg {
             mcp_args["end_line"] = e.clone();
         }
     }
-    match ed.mcp_call("get_source", &mcp_args) {
+    match ed.agent_call(ctx, "get_source", &mcp_args) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -800,11 +857,11 @@ fn exec_script_search(doc: &Document, args: &J) -> ToolExec {
     }
 }
 
-fn exec_script_grep(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_script_grep(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(query) = str_arg(args, &["query", "pattern"]) else {
         return ToolExec::err("Error: missing required 'query' argument.");
     };
-    match ed.mcp_call("grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
+    match ed.agent_call(ctx, "grep_scripts", &json!({ "pattern": query, "limit": 200 })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -965,7 +1022,7 @@ fn exec_multi_edit(ed: &mut Editor, args: &J) -> ToolExec {
     ))
 }
 
-fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_luau(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let Some(code) = str_arg(args, &["code"]) else {
         return ToolExec::err("Error: missing required 'code' argument.");
     };
@@ -979,7 +1036,7 @@ fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
         _ => "edit",
     };
     let timeout = args.get("timeout").and_then(|v| v.as_f64()).unwrap_or(15.0);
-    match ed.mcp_call("run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
+    match ed.agent_call(ctx, "run_luau", &json!({ "code": code, "target": target, "timeout": timeout })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -992,9 +1049,9 @@ fn exec_luau(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_console_output(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_console_output(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
-    match ed.mcp_call("read_output", &json!({ "limit": limit })) {
+    match ed.agent_call(ctx, "read_output", &json!({ "limit": limit })) {
         Step::Done(r) => ToolExec::Done {
             content: r.content,
             is_error: r.is_error,
@@ -1007,7 +1064,7 @@ fn exec_console_output(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
+fn exec_start_stop_play(ed: &mut Editor, ctx: &egui::Context, args: &J) -> ToolExec {
     let mode_str = str_arg(args, &["mode"]).map(|s| s.to_ascii_lowercase());
     let is_start = args
         .get("is_start")
@@ -1015,14 +1072,14 @@ fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
         .unwrap_or_else(|| !matches!(mode_str.as_deref(), Some("stop")));
 
     let step = if !is_start || mode_str.as_deref() == Some("stop") {
-        ed.mcp_call("stop", &json!({}))
+        ed.agent_call(ctx, "stop", &json!({}))
     } else {
         let play_mode = if mode_str.as_deref() == Some("run") {
             "run"
         } else {
             "play"
         };
-        ed.mcp_call("play", &json!({ "mode": play_mode }))
+        ed.agent_call(ctx, "play", &json!({ "mode": play_mode }))
     };
     match step {
         Step::Done(r) => ToolExec::Done {
@@ -1037,8 +1094,8 @@ fn exec_start_stop_play(ed: &mut Editor, args: &J) -> ToolExec {
     }
 }
 
-fn exec_screen_capture(ed: &mut Editor) -> ToolExec {
-    match ed.mcp_call("screenshot", &json!({})) {
+fn exec_screen_capture(ed: &mut Editor, ctx: &egui::Context) -> ToolExec {
+    match ed.agent_call(ctx, "screenshot", &json!({})) {
         Step::Done(r) => {
             let (content, is_error) = mcp_result_to_content(r, true);
             ToolExec::Done { content, is_error }
@@ -1083,6 +1140,151 @@ fn exec_insert_asset(args: &J) -> ToolExec {
         asset_name: str_arg(args, &["assetName"]).map(str::to_string),
         asset_type: str_arg(args, &["assetType"]).map(str::to_string),
         parent_path: str_arg(args, &["parentPath"]).map(str::to_string),
+    }
+}
+
+fn exec_generate_procedural_model(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["prompt", "textPrompt"]).unwrap_or("").trim().to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["attachedImageUri", "hintImage"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'prompt' (or an attached reference image) is required for generate_procedural_model.");
+    }
+    let seg = str_arg(args, &["segmentation"]).unwrap_or("auto");
+    let schema_definition = if seg.eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        gen_tools::parse_part_names(args)
+    };
+    let suggested_size = gen_tools::parse_suggested_size(args);
+    let fallback_name = str_arg(args, &["name"]).map(str::to_string);
+    ToolExec::BgGenerateProceduralModel {
+        request: rustudio_account::generation::PrimitiveGenRequest {
+            text_prompt: prompt,
+            image,
+            schema_definition,
+            suggested_size,
+            max_part_count: None,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        fallback_name,
+    }
+}
+
+fn exec_generate_mesh(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["textPrompt", "prompt"]).unwrap_or("").trim().to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["hintImage", "attachedImageUri"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'textPrompt' (or an attached reference image) is required for generate_mesh.");
+    }
+    let seg = str_arg(args, &["segmentation"]).unwrap_or("auto");
+    let schema_definition = if seg.eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        gen_tools::parse_part_names(args)
+    };
+    let predefined_schema = if !schema_definition.is_empty() {
+        None
+    } else if seg.eq_ignore_ascii_case("none") {
+        Some("Body1".to_string())
+    } else {
+        str_arg(args, &["predefinedSchema"]).map(str::to_string)
+    };
+    let target_box = gen_tools::selected_bounding_box(ed);
+    let suggested_size = target_box
+        .map(|(_, sz)| rustudio_account::generation::SuggestedSize {
+            x: sz.x,
+            y: sz.y,
+            z: sz.z,
+        })
+        .or_else(|| gen_tools::parse_suggested_size(args));
+    let max_triangle_count = args
+        .get("maxTriangles")
+        .or_else(|| args.get("maxTriangleCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as u32).clamp(12, 20_000))
+        .or(Some(10_000));
+    let should_generate_texture = args
+        .get("shouldGenerateTexture")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let style_hint = str_arg(args, &["styleHint"]).map(str::to_string);
+
+    ToolExec::BgGenerateMesh {
+        request: rustudio_account::generation::ModelGenRequest {
+            text_prompt: prompt,
+            style_hint,
+            predefined_schema,
+            schema_definition,
+            suggested_size,
+            max_triangle_count,
+            should_generate_texture,
+            image,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        target_box,
+    }
+}
+
+fn exec_generate_material(ed: &Editor, args: &J) -> ToolExec {
+    let desc = str_arg(args, &["materialDescription", "prompt", "textPrompt"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if desc.is_empty() {
+        return ToolExec::err("Error: 'materialDescription' must be non-empty.");
+    }
+    let has_selected_parts = ed.game.doc.selection.iter().any(|&r| {
+        ed.game
+            .doc
+            .class_of(r)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart") && c != "Terrain")
+    });
+    let apply_to_selection = args
+        .get("applyToSelection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(has_selected_parts);
+    ToolExec::BgGenerateMaterial {
+        request: rustudio_account::generation::MaterialGenRequest {
+            text_prompt: desc,
+            samples: 4,
+            upload_sample_index: 0,
+        },
+        base_material: str_arg(args, &["baseMaterial"]).map(str::to_string),
+        material_pattern: str_arg(args, &["materialPattern"]).map(str::to_string),
+        material_id: str_arg(args, &["materialId", "name"]).map(str::to_string),
+        apply_to_selection,
+    }
+}
+
+fn exec_generate_texture(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["prompt", "textPrompt", "textureDescription"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["attachedImageUri", "hintImage"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'prompt' (or an attached reference image) is required for generate_texture.");
+    }
+    let target_path = str_arg(args, &["targetPath", "path"]);
+    let (target_ref, glb_bytes, asset_id, _name) =
+        match gen_tools::extract_target_mesh_for_texture(ed, target_path) {
+            Ok(v) => v,
+            Err(e) => return ToolExec::err(e),
+        };
+    let model = str_arg(args, &["model"]).map(str::to_string);
+    ToolExec::BgGenerateTexture {
+        request: rustudio_account::generation::TextureGenRequest {
+            text_prompt: prompt,
+            glb_bytes,
+            asset_id,
+            image,
+            model,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        target_ref,
     }
 }
 

@@ -64,10 +64,57 @@ pub const ATTACHMENT_ARROW_HEAD_RADIUS_R: f32 = 0.3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdornShape {
     Sphere,
+    OutlineSphere,
     Cylinder,
     Cone,
     Box,
+    WireBox,
     Pyramid,
+}
+
+/// Shading mode for 3D viewport adornments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdornShading {
+    /// Viewport gizmo shading (collaborator, attachment, constraint, handle gizmos).
+    #[default]
+    Gizmo,
+    /// Scene-lit adornment (ambient + directional sun/back-light, squared and tone-mapped).
+    SceneLit,
+    /// Unlit flat adornment (squared and tone-mapped, matching SelectionBox / SelectionSphere surface).
+    Unlit,
+}
+
+/// Scene lighting, fog, and tone-mapping state forwarded to `AdornPass`.
+#[derive(Clone, Copy, Debug)]
+pub struct AdornLighting {
+    pub sun_dir: Vec3,
+    pub ambient: Vec3,
+    pub lamp0: Vec3,
+    pub lamp1: Vec3,
+    pub exposure: f32,
+    pub no_tone: bool,
+    /// Fog parameters `[x, y, mode, atmos_offset]` (`mode <= 0.5` = disabled, `> 2.5` = Atmosphere, `> 1.5` = underwater, else linear range).
+    pub fog: [f32; 4],
+    /// Linear fallback fog color in `.rgb`; `.w > 0.5` enables sampling the prefiltered sky environment cube.
+    pub fog_color: [f32; 4],
+    /// Prefiltered sky cube mip bounds `[base_lod, top_lod]`.
+    pub sky_lod: [f32; 2],
+}
+
+impl Default for AdornLighting {
+    fn default() -> Self {
+        Self {
+            sun_dir: Vec3::new(0.4, 0.8, 0.5).normalize(),
+            ambient: Vec3::splat(0.1),
+            lamp0: Vec3::splat(0.9),
+            lamp1: Vec3::splat(0.36),
+            exposure: 1.0,
+            no_tone: false,
+            fog: [0.0, 1e9, 0.0, 0.0],
+            fog_color: [0.0; 4],
+            sky_lod: [0.0, 0.0],
+        }
+    }
 }
 
 /// One 3D adornment mesh instance to draw in world space, depth-tested against
@@ -82,6 +129,8 @@ pub struct AdornDraw {
     pub color: [f32; 4],
     /// Skip the scene-depth test: the object draws over the scene.
     pub always_on_top: bool,
+    /// Surface shading mode (default: `AdornShading::Gizmo`).
+    pub shading: AdornShading,
 }
 
 /// Build an orthonormal basis whose `+X` axis points along unit vector `dir`,
@@ -117,6 +166,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cylinder,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     let cone_base = xf.apply(origin_local + dir_local * inv_div);
@@ -126,6 +176,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cone,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     let sphere = AdornDraw {
@@ -134,6 +185,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Sphere,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     [cyl, cone, sphere]
@@ -162,6 +214,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cylinder,
             color: col,
             always_on_top: on_top,
+            shading: AdornShading::Gizmo,
         },
         AdornDraw {
             xf: Xform { pos: pos + dir * head_base, rot: basis },
@@ -169,6 +222,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cone,
             color: col,
             always_on_top: on_top,
+            shading: AdornShading::Gizmo,
         },
     ]
 }
@@ -187,6 +241,7 @@ pub fn attachment_sphere_draw(xf: Xform) -> AdornDraw {
             ATTACHMENT_GIZMO_ALPHA,
         ],
         always_on_top: true,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -327,6 +382,7 @@ fn sphere_draw(pos: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> AdornDr
         shape: AdornShape::Sphere,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -343,6 +399,7 @@ fn segment_draw(a: Vec3, b: Vec3, radius: f32, color: [f32; 4], on_top: bool) ->
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     })
 }
 
@@ -355,6 +412,7 @@ fn cylinder_axis_draw(center: Vec3, axis: Vec3, half_len: f32, radius: f32, colo
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -367,6 +425,7 @@ fn cone_draw(base: Vec3, dir: Vec3, height: f32, radius: f32, color: [f32; 4], o
         shape: AdornShape::Cone,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -1169,6 +1228,12 @@ struct Params {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 4],
     cam_pos: [f32; 4],
+    sun_dir: [f32; 4],
+    ambient: [f32; 4],
+    lamp0: [f32; 4],
+    lamp1: [f32; 4],
+    fog: [f32; 4],
+    fog_color: [f32; 4],
 }
 
 struct GpuMesh {
@@ -1178,6 +1243,7 @@ struct GpuMesh {
 }
 
 fn build_sphere_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
+    let scale = rustudio_core::mech::ADORN_SPHERE_VERTEX_SCALE;
     let mut verts = Vec::new();
     let mut idxs = Vec::new();
     for lat in 0..=SPHERE_LAT_SEGS {
@@ -1186,8 +1252,9 @@ fn build_sphere_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
         let cos_t = theta.cos();
         for lon in 0..=SPHERE_LON_SEGS {
             let phi = (lon as f32 / SPHERE_LON_SEGS as f32) * std::f32::consts::TAU;
-            let n = [sin_t * phi.cos(), cos_t, sin_t * phi.sin()];
-            verts.push(AdornVertex { pos: n, normal: n });
+            let n = [sin_t * phi.cos(), sin_t * phi.sin(), cos_t];
+            let pos = [n[0] * scale, n[1] * scale, n[2] * scale];
+            verts.push(AdornVertex { pos, normal: n });
         }
     }
     let stride = SPHERE_LON_SEGS + 1;
@@ -1197,9 +1264,33 @@ fn build_sphere_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
             let b = a + 1;
             let c = a + stride;
             let d = c + 1;
-            idxs.extend_from_slice(&[a, b, c, b, d, c]);
+            idxs.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
+    (verts, idxs)
+}
+
+/// Unit wireframe box spanning `[-0.5, +0.5]` on each axis (12 edges as `LineList`).
+fn build_wire_box_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
+    let corners = [
+        [-0.5_f32, -0.5, -0.5],
+        [0.5, -0.5, -0.5],
+        [0.5, 0.5, -0.5],
+        [-0.5, 0.5, -0.5],
+        [-0.5, -0.5, 0.5],
+        [0.5, -0.5, 0.5],
+        [0.5, 0.5, 0.5],
+        [-0.5, 0.5, 0.5],
+    ];
+    let verts = corners
+        .iter()
+        .map(|&pos| AdornVertex { pos, normal: [0.0, 1.0, 0.0] })
+        .collect();
+    let idxs = vec![
+        0, 1, 1, 2, 2, 3, 3, 0, // -Z face
+        4, 5, 5, 6, 6, 7, 7, 4, // +Z face
+        0, 4, 1, 5, 2, 6, 3, 7, // Z edges
+    ];
     (verts, idxs)
 }
 
@@ -1346,8 +1437,47 @@ struct Params {
     view_proj: mat4x4<f32>,
     light_dir: vec4<f32>,
     cam_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    ambient: vec4<f32>,
+    lamp0: vec4<f32>,
+    lamp1: vec4<f32>,
+    fog: vec4<f32>,
+    fog_color: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var sky_tex: texture_cube<f32>;
+@group(0) @binding(2) var sky_sampler: sampler;
+
+fn adorn_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let y = max(x, vec3<f32>(0.0));
+    if p.sun_dir.w >= 0.5 {
+        return sqrt(clamp(y, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    let mapped = y * (0.3 * y + vec3<f32>(0.4)) / (y * (0.3 * y + vec3<f32>(0.38)) + vec3<f32>(0.12));
+    return clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn adorn_fog(c_lin: vec3<f32>, rel_pos: vec3<f32>) -> vec3<f32> {
+    if p.fog.z <= 0.5 {
+        return c_lin;
+    }
+    let d = length(rel_pos);
+    var vis: f32;
+    if p.fog.z > 2.5 {
+        vis = clamp(exp2(min(p.fog.x - p.fog.y * d, 8.0)), 0.0, 1.0);
+    } else if p.fog.z > 1.5 {
+        vis = clamp(exp2(min(p.fog.x - p.fog.y * d, 8.0)) - 1.0, 0.0, 1.0);
+    } else {
+        vis = clamp(exp2(min((p.fog.y - d) / max(p.fog.y - p.fog.x, 1e-3), 8.0)) - 1.0, 0.0, 1.0);
+    }
+    var fog_c = p.fog_color.rgb;
+    if p.fog.z > 2.5 && p.fog_color.w > 0.5 {
+        let lod = min(p.lamp0.w + max(p.fog.w, vis) * 5.0, p.ambient.w);
+        let t = textureSampleLevel(sky_tex, sky_sampler, normalize(rel_pos), lod).rgb;
+        fog_c = 4.0 * t * t;
+    }
+    return fog_c + (c_lin - fog_c) * vis;
+}
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -1363,7 +1493,8 @@ struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) always_on_top: f32,
+    @location(2) rel_pos: vec3<f32>,
+    @location(3) shading: f32,
 };
 
 @vertex
@@ -1378,58 +1509,178 @@ fn vs_main(v: VIn) -> VOut {
     out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.normal = wn;
     out.color = v.color;
-    // scale.w: 1 = alwaysOnTop, 0 = depth-tested against the scene.
-    out.always_on_top = v.scale.w;
+    out.rel_pos = rel;
+    // scale.w stores shading mode: 0 = gizmo, 1 = scene-lit, 2 = unlit.
+    out.shading = v.scale.w;
     return out;
 }
 
 @fragment
-fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    if in.always_on_top < 0.5 {
-        let px = vec2<i32>(in.clip.xy);
-        let scene_d = sample_depth(px);
-        if in.clip.z < scene_d {
-            discard;
-        }
+fn fs_scene(in: VOut) -> @location(0) vec4<f32> {
+    var lit: vec3<f32>;
+    if in.shading >= 1.5 {
+        lit = in.color.rgb;
+    } else if in.shading >= 0.5 {
+        let n = normalize(in.normal);
+        let ndl = dot(n, p.sun_dir.xyz);
+        lit = in.color.rgb * (
+            p.ambient.xyz
+            + p.lamp0.xyz * max(ndl, 0.0)
+            + p.lamp1.xyz * max(-ndl, 0.0)
+        );
+    } else {
+        let n = normalize(in.normal);
+        let ndl = max(dot(n, p.light_dir.xyz), 0.0);
+        lit = in.color.rgb * (0.55 + 0.45 * ndl);
+    }
+    let c_lin = adorn_fog(lit * lit, in.rel_pos);
+    let k = 0.25 * max(p.cam_pos.w, 1e-4);
+    let enc = sqrt(clamp(max(c_lin, vec3<f32>(0.0)) * k, vec3<f32>(0.0), vec3<f32>(1.0)));
+    return vec4<f32>(enc, in.color.a);
+}
+
+@fragment
+fn fs_overlay(in: VOut) -> @location(0) vec4<f32> {
+    if in.shading >= 1.5 {
+        return vec4<f32>(adorn_tonemap(in.color.rgb * in.color.rgb * p.cam_pos.w), in.color.a);
     }
     let n = normalize(in.normal);
+    if in.shading >= 0.5 {
+        let ndl = dot(n, p.sun_dir.xyz);
+        let lit = in.color.rgb * (
+            p.ambient.xyz
+            + p.lamp0.xyz * max(ndl, 0.0)
+            + p.lamp1.xyz * max(-ndl, 0.0)
+        );
+        return vec4<f32>(adorn_tonemap(lit * lit * p.cam_pos.w), in.color.a);
+    }
     let ndl = max(dot(n, p.light_dir.xyz), 0.0);
     let shade = 0.55 + 0.45 * ndl;
     return vec4<f32>(in.color.rgb * shade, in.color.a);
 }
-"#;
 
-const DEPTH_MSAA: &str = r#"
-@group(0) @binding(1) var depth_tex: texture_depth_multisampled_2d;
-fn sample_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(depth_tex, px, 0);
+struct OutlineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel_pos: vec3<f32>,
+    @location(1) rel_center: vec4<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_outline(v: VIn) -> OutlineOut {
+    // Inflate the proxy sphere slightly so oblique facets and the 1px outer AA fringe stay unclipped.
+    let l = v.pos * (v.scale.xyz * 1.04);
+    let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
+    let rel_center = origin - p.cam_pos.xyz;
+    let rel = rel_center + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
+    var out: OutlineOut;
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
+    out.rel_pos = rel;
+    out.rel_center = vec4<f32>(rel_center, v.scale.x);
+    out.color = v.color;
+    return out;
+}
+
+fn outline_shell_coverage(in: OutlineOut) -> f32 {
+    let r_out = in.rel_center.w;
+    let r_in = max(0.0, r_out - 1.0);
+    let oc = in.rel_pos - in.rel_center.xyz;
+    let rd = normalize(in.rel_pos);
+    let proj = dot(oc, rd);
+    let d = sqrt(max(dot(oc, oc) - proj * proj, 0.0));
+    let w = max(fwidth(d), 1e-4);
+    let cov_out = clamp((r_out - d) / w + 0.5, 0.0, 1.0);
+    let cov_in = select(1.0, clamp((d - r_in) / w + 0.5, 0.0, 1.0), r_in > 0.0);
+    return cov_out * cov_in;
+}
+
+@fragment
+fn fs_outline_scene(in: OutlineOut) -> @location(0) vec4<f32> {
+    let cov = outline_shell_coverage(in);
+    if cov <= 0.001 {
+        discard;
+    }
+    // Outline spheres write unencoded color directly into the sqrt-encoded scene buffer.
+    return vec4<f32>(in.color.rgb, in.color.a * cov);
+}
+
+@fragment
+fn fs_outline_overlay(in: OutlineOut) -> @location(0) vec4<f32> {
+    let cov = outline_shell_coverage(in);
+    if cov <= 0.001 {
+        discard;
+    }
+    let inv_exp = 1.0 / max(p.cam_pos.w, 1e-4);
+    return vec4<f32>(adorn_tonemap(4.0 * in.color.rgb * in.color.rgb * inv_exp), in.color.a * cov);
 }
 "#;
 
-const DEPTH_SINGLE: &str = r#"
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
-fn sample_depth(px: vec2<i32>) -> f32 {
-    return textureLoad(depth_tex, px, 0);
+/// Returns `true` when a depth-tested (`!always_on_top`) 3D adornment is opaque
+/// and draws with depth writes before refraction and translucent compositing.
+#[inline]
+pub fn is_opaque_scene_adorn(d: &AdornDraw) -> bool {
+    !d.always_on_top && d.color[3] >= 0.999 && d.shape != AdornShape::OutlineSphere
 }
-"#;
+
+/// Prepared depth-tested 3D adornments for one frame, split into pre-refraction
+/// opaque draws (depth write) and back-to-front translucent draws interleaved
+/// with transparent geometry.
+pub struct PreparedSceneAdorn {
+    bg: wgpu::BindGroup,
+    opaque: Vec<(AdornShape, u32)>,
+    blend: Vec<(u32, AdornShape, u32)>,
+}
+
+impl PreparedSceneAdorn {
+    #[inline]
+    pub fn has_opaque(&self) -> bool {
+        !self.opaque.is_empty()
+    }
+
+    #[inline]
+    pub fn has_blend(&self) -> bool {
+        !self.blend.is_empty()
+    }
+
+    #[inline]
+    pub fn blend_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.blend.iter().map(|b| b.0)
+    }
+}
 
 pub struct AdornPass {
-    pipe: wgpu::RenderPipeline,
+    scene_opaque_pipe: wgpu::RenderPipeline,
+    scene_line_opaque_pipe: wgpu::RenderPipeline,
+    scene_blend_pipe: wgpu::RenderPipeline,
+    scene_line_pipe: wgpu::RenderPipeline,
+    scene_outline_pipe: wgpu::RenderPipeline,
+    overlay_pipe: wgpu::RenderPipeline,
+    overlay_line_pipe: wgpu::RenderPipeline,
+    overlay_outline_pipe: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    params: wgpu::Buffer,
-    insts: wgpu::Buffer,
-    inst_cap: usize,
+    scene_params: wgpu::Buffer,
+    scene_insts: wgpu::Buffer,
+    scene_inst_cap: usize,
+    overlay_params: wgpu::Buffer,
+    overlay_insts: wgpu::Buffer,
+    overlay_inst_cap: usize,
     sphere: GpuMesh,
     cylinder: GpuMesh,
     cone: GpuMesh,
     box_mesh: GpuMesh,
+    wire_box: GpuMesh,
     pyramid: GpuMesh,
 }
 
 impl AdornPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, display: wgpu::TextureFormat, samples: u32) -> Self {
-        let src = format!("{}{}", if samples > 1 { DEPTH_MSAA } else { DEPTH_SINGLE }, SHADER_BODY);
-        let src = crate::gpu_caps::shader_for(device, &src);
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene_format: wgpu::TextureFormat,
+        display_format: wgpu::TextureFormat,
+        samples: u32,
+    ) -> Self {
+        let src = crate::gpu_caps::shader_for(device, SHADER_BODY);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("adorn3d"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -1451,10 +1702,16 @@ impl AdornPass {
                     binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
                     },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
             ],
@@ -1482,162 +1739,494 @@ impl AdornPass {
                 ],
             }),
         ];
-        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("adorn3d"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &vbuf,
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: display,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("adorn3d params"),
-            size: std::mem::size_of::<Params>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let scene_ms = wgpu::MultisampleState {
+            count: samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        };
+        let depth_state = |write: bool| {
+            Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            })
+        };
+        let build_pipe = |label: &str,
+                          vs: &str,
+                          fs: &str,
+                          format: wgpu::TextureFormat,
+                          topology: wgpu::PrimitiveTopology,
+                          blend: Option<wgpu::BlendState>,
+                          depth: Option<wgpu::DepthStencilState>,
+                          multisample: wgpu::MultisampleState| {
+            let cull_mode = if topology == wgpu::PrimitiveTopology::TriangleList {
+                Some(wgpu::Face::Back)
+            } else {
+                None
+            };
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &vbuf,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: depth,
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        };
+        let scene_opaque_pipe = build_pipe(
+            "adorn3d scene opaque",
+            "vs_main",
+            "fs_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::TriangleList,
+            None,
+            depth_state(true),
+            scene_ms,
+        );
+        let scene_line_opaque_pipe = build_pipe(
+            "adorn3d scene line opaque",
+            "vs_main",
+            "fs_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::LineList,
+            None,
+            depth_state(true),
+            scene_ms,
+        );
+        let scene_blend_pipe = build_pipe(
+            "adorn3d scene blend",
+            "vs_main",
+            "fs_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            depth_state(false),
+            scene_ms,
+        );
+        let scene_line_pipe = build_pipe(
+            "adorn3d scene line",
+            "vs_main",
+            "fs_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::LineList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            depth_state(false),
+            scene_ms,
+        );
+        let scene_outline_pipe = build_pipe(
+            "adorn3d scene outline",
+            "vs_outline",
+            "fs_outline_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            depth_state(false),
+            scene_ms,
+        );
+        let overlay_pipe = build_pipe(
+            "adorn3d overlay",
+            "vs_main",
+            "fs_overlay",
+            display_format,
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+            Default::default(),
+        );
+        let overlay_line_pipe = build_pipe(
+            "adorn3d overlay line",
+            "vs_main",
+            "fs_overlay",
+            display_format,
+            wgpu::PrimitiveTopology::LineList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+            Default::default(),
+        );
+        let overlay_outline_pipe = build_pipe(
+            "adorn3d overlay outline",
+            "vs_outline",
+            "fs_outline_overlay",
+            display_format,
+            wgpu::PrimitiveTopology::TriangleList,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+            Default::default(),
+        );
+        let make_params = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<Params>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         let inst_cap = 64;
-        let insts = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("adorn3d insts"),
-            size: (inst_cap * std::mem::size_of::<AdornInst>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let make_insts = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (inst_cap * std::mem::size_of::<AdornInst>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         let (sv, si) = build_sphere_mesh();
         let (cv, ci) = build_cylinder_mesh();
         let (kv, ki) = build_cone_mesh();
         let (bv, bi) = build_box_mesh();
+        let (wv, wi) = build_wire_box_mesh();
         let (pv, pi) = build_pyramid_mesh();
         Self {
-            pipe,
+            scene_opaque_pipe,
+            scene_line_opaque_pipe,
+            scene_blend_pipe,
+            scene_line_pipe,
+            scene_outline_pipe,
+            overlay_pipe,
+            overlay_line_pipe,
+            overlay_outline_pipe,
             layout,
-            params,
-            insts,
-            inst_cap,
+            scene_params: make_params("adorn3d scene params"),
+            scene_insts: make_insts("adorn3d scene insts"),
+            scene_inst_cap: inst_cap,
+            overlay_params: make_params("adorn3d overlay params"),
+            overlay_insts: make_insts("adorn3d overlay insts"),
+            overlay_inst_cap: inst_cap,
             sphere: upload_mesh(device, queue, "adorn sphere", &sv, &si),
             cylinder: upload_mesh(device, queue, "adorn cylinder", &cv, &ci),
             cone: upload_mesh(device, queue, "adorn cone", &kv, &ki),
             box_mesh: upload_mesh(device, queue, "adorn box", &bv, &bi),
+            wire_box: upload_mesh(device, queue, "adorn wire box", &wv, &wi),
             pyramid: upload_mesh(device, queue, "adorn pyramid", &pv, &pi),
         }
     }
 
-    pub fn draw(
+    fn build_params(view_proj: Mat4, cam_pos: Vec3, lighting: AdornLighting) -> Params {
+        let light = Vec3::new(0.4, 0.8, 0.5).normalize();
+        Params {
+            view_proj: view_proj.to_cols_array_2d(),
+            light_dir: [light.x, light.y, light.z, 0.0],
+            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, lighting.exposure.max(1e-4)],
+            sun_dir: [
+                lighting.sun_dir.x,
+                lighting.sun_dir.y,
+                lighting.sun_dir.z,
+                if lighting.no_tone { 1.0 } else { 0.0 },
+            ],
+            ambient: [lighting.ambient.x, lighting.ambient.y, lighting.ambient.z, lighting.sky_lod[1]],
+            lamp0: [lighting.lamp0.x, lighting.lamp0.y, lighting.lamp0.z, lighting.sky_lod[0]],
+            lamp1: [lighting.lamp1.x, lighting.lamp1.y, lighting.lamp1.z, 0.0],
+            fog: lighting.fog,
+            fog_color: lighting.fog_color,
+        }
+    }
+
+    fn encode_inst(d: &AdornDraw) -> AdornInst {
+        let c0 = d.xf.rot.x_axis;
+        let c1 = d.xf.rot.y_axis;
+        let c2 = d.xf.rot.z_axis;
+        let shading = match d.shading {
+            AdornShading::Gizmo => 0.0,
+            AdornShading::SceneLit => 1.0,
+            AdornShading::Unlit => 2.0,
+        };
+        AdornInst {
+            r0: [c0.x, c0.y, c0.z, d.xf.pos.x],
+            r1: [c1.x, c1.y, c1.z, d.xf.pos.y],
+            r2: [c2.x, c2.y, c2.z, d.xf.pos.z],
+            scale: [d.scale.x, d.scale.y, d.scale.z, shading],
+            color: d.color,
+        }
+    }
+
+    fn ensure_inst_buf(device: &wgpu::Device, label: &str, buf: &mut wgpu::Buffer, cap: &mut usize, needed: usize) {
+        if needed <= *cap {
+            return;
+        }
+        *cap = needed.next_power_of_two();
+        let old = std::mem::replace(
+            buf,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (*cap * std::mem::size_of::<AdornInst>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
+        #[cfg(target_arch = "wasm32")]
+        old.destroy();
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(old);
+    }
+
+    fn mesh_for(&self, shape: AdornShape) -> &GpuMesh {
+        match shape {
+            AdornShape::Sphere | AdornShape::OutlineSphere => &self.sphere,
+            AdornShape::Cylinder => &self.cylinder,
+            AdornShape::Cone => &self.cone,
+            AdornShape::Box => &self.box_mesh,
+            AdornShape::WireBox => &self.wire_box,
+            AdornShape::Pyramid => &self.pyramid,
+        }
+    }
+
+    /// Uploads depth-tested (`!always_on_top`) 3D adornments for one frame,
+    /// partitioning opaque items (drawn pre-refraction with depth writes) from
+    /// translucent/outline items (sorted back-to-front along `blend_axis` and
+    /// interleaved with `blended_depths` starting at `blended_base`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        depth_view: &wgpu::TextureView,
-        display_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
+        sky_sampler: &wgpu::Sampler,
         view_proj: Mat4,
         cam_pos: Vec3,
+        blend_axis: Vec3,
+        lighting: AdornLighting,
         list: &[AdornDraw],
-    ) {
-        if list.is_empty() {
-            return;
+        blended_depths: &[f32],
+        blended_base: u32,
+    ) -> Option<PreparedSceneAdorn> {
+        let mut opaque_idx = Vec::new();
+        let mut blend_items: Vec<(f32, usize)> = Vec::new();
+        for (i, d) in list.iter().enumerate() {
+            if d.always_on_top {
+                continue;
+            }
+            if is_opaque_scene_adorn(d) {
+                opaque_idx.push(i);
+            } else {
+                let depth = (d.xf.pos - cam_pos).dot(blend_axis);
+                blend_items.push((depth, i));
+            }
         }
-        if list.len() > self.inst_cap {
-            self.inst_cap = list.len().next_power_of_two();
-            let old = std::mem::replace(
-                &mut self.insts,
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("adorn3d insts"),
-                    size: (self.inst_cap * std::mem::size_of::<AdornInst>()) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            );
-            #[cfg(target_arch = "wasm32")]
-            old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(old);
+        let total = opaque_idx.len() + blend_items.len();
+        if total == 0 {
+            return None;
         }
-        let light = Vec3::new(0.4, 0.8, 0.5).normalize();
-        let params = Params {
-            view_proj: view_proj.to_cols_array_2d(),
-            light_dir: [light.x, light.y, light.z, 0.0],
-            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
-        };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        // Back-to-front along the scene's transparent sort axis; ties keep source order.
+        blend_items.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-        let inst_data: Vec<AdornInst> = list
-            .iter()
-            .map(|d| {
-                let c0 = d.xf.rot.x_axis;
-                let c1 = d.xf.rot.y_axis;
-                let c2 = d.xf.rot.z_axis;
-                AdornInst {
-                    r0: [c0.x, c0.y, c0.z, d.xf.pos.x],
-                    r1: [c1.x, c1.y, c1.z, d.xf.pos.y],
-                    r2: [c2.x, c2.y, c2.z, d.xf.pos.z],
-                    scale: [d.scale.x, d.scale.y, d.scale.z, if d.always_on_top { 1.0 } else { 0.0 }],
-                    color: d.color,
-                }
-            })
-            .collect();
-        queue.write_buffer(&self.insts, 0, bytemuck::cast_slice(&inst_data));
+        Self::ensure_inst_buf(device, "adorn3d scene insts", &mut self.scene_insts, &mut self.scene_inst_cap, total);
+        let params = Self::build_params(view_proj, cam_pos, lighting);
+        queue.write_buffer(&self.scene_params, 0, bytemuck::bytes_of(&params));
+
+        let mut inst_data = Vec::with_capacity(total);
+        let mut opaque = Vec::with_capacity(opaque_idx.len());
+        for (slot, &i) in opaque_idx.iter().enumerate() {
+            inst_data.push(Self::encode_inst(&list[i]));
+            opaque.push((list[i].shape, slot as u32));
+        }
+        let mut blend = Vec::with_capacity(blend_items.len());
+        let blend_slot_base = opaque_idx.len() as u32;
+        for (offset, &(depth, i)) in blend_items.iter().enumerate() {
+            inst_data.push(Self::encode_inst(&list[i]));
+            let at = blended_base + blended_depths.partition_point(|&d| d >= depth) as u32;
+            blend.push((at, list[i].shape, blend_slot_base + offset as u32));
+        }
+        queue.write_buffer(&self.scene_insts, 0, bytemuck::cast_slice(&inst_data));
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adorn3d"),
+            label: Some("adorn3d scene"),
             layout: &self.layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: self.scene_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sky_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sky_sampler) },
             ],
         });
 
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adorn3d") });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("adorn3d"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: display_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipe);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.set_vertex_buffer(1, self.insts.slice(..));
-            for (idx, item) in list.iter().enumerate() {
-                let mesh = match item.shape {
-                    AdornShape::Sphere => &self.sphere,
-                    AdornShape::Cylinder => &self.cylinder,
-                    AdornShape::Cone => &self.cone,
-                    AdornShape::Box => &self.box_mesh,
-                    AdornShape::Pyramid => &self.pyramid,
-                };
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.indices, 0, idx as u32..(idx as u32 + 1));
-            }
+        Some(PreparedSceneAdorn { bg, opaque, blend })
+    }
+
+    /// Records opaque depth-tested adornments (depth write enabled, no blend)
+    /// into an active scene render pass.
+    pub fn record_opaque(&self, pass: &mut wgpu::RenderPass<'_>, prep: &PreparedSceneAdorn) {
+        if prep.opaque.is_empty() {
+            return;
         }
-        // (after the frame's own commands, in order: render_thread.rs)
-        crate::render_thread::perform(queue, vec![enc], None);
+        pass.set_bind_group(0, &prep.bg, &[]);
+        pass.set_vertex_buffer(1, self.scene_insts.slice(..));
+        let mut cur_line: Option<bool> = None;
+        for &(shape, slot) in &prep.opaque {
+            let is_line = shape == AdornShape::WireBox;
+            if cur_line != Some(is_line) {
+                pass.set_pipeline(if is_line {
+                    &self.scene_line_opaque_pipe
+                } else {
+                    &self.scene_opaque_pipe
+                });
+                cur_line = Some(is_line);
+            }
+            let mesh = self.mesh_for(shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
+        }
+    }
+
+    /// Records a back-to-front slice of translucent/outline depth-tested
+    /// adornments (depth read-only, alpha blended) into an active scene pass.
+    pub fn record_blend(&self, pass: &mut wgpu::RenderPass<'_>, prep: &PreparedSceneAdorn, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        pass.set_bind_group(0, &prep.bg, &[]);
+        pass.set_vertex_buffer(1, self.scene_insts.slice(..));
+        let mut cur_kind: Option<u8> = None;
+        for &(_, shape, slot) in &prep.blend[range] {
+            let kind = match shape {
+                AdornShape::OutlineSphere => 2u8,
+                AdornShape::WireBox => 1u8,
+                _ => 0u8,
+            };
+            if cur_kind != Some(kind) {
+                pass.set_pipeline(match kind {
+                    2 => &self.scene_outline_pipe,
+                    1 => &self.scene_line_pipe,
+                    _ => &self.scene_blend_pipe,
+                });
+                cur_kind = Some(kind);
+            }
+            let mesh = self.mesh_for(shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
+        }
+    }
+
+    /// Encodes always-on-top (`always_on_top == true`) 3D adornments into `enc`
+    /// over the finished display image. Returns `true` if any overlay was drawn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
+        display_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
+        sky_sampler: &wgpu::Sampler,
+        view_proj: Mat4,
+        cam_pos: Vec3,
+        lighting: AdornLighting,
+        list: &[AdornDraw],
+    ) -> bool {
+        let overlay_idx: Vec<usize> = list
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| d.always_on_top.then_some(i))
+            .collect();
+        if overlay_idx.is_empty() {
+            return false;
+        }
+        Self::ensure_inst_buf(
+            device,
+            "adorn3d overlay insts",
+            &mut self.overlay_insts,
+            &mut self.overlay_inst_cap,
+            overlay_idx.len(),
+        );
+        let params = Self::build_params(view_proj, cam_pos, lighting);
+        queue.write_buffer(&self.overlay_params, 0, bytemuck::bytes_of(&params));
+
+        let inst_data: Vec<AdornInst> = overlay_idx.iter().map(|&i| Self::encode_inst(&list[i])).collect();
+        queue.write_buffer(&self.overlay_insts, 0, bytemuck::cast_slice(&inst_data));
+
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("adorn3d overlay"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.overlay_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sky_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sky_sampler) },
+            ],
+        });
+
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("adorn3d overlay"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: display_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut cur_kind: Option<u8> = None;
+        pass.set_bind_group(0, &bg, &[]);
+        pass.set_vertex_buffer(1, self.overlay_insts.slice(..));
+        for (slot, &i) in overlay_idx.iter().enumerate() {
+            let kind = match list[i].shape {
+                AdornShape::OutlineSphere => 2u8,
+                AdornShape::WireBox => 1u8,
+                _ => 0u8,
+            };
+            if cur_kind != Some(kind) {
+                pass.set_pipeline(match kind {
+                    2 => &self.overlay_outline_pipe,
+                    1 => &self.overlay_line_pipe,
+                    _ => &self.overlay_pipe,
+                });
+                cur_kind = Some(kind);
+            }
+            let mesh = self.mesh_for(list[i].shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot as u32..(slot as u32 + 1));
+        }
+        true
+    }
+
+    /// Draws always-on-top (`always_on_top == true`) 3D adornments over the finished display image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        display_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
+        sky_sampler: &wgpu::Sampler,
+        view_proj: Mat4,
+        cam_pos: Vec3,
+        lighting: AdornLighting,
+        list: &[AdornDraw],
+    ) {
+        if !list.iter().any(|d| d.always_on_top) {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adorn3d overlay") });
+        if self.encode_overlay(device, queue, &mut enc, display_view, sky_view, sky_sampler, view_proj, cam_pos, lighting, list) {
+            // (after the frame's own commands, in order: render_thread.rs)
+            crate::render_thread::perform(queue, vec![enc], None);
+        }
     }
 }
 
@@ -1833,4 +2422,208 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn outline_sphere_shell_solid_below_unit_radius_and_hollow_above() {
+        let keep_outline_pixel = |r_out: f32, impact_param: f32| -> bool {
+            let center = Vec3::new(0.0, 0.0, -10.0);
+            let rd = Vec3::new(impact_param, 0.0, -10.0).normalize();
+            let dist = center.length();
+            let rel_pos = rd * (dist - (r_out * r_out - impact_param * impact_param).max(0.0).sqrt());
+            let oc = rel_pos - center;
+            let r_in = (r_out - rustudio_core::mech::SELECTION_SPHERE_OUTLINE_SHELL).max(0.0);
+            let b = 2.0 * oc.dot(rd);
+            let c = oc.dot(oc);
+            let b2 = b * b;
+            b2 >= 4.0 * (c - r_out * r_out) && b2 <= 4.0 * (c - r_in * r_in)
+        };
+
+        // r = 0.5 -> r_out = 0.7 <= 1.0 -> r_in = 0.0 -> solid across the entire front disc.
+        assert!(keep_outline_pixel(0.7, 0.0));
+        assert!(keep_outline_pixel(0.7, 0.5));
+        assert!(keep_outline_pixel(0.7, 0.65));
+
+        // r = 2.0 -> r_out = 2.2 > 1.0 -> r_in = 1.2 -> hollow center, solid outer rim.
+        assert!(!keep_outline_pixel(2.2, 0.0));
+        assert!(!keep_outline_pixel(2.2, 1.0));
+        assert!(keep_outline_pixel(2.2, 1.8));
+    }
+
+    #[test]
+    fn adorn_tonemap_matches_selection_and_outline_colors() {
+        let tm = |x: f32| -> u8 {
+            let y = x.max(0.0);
+            let mapped = (y * (0.3 * y + 0.4) / (y * (0.3 * y + 0.38) + 0.12)).clamp(0.0, 1.0);
+            (mapped * 255.0).round() as u8
+        };
+        let bright_blue = [13.0f32 / 255.0, 105.0 / 255.0, 172.0 / 255.0];
+        let unlit = bright_blue.map(|c| tm(c * c));
+        let outline = bright_blue.map(|c| tm(4.0 * c * c));
+        // Unlit SelectionBox / SelectionSphere surface stays saturated blue instead of 55% dimmed navy.
+        assert_eq!(unlit, [2, 101, 175]);
+        // SelectionSphere outline resolves 4 * c^2 before tone mapping into bright cyan.
+        assert_eq!(outline, [9, 202, 243]);
+    }
+
+    #[test]
+    fn adorn_sphere_mesh_has_outward_winding_and_polar_circumradius() {
+        let (verts, idxs) = build_sphere_mesh();
+        assert!(!verts.is_empty() && idxs.len() % 3 == 0);
+        let want_r = rustudio_core::mech::ADORN_SPHERE_VERTEX_SCALE;
+        for v in &verts {
+            let r = Vec3::from_array(v.pos).length();
+            assert!((r - want_r).abs() < 1e-5, "vertex radius {r} != {want_r}");
+            let n = Vec3::from_array(v.normal).length();
+            assert!((n - 1.0).abs() < 1e-5, "normal length {n} != 1");
+        }
+        // First vertex is the +Z pole; every non-degenerate triangle faces outward (CCW).
+        assert!((verts[0].pos[2] - want_r).abs() < 1e-5);
+        for tri in idxs.chunks_exact(3) {
+            let p0 = Vec3::from_array(verts[tri[0] as usize].pos);
+            let p1 = Vec3::from_array(verts[tri[1] as usize].pos);
+            let p2 = Vec3::from_array(verts[tri[2] as usize].pos);
+            let cross = (p1 - p0).cross(p2 - p0);
+            if cross.length_squared() > 1e-10 {
+                assert!(cross.dot(p0 + p1 + p2) > 0.0, "inward triangle winding");
+            }
+        }
+    }
+
+    #[test]
+    fn adorn_fog_lifts_selection_and_surface_colors_under_atmosphere() {
+        let tm = |x: f32| -> u8 {
+            let y = x.max(0.0);
+            let mapped = (y * (0.3 * y + 0.4) / (y * (0.3 * y + 0.38) + 0.12)).clamp(0.0, 1.0);
+            (mapped * 255.0).round() as u8
+        };
+        let bright_blue = [13.0f32 / 255.0, 105.0 / 255.0, 172.0 / 255.0];
+        let haze = [0.35f32, 0.40, 0.50];
+        let vis = 0.985f32;
+        let fogged: [u8; 3] = [0, 1, 2].map(|i| {
+            let lin = bright_blue[i] * bright_blue[i];
+            tm(haze[i] + (lin - haze[i]) * vis)
+        });
+        assert_eq!(fogged[0], 7);
+        assert_eq!(fogged[2], 175);
+    }
+
+    #[test]
+    fn adorn_shader_validates_for_wgsl_spirv_hlsl_and_gles() {
+        let variants = [
+            ("wgsl", SHADER_BODY.to_string(), false),
+            ("gl", crate::gpu_caps::gl_shader(SHADER_BODY), true),
+        ];
+        for (label, src, is_gl) in variants {
+            let module = wgpu::naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed for {label}: {}", e.emit_to_string(&src)));
+            let info = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {label}: {e:?}"));
+
+            let has_adorn_fog = module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("adorn_fog"));
+            assert!(has_adorn_fog, "missing adorn_fog function in {label}");
+
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                if !is_gl {
+                    wgpu::naga::back::spv::write_vec(
+                        &module,
+                        &info,
+                        &wgpu::naga::back::spv::Options::default(),
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("SPIR-V codegen failed for {label}: {e:?}"));
+
+                    let mut hlsl = String::new();
+                    wgpu::naga::back::hlsl::Writer::new(
+                        &mut hlsl,
+                        &wgpu::naga::back::hlsl::Options::default(),
+                        &wgpu::naga::back::hlsl::PipelineOptions::default(),
+                    )
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("HLSL codegen failed for {label}: {e:?}"));
+                    assert!(!hlsl.is_empty());
+                } else {
+                    for gles_ver in [300u16, 320u16] {
+                        for (stage, ep) in [
+                            (wgpu::naga::ShaderStage::Vertex, "vs_main"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_scene"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_overlay"),
+                            (wgpu::naga::ShaderStage::Vertex, "vs_outline"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_outline_scene"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_outline_overlay"),
+                        ] {
+                            let mut glsl = String::new();
+                            let opts = wgpu::naga::back::glsl::Options {
+                                version: wgpu::naga::back::glsl::Version::new_gles(gles_ver),
+                                ..Default::default()
+                            };
+                            let pipe = wgpu::naga::back::glsl::PipelineOptions {
+                                shader_stage: stage,
+                                entry_point: ep.to_string(),
+                                multiview: None,
+                            };
+                            let mut writer = wgpu::naga::back::glsl::Writer::new(
+                                &mut glsl,
+                                &module,
+                                &info,
+                                &opts,
+                                &pipe,
+                                wgpu::naga::proc::BoundsCheckPolicies::default(),
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!("GLSL ES {gles_ver} writer init failed for {label}/{ep}: {e:?}")
+                            });
+                            writer.write().unwrap_or_else(|e| {
+                                panic!("GLSL ES {gles_ver} codegen failed for {label}/{ep}: {e:?}")
+                            });
+                            assert!(!glsl.is_empty());
+                            if stage == wgpu::naga::ShaderStage::Fragment {
+                                for line in glsl.lines() {
+                                    assert!(
+                                        !line.trim().starts_with("invariant "),
+                                        "fragment shader {ep} emitted illegal GLES {gles_ver} invariant: {line}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = &info;
+        }
+    }
+
+    #[test]
+    fn adorn_lighting_default_disables_fog_mode() {
+        let params = AdornPass::build_params(Mat4::IDENTITY, Vec3::ZERO, AdornLighting::default());
+        assert!(params.fog[2] <= 0.5, "default AdornLighting must disable fog (got fog.z={})", params.fog[2]);
+        assert!(params.fog_color[3] <= 0.5, "default AdornLighting must disable sky env fog");
+    }
+
+    #[test]
+    fn opaque_scene_adorn_classification_includes_wirebox_and_excludes_outline_and_translucent() {
+        let base = AdornDraw {
+            xf: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            scale: Vec3::ONE,
+            shape: AdornShape::Box,
+            color: [0.0, 0.0, 0.0, 1.0],
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+        assert!(is_opaque_scene_adorn(&base));
+        assert!(is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::WireBox, ..base }));
+        assert!(is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::Sphere, ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::OutlineSphere, ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { color: [0.0, 0.0, 0.0, 0.5], ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::WireBox, color: [0.0, 0.0, 0.0, 0.5], ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { always_on_top: true, ..base }));
+    }
 }
+

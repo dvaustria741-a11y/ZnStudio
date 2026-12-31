@@ -379,15 +379,25 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
     }
     // `{|}` / `function()|end`: the closer goes one line further down.
     let rest = &text[at..le];
-    let split = {
+    let lead_frame = {
         let mut stack = scan(text, at);
-        leading_closers(&mut stack, rest).is_some_and(|f| f.line == ls)
+        leading_closers(&mut stack, rest)
+    };
+    let split = lead_frame.is_some_and(|f| f.line == ls);
+    let auto_closer = if cfg.auto_close_blocks
+        && (split
+            || rest.trim().is_empty()
+            || rest.chars().all(|c| matches!(c, ')' | ']' | '}' | ',' | ' ' | '\t')))
+    {
+        super::edit_ops::auto_close_block_keyword(text, at)
+    } else {
+        None
     };
     let mut probe = String::with_capacity(text.len() + 2);
     probe.push_str(&text[..at]);
     probe.push_str(nl);
     let new_ls = probe.len();
-    if !split {
+    if !split && auto_closer.is_none() {
         probe.push_str(&text[at..]);
     } else {
         probe.push_str(&text[le..]);
@@ -396,23 +406,46 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
     let mut insert = format!("{nl}{indent}");
     let cursor_in_insert = insert.len();
     if split {
+        // `Connect(function()|)`: the split moves the `)` down, but the
+        // function block still needs its `end` before it. Decide that
+        // first so the outer indent is probed for the `end)` line.
         let mut probe2 = String::with_capacity(text.len() + 2 * nl.len() + indent.len());
         probe2.push_str(&text[..at]);
         probe2.push_str(nl);
         probe2.push_str(&indent);
         probe2.push_str(nl);
         let ls2 = probe2.len();
+        if let Some(kw) = auto_closer {
+            probe2.push_str(kw);
+        }
         probe2.push_str(&text[at..]);
-        let outer = indent_for_line(&probe2, ls2, cfg).unwrap_or_default();
+        // The split line lines up with the line that opened the outermost
+        // frame it closes (`end)` under `Connect(`, at the statement's own
+        // indent); counting leftover same-line frames would indent it once
+        // per opener still open on that line.
+        let outer = if cfg.rule == Rule::Off {
+            String::new()
+        } else {
+            let content = ls2 + leading_ws(&probe2, ls2).len();
+            let mut st = scan(&probe2, ls2);
+            match leading_closers(&mut st, &probe2[content..line_end(&probe2, ls2)]) {
+                Some(f) => leading_ws(&probe2, f.line).to_string(),
+                None => indent_for_line(&probe2, ls2, cfg).unwrap_or_default(),
+            }
+        };
         insert.push_str(nl);
         insert.push_str(&outer);
-    } else if cfg.auto_close_blocks && rest.trim().is_empty() {
-        if let Some(closer) = super::edit_ops::auto_close_block_keyword(text, at) {
-            let outer = leading_ws(text, ls).to_string();
-            insert.push_str(nl);
-            insert.push_str(&outer);
-            insert.push_str(closer);
+        if let Some(kw) = auto_closer {
+            insert.push_str(kw);
         }
+    } else if let Some(closer) = auto_closer {
+        let outer = lead_frame.map_or_else(
+            || leading_ws(text, ls).to_string(),
+            |f| leading_ws(text, f.line).to_string(),
+        );
+        insert.push_str(nl);
+        insert.push_str(&outer);
+        insert.push_str(closer);
     }
     text.insert_str(at, &insert);
     let mut cursor = at + cursor_in_insert;
@@ -471,6 +504,10 @@ fn char_of(text: &str, byte: usize) -> usize {
 /// Whether an event could edit the text or move the cursor.
 fn edits(ev: &Event) -> bool {
     match ev {
+        // Printable key presses precede Event::Text; only the latter edits the buffer.
+        Event::Key { key, modifiers: m, .. }
+            if !m.ctrl && !m.command && !m.alt && !m.mac_cmd
+                && (key.symbol_or_name().len() == 1 || *key == Key::Quote) => false,
         Event::Key { pressed: true, .. }
         | Event::Text(_)
         | Event::Paste(_)
@@ -515,6 +552,23 @@ pub fn handle_keys_with_pairs(
     pairs_cfg: &super::pairs::Cfg,
 ) -> bool {
     if cfg.rule == Rule::Off && !cfg.spaces && !pairs_cfg.any_enabled() {
+        return false;
+    }
+    // UIKit can select the preceding character and send Backspace together.
+    // TextEdit applies native commands before key events. If we consume the
+    // key here, it deletes at the old caret and the queued range then selects
+    // the *next* character. Leave that entire batch to the widget.
+    use egui::widgets::text_edit::{RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY};
+    let pending_native_edit = ctx.data(|data| {
+        data.get_temp::<Vec<RustudioNativeTextCommand>>(egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY))
+            .is_some_and(|commands| commands.iter().any(|cmd| match cmd {
+                RustudioNativeTextCommand::SetSelection { widget_id_raw, .. }
+                | RustudioNativeTextCommand::ReplaceRange { widget_id_raw, .. } => {
+                    *widget_id_raw == 0 || *widget_id_raw == id.value()
+                }
+            }))
+    });
+    if pending_native_edit {
         return false;
     }
     let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return false };
@@ -786,6 +840,47 @@ mod tests {
     }
 
     #[test]
+    fn ios_backspace_preserves_the_code_after_the_caret() {
+        use egui::widgets::text_edit::{RustudioNativeTextCommand, RUSTUDIO_NATIVE_TEXT_CMDS_KEY};
+
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("ios_script");
+        let mut text = "local module = {}\n-- 😀\nyo hi\nreturn module".to_owned();
+        let prefix = "local module = {}\n-- 😀\n";
+        let caret = prefix.chars().count() + 5;
+        let frame = |text: &mut String, native, events| {
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY), vec![native]));
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                handle_keys(ui.ctx(), id, text, &ABS);
+                ui.add(egui::TextEdit::multiline(text).id(id).code_editor().lock_focus(true));
+            });
+            out.textures_delta.clear();
+            egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap().as_sorted_char_range()
+        };
+        let select = |start_char, end_char| RustudioNativeTextCommand::SetSelection {
+            widget_id_raw: id.value(), start_char, end_char,
+        };
+        ctx.memory_mut(|m| m.request_focus(id));
+        frame(&mut text, select(caret, caret), vec![]);
+        // UIKit selects the preceding character and sends deleteBackward in one frame.
+        for end in (caret - 4..=caret).rev() {
+            let range = frame(&mut text, select(end - 1, end), vec![Event::Key {
+                key: Key::Backspace, physical_key: Some(Key::Backspace), pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            assert_eq!(range.start.0..range.end.0, end - 1..end - 1);
+            assert!(text.ends_with("\nreturn module"));
+        }
+        assert_eq!(text, format!("{prefix}\nreturn module"));
+        let start = prefix.chars().count();
+        let range = frame(&mut text, RustudioNativeTextCommand::ReplaceRange {
+            widget_id_raw: id.value(), start_char: start, end_char: start, text: "local".into(),
+        }, vec![Event::Text(" ".into())]);
+        assert_eq!(text, format!("{prefix}local \nreturn module"));
+        assert_eq!(range.start.0..range.end.0, start + 6..start + 6);
+    }
+
+    #[test]
     fn mid_line_selection_and_split() {
         // The rest of the line moves down to the new indent.
         assert_eq!(press_enter("function f()\n\tlocal a = 1|   local b = 2\nend", &ABS), "function f()\n\tlocal a = 1\n\t|local b = 2\nend");
@@ -953,13 +1048,36 @@ mod tests {
             "function f()\n\tfor i, g in pairs(workspace:GetChildren()) do\n\t\t|\n\tend\n\tif a then\n\t\tif b then\n\t\t\tx()\n\t\tend\n\tend\nend"
         );
         // Multiline condition ending with `and` or trailing comment does not auto-append `then`.
+        assert_eq!(press_enter("if a and|", &auto), "if a and\n|");
+        assert_eq!(press_enter("if a -- note|", &auto), "if a -- note\n|");
+    }
+
+    #[test]
+    fn enter_inserts_end_before_existing_closing_paren() {
+        let auto = Cfg { auto_close_blocks: true, ..ABS };
+        // The reported case: bracket auto-close already put the `)` after
+        // the cursor; Enter must add `end` before it, not just split it down.
         assert_eq!(
-            press_enter("if a and|", &auto),
-            "if a and\n|"
+            press_enter("foo:Connect(function()|)", &auto),
+            "foo:Connect(function()\n\t|\nend)"
         );
+        // An `end` already after the cursor is moved down, not duplicated.
         assert_eq!(
-            press_enter("if a -- note|", &auto),
-            "if a -- note\n|"
+            press_enter("foo:Connect(function()|end)", &auto),
+            "foo:Connect(function()\n\t|\nend)"
+        );
+        // The call opened on an earlier line: `end` aligns with its line.
+        assert_eq!(
+            press_enter("foo:Connect(\n\tfunction()|)", &auto),
+            "foo:Connect(\n\tfunction()\n\t\t|\nend)"
+        );
+        // Braces get no spurious `end`.
+        assert_eq!(press_enter("local t = {|}", &auto), "local t = {\n\t|\n}");
+        // With auto-close off, the `)` splits down alone (now at the
+        // statement's indent like the `end)` line above).
+        assert_eq!(
+            press_enter("foo:Connect(function()|)", &ABS),
+            "foo:Connect(function()\n\t|\n)"
         );
     }
 }

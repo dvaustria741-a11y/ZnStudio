@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ahash::HashSet;
 use tracing::{info, warn};
@@ -141,6 +141,13 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
+    /// rustudio: frame callbacks requested and not yet done, and how many
+    /// may be: redraws are held while that many are out (1 upstream; 0 means
+    /// unthrottled probe mode while the compositor keeps answering callbacks).
+    frame_callbacks_in_flight: u8,
+    max_frame_callbacks_in_flight: u8,
+    frame_callback_sent_at: Option<Instant>,
+
     viewport: Option<WpViewport>,
     fractional_scale: Option<WpFractionalScaleV1>,
     blur: Option<OrgKdeKwinBlur>,
@@ -196,6 +203,9 @@ impl WindowState {
             fractional_scale,
             frame: None,
             frame_callback_state: FrameCallbackState::None,
+            frame_callbacks_in_flight: 0,
+            max_frame_callbacks_in_flight: 1,
+            frame_callback_sent_at: None,
             seat_focus: Default::default(),
             has_pending_move: None,
             ime_allowed: false,
@@ -236,12 +246,37 @@ impl WindowState {
 
     /// Get the current state of the frame callback.
     pub fn frame_callback_state(&self) -> FrameCallbackState {
+        if self.max_frame_callbacks_in_flight == 0 {
+            const PROBE_FRAME_CALLBACK_STALL: Duration = Duration::from_millis(200);
+            if self.frame_callbacks_in_flight > 0
+                && self
+                    .frame_callback_sent_at
+                    .is_some_and(|sent| sent.elapsed() >= PROBE_FRAME_CALLBACK_STALL)
+            {
+                return FrameCallbackState::Requested;
+            }
+            return match self.frame_callback_state {
+                FrameCallbackState::Requested => FrameCallbackState::None,
+                other => other,
+            };
+        }
         self.frame_callback_state
     }
 
-    /// The frame callback was received, but not yet sent to the user.
+    /// A frame callback was received; redraws are sent to the user again once
+    /// fewer than the allowed callbacks are in flight.
     pub fn frame_callback_received(&mut self) {
-        self.frame_callback_state = FrameCallbackState::Received;
+        self.frame_callbacks_in_flight = self.frame_callbacks_in_flight.saturating_sub(1);
+        if self.frame_callbacks_in_flight == 0 {
+            self.frame_callback_sent_at = None;
+        } else {
+            self.frame_callback_sent_at = Some(Instant::now());
+        }
+        if self.max_frame_callbacks_in_flight == 0
+            || self.frame_callbacks_in_flight < self.max_frame_callbacks_in_flight
+        {
+            self.frame_callback_state = FrameCallbackState::Received;
+        }
     }
 
     /// Reset the frame callbacks state.
@@ -249,15 +284,48 @@ impl WindowState {
         self.frame_callback_state = FrameCallbackState::None;
     }
 
-    /// Request a frame callback if we don't have one for this window in flight.
+    /// Request a frame callback unless the allowed number are in flight.
     pub fn request_frame_callback(&mut self) {
-        let surface = self.window.wl_surface();
-        match self.frame_callback_state {
-            FrameCallbackState::None | FrameCallbackState::Received => {
-                self.frame_callback_state = FrameCallbackState::Requested;
+        if self.max_frame_callbacks_in_flight == 0 {
+            // Probe mode: keep at most one `wl_surface.frame` in flight so we
+            // still notice when the compositor stops showing the surface
+            // (hidden workspace / minimized) without holding redraws to vblank.
+            if self.frame_callbacks_in_flight == 0 {
+                self.frame_callbacks_in_flight = 1;
+                self.frame_callback_sent_at = Some(Instant::now());
+                let surface = self.window.wl_surface();
                 surface.frame(&self.queue_handle, surface.clone());
-            },
-            FrameCallbackState::Requested => (),
+            }
+            return;
+        }
+        if self.frame_callbacks_in_flight < self.max_frame_callbacks_in_flight {
+            if self.frame_callbacks_in_flight == 0 {
+                self.frame_callback_sent_at = Some(Instant::now());
+            }
+            self.frame_callbacks_in_flight += 1;
+            let surface = self.window.wl_surface();
+            surface.frame(&self.queue_handle, surface.clone());
+        }
+        if self.frame_callbacks_in_flight >= self.max_frame_callbacks_in_flight {
+            self.frame_callback_state = FrameCallbackState::Requested;
+        }
+    }
+
+    /// rustudio: how many frame callbacks may be in flight before redraws are
+    /// held. With 2, a frame can begin before the compositor has shown the one
+    /// before it. With 0, redraws are not throttled to vblank while the
+    /// compositor keeps answering callbacks (pauses once a probe callback goes
+    /// unanswered so hidden windows still stop redrawing).
+    pub fn set_max_frame_callbacks_in_flight(&mut self, frames: u8) {
+        self.max_frame_callbacks_in_flight = frames;
+        if frames == 0 {
+            if self.frame_callback_state == FrameCallbackState::Requested {
+                self.frame_callback_state = FrameCallbackState::Received;
+            }
+        } else if self.frame_callbacks_in_flight >= self.max_frame_callbacks_in_flight {
+            self.frame_callback_state = FrameCallbackState::Requested;
+        } else if self.frame_callback_state == FrameCallbackState::Requested {
+            self.frame_callback_state = FrameCallbackState::Received;
         }
     }
 
@@ -619,16 +687,20 @@ impl WindowState {
 
     /// Pointer has left the top-level.
     pub fn pointer_left(&mut self, removed: Weak<ThemedPointer<WinitPointerData>>) {
-        let mut new_pointers = Vec::new();
-        for pointer in self.pointers.drain(..) {
-            if let Some(pointer) = pointer.upgrade() {
-                if pointer.pointer() != removed.upgrade().unwrap().pointer() {
-                    new_pointers.push(Arc::downgrade(&pointer));
-                }
+        // rustudio: a persistent constraint outlives pointer leave. Destroy it
+        // before losing the pointer, even if keyboard focus leaves later.
+        if let Some(pointer) = removed.upgrade() {
+            let data = pointer.pointer().winit_data();
+            match self.cursor_grab_mode.current_grab_mode {
+                CursorGrabMode::Locked => data.unlock_pointer(),
+                CursorGrabMode::Confined => data.unconfine_pointer(),
+                CursorGrabMode::None => (),
             }
         }
-
-        self.pointers = new_pointers;
+        self.pointers.retain(|p| !p.ptr_eq(&removed) && p.strong_count() != 0);
+        if self.pointers.is_empty() {
+            self.cursor_grab_mode.current_grab_mode = CursorGrabMode::None;
+        }
     }
 
     /// Refresh the decorations frame if it's present returning whether the client should redraw.
@@ -859,6 +931,8 @@ impl WindowState {
 
     /// Set the cursor grabbing state on the top-level.
     pub fn set_cursor_grab(&mut self, mode: CursorGrabMode) -> Result<(), ExternalError> {
+        // rustudio: a late Play frame must not arm a grab on a background window.
+        let mode = if self.has_focus() { mode } else { CursorGrabMode::None };
         if self.cursor_grab_mode.user_grab_mode == mode {
             return Ok(());
         }
@@ -962,6 +1036,7 @@ impl WindowState {
 
     /// Set the visibility state of the cursor.
     pub fn set_cursor_visible(&mut self, cursor_visible: bool) {
+        let cursor_visible = cursor_visible || !self.has_focus();
         self.cursor_visible = cursor_visible;
 
         if self.cursor_visible {
@@ -1012,7 +1087,13 @@ impl WindowState {
     /// Remove seat focus from the window.
     #[inline]
     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
-        self.seat_focus.remove(seat);
+        // rustudio: a hidden window may not get another redraw to release the mouse.
+        if self.seat_focus.remove(seat) && !self.has_focus() {
+            let _ = self.set_cursor_grab(CursorGrabMode::None);
+            if !self.cursor_visible {
+                self.set_cursor_visible(true);
+            }
+        }
     }
 
     /// Returns `true` if the requested state was applied.
@@ -1149,6 +1230,10 @@ impl WindowState {
 
 impl Drop for WindowState {
     fn drop(&mut self) {
+        // rustudio: closing a grabbed window can skip pointer leave. The seat's
+        // pointer survives the surface and must be free to lock the next window.
+        let _ = self.set_cursor_grab(CursorGrabMode::None);
+
         if let Some(blur) = self.blur.take() {
             blur.release();
         }

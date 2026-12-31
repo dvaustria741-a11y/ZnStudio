@@ -177,6 +177,7 @@ impl GlyphCacheKey {
         metrics: &StyledMetrics,
         bin: SubpixelBin,
         outline: Option<GlyphOutline>,
+        blur: f32,
     ) -> Self {
         let StyledMetrics {
             pixels_per_point,
@@ -199,11 +200,109 @@ impl GlyphCacheKey {
             bin,
             location_hash,
             outline,
+            blur.to_bits(),
         )))
     }
 }
 
 // ----------------------------------------------------------------------------
+
+/// rustudio: how many standard deviations of [`TextFormat::blur`] are kept
+/// around a glyph (0.3% of a Gaussian lies further out).
+const BLUR_REACH: f64 = 3.0;
+
+/// rustudio: puts `path` (device px, y down) blurred by a Gaussian of standard
+/// deviation `sigma` px in the atlas. A blur holds no detail finer than its
+/// sigma, so a wide one is stored at a fraction of the resolution (sigma 2 to
+/// 4 texels) and stretched when drawn: it costs less atlas than the glyph.
+fn allocate_blurred_path(
+    atlas: &mut TextureAtlas,
+    metrics: &StyledMetrics,
+    path: &kurbo::BezPath,
+    sigma: f32,
+) -> Option<GlyphAllocation> {
+    let ink = path.control_box();
+    if path.elements().is_empty() || !sigma.is_finite() {
+        return None;
+    }
+    // Device px per texel.
+    let step = (f64::from(sigma) / 2.0).floor().max(1.0);
+    let reach = (f64::from(sigma) * BLUR_REACH).ceil() + step;
+    let bounds = ink.inflate(reach, reach).expand();
+    let (w, h) = (
+        (bounds.width() / step).ceil(),
+        (bounds.height() / step).ceil(),
+    );
+    if !(w <= atlas.size()[0] as f64 && h <= atlas.max_height_px() as f64) {
+        return None;
+    }
+    let (width, height) = (w as usize, h as usize);
+    let mut ctx = vello_cpu::RenderContext::new(width as u16, height as u16);
+    ctx.set_transform(
+        kurbo::Affine::scale(1.0 / step) * kurbo::Affine::translate((-bounds.x0, -bounds.y0)),
+    );
+    ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
+    ctx.fill_path(path);
+    let mut dest = vello_cpu::Pixmap::new(width as u16, height as u16);
+    ctx.render(&mut dest, &mut vello_cpu::Resources::new());
+    let coverage: Vec<f32> = dest
+        .data_as_u8_slice()
+        .chunks_exact(4)
+        .map(|p| f32::from(p[3]))
+        .collect();
+
+    // Coverage averaged over a texel, then stretched linearly, already blurs
+    // by 1/12 + 1/6 texel² of variance.
+    let texels = sigma / step as f32;
+    let variance = if step > 1.0 {
+        texels * texels - 0.25
+    } else {
+        texels * texels
+    };
+    let radius = (variance.sqrt() * BLUR_REACH as f32).ceil() as usize;
+    let mut kernel: Vec<f32> = (0..=radius)
+        .map(|i| (-((i * i) as f32) / (2.0 * variance)).exp())
+        .collect();
+    let total = kernel[0] + 2.0 * kernel[1..].iter().sum::<f32>();
+    kernel.iter_mut().for_each(|k| *k /= total);
+    // One axis: `n` samples `stride` apart from `start`.
+    let blur_line = |src: &[f32], dst: &mut [f32], start: usize, stride: usize, n: usize| {
+        for i in 0..n {
+            let mut sum = src[start + i * stride] * kernel[0];
+            for (d, k) in kernel.iter().enumerate().skip(1) {
+                if i >= d {
+                    sum += src[start + (i - d) * stride] * k;
+                }
+                if i + d < n {
+                    sum += src[start + (i + d) * stride] * k;
+                }
+            }
+            dst[start + i * stride] = sum;
+        }
+    };
+    let mut rows = vec![0.0; coverage.len()];
+    (0..height).for_each(|y| blur_line(&coverage, &mut rows, y * width, 1, width));
+    let mut both = vec![0.0; coverage.len()];
+    (0..width).for_each(|x| blur_line(&rows, &mut both, x, width, height));
+
+    // (no `color_transfer_function`: it sharpens the edge of plain text)
+    let (at, image) = atlas.allocate((width, height));
+    for (i, a) in both.iter().enumerate() {
+        let a = a.round() as u8;
+        image[(at.0 + i % width, at.1 + i / width)] = Color32::from_rgba_premultiplied(a, a, a, a);
+    }
+    let ppp = metrics.pixels_per_point;
+    Some(GlyphAllocation {
+        uv_rect: UvRect {
+            offset: vec2(bounds.x0 as f32, bounds.y0 as f32) / ppp
+                + metrics.y_offset_in_points * Vec2::Y,
+            size: vec2(width as f32, height as f32) * step as f32 / ppp,
+            min: [at.0 as u16, at.1 as u16],
+            max: [(at.0 + width) as u16, (at.1 + height) as u16],
+            is_color: false,
+        },
+    })
+}
 
 struct DependentFontData<'a> {
     skrifa: skrifa::FontRef<'a>,
@@ -237,6 +336,7 @@ impl FontCell {
         location: skrifa::instance::LocationRef<'_>,
         hinting_target: skrifa::outline::Target,
         outline: Option<GlyphOutline>,
+        blur: f32,
     ) -> Option<GlyphAllocation> {
         debug_assert!(
             glyph_id != skrifa::GlyphId::NOTDEF,
@@ -247,6 +347,7 @@ impl FontCell {
         // in full RGBA color directly into the atlas without applying the monochrome
         // color_transfer_function.
         if outline.is_none()
+            && blur <= 0.0
             && let Some(alloc) =
                 self.allocate_color_glyph_uncached(atlas, metrics, glyph_id, bin, location)
         {
@@ -303,6 +404,9 @@ impl FontCell {
             }
             let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(2.0);
             path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
+        }
+        if blur > 0.0 {
+            return allocate_blurred_path(atlas, metrics, &path, blur * metrics.pixels_per_point);
         }
         let bounds = path.control_box().expand();
         let max_w = atlas.size()[0];
@@ -586,6 +690,9 @@ pub struct FontFace {
     /// Variable fonts can vary advance widths per axis (HVAR table), so this
     /// must be re-keyed per resolved [`skrifa::instance::Location`].
     advance_width_cache: ahash::HashMap<(char, LocationHash), OrderedFloat<f32>>,
+    /// rustudio: `(glyph id, LocationHash) → hmtx advance in font units`
+    /// (`FontFace::nominal_advance`).
+    nominal_advance_cache: ahash::HashMap<(u32, LocationHash), i32>,
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
     /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
     glyph_alloc_atlas_gen: u64,
@@ -683,6 +790,7 @@ impl FontFace {
             shape_plans: Default::default(),
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
+            nominal_advance_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
             glyph_alloc_atlas_gen: 0,
         })
@@ -857,12 +965,22 @@ impl FontFace {
         self.row_height_per_em
     }
 
-    /// rustudio: FreeType 16.16 `y_scale` matching Studio's `FontSubsystem::setSize`
-    /// (`FT_SIZE_REQUEST_TYPE_REAL_DIM` with `hhea` metrics, `trunc(text_size) + 1`,
-    /// and `lineGap` compensation).
+    /// rustudio: the whole device-pixel size Studio lays text of `text_size`
+    /// logical px out at on a display of `pixels_per_point` (Roblox floors
+    /// the UIScale'd TextSize times the device scale: 14 at 1.5 is 21 px,
+    /// 9 at 1.5 is 13; the GUI walk hands over that size taken back to
+    /// logical px, `gui_walk.rs device_text_size`). At least 1.
     #[inline]
-    pub(crate) fn studio_y_scale(&self, text_size: f32) -> i64 {
-        let ts_int = (text_size as i32).max(1) as i64;
+    pub(crate) fn studio_pixel_size(text_size: f32, pixels_per_point: f32) -> i64 {
+        ((text_size * pixels_per_point + 1e-3).floor() as i64).max(1)
+    }
+
+    /// rustudio: FreeType 16.16 `y_scale` matching Studio's `FontSubsystem::setSize`
+    /// (`FT_SIZE_REQUEST_TYPE_REAL_DIM` with `hhea` metrics, the whole pixel
+    /// size `studio_pixel_size` + 1, and `lineGap` compensation).
+    #[inline]
+    pub(crate) fn studio_y_scale(&self, text_size: f32, pixels_per_point: f32) -> i64 {
+        let ts_int = Self::studio_pixel_size(text_size, pixels_per_point);
         let req_h_base = (ts_int + 1) << 6;
         let h_ad = self.hhea_asc_desc as i64;
         let h_tot = self.hhea_height as i64;
@@ -880,17 +998,18 @@ impl FontFace {
     }
 
     /// rustudio: effective em size in logical points for rasterizing glyphs at
-    /// Studio's `text_size` (derived from `studio_y_scale`).
+    /// Studio's `text_size` (derived from `studio_y_scale`, in device px, over
+    /// `pixels_per_point`).
     #[inline]
-    pub(crate) fn studio_em_size(&self, text_size: f32) -> f32 {
-        let y_scale = self.studio_y_scale(text_size);
+    pub(crate) fn studio_em_size(&self, text_size: f32, pixels_per_point: f32) -> f32 {
+        let y_scale = self.studio_y_scale(text_size, pixels_per_point);
         let em_26_6 = ((self.units_per_em as i64) * y_scale + 0x8000) >> 16;
-        ((em_26_6 as f32) / 64.0).max(1.0)
+        ((em_26_6 as f32) / 64.0).max(1.0) / pixels_per_point
     }
 
-    /// rustudio: convert a HarfBuzz/font-unit horizontal advance to whole logical
+    /// rustudio: convert a HarfBuzz/font-unit horizontal advance to whole device
     /// pixels using FreeType's `FT_MulFix` (to 26.6) and Studio's `(adv + 32) >> 6`
-    /// rounding.
+    /// rounding (`y_scale` from `studio_y_scale`, so already in device px).
     #[inline]
     pub(crate) fn studio_advance_px(unscaled: i32, y_scale: i64) -> f32 {
         let u = unscaled as i64;
@@ -900,6 +1019,31 @@ impl FontFace {
             -((-u * y_scale + 0x8000) >> 16)
         };
         ((adv_26_6 + 32) >> 6) as f32
+    }
+
+    /// rustudio: a glyph's `hmtx` advance (with HVAR at `metrics`' location)
+    /// in font units, for [`crate::text::StudioGlyph::nominal`].
+    pub(crate) fn nominal_advance(&mut self, glyph_id: skrifa::GlyphId, metrics: &StyledMetrics) -> i32 {
+        let key = (glyph_id.to_u32(), metrics.location_hash);
+        if let Some(&advance) = self.nominal_advance_cache.get(&key) {
+            return advance;
+        }
+        let advance = self
+            .font
+            .borrow_dependent()
+            .skrifa
+            .glyph_metrics(skrifa::instance::Size::unscaled(), &metrics.location)
+            .advance_width(glyph_id)
+            .unwrap_or_default()
+            .round() as i32;
+        self.nominal_advance_cache.insert(key, advance);
+        advance
+    }
+
+    /// rustudio: head.unitsPerEm.
+    #[inline]
+    pub(crate) fn units_per_em(&self) -> i32 {
+        self.units_per_em as i32
     }
 
     pub(crate) fn shaper_data(&self) -> &harfrust::ShaperData {
@@ -949,6 +1093,7 @@ impl FontFace {
             h_pos,
             is_cjk,
             outline,
+            blur,
         } = *shaped;
 
         if glyph_id == GlyphId::NOTDEF {
@@ -964,7 +1109,7 @@ impl FontFace {
             (h_pos.round() as i32, SubpixelBin::Zero)
         };
 
-        let cache_key = GlyphCacheKey::new(glyph_id, metrics, bin, outline);
+        let cache_key = GlyphCacheKey::new(glyph_id, metrics, bin, outline, blur);
 
         // rustudio: measuring only. Positions and advances don't depend on
         // the allocation; the glyph just gets no texture.
@@ -988,6 +1133,7 @@ impl FontFace {
                     (&metrics.location).into(),
                     hinting_target,
                     outline,
+                    blur,
                 )
                 .unwrap_or_default()
         });
@@ -1009,6 +1155,9 @@ pub(crate) struct ShapedGlyph {
 
     /// rustudio: draw the glyph's stroked outline instead (`TextFormat::outline`).
     pub outline: Option<GlyphOutline>,
+
+    /// rustudio: draw the glyph blurred (`TextFormat::blur`).
+    pub blur: f32,
 }
 
 // TODO(emilk): rename?

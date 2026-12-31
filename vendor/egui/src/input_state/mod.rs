@@ -1105,7 +1105,9 @@ impl PointerState {
 
         self.pointer_events.clear();
 
-        let old_pos = self.latest_pos;
+        let was_any_down = self.any_down();
+        let mut touch_start_anchored = false;
+        let mut old_pos = self.latest_pos;
         self.interact_pos = self.latest_pos;
         if self.motion.is_some() {
             self.motion = Some(Vec2::ZERO);
@@ -1114,6 +1116,19 @@ impl PointerState {
         let mut clear_history_after_velocity_calculation = false;
         for event in &new.events {
             match event {
+                Event::Touch {
+                    phase: crate::TouchPhase::Start,
+                    pos,
+                    ..
+                } if !was_any_down && !touch_start_anchored => {
+                    // When `Event::PointerGone` is suppressed on touch platforms to keep
+                    // touch hover state alive, a fresh touch-down arrives with `old_pos`
+                    // still pointing at the previous tap's location. Anchor `old_pos` to
+                    // the new touch origin so the press frame never reports a bogus jump
+                    // in `pointer.delta()` from the previous tap.
+                    old_pos = Some(*pos);
+                    touch_start_anchored = true;
+                }
                 Event::PointerMoved(pos) => {
                     let pos = *pos;
 

@@ -70,6 +70,7 @@ pub fn android_main(app: AndroidApp) {
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
     );
+    rustudio_core::thermal::init();
 
     log::info!(
         target: "rustudio::android",
@@ -181,6 +182,18 @@ pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativePending
 }
 
 #[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeExportOutcome(
+    env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    id: *mut std::ffi::c_void,
+    code: i32,
+    detail: *mut std::ffi::c_void,
+) {
+    // SAFETY: the JVM passes this thread's `JNIEnv` and valid local references.
+    unsafe { rustudio_core::android_ffi::on_export_outcome(env, id, code, detail) };
+}
+
+#[no_mangle]
 pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeHardwareKeyboardChanged(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
@@ -204,4 +217,22 @@ pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeHasClip
     has_text: u8,
 ) {
     rustudio_core::android_ffi::on_has_clipboard_text(has_text != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeThermalStatusChanged(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    status: i32,
+) {
+    rustudio_core::thermal::on_platform_status_changed(status);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeDisplayRefreshHz(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    hz: f32,
+) {
+    rustudio_core::android_ffi::on_display_refresh_hz(hz);
 }

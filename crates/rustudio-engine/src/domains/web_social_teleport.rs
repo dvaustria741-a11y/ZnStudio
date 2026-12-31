@@ -79,6 +79,10 @@ pub const SOURCE: &str = r#"
 local ctx=...;local module={methods={}}
 local function is_client()return game:GetService('RunService'):IsClient()end
 local function await(token)
+    -- (a web call yields whatever its answer: a thread that cannot yield
+    -- fails before it, REE server/teleport_calls "cannot yield ReserveServer
+    -- | thread is not yieldable")
+    if not coroutine.isyieldable() then error('thread is not yieldable',0)end
     while true do
         local done,body,err=ctx.poll(token)
         if done then return body,err end
@@ -162,12 +166,17 @@ local function players_arg(players)
         if type(k)=='number' and k>=1 and k==math.floor(k) and k>max_i then max_i=k end
     end
     if max_i==0 then error('Invalid list of players for teleport.',0)end
+    -- (a listed non-player answers before a hole: REE teleport_calls "players
+    -- hole and folder to a place | error Invalid player for teleport. The
+    -- invalid instance name is Folder.")
     for i=1,max_i do
         local p=players[i]
-        if p==nil then error('TeleportPartyAsync error: A supplied instance is null.',0)end
-        if typeof(p)~='Instance' or not p:IsA('Player') then
+        if p~=nil and (typeof(p)~='Instance' or not p:IsA('Player')) then
             error('Invalid player for teleport. The invalid instance name is '..(typeof(p)=='Instance' and p.Name or tostring(p))..'.',0)
         end
+    end
+    for i=1,max_i do
+        if players[i]==nil then error('TeleportPartyAsync error: A supplied instance is null.',0)end
     end
     return players
 end
@@ -178,9 +187,18 @@ module.methods.TeleportPartyAsync=function(service,id,players,data,gui)
 end
 module.methods.TeleportAsync=function(service,id,players,options)
     if is_client() then error('TeleportUnknown must be called from a Server',0)end
-    if not coroutine.isyieldable() then error('thread is not yieldable',0)end
+    -- (REE teleport_calls: the options cast first, then their one-of check,
+    -- the place (a boolean casts to 1 or 0: "place true | error Invalid list
+    -- of players", "place false | error Invalid placeId."), the players, an
+    -- instance that is no TeleportOptions ("options folder | error Invalid
+    -- list of players"), then the thread ("cannot yield no players | Invalid
+    -- list of players for teleport."))
+    local wrong_options=false
     if options~=nil then
-        if typeof(options)~='Instance' or not options:IsA('TeleportOptions') then error('Unable to cast value to Object',0)end
+        if typeof(options)~='Instance' then error('Unable to cast value to Object',0)end
+        wrong_options=not options:IsA('TeleportOptions')
+    end
+    if options~=nil and not wrong_options then
         local n=0
         if options.ReservedServerAccessCode~='' then n+=1 end
         if options.ShouldReserveServer then n+=1 end
@@ -191,11 +209,14 @@ module.methods.TeleportAsync=function(service,id,players,options)
         if ok_r and rid and rid~='' then n+=1 end
         if n>1 then error('Can only specify one of ReservedServerId, VipServerId, ReservedServerAccessCode, ShouldReserveServer, or ServerInstanceId.',0)end
     end
+    if type(id)=='boolean' then id=if id then 1 else 0 end
     id=tonumber(id);if not id then error('Argument 1 missing or nil',0)end
     if id<=0 or id~=id or id==math.huge or id==-math.huge or id>=9223372036854775808 or id<-9223372036854775808 then error('Invalid placeId.',0)end
     id=math.floor(id+0.5)
     if id<=0 then error('Invalid placeId.',0)end
     players_arg(players)
+    if wrong_options then error('Unable to cast value to Object',0)end
+    if not coroutine.isyieldable() then error('thread is not yieldable',0)end
     if ctx.busy() then error('All players in teleport request are already in progress or throttled.',0)end
     -- (an unpublished place has no experience: every place is another one's)
     if game.GameId==0 then error('Teleports to places of other experiences are not supported during play testing.',0)end
@@ -233,12 +254,15 @@ local http={JSONDecode=function()return {ReservedServerAccessCode='access',Reser
 game={GetService=function(_,name)if name=='RunService'then return {IsClient=function()return client end}end;assert(name=='HttpService');return http end}
 task={wait=function()count+=1;ready=true end}
 local module=assert(loadstring(source))({reserve_begin=function(id)assert(id==7);ready=false;return 1 end,poll=function(token)assert(token==1);return ready,'{}',failure end})
+local ok,e=pcall(module.methods.ReserveServer,{},7);assert(not ok and e=='thread is not yieldable' and count==0)
+coroutine.wrap(function()
 for _,name in {'ReserveServer','ReserveServerAsync'}do
  local code,id=module.methods[name]({},7);assert(code=='access' and id=='private')
 end
 assert(count==2)
 failure='HTTP 429 (Too Many Requests)';local ok,e=pcall(module.methods.ReserveServerAsync,{},7);assert(not ok and e==failure)
 client=true;local before=count;local ok,e=pcall(module.methods.ReserveServerAsync,{},7);assert(not ok and e=='TeleportService:ReserveServer can only be called by the server.' and count==before)
+end)()
 "#).exec()
     }
     /// A client's legacy Teleport returns; then OnTeleport(Failed), the

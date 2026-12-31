@@ -8,9 +8,13 @@
 //! those do not compile. The simulation facts the engine reads (`physics::live`
 //! and the rest) are already here.
 
+#[cfg(test)]
+rustudio_core::isolate_tests!();
+
 pub mod client_joints;
 pub mod collision;
 pub mod controller;
+mod csgphs;
 pub mod humanoid;
 pub mod ik;
 pub mod physics;

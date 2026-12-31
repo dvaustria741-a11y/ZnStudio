@@ -66,7 +66,7 @@ struct BoneDragSnapshot {
 /// Distances are in studs or degrees. Snap each normal-speed segment relative
 /// to its starting pose so releasing Shift preserves the fine adjustment.
 #[derive(Debug, Clone, Default)]
-struct DragAmount {
+pub(crate) struct DragAmount {
     last_raw: f32,
     raw_origin: f32,
     pose_origin: f32,
@@ -75,6 +75,20 @@ struct DragAmount {
 }
 
 impl DragAmount {
+    /// Project the cursor onto the original axis and snap relative to the grab.
+    /// Keep the last distance if the camera ray is parallel to the axis.
+    pub(crate) fn axis_distance(
+        &mut self,
+        parameter: Option<f32>,
+        start: f32,
+        increment: Option<f32>,
+        shift: bool,
+        plus: bool,
+    ) -> f32 {
+        let raw = parameter.map(|t| t - start).unwrap_or(self.last_raw);
+        self.update(raw, increment, shift, plus)
+    }
+
     fn update(&mut self, raw: f32, increment: Option<f32>, shift: bool, plus: bool) -> f32 {
         let precise = plus && shift;
         if precise != self.precise {
@@ -1049,7 +1063,16 @@ pub(crate) fn build_gizmo_handles(
     let mut out = Vec::new();
     let origin = pivot.pos;
     let axes = pivot.rot;
-    let wpp = cam.world_per_px(rect, origin) * gizmo_size();
+    // In mobile split view the viewport extends behind the tool panel.
+    // Scale the projected handles to the exposed pane, keeping the hit
+    // tolerance and line thickness independent of the smaller radius.
+    let mut size = gizmo_size();
+    if rustudio_core::rustudio_settings::mobile_ui() && cam.ndc_offset != glam::Vec2::ZERO {
+        let width = rect.width() * (1. - cam.ndc_offset.x.abs());
+        let height = rect.height() * (1. - cam.ndc_offset.y.abs());
+        size = size.min((0.28 * width.min(height)).max(48.) / mech::GIZMO_RING_PX);
+    }
+    let wpp = cam.world_per_px(rect, origin) * size;
 
     for axis in 0..3 {
         let dir = axes.col(axis);
@@ -1412,11 +1435,13 @@ pub fn handle_viewport_interaction(
                     }
                     (ToolMode::Move, None) => {
                         let dir = drag.pivot.rot.col(drag.handle.axis) * drag.handle.sign;
-                        let raw_d = ray
-                            .closest_on_line(drag.pivot.pos, dir)
-                            .map(|t| t - drag.start_param)
-                            .unwrap_or(drag.amount.last_raw);
-                        let d = drag.amount.update(raw_d, snap_move, modifiers.shift, plus);
+                        let d = drag.amount.axis_distance(
+                            ray.closest_on_line(drag.pivot.pos, dir),
+                            drag.start_param,
+                            snap_move,
+                            modifiers.shift,
+                            plus,
+                        );
                         Some(Xform {
                             pos: dir * d,
                             rot: Mat3::IDENTITY,

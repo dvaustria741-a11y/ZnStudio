@@ -3,6 +3,14 @@
 //! bounds query): a rotated brush's or a baked terrain chunk's box covers
 //! far more than the part does. Place A's nav-grid builder relies on it for its
 //! headroom probes.
+//!
+//! Portions derived from r-engine (Anime-Vanguards,
+//! <https://github.com/Anime-Vanguards/r-engine>): the wedge and corner-wedge
+//! hull's construction, ray and sphere-sweep tests (`ConvexHull`) from
+//! `src/world/convex.rs`, and the truss ray test (`ray_truss`) from
+//! `src/world/query.rs`. Copyright 2026 The r-engine authors, licensed
+//! GPL-2.0-or-later and used here under GPL-3.0; adapted to rustudio's
+//! glam/rapier types.
 
 use glam::{Mat3, Quat, Vec3};
 use rapier3d::parry;
@@ -20,6 +28,7 @@ pub const BALL: u8 = 1;
 pub const CYLINDER: u8 = 2;
 pub const WEDGE: u8 = 3;
 pub const CORNER_WEDGE: u8 = 4;
+pub const TRUSS: u8 = 5;
 
 /// The query shape of a BasePart (MeshParts and unions are BOX here: they
 /// have their own mesh path).
@@ -27,6 +36,7 @@ pub fn kind_of(d: &Document, r: rbx_dom_weak::types::Ref, class: &str) -> u8 {
     match class {
         "WedgePart" => WEDGE,
         "CornerWedgePart" => CORNER_WEDGE,
+        "TrussPart" => TRUSS,
         c if doc::is_a(c, "Part") => match rustudio_core::doc::enum_u32(d.prop(r, "Shape")) {
             Some(0) => BALL,
             Some(2) => CYLINDER,
@@ -36,6 +46,267 @@ pub fn kind_of(d: &Document, r: rbx_dom_weak::types::Ref, class: &str) -> u8 {
         },
         _ => BOX,
     }
+}
+
+#[inline]
+fn clean_zero_v3(v: Vec3) -> Vec3 {
+    Vec3::new(
+        if v.x.abs() < 1e-6 { 0.0 } else { v.x },
+        if v.y.abs() < 1e-6 { 0.0 } else { v.y },
+        if v.z.abs() < 1e-6 { 0.0 } else { v.z },
+    )
+}
+
+struct ConvexFace {
+    normal: Vec3,
+    offset: f32,
+    corners: [u8; 4],
+    count: u8,
+    boxed: bool,
+}
+
+struct ConvexHull {
+    kind: u8,
+    vertices: [Vec3; 6],
+    vcount: u8,
+    faces: [ConvexFace; 5],
+}
+
+const WEDGE_EDGES: [(u8, u8); 9] = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 5), (2, 5), (3, 4), (4, 5)];
+const CORNER_EDGES: [(u8, u8); 8] = [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 4), (2, 4), (3, 4)];
+
+impl ConvexHull {
+    fn new(kind: u8, half: Vec3) -> Self {
+        let Vec3 { x, y, z } = half;
+        let face = |normal: Vec3, offset: f32, corners: &[u8]| {
+            let mut arr = [0u8; 4];
+            arr[..corners.len()].copy_from_slice(corners);
+            ConvexFace { normal, offset, corners: arr, count: corners.len() as u8, boxed: offset != 0.0 }
+        };
+        let unit = |v: Vec3| v.normalize_or(Vec3::Y);
+        if kind == WEDGE {
+            Self {
+                kind,
+                vertices: [
+                    Vec3::new(-x, -y, -z),
+                    Vec3::new(x, -y, -z),
+                    Vec3::new(x, -y, z),
+                    Vec3::new(-x, -y, z),
+                    Vec3::new(-x, y, z),
+                    Vec3::new(x, y, z),
+                ],
+                vcount: 6,
+                faces: [
+                    face(Vec3::X, x, &[1, 5, 2]),
+                    face(Vec3::NEG_X, x, &[0, 3, 4]),
+                    face(Vec3::NEG_Y, y, &[0, 1, 2, 3]),
+                    face(Vec3::Z, z, &[3, 2, 5, 4]),
+                    face(unit(Vec3::new(0.0, z, -y)), 0.0, &[0, 4, 5, 1]),
+                ],
+            }
+        } else {
+            Self {
+                kind,
+                vertices: [
+                    Vec3::new(-x, -y, -z),
+                    Vec3::new(x, -y, -z),
+                    Vec3::new(x, -y, z),
+                    Vec3::new(-x, -y, z),
+                    Vec3::new(x, y, -z),
+                    Vec3::ZERO,
+                ],
+                vcount: 5,
+                faces: [
+                    face(Vec3::X, x, &[1, 4, 2]),
+                    face(Vec3::NEG_Y, y, &[0, 1, 2, 3]),
+                    face(Vec3::NEG_Z, z, &[0, 4, 1]),
+                    face(unit(Vec3::new(-y, x, 0.0)), 0.0, &[0, 3, 4]),
+                    face(unit(Vec3::new(0.0, z, y)), 0.0, &[3, 2, 4]),
+                ],
+            }
+        }
+    }
+
+    fn dvertices(&self) -> ([glam::DVec3; 6], usize) {
+        let mut out = [glam::DVec3::ZERO; 6];
+        for i in 0..self.vcount as usize {
+            out[i] = self.vertices[i].as_dvec3();
+        }
+        (out, self.vcount as usize)
+    }
+
+    fn edges(&self) -> &'static [(u8, u8)] {
+        if self.kind == WEDGE { &WEDGE_EDGES } else { &CORNER_EDGES }
+    }
+
+    fn ray(&self, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+        let (o, d) = (o.as_dvec3(), d.as_dvec3());
+        let (mut enter, mut exit) = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut normal = Vec3::ZERO;
+        for face in &self.faces {
+            let n = face.normal.as_dvec3();
+            let distance = n.dot(o) - f64::from(face.offset);
+            let speed = n.dot(d);
+            if speed.abs() < 1e-12 {
+                if distance > 0.0 || (face.boxed && distance >= 0.0) {
+                    return None;
+                }
+                continue;
+            }
+            let t = -distance / speed;
+            if speed < 0.0 {
+                if t > enter + 1e-6 * t.abs().max(1.0) || !enter.is_finite() {
+                    enter = t;
+                    normal = face.normal;
+                }
+            } else if t < exit {
+                exit = t;
+            }
+        }
+        (enter > 0.0 && enter < exit - 1e-9 * exit.abs().max(1.0)).then_some((enter as f32, normal))
+    }
+
+    fn closest(&self, p: glam::DVec3) -> (glam::DVec3, bool) {
+        use glam::DVec3;
+        let (all, count) = self.dvertices();
+        let vertices = &all[..count];
+        if self.faces.iter().all(|f| f.normal.as_dvec3().dot(p) <= f64::from(f.offset)) {
+            return (p, true);
+        }
+        let mut best = (f64::INFINITY, p);
+        let mut keep = |q: DVec3| {
+            let d2 = (q - p).length_squared();
+            if d2 < best.0 {
+                best = (d2, q);
+            }
+        };
+        for face in &self.faces {
+            let n = face.normal.as_dvec3();
+            let q = p - n * (n.dot(p) - f64::from(face.offset));
+            if inside_convex_face(vertices, &face.corners[..face.count as usize], n, q) {
+                keep(q);
+            }
+        }
+        for &(a, b) in self.edges() {
+            let (a, b) = (vertices[a as usize], vertices[b as usize]);
+            let ab = b - a;
+            let l2 = ab.length_squared();
+            if l2 > 0.0 {
+                let s = ((p - a).dot(ab) / l2).clamp(0.0, 1.0);
+                keep(a + ab * s);
+            }
+        }
+        for &v in vertices {
+            keep(v);
+        }
+        (best.1, false)
+    }
+
+    fn sweep_sphere(&self, o: Vec3, d: Vec3, radius: f32) -> Option<(f32, Vec3, Vec3)> {
+        use glam::DVec3;
+        let (o, d, r) = (o.as_dvec3(), d.as_dvec3(), f64::from(radius));
+        let (near, inside) = self.closest(o);
+        if inside || (near - o).length_squared() <= r * r {
+            return None;
+        }
+        let (all, count) = self.dvertices();
+        let vertices = &all[..count];
+        let mut best: Option<f64> = None;
+        let mut keep = |t: f64| {
+            if t > 0.0 && t < 1.0 && best.is_none_or(|b| t < b) {
+                best = Some(t);
+            }
+        };
+        for face in &self.faces {
+            let n = face.normal.as_dvec3();
+            let speed = n.dot(d);
+            if speed >= 0.0 {
+                continue;
+            }
+            let t = (f64::from(face.offset) + r - n.dot(o)) / speed;
+            let touch = o + d * t - n * r;
+            if inside_convex_face(vertices, &face.corners[..face.count as usize], n, touch) {
+                keep(t);
+            }
+        }
+        for &(a, b) in self.edges() {
+            let (a, b) = (vertices[a as usize], vertices[b as usize]);
+            let axis = (b - a).normalize();
+            let from = o - a;
+            let from_across = from - axis * from.dot(axis);
+            let along_across = d - axis * d.dot(axis);
+            let qa = along_across.length_squared();
+            if qa <= 0.0 {
+                continue;
+            }
+            let qb = from_across.dot(along_across);
+            let qc = from_across.length_squared() - r * r;
+            let disc = qb * qb - qa * qc;
+            if disc < 0.0 {
+                continue;
+            }
+            let t = (-qb - disc.sqrt()) / qa;
+            let s = (from + d * t).dot(axis);
+            if (0.0..=(b - a).length()).contains(&s) {
+                keep(t);
+            }
+        }
+        let qa = d.length_squared();
+        for &v in vertices {
+            let from = o - v;
+            let qb = from.dot(d);
+            let disc = qb * qb - qa * (from.length_squared() - r * r);
+            if qa > 0.0 && disc >= 0.0 {
+                keep((-qb - disc.sqrt()) / qa);
+            }
+        }
+        let t = best?;
+        let center = o + d * t;
+        let (touch, _) = self.closest(center);
+        Some((t as f32, touch.as_vec3(), (center - touch).normalize_or(DVec3::Y).as_vec3()))
+    }
+}
+
+fn inside_convex_face(vertices: &[glam::DVec3], corners: &[u8], n: glam::DVec3, q: glam::DVec3) -> bool {
+    let count = corners.len();
+    (0..count).all(|i| {
+        let a = vertices[corners[i] as usize];
+        let b = vertices[corners[(i + 1) % count] as usize];
+        (b - a).cross(q - a).dot(n) >= -1e-9
+    })
+}
+
+fn ray_truss(o: Vec3, d: Vec3, half: Vec3) -> Option<(f32, Vec3)> {
+    let (mut enter, mut exit) = (f32::NEG_INFINITY, f32::INFINITY);
+    let (mut normal, mut tied) = (Vec3::ZERO, false);
+    for axis in 0..3 {
+        let (origin, direction, extent) = (o[axis], d[axis], half[axis]);
+        if direction.abs() < 1e-12 {
+            if origin.abs() > extent {
+                return None;
+            }
+            continue;
+        }
+        let (mut near, mut far) = ((-extent - origin) / direction, (extent - origin) / direction);
+        let mut sign = -1.0;
+        if near > far {
+            std::mem::swap(&mut near, &mut far);
+            sign = 1.0;
+        }
+        if near > enter {
+            tied = enter.is_finite() && near - enter <= 1e-6 * near.abs().max(1.0);
+            enter = near;
+            normal = Vec3::ZERO;
+            normal[axis] = sign;
+        } else if enter - near <= 1e-6 * near.abs().max(1.0) {
+            tied = true;
+        }
+        exit = exit.min(far);
+    }
+    if !(enter > 0.0 && enter < exit) {
+        return None;
+    }
+    Some((enter, if tied { -d.normalize_or(Vec3::Y) } else { normal }))
 }
 
 /// The faces of a convex shape in unit-cube space (corners at ±1): n·p <= d.
@@ -141,6 +412,8 @@ pub fn ray_part(xf: &Xform, size: Vec3, kind: u8, o: Vec3, dir: Vec3) -> Option<
             };
             (enter, n)
         }
+        WEDGE | CORNER_WEDGE => ConvexHull::new(kind, h).ray(lo, ld)?,
+        TRUSS => ray_truss(lo, ld, h)?,
         _ => {
             // Convex polyhedron in unit-cube space (the ray parameter is
             // unchanged by the scaling).
@@ -178,7 +451,7 @@ pub fn ray_part(xf: &Xform, size: Vec3, kind: u8, o: Vec3, dir: Vec3) -> Option<
             (enter, (en / h).normalize_or_zero())
         }
     };
-    Some((t, xf.rot * n))
+    Some((t, clean_zero_v3(xf.rot * n)))
 }
 
 fn rv(v: Vec3) -> rp::Vector {
@@ -537,11 +810,23 @@ pub fn sweep_part(
     size: Vec3,
     kind: u8,
 ) -> Option<(f32, Vec3, Vec3)> {
+    // A truss is swept as its box (REE query_wedges "sphere T down -0.75 T
+    // pos 340.100 101.000 297.000").
+    let kind = if kind == TRUSS { BOX } else { kind };
     // Boxes exactly: parry's GJK cast drifts on big parts (a 0.4 sphere met
     // Laser Tag's 121×5×381 FLOOR up to 0.29 studs early at a grazing angle,
     // where Studio is exact).
     if kind == BOX && probe_kind == BALL {
         return sphere_box(probe.pos, probe_size.min_element() * 0.5, dir, len, part, size);
+    }
+    if matches!(kind, WEDGE | CORNER_WEDGE) && probe_kind == BALL {
+        let inv = part.rot.transpose();
+        let lo = inv * (probe.pos - part.pos);
+        let ld = inv * (dir * len);
+        let h = (size * 0.5).max(Vec3::splat(1e-4));
+        let r = probe_size.min_element() * 0.5;
+        let (frac, touch_local, n_local) = ConvexHull::new(kind, h).sweep_sphere(lo, ld, r)?;
+        return Some((frac * len, part.pos + part.rot * touch_local, clean_zero_v3(part.rot * n_local)));
     }
     let toi = if kind == BOX && probe_kind == BOX {
         Some(box_box_toi(probe, probe_size, dir, len, part, size)?)
@@ -573,11 +858,11 @@ pub fn sweep_part(
     .flatten();
     let rot = part.rot * ot;
     match (toi, hit) {
-        (Some((t, n)), Some(hit)) => Some((t, part.pos + rot * gv(hit.witness1), n)),
-        (Some((t, n)), None) => Some((t, probe.pos + dir * t, n)),
+        (Some((t, n)), Some(hit)) => Some((t, part.pos + rot * gv(hit.witness1), clean_zero_v3(n))),
+        (Some((t, n)), None) => Some((t, probe.pos + dir * t, clean_zero_v3(n))),
         (None, Some(hit)) if hit.time_of_impact > 1e-5 => {
             let point = part.pos + rot * gv(hit.witness1);
-            let n = (rot * gv(hit.normal1)).normalize_or_zero();
+            let n = clean_zero_v3((rot * gv(hit.normal1)).normalize_or_zero());
             Some((hit.time_of_impact, point, n))
         }
         _ => None,
@@ -658,7 +943,7 @@ fn sphere_box(c: Vec3, r: f32, dir: Vec3, len: f32, part: &Xform, size: Vec3) ->
             DVec3::Z * p.z.signum()
         };
     }
-    let n = (part.rot * n.normalize().as_vec3()).normalize_or_zero();
+    let n = clean_zero_v3((part.rot * n.normalize().as_vec3()).normalize_or_zero());
     Some((t as f32, part.pos + part.rot * q.as_vec3(), n))
 }
 
@@ -704,10 +989,10 @@ fn box_box_toi(probe: &Xform, probe_size: Vec3, dir: Vec3, len: f32, part: &Xfor
         }
         exit = exit.min(t2);
     }
-    if enter > exit || enter <= 0.0 || enter > len as f64 {
+    if enter > exit || enter <= 0.0 || enter >= len as f64 {
         return None;
     }
-    Some((enter as f32, normal.as_vec3().normalize_or_zero()))
+    Some((enter as f32, clean_zero_v3(normal.as_vec3().normalize_or_zero())))
 }
 
 /// A probe (as for `sweep_part`) swept against a part's collision pieces
@@ -752,7 +1037,7 @@ pub fn sweep_pieces(
 /// counter-clockwise seen from outside). Only front faces count: a shape
 /// inside terrain doesn't hit it on the way out. Returns the first contact
 /// as (index into `tris`, distance, touching point, contact normal), or
-/// `Err(())` when the shape starts touching a front face (Studio then
+/// `Err()` when the shape starts touching a front face (Studio then
 /// reports no terrain hit at all).
 pub fn sweep_triangles(
     probe: &Xform,
@@ -764,7 +1049,7 @@ pub fn sweep_triangles(
 ) -> Result<Option<(usize, f32, Vec3, Vec3)>, ()> {
     let (sp, op) = parry_shape(probe_kind, probe_size);
     let pose = parry_pose(probe, op);
-    let opts = parry::query::ShapeCastOptions {
+    let mut opts = parry::query::ShapeCastOptions {
         max_time_of_impact: len,
         target_distance: 0.0,
         stop_at_penetration: true,
@@ -796,6 +1081,7 @@ pub fn sweep_triangles(
             // its centre), as Studio reports it.
             let cn = gv(hit.normal1).normalize_or_zero();
             best = Some((*i, hit.time_of_impact, gv(hit.witness1), if cn == Vec3::ZERO { n } else { cn }));
+            opts.max_time_of_impact = hit.time_of_impact;
         }
     }
     Ok(best)
@@ -1180,8 +1466,8 @@ mod tests {
     }
 
     /// Laser Tag's FLOOR (121×5×381.5) and its sky-high containment slab,
-    /// Studio's Spherecast / Blockcast numbers (
-    /// raycast): exact at grazing angles, where parry's GJK came up short.
+    /// Studio's Spherecast / Blockcast numbers: exact at grazing angles,
+    /// where parry's GJK came up short.
     #[test]
     fn sweeps_meet_big_boxes_exactly() {
         let floor = at(Vec3::new(-83.5, 2.5, 160.75));

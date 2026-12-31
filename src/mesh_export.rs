@@ -463,14 +463,15 @@ impl ObjImages {
 fn classic_clothing(doc:&Document, sp:&scene::ScenePart, corners:&mut [Corner], c:[f32;3], alpha:f32,
     material:&mut ExportMaterial, cache:&mut ExportImageCache, notes:&mut Vec<String>) {
     use assets::ClothingLayer;
-    let Some((name,shirt,pants))=&sp.clothing else{return;};
+    let Some(cloth) = &sp.clothing else { return; };
+    let (name, shirt, pants) = (&cloth.part, &cloth.shirt, &cloth.pants);
     let Some(role)=assets::clothing_role(name) else{return;};
     let mut load=|id:&Option<String>| id.as_deref().and_then(|id|match cache.load(doc,id){
         Ok(img)=>Some(img),Err(e)=>{notes.push(format!("{name}: clothing: {e}"));None}
     });
     let s=load(shirt);let p=load(pants);drop(load);
     if s.is_none()&&p.is_none(){return;}
-    let key=format!("clothing:{:?}:{:?}:{c:?}:{}",s.as_ref().map(|i|&i.key),p.as_ref().map(|i|&i.key),name);
+    let key=format!("clothing:{:?}:{:?}:{:?}:{:?}:{c:?}:{}",s.as_ref().map(|i|&i.key),cloth.shirt_color,p.as_ref().map(|i|&i.key),cloth.pants_color,name);
     let img=if let Some(look)=sp.r15_look.as_ref().filter(|_|sp.mesh_asset.is_some()) {
         let uv:Vec<_>=corners.iter().map(|v|v.uv).collect();
         let Some(mapped)=assets::r15_atlas_uvs(name,&uv) else{return;};
@@ -483,9 +484,9 @@ fn classic_clothing(doc:&Document, sp:&scene::ScenePart, corners:&mut [Corner], 
         ExportImage{key,rgba}
     } else {
         let rgba=match role.layer {
-            ClothingLayer::Torso=>assets::composite_over(p.as_ref().map(|i|i.rgba.as_ref()),s.as_ref().map(|i|i.rgba.as_ref())),
-            ClothingLayer::Shirt=>s.as_ref().map(|i|(*i.rgba).clone()),
-            ClothingLayer::Pants=>p.as_ref().map(|i|(*i.rgba).clone()),
+            ClothingLayer::Torso=>assets::composite_over_tinted(p.as_ref().map(|i|i.rgba.as_ref()),cloth.pants_color,s.as_ref().map(|i|i.rgba.as_ref()),cloth.shirt_color),
+            ClothingLayer::Shirt=>assets::composite_over_tinted(None,[255;3],s.as_ref().map(|i|i.rgba.as_ref()),cloth.shirt_color),
+            ClothingLayer::Pants=>assets::composite_over_tinted(p.as_ref().map(|i|i.rgba.as_ref()),cloth.pants_color,None,[255;3]),
         };
         let Some(mut rgba)=rgba else{return;};
         let positions:Vec<_>=corners.iter().map(|v|v.p).collect();
@@ -1685,9 +1686,7 @@ fn base64_data(bytes:&[u8])->String {
         out.push(if c.len()>2{ALPHABET[d&63] as char}else{'='});
     }out
 }
-/// One geometry-only model per local MeshPart source. Never bake the
-/// instance's transform, Size or TextureID into its shared mesh.
-pub(crate) fn local_mesh_glb(m: &mesh::MeshData) -> Result<Vec<u8>, String> {
+pub(crate) fn validate_local_static_mesh(m: &mesh::MeshData) -> Result<(), String> {
     // Upload::prepare only passes single-level static geometry here.
     debug_assert!(m.skin.is_none());
     let count = m.positions.len();
@@ -1699,27 +1698,76 @@ pub(crate) fn local_mesh_glb(m: &mesh::MeshData) -> Result<Vec<u8>, String> {
     {
         return Err("Mesh has invalid positions, normals, colors or texture coordinates.".into());
     }
-    let mut writer = GltfWriter::default();
-    let unit = DEFAULT_METERS_PER_STUD;
-    let v = Some(34962);
-    let position = writer.floats(m.positions.iter().flat_map(|p| (*p * unit).to_array()), "VEC3", count, v,
-        Some(((m.min * unit).to_array(), (m.max * unit).to_array())));
-    let normal = writer.floats(m.normals.iter().flat_map(|n| n.normalize().to_array()), "VEC3", count, v, None);
-    let uv = writer.floats(m.uvs.iter().flat_map(|uv| uv.to_array()), "VEC2", count, v, None);
-    let mut attributes = json!({"POSITION":position, "NORMAL":normal, "TEXCOORD_0":uv});
-    if !m.colors.is_empty() {
-        let rgba = m.colors.iter().flat_map(|c| [srgb_linear(c.x), srgb_linear(c.y), srgb_linear(c.z), c.w]);
-        attributes["COLOR_0"] = json!(writer.floats(rgba, "VEC4", count, v, None));
+    Ok(())
+}
+
+pub(crate) fn estimated_local_mesh_glb_bytes(m: &mesh::MeshData) -> usize {
+    let count = m.positions.len();
+    let per_vert = if m.colors.is_empty() { 36 } else { 52 };
+    count.saturating_mul(per_vert).saturating_add(1024)
+}
+
+/// Pack one or more static local meshes into a single geometry-only GLB.
+/// Each entry's node name becomes both the glTF node name and mesh name so
+/// Roblox preserves it on the resulting MeshPart inside the uploaded Model.
+///
+/// Roblox's `/assets/user-auth/v1/assets` GLB importer:
+/// - treats 1 glTF unit = 1 stud (no meters-to-studs conversion);
+/// - rotates glTF `+Z`-forward into Roblox `-Z`-forward via 180° around Y, so
+///   we pre-rotate positions and normals by `(-x, y, -z)` (det = +1, preserving
+///   triangle winding);
+/// - stores `COLOR_0` floats directly as sRGB mesh vertex colors without
+///   converting linear → sRGB, so we emit raw `[r, g, b, a]` values.
+pub(crate) fn local_mesh_pack_glb(meshes: &[(&str, &mesh::MeshData)]) -> Result<Vec<u8>, String> {
+    if meshes.is_empty() {
+        return Err("Mesh pack is empty.".into());
     }
-    // Keep the parser's triangle order, including UV and normal seams.
-    let indices: Vec<_> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
-    let index = writer.accessor(&indices, 5125, "SCALAR", count, Some(34963), None);
-    writer.meshes.push(json!({"primitives":[{"attributes":attributes, "indices":index, "mode":4}]}));
-    writer.nodes.push(json!({"name":"Mesh", "mesh":0}));
-    writer.roots.push(0);
+    let mut writer = GltfWriter::default();
+    let v = Some(34962);
+    for (idx, &(node_name, m)) in meshes.iter().enumerate() {
+        validate_local_static_mesh(m)?;
+        let count = m.positions.len();
+        let min = [-m.max.x, m.min.y, -m.max.z];
+        let max = [-m.min.x, m.max.y, -m.min.z];
+        let position = writer.floats(
+            m.positions.iter().flat_map(|p| [-p.x, p.y, -p.z]),
+            "VEC3",
+            count,
+            v,
+            Some((min, max)),
+        );
+        let normal = writer.floats(
+            m.normals.iter().flat_map(|n| {
+                let n = n.normalize();
+                [-n.x, n.y, -n.z]
+            }),
+            "VEC3",
+            count,
+            v,
+            None,
+        );
+        let uv = writer.floats(m.uvs.iter().flat_map(|uv| uv.to_array()), "VEC2", count, v, None);
+        let mut attributes = json!({"POSITION":position, "NORMAL":normal, "TEXCOORD_0":uv});
+        if !m.colors.is_empty() {
+            let rgba = m.colors.iter().flat_map(|c| [c.x, c.y, c.z, c.w]);
+            attributes["COLOR_0"] = json!(writer.floats(rgba, "VEC4", count, v, None));
+        }
+        // Keep the parser's triangle order, including UV and normal seams.
+        let indices: Vec<_> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
+        let index = writer.accessor(&indices, 5125, "SCALAR", count, Some(34963), None);
+        writer.meshes.push(json!({"name": node_name, "primitives":[{"attributes":attributes, "indices":index, "mode":4}]}));
+        writer.nodes.push(json!({"name": node_name, "mesh": idx}));
+        writer.roots.push(idx);
+    }
     let (mut json, bin) = writer.finish(vec![], vec![], false);
     json.as_object_mut().unwrap().remove("materials");
     glb_bytes(serde_json::to_vec(&json).map_err(|e| e.to_string())?, bin)
+}
+
+/// One geometry-only model per local MeshPart source. Never bake the
+/// instance's transform, Size or TextureID into its shared mesh.
+pub(crate) fn local_mesh_glb(m: &mesh::MeshData) -> Result<Vec<u8>, String> {
+    local_mesh_pack_glb(&[("Mesh", m)])
 }
 
 fn glb_lengths(json:usize,bin:usize)->Result<(u32,u32,u32),String>{

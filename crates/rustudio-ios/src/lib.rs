@@ -21,6 +21,7 @@ pub extern "C" fn rustudio_ios_main() -> c_int {
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA").or(option_env!("RUSTUDIO_GIT")),
     );
+    rustudio_core::thermal::init();
     log::info!(
         target: "rustudio::ios",
         "Starting Rustudio iOS (sid={})",

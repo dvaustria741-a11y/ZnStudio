@@ -1,19 +1,13 @@
-//! Roblox's Humanoid controller, Humanoid controller:
-//! 0.744.0.7441077 (the classic `Humanoid ` state machine; Studio's default
-//! character never uses the ControllerManager path, FFlag
-//! DebugHumanoidNewPhysicsEnabled = false). Every constant is Studio's;
-//! the measurements they were checked against are in
+//! Classic Humanoid physics controller state machine.
 //!
-//!
-//! Two halves, as in Studio:
-//! - per frame (`frame`, stepHumanoid Studio →
-//!   Studio): the sensors' results, the timers, the transition table,
-//!  the state's update and the targets;
-//! - per 240 Hz world step (`force`): the force and torque on
-//!   the root assembly and the reaction on the floor's assembly.
+//! Two halves:
+//! - per frame (`frame`): sensors, timers, state transitions, state updates,
+//!   and velocity/orientation targets;
+//! - per 240 Hz world step (`force`): the force and torque on the root
+//!   assembly and the reaction on the floor's assembly.
 //!
 //! The character body itself is an ordinary dynamic rapier body (physics.rs
-//! `HumBody`); this module only does Studio's arithmetic on what it is given.
+//! `HumBody`); this module computes the controller forces on what it is given.
 
 use glam::{Mat3, Vec3};
 
@@ -44,7 +38,7 @@ pub const PD_SOLID_MIN: f32 = -1.0e7;
 pub const PD_SOLID_MAX: f32 = 1.0e9;
 pub const PD_SOFT_MIN: f32 = -1.0e5;
 pub const PD_SOFT_MAX: f32 = 1.0e7;
-/// Acceleration ceiling and floor .
+/// Acceleration ceiling (.data default 1e6) and floor (.data default 0).
 pub const ACCEL_MAX: f32 = 1.0e6;
 pub const ACCEL_Y_MIN: f32 = 0.0;
 /// Horizontal acceleration without a floor: .
@@ -212,7 +206,7 @@ pub fn yaw_of_look(look: Vec3) -> f32 {
 /// averaged ray hits and the floor's physical facts.
 #[derive(Debug, Clone, Copy)]
 pub struct Floor {
-    /// Mean hit height (sensor), point (), normal ().
+    /// Mean hit height (sensor), point , normal .
     pub y: f32,
     pub point: Vec3,
     pub normal: Vec3,
@@ -316,7 +310,7 @@ pub struct Force {
 
 // ---------------------------------------------------------------- state
 
-/// Humanoid HumanoidState and its subclasses' fields this port needs.
+/// Humanoid state fields used by the physics controller.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Humanoid {
     pub state: State,

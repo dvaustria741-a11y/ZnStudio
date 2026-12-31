@@ -187,7 +187,7 @@ pub fn default_root() -> PathBuf {
 }
 
 /// The local Plugins folder: Studio Settings > Plugins Dir (default
-/// `<root>/Plugins`), or `<RUSTUDIO_PLUGIN_ROOT>/Plugins`.
+/// `rustudio_core::paths::plugins()`), or `<RUSTUDIO_PLUGIN_ROOT>/Plugins`.
 pub fn default_plugins_dir() -> PathBuf {
     #[cfg(target_arch = "wasm32")]
     {
@@ -199,8 +199,15 @@ pub fn default_plugins_dir() -> PathBuf {
             return PathBuf::from(r).join("Plugins");
         }
         match crate::studio_settings::get("Studio", "PluginsDir") {
-            Some(crate::studio_settings::Val::Str(s)) if !s.is_empty() => PathBuf::from(s),
-            _ => default_root().join("Plugins"),
+            Some(crate::studio_settings::Val::Str(s)) if !s.is_empty() => {
+                let p = PathBuf::from(s);
+                #[cfg(target_os = "ios")]
+                if p == rustudio_core::paths::data().join("rustudio").join("Plugins") {
+                    return rustudio_core::paths::plugins();
+                }
+                p
+            }
+            _ => rustudio_core::paths::plugins(),
         }
     }
 }

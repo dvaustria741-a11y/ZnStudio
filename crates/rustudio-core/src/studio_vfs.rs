@@ -97,7 +97,7 @@ impl Bundle {
 /// Xbox Edge SRA sandbox, or mobile-SoC tablets) where eager multi-thousand
 /// file packs and unbounded dynamic asset caches risk OOM tab kills.
 #[cfg(target_arch = "wasm32")]
-fn constrained_memory_browser() -> bool {
+pub fn constrained_memory_browser() -> bool {
     if crate::rustudio_settings::mobile_ui() {
         return true;
     }
@@ -385,11 +385,59 @@ pub fn install_zip_entries(
     #[cfg(not(target_arch = "wasm32"))]
     let mobile = false;
 
+    let mut b = BUNDLE.write().map_err(|_| "studio vfs poisoned".to_string())?;
+    let mut added = 0usize;
+    visit_zip(zip_bytes, mount_prefix, mobile, filter, |path, bytes| {
+        if b.insert_entry(path, bytes, mobile) {
+            added += 1;
+        }
+    })?;
+    if added > 0 {
+        LOADED.store(true, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::Release);
+    }
+    Ok(added)
+}
+
+/// Extract one file from a trusted archive without installing a Studio bundle.
+pub fn read_zip_entry(zip: &[u8], path: &str) -> Result<Vec<u8>, String> {
+    let mut found = None;
+    visit_zip(zip, "", false, |name| name == path, |_, data| found = Some(data))?;
+    found.ok_or_else(|| format!("Missing ZIP entry {path}"))
+}
+
+const MAX_ZIP_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+fn visit_zip(
+    zip_bytes: &[u8],
+    mount_prefix: &str,
+    mobile: bool,
+    filter: impl Fn(&str) -> bool,
+    consume: impl FnMut(&str, Vec<u8>),
+) -> Result<(), String> {
+    visit_zip_with_limit(
+        zip_bytes,
+        mount_prefix,
+        mobile,
+        MAX_ZIP_ENTRY_BYTES,
+        filter,
+        consume,
+    )
+}
+
+fn visit_zip_with_limit(
+    zip_bytes: &[u8],
+    mount_prefix: &str,
+    mobile: bool,
+    max_entry_bytes: usize,
+    filter: impl Fn(&str) -> bool,
+    mut consume: impl FnMut(&str, Vec<u8>),
+) -> Result<(), String> {
     let eocd_off = zip_bytes
         .windows(4)
         .rposition(|w| w == b"PK\x05\x06")
         .ok_or_else(|| "ZIP end-of-central-directory not found".to_string())?;
-    if eocd_off + 22 > zip_bytes.len() {
+    if eocd_off.checked_add(22).is_none_or(|end| end > zip_bytes.len()) {
         return Err("truncated ZIP EOCD".into());
     }
     let cd_size = u32::from_le_bytes(zip_bytes[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as usize;
@@ -400,11 +448,9 @@ pub fn install_zip_entries(
         .ok_or_else(|| "ZIP central directory out of bounds".to_string())?;
 
     let prefix = mount_prefix.trim_matches(['/', '\\']);
-    let mut b = BUNDLE.write().map_err(|_| "studio vfs poisoned".to_string())?;
     let mut pos = cd_off;
-    let mut added = 0usize;
 
-    while pos + 46 <= cd_end {
+    while pos.checked_add(46).is_some_and(|end| end <= cd_end) {
         if &zip_bytes[pos..pos + 4] != b"PK\x01\x02" {
             break;
         }
@@ -416,12 +462,20 @@ pub fn install_zip_entries(
         let comment_len = u16::from_le_bytes(zip_bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
         let local_off = u32::from_le_bytes(zip_bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
 
-        let name_end = pos + 46 + name_len;
+        let Some(name_end) = pos.checked_add(46).and_then(|v| v.checked_add(name_len)) else {
+            break;
+        };
         if name_end > cd_end {
             break;
         }
         let raw_name = String::from_utf8_lossy(&zip_bytes[pos + 46..name_end]).replace('\\', "/");
-        pos = name_end + extra_len + comment_len;
+        let Some(next_pos) = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+        else {
+            break;
+        };
+        pos = next_pos;
 
         if raw_name.ends_with('/') || raw_name.is_empty() || !filter(&raw_name) {
             continue;
@@ -435,39 +489,50 @@ pub fn install_zip_entries(
         if Bundle::should_skip_mobile(&norm(&full_path), mobile) {
             continue;
         }
-        if local_off + 30 > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+        let Some(local_header_end) = local_off.checked_add(30) else {
+            continue;
+        };
+        if local_header_end > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
             continue;
         }
         let l_name = u16::from_le_bytes(zip_bytes[local_off + 26..local_off + 28].try_into().unwrap()) as usize;
         let l_extra = u16::from_le_bytes(zip_bytes[local_off + 28..local_off + 30].try_into().unwrap()) as usize;
-        let data_start = local_off + 30 + l_name + l_extra;
+        let Some(data_start) = local_header_end
+            .checked_add(l_name)
+            .and_then(|v| v.checked_add(l_extra))
+        else {
+            continue;
+        };
         let Some(data_end) = data_start.checked_add(comp_size) else { continue };
         if data_end > zip_bytes.len() {
             continue;
         }
         let raw = &zip_bytes[data_start..data_end];
         let data_vec = match method {
-            0 => raw.to_vec(),
+            0 => {
+                if raw.len() > max_entry_bytes {
+                    return Err(format!("ZIP entry {raw_name} exceeds maximum allowed size"));
+                }
+                raw.to_vec()
+            }
             8 => {
-                let mut out = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
-                let mut dec = flate2::read::DeflateDecoder::new(raw);
+                let mut out = Vec::with_capacity(uncomp_size.min(max_entry_bytes));
+                let mut dec = flate2::read::DeflateDecoder::new(raw)
+                    .take((max_entry_bytes as u64).saturating_add(1));
                 if dec.read_to_end(&mut out).is_err() {
                     continue;
+                }
+                if out.len() > max_entry_bytes {
+                    return Err(format!("ZIP entry {raw_name} exceeds maximum allowed size"));
                 }
                 out
             }
             _ => continue,
         };
-        if b.insert_entry(&full_path, data_vec, mobile) {
-            added += 1;
-        }
+        consume(&full_path, data_vec);
     }
 
-    if added > 0 {
-        LOADED.store(true, Ordering::Release);
-        GENERATION.fetch_add(1, Ordering::Release);
-    }
-    Ok(added)
+    Ok(())
 }
 
 pub fn is_loaded() -> bool {
@@ -853,5 +918,21 @@ mod tests {
         );
         assert!(read_studio("__test_zip_mount/skip.bin").is_none());
         assert!(read_studio("escape.txt").is_none());
+    }
+
+    #[test]
+    fn visit_zip_rejects_deflate_bomb_and_overflowing_offsets() {
+        let bomb_payload = vec![b'A'; 4096];
+        let zip = make_zip(&[("bomb.bin", &bomb_payload, true)]);
+        let err = visit_zip_with_limit(&zip, "", false, 1024, |_| true, |_, _| {}).unwrap_err();
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+
+        // Corrupt local_off to u32::MAX so local_off + 30 would overflow on 32-bit.
+        let mut corrupt = make_zip(&[("a.txt", b"ok", false)]);
+        let cd_pos = corrupt.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        corrupt[cd_pos + 42..cd_pos + 46].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut seen = 0usize;
+        visit_zip(&corrupt, "", false, |_| true, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, 0);
     }
 }

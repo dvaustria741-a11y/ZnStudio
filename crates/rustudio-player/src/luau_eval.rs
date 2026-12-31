@@ -176,14 +176,143 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize, seen: &mut Vec<*const std::ff
     }
 }
 
+/// Bind a yielding command to the same VM even after switching views.
+#[derive(Clone, Copy)]
+pub enum CommandTarget {
+    Server,
+    Client(u64),
+}
+
 impl crate::game::Game {
-    /// [`start`] on a Play side (the worker's game when Play is threaded).
+    pub fn command_target(&self) -> Option<CommandTarget> {
+        let s = self.play.as_ref()?;
+        let client = if s.multi_window {
+            s.inspected_client.or(s.focused_client)
+        } else {
+            (s.showing == Side::Client).then_some(s.viewed_client)
+        };
+        Some(match client {
+            Some(i) => {
+                let id = if s.multi_window {
+                    s.client_windows.get(i).map(|w| w.client_id)
+                } else {
+                    None
+                }
+                .or_else(|| s.client_ids.get(i).copied())
+                .unwrap_or((i + 1) as u64);
+                CommandTarget::Client(id)
+            }
+            None => CommandTarget::Server,
+        })
+    }
+
+    /// Run or poll in the target client, never in the worker's current slot.
+    fn with_command_target<T: Send + 'static>(
+        &mut self, target: CommandTarget,
+        f: impl FnOnce(&Lua) -> T + Send + 'static,
+    ) -> Option<T> {
+        if let CommandTarget::Client(id) = target {
+            if self.local_client_in_front().is_some() {
+                return self
+                    .on_local_client(id, move |game| {
+                        game.with_side(Side::Client, |rt, _, _| {
+                            let value = f(&rt.lua);
+                            rt.dispatch();
+                            value
+                        })
+                    })
+                    .flatten();
+            }
+        }
+        if self.play_thread.is_some() {
+            return self.on_play_worker(move |game| game.with_command_target(target, f)).flatten();
+        }
+        let slot = match target {
+            CommandTarget::Server => None,
+            CommandTarget::Client(id) => {
+                let s = self.play.as_ref()?;
+                let idx = s.client_ids.iter().position(|&cid| cid == id).or_else(|| {
+                    (s.client_ids.is_empty() && id == 1 && s.client.is_some()).then_some(0)
+                })?;
+                Some(idx)
+            }
+        };
+        self.server_front();
+        let side = if let Some(idx) = slot {
+            self.swap_client(idx);
+            Side::Client
+        } else {
+            Side::Server
+        };
+        let result = self.with_side(side, |rt, _, _| {
+            let value = f(&rt.lua);
+            rt.dispatch();
+            value
+        });
+        self.shown_front();
+        result
+    }
+
+    pub fn command_start(&mut self, target: CommandTarget, code: &str, id: u64) -> Result<(), String> {
+        let code = code.to_owned();
+        self.with_command_target(target, move |lua| {
+            start(lua, &code, id, rustudio_engine::runtime::security::COMMAND)
+        }).unwrap_or_else(|| Err("Play target is no longer available".into()))
+    }
+
+    pub fn command_poll(&mut self, target: CommandTarget, id: u64) -> Option<J> {
+        self.with_command_target(target, move |lua| poll(lua, id)).unwrap_or_else(|| {
+            Some(json!({"ok": false, "error": "Play target closed before the command finished"}))
+        })
+    }
+
+    /// [`start`] on a Play side (the worker's game when Play is threaded; the
+    /// client in front, on its own thread, when it has one).
     pub fn mcp_eval_start(&mut self, side: Side, code: &str, id: u64) -> Result<(), String> {
+        if let Some(client) = (side == Side::Client).then(|| self.local_client_in_front()).flatten() {
+            let code = code.to_owned();
+            self.on_local_client(client, move |game| game.mcp_eval_start(side, &code, id))
+                .unwrap_or_else(|| Err("The client has not joined yet".into()))?;
+            self.note_client_eval(id, client);
+            return Ok(());
+        }
         if self.play_thread.is_some() {
             let code = code.to_owned();
             return self.on_play_worker(move |game| game.mcp_eval_start(side, &code, id)).unwrap_or_else(|| Err("Play stopped".into()));
         }
         let identity = rustudio_engine::runtime::security::COMMAND;
+        if side == Side::Client {
+            let Some((target, prev, cid)) = self.play.as_ref().and_then(|s| {
+                if s.client_count == 0 {
+                    return None;
+                }
+                let target = self
+                    .focused_play_client()
+                    .unwrap_or(s.viewed_client)
+                    .min(s.client_count - 1);
+                let cid = s.client_ids.get(target).copied().unwrap_or(target as u64 + 1);
+                Some((target, s.active_client, cid))
+            }) else {
+                return Err(format!("Play has no {side:?} side"));
+            };
+            self.server_front();
+            self.swap_client(target);
+            let res = self
+                .with_side(Side::Client, |rt, _, _| {
+                    let r = start(&rt.lua, code, id, identity);
+                    rt.dispatch();
+                    r
+                })
+                .unwrap_or_else(|| Err(format!("Play has no {side:?} side")));
+            self.swap_client(prev);
+            self.shown_front();
+            if res.is_ok() {
+                if let Some(s) = self.play.as_mut() {
+                    s.client_evals.insert(id, cid);
+                }
+            }
+            return res;
+        }
         self.with_play_side(side, |rt, _, _| {
             let r = start(&rt.lua, code, id, identity);
             rt.dispatch();
@@ -195,20 +324,86 @@ impl crate::game::Game {
     /// [`poll`] on a Play side: Some(outcome) once done, or an error outcome
     /// when the side is gone.
     pub fn mcp_eval_poll(&mut self, side: Side, id: u64) -> Option<J> {
+        if let Some(client) = self.client_eval(id) {
+            let outcome = self
+                .on_local_client(client, move |game| game.mcp_eval_poll(side, id))
+                .unwrap_or_else(|| Some(json!({ "ok": false, "error": "The client left before the chunk finished" })));
+            if outcome.is_some() {
+                self.end_client_eval(id);
+            }
+            return outcome;
+        }
         if self.play_thread.is_some() {
             return self.on_play_worker(move |game| game.mcp_eval_poll(side, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": "Play stopped" })));
         }
         if !self.is_playing() {
             return Some(json!({ "ok": false, "error": "Play stopped before the chunk finished" }));
         }
+        if side == Side::Client {
+            let pinned = self.play.as_ref().and_then(|s| s.client_evals.get(&id).copied());
+            if let Some(cid) = pinned {
+                let slot = self.play.as_ref().and_then(|s| {
+                    if s.client_ids.is_empty() {
+                        (s.client_count > 0).then_some(0)
+                    } else {
+                        s.client_ids.iter().position(|&c| c == cid)
+                    }
+                });
+                let Some(target) = slot else {
+                    if let Some(s) = self.play.as_mut() {
+                        s.client_evals.remove(&id);
+                    }
+                    return Some(json!({ "ok": false, "error": "The client left before the chunk finished" }));
+                };
+                let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+                self.server_front();
+                self.swap_client(target);
+                let outcome = self
+                    .with_side(Side::Client, |rt, _, _| poll(&rt.lua, id))
+                    .unwrap_or_else(|| Some(json!({ "ok": false, "error": format!("Play has no {side:?} side") })));
+                self.swap_client(prev);
+                self.shown_front();
+                if outcome.is_some() {
+                    if let Some(s) = self.play.as_mut() {
+                        s.client_evals.remove(&id);
+                    }
+                }
+                return outcome;
+            }
+        }
         self.with_play_side(side, |rt, _, _| poll(&rt.lua, id)).unwrap_or_else(|| Some(json!({ "ok": false, "error": format!("Play has no {side:?} side") })))
     }
 
     /// Drops a run's outcome slot (the caller timed out).
     pub fn mcp_eval_forget(&mut self, side: Side, id: u64) {
+        if let Some(client) = self.client_eval(id) {
+            let _ = self.on_local_client(client, move |game| game.mcp_eval_forget(side, id));
+            self.end_client_eval(id);
+            return;
+        }
         if self.play_thread.is_some() {
             let _ = self.on_play_worker(move |game| game.mcp_eval_forget(side, id));
             return;
+        }
+        if side == Side::Client {
+            let pinned = self.play.as_mut().and_then(|s| s.client_evals.remove(&id));
+            if let Some(cid) = pinned {
+                if let Some(target) = self.play.as_ref().and_then(|s| {
+                    if s.client_ids.is_empty() {
+                        (s.client_count > 0).then_some(0)
+                    } else {
+                        s.client_ids.iter().position(|&c| c == cid)
+                    }
+                }) {
+                    let prev = self.play.as_ref().map_or(0, |s| s.active_client);
+                    self.server_front();
+                    self.swap_client(target);
+                    let _ = self.with_side(Side::Client, |rt, _, _| forget(&rt.lua, id));
+                    self.swap_client(prev);
+                    self.shown_front();
+                }
+                return;
+            }
         }
         let _ = self.with_play_side(side, |rt, _, _| forget(&rt.lua, id));
     }

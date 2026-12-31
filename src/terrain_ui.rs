@@ -632,7 +632,7 @@ mod seg_tests {
         let (mut a, mut b) = (0u8, 0u8);
         let opts = [(0u8, Seg::Text("Off")), (1, Seg::Text("Auto")), (2, Seg::Text("Manual"))];
         let mut second = Rect::NOTHING;
-        let mut frame = |events: Vec<egui::Event>, a: &mut u8, b: &mut u8, second: &mut Rect| {
+        let frame = |events: Vec<egui::Event>, a: &mut u8, b: &mut u8, second: &mut Rect| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
                 events,

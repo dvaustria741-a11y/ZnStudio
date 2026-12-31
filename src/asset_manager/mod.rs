@@ -13,10 +13,13 @@
 pub mod api;
 mod permissions;
 mod local;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use local::publish_setup_dependency;
+pub(crate) mod reupload_animations;
 pub mod glue;
 pub mod ui;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -26,14 +29,20 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustudio_core::time::{Duration, Instant};
 
-/// The longest the In-Experience list lags edits (`scan_document`).
+/// The longest the In-Experience list lags edits (`step_experience_scan`).
 const EXPERIENCE_RESCAN: Duration = Duration::from_secs(1);
+/// Per-frame time budget for time-sliced In-Experience DOM scanning.
+pub(crate) const EXPERIENCE_SCAN_SLICE: Duration = Duration::from_millis(2);
+/// Check the slice clock every N visited instances to avoid per-node syscalls.
+const SCAN_CLOCK_STRIDE: usize = 1024;
 
 use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{PropMap, Ustr};
 use rustudio_account::cloud::CloudPlace;
-use rustudio_core::doc::Document;
+use rustudio_core::doc::{Document, Mark, UNSAVED_SERVICES};
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -249,7 +258,7 @@ pub struct AssetEntry {
     pub is_start_place: bool,
     /// For In-Experience assets: instances in the open document using this asset.
     #[serde(skip)]
-    pub usages: Vec<Ref>,
+    pub usages: Arc<Vec<Ref>>,
     /// True if created by the signed-in user or selected group.
     #[serde(default)]
     pub is_creation: bool,
@@ -271,7 +280,7 @@ impl AssetEntry {
             updated: a.updated.clone(),
             description: a.description.clone(),
             is_start_place: false,
-            usages: Vec::new(),
+            usages: Arc::default(),
             is_creation,
             raw: Some(a.clone()),
         }
@@ -289,7 +298,7 @@ impl AssetEntry {
             updated: String::new(),
             description: String::new(),
             is_start_place,
-            usages: Vec::new(),
+            usages: Arc::default(),
             is_creation: true,
             raw: None,
         }
@@ -521,7 +530,8 @@ pub enum Msg {
         universe_id: u64,
         name: String,
         open_after: bool,
-        result: Result<u64, String>,
+        /// The new place, and why it could not be named.
+        result: Result<(u64, Option<String>), String>,
     },
     PlaceRenamed {
         universe_id: u64,
@@ -714,11 +724,14 @@ pub enum PlaceDialog {
 #[derive(Debug, Clone)]
 pub enum Action {
     Insert { entry: AssetEntry, into_selection: bool },
+    /// Lazily registers a single dragged asset into Toolbox's asset map on drag start.
+    RegisterDragAsset(AssetEntry),
     OpenPlace(u64),
     PlaceRenamed { place_id: u64, name: String },
     SelectInstances(Vec<Ref>),
     CopyText(String, String),
     ReviewPermissions,
+    ReuploadAnimations,
     OpenImportDialog,
     SaveToRoblox,
     OpenAccount,
@@ -728,10 +741,150 @@ pub enum Action {
     ImportLocalModel { index: usize, path: PathBuf, bytes: Option<Vec<u8>> },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VisibleKey {
+    data_gen: u64,
+    source_len: usize,
+    scope: Scope,
+    query: String,
+    sort_by: SortBy,
+    sort_dir: SortDir,
+    ownership: OwnershipFilter,
+    type_filters: Vec<AssetKind>,
+}
+
+#[derive(Default)]
+struct VisibleCache {
+    key: Option<VisibleKey>,
+    entries: Arc<Vec<AssetEntry>>,
+}
+
+struct ScanAcc {
+    kind: AssetKind,
+    name: String,
+    usages: Vec<Ref>,
+}
+
+/// Time-sliced incremental DFS scanner for In-Experience assets.
+/// Avoids cloning `WeakDom` (no `Arc::make_mut` deep-copy risk during live edits)
+/// and runs identically across Desktop, Mobile, and Web.
+struct ExperienceScan {
+    doc_id: u64,
+    root: Ref,
+    started_place_rev: u64,
+    started_journal: u64,
+    stack: Vec<Ref>,
+    map: FxHashMap<u64, ScanAcc>,
+    template_cache: FxHashMap<usize, Vec<(Ustr, u64)>>,
+}
+
+impl ExperienceScan {
+    fn new(doc: &Document) -> Self {
+        let root = doc.dom.root_ref();
+        let stack = experience_scan_roots(doc);
+        Self {
+            doc_id: doc.id,
+            root,
+            started_place_rev: doc.place_revision,
+            started_journal: doc.journal_end(),
+            stack,
+            map: FxHashMap::default(),
+            template_cache: FxHashMap::default(),
+        }
+    }
+
+    /// Processes nodes from `self.stack` until empty or `budget` elapses.
+    /// Returns `true` when finished.
+    fn step(&mut self, doc: &Document, budget: Option<Duration>) -> bool {
+        let start = budget.map(|_| Instant::now());
+        let mut since_check = 0usize;
+        while let Some(r) = self.stack.pop() {
+            let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+            let class = inst.class.as_str();
+            if let Some(tmpl) = inst.properties.template() {
+                let tid = tmpl.id();
+                let cached = self.template_cache.entry(tid).or_insert_with(|| {
+                    let tmp = PropMap::from_template_and_own_slots(Some(tmpl), Vec::new());
+                    let mut hits = Vec::new();
+                    for (prop, val) in &tmp {
+                        if let Some(id) = extract_prop_asset_id(prop.as_str(), val) {
+                            hits.push((*prop, id));
+                        }
+                    }
+                    hits
+                });
+                if !cached.is_empty() {
+                    for &(tprop, id) in cached.iter() {
+                        if inst.properties.own_entries().any(|(k, _)| k == tprop) {
+                            continue;
+                        }
+                        record_dom_usage(&mut self.map, id, class, tprop.as_str(), &inst.name, r);
+                    }
+                }
+                for (prop, maybe_val) in inst.properties.own_entries() {
+                    let Some(val) = maybe_val else { continue };
+                    let pname = prop.as_str();
+                    if let Some(id) = extract_prop_asset_id(pname, val) {
+                        record_dom_usage(&mut self.map, id, class, pname, &inst.name, r);
+                    }
+                }
+            } else {
+                for (prop, val) in &inst.properties {
+                    let pname = prop.as_str();
+                    if let Some(id) = extract_prop_asset_id(pname, val) {
+                        record_dom_usage(&mut self.map, id, class, pname, &inst.name, r);
+                    }
+                }
+            }
+            for &child in inst.children().iter().rev() {
+                self.stack.push(child);
+            }
+            if let (Some(t0), Some(limit)) = (start, budget) {
+                since_check += 1;
+                if since_check >= SCAN_CLOCK_STRIDE {
+                    since_check = 0;
+                    if t0.elapsed() >= limit {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn finish(self) -> Vec<AssetEntry> {
+        let mut out: Vec<AssetEntry> = self
+            .map
+            .into_iter()
+            .map(|(id, acc)| {
+                let count = acc.usages.len();
+                AssetEntry {
+                    id,
+                    name: acc.name,
+                    kind: acc.kind,
+                    creator_name: "In Experience".into(),
+                    creator_id: 0,
+                    creator_verified: false,
+                    created: String::new(),
+                    updated: String::new(),
+                    description: format!("Referenced by {count} instance(s) in this place."),
+                    is_start_place: false,
+                    usages: Arc::new(acc.usages),
+                    is_creation: false,
+                    raw: None,
+                }
+            })
+            .collect();
+        out.sort_unstable_by_key(|a| a.id);
+        out
+    }
+}
+
 pub struct AssetManager {
     pub persist: Persist,
     pub query: String,
     pub selected: Vec<u64>,
+    selected_set: FxHashSet<u64>,
     pub anchor: Option<u64>,
     pub back: Vec<Scope>,
     pub forward: Vec<Scope>,
@@ -760,13 +913,18 @@ pub struct AssetManager {
     pub places: PlacesCache,
     pub inventories: HashMap<String, InventoryCache>,
     pub experience_assets: Vec<AssetEntry>,
+    pub experience_anim_count: usize,
     pub experience_rev: u64,
     pub experience_root: Ref,
-    /// When the in-experience list was last rebuilt: edits (and Play, whose
-    /// world changes every frame) rescan at most once a second.
+    experience_doc_id: u64,
+    experience_journal: u64,
+    /// When the in-experience list was last rebuilt: edits rescan at most once a second.
     pub experience_scanned: Option<Instant>,
+    experience_scan: Option<ExperienceScan>,
     pub lookup_cache: HashMap<u64, Option<AssetEntry>>,
     pub lookup_inflight: HashSet<u64>,
+    data_gen: u64,
+    visible_cache: VisibleCache,
 
     // Popups / modals / transient UI state
     pub filter_popup: bool,
@@ -777,6 +935,7 @@ pub struct AssetManager {
     pub import_modal: Option<ImportModal>,
     permission_review: Option<permissions::Review>,
     local: local::Local,
+    reupload_animations: reupload_animations::ReuploadState,
     pub actions: Vec<Action>,
     pub log: Vec<(bool, String)>,
     pub dirty_since: Option<Instant>,
@@ -846,6 +1005,7 @@ impl Default for AssetManager {
             persist,
             query: String::new(),
             selected: Vec::new(),
+            selected_set: FxHashSet::default(),
             anchor: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -870,11 +1030,17 @@ impl Default for AssetManager {
             places: PlacesCache::default(),
             inventories: HashMap::new(),
             experience_assets: Vec::new(),
+            experience_anim_count: 0,
             experience_rev: u64::MAX,
             experience_root: Ref::none(),
+            experience_doc_id: 0,
+            experience_journal: 0,
             experience_scanned: None,
+            experience_scan: None,
             lookup_cache: HashMap::new(),
             lookup_inflight: HashSet::new(),
+            data_gen: 1,
+            visible_cache: VisibleCache::default(),
             filter_popup: false,
             sort_popup: false,
             view_popup: false,
@@ -883,6 +1049,7 @@ impl Default for AssetManager {
             import_modal: None,
             permission_review: None,
             local: Default::default(),
+            reupload_animations: Default::default(),
             actions: Vec::new(),
             log: Vec::new(),
             dirty_since: None,
@@ -893,6 +1060,42 @@ impl Default for AssetManager {
 }
 
 impl AssetManager {
+    #[inline]
+    pub(crate) fn bump_data_gen(&mut self) {
+        self.data_gen = self.data_gen.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected_set.contains(&id)
+    }
+
+    pub fn set_selected(&mut self, ids: Vec<u64>) {
+        self.selected_set.clear();
+        self.selected_set.extend(ids.iter().copied());
+        self.selected = ids;
+    }
+
+    pub fn clear_selected(&mut self) {
+        self.selected.clear();
+        self.selected_set.clear();
+    }
+
+    pub fn toggle_selected(&mut self, id: u64) {
+        if self.selected_set.remove(&id) {
+            if let Some(pos) = self.selected.iter().position(|x| *x == id) {
+                self.selected.remove(pos);
+            }
+        } else {
+            self.selected_set.insert(id);
+            self.selected.push(id);
+        }
+    }
+
+    pub fn is_experience_scanning(&self) -> bool {
+        self.experience_scan.is_some()
+    }
+
     pub fn mark_dirty(&mut self) {
         if self.dirty_since.is_none() {
             self.dirty_since = Some(Instant::now());
@@ -920,7 +1123,7 @@ impl AssetManager {
             updated: now_iso(),
             description,
             is_start_place: false,
-            usages: Vec::new(),
+            usages: Arc::default(),
             is_creation: true,
             raw: None,
         };
@@ -936,6 +1139,7 @@ impl AssetManager {
                 }
             }
         }
+        self.bump_data_gen();
         self.mark_dirty();
     }
 
@@ -958,6 +1162,7 @@ impl AssetManager {
         }
         self.user_id = new_uid;
         self.signed_in = new_signed;
+        self.reupload_animations.clear_session();
         self.user_name = session
             .as_ref()
             .map(|(s, _)| {
@@ -989,6 +1194,7 @@ impl AssetManager {
         self.inventories.clear();
         self.places = PlacesCache::default();
         self.place_dialog = None;
+        self.bump_data_gen();
         if new_signed {
             self.fetch_groups();
         }
@@ -1004,7 +1210,7 @@ impl AssetManager {
             self.back.remove(0);
         }
         self.forward.clear();
-        self.selected.clear();
+        self.clear_selected();
         self.anchor = None;
         self.mark_dirty();
     }
@@ -1013,7 +1219,7 @@ impl AssetManager {
         if let Some(prev) = self.back.pop() {
             let cur = std::mem::replace(&mut self.persist.scope, prev);
             self.forward.push(cur);
-            self.selected.clear();
+            self.clear_selected();
             self.anchor = None;
             self.mark_dirty();
         }
@@ -1023,7 +1229,7 @@ impl AssetManager {
         if let Some(next) = self.forward.pop() {
             let cur = std::mem::replace(&mut self.persist.scope, next);
             self.back.push(cur);
-            self.selected.clear();
+            self.clear_selected();
             self.anchor = None;
             self.mark_dirty();
         }
@@ -1169,12 +1375,13 @@ impl AssetManager {
             cache.items.clear();
             cache.cursors.clear();
             cache.loaded = false;
+            self.bump_data_gen();
         }
         let root_owned = root.to_string();
         let cancel = self.cancel.clone();
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
-            let (items, cursors, err) = api::fetch_inventory_first_page(h, group_id, &|| cancel.load(Ordering::Relaxed));
+            let (items, cursors, err) = api::fetch_inventory_first_page(h, group_id, &cancel);
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: false,
@@ -1211,7 +1418,7 @@ impl AssetManager {
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |h| {
             let (items, next_cursors, err) =
-                api::fetch_inventory_next_page(h, group_id, &cursors, &|| cancel.load(Ordering::Relaxed));
+                api::fetch_inventory_next_page(h, group_id, &cursors, &cancel);
             Some(Msg::InventoryBatch {
                 root: root_owned,
                 append: true,
@@ -1281,6 +1488,7 @@ impl AssetManager {
                                         AssetEntry::from_place(p, is_start)
                                     })
                                     .collect();
+                                self.bump_data_gen();
                             }
                             Err(e) => {
                                 self.places.error = Some(e);
@@ -1290,7 +1498,7 @@ impl AssetManager {
                 }
                 Msg::PlaceCreated { universe_id, name, open_after, result } => {
                     match result {
-                        Ok(place_id) => {
+                        Ok((place_id, warning)) => {
                             self.place_dialog = None;
                             if self.places.universe_id == universe_id {
                                 let is_start = self.places.root_place_id == Some(place_id)
@@ -1300,12 +1508,16 @@ impl AssetManager {
                                         &CloudPlace { id: place_id, universe_id, name: name.clone() },
                                         is_start,
                                     ));
+                                    self.bump_data_gen();
                                 }
-                                self.selected = vec![place_id];
+                                self.set_selected(vec![place_id]);
                                 self.anchor = Some(place_id);
                             }
                             self.ensure_places(universe_id, true);
-                            self.log.push((false, format!("Created sub-place \"{name}\" (Place ID {place_id})")));
+                            match warning {
+                                Some(why) => self.log.push((true, format!("{why}. Rename it from its menu; don't create it again."))),
+                                None => self.log.push((false, format!("Created sub-place \"{name}\" (Place ID {place_id})"))),
+                            }
                             if open_after {
                                 self.actions.push(Action::OpenPlace(place_id));
                             }
@@ -1314,9 +1526,6 @@ impl AssetManager {
                             if let Some(PlaceDialog::Create { submitting, error, .. }) = &mut self.place_dialog {
                                 *submitting = false;
                                 *error = Some(err.clone());
-                            }
-                            if err.contains("was created in experience") {
-                                self.ensure_places(universe_id, true);
                             }
                             self.log.push((true, format!("Failed to create place \"{name}\": {err}")));
                         }
@@ -1329,6 +1538,7 @@ impl AssetManager {
                             if self.places.universe_id == universe_id {
                                 if let Some(entry) = self.places.places.iter_mut().find(|p| p.id == place_id) {
                                     entry.name = name.clone();
+                                    self.bump_data_gen();
                                 }
                             }
                             self.actions.push(Action::PlaceRenamed { place_id, name: name.clone() });
@@ -1353,17 +1563,19 @@ impl AssetManager {
                     if !append {
                         cache.items.clear();
                     }
-                    let mut seen: HashSet<u64> = cache.items.iter().map(|a| a.id).collect();
+                    let mut seen: FxHashSet<u64> = cache.items.iter().map(|a| a.id).collect();
                     for item in items {
                         if seen.insert(item.id) {
                             cache.items.push(item);
                         }
                     }
+                    self.bump_data_gen();
                 }
                 Msg::LookupAsset { id, result } => {
                     self.lookup_inflight.remove(&id);
                     if let Ok(entry) = result {
                         self.lookup_cache.insert(id, entry);
+                        self.bump_data_gen();
                     }
                 }
                 Msg::LocalThumbnail(key, texture) => {
@@ -1387,7 +1599,7 @@ impl AssetManager {
                                         updated: now_iso(),
                                         description: item.description.clone(),
                                         is_start_place: false,
-                                        usages: Vec::new(),
+                                        usages: Arc::default(),
                                         is_creation: true,
                                         raw: None,
                                     };
@@ -1423,6 +1635,7 @@ impl AssetManager {
                                 cache.items.insert(0, entry);
                             }
                         }
+                        self.bump_data_gen();
                         self.mark_dirty();
                     }
                 }
@@ -1448,6 +1661,7 @@ impl AssetManager {
         if let Some(p) = parent {
             self.expanded_folders.insert(p);
         }
+        self.bump_data_gen();
         self.mark_dirty();
         id
     }
@@ -1459,6 +1673,7 @@ impl AssetManager {
         }
         if let Some(f) = self.persist.folders.iter_mut().find(|f| f.id == folder_id) {
             f.name = name.to_string();
+            self.bump_data_gen();
             self.mark_dirty();
         }
     }
@@ -1487,6 +1702,7 @@ impl AssetManager {
         if self.persist.scope.folder_id().is_some_and(|cur| to_remove.contains(cur)) {
             self.persist.scope = self.persist.scope.with_folder(parent_of_target);
         }
+        self.bump_data_gen();
         self.mark_dirty();
     }
 
@@ -1494,6 +1710,7 @@ impl AssetManager {
         if let Some(f) = self.persist.folders.iter_mut().find(|f| f.id == folder_id) {
             if !f.asset_ids.contains(&asset_id) {
                 f.asset_ids.push(asset_id);
+                self.bump_data_gen();
                 self.mark_dirty();
             }
         }
@@ -1504,6 +1721,7 @@ impl AssetManager {
             let before = f.asset_ids.len();
             f.asset_ids.retain(|id| *id != asset_id);
             if f.asset_ids.len() != before {
+                self.bump_data_gen();
                 self.mark_dirty();
             }
         }
@@ -1541,22 +1759,131 @@ impl AssetManager {
         chain
     }
 
-    /// Scans the open `Document` for every referenced Roblox asset ID.
+    /// Synchronously scans the open `Document` for every referenced Roblox asset ID.
+    /// UI code should prefer [`Self::step_experience_scan`] with a per-frame time budget.
     pub fn scan_document(&mut self, doc: &Document) {
-        let rev = doc.revision;
+        self.step_experience_scan(doc, None);
+    }
+
+    /// Returns true if the active document has never been scanned into `experience_assets`.
+    pub(crate) fn experience_needs_initial_scan(&self, doc: &Document) -> bool {
+        self.experience_rev == u64::MAX
+            || self.experience_doc_id != doc.id
+            || self.experience_root != doc.dom.root_ref()
+    }
+
+    /// Advances (or starts, when needed) a time-sliced incremental In-Experience scan.
+    /// Returns `true` while a scan is still in progress and needs another frame slice.
+    pub fn step_experience_scan(&mut self, doc: &Document, budget: Option<Duration>) -> bool {
+        let doc_id = doc.id;
         let root = doc.dom.root_ref();
-        if self.experience_rev == rev && self.experience_root == root {
-            return;
+        let place_rev = doc.place_revision;
+
+        // Abort an in-flight scan if invalidated or the document/root switched underneath it.
+        if let Some(scan) = &self.experience_scan {
+            if self.experience_rev == u64::MAX || scan.doc_id != doc_id || scan.root != root {
+                self.experience_scan = None;
+            }
         }
-        // (a walk of every instance: a big place in Play would pay it each frame)
-        let forced = self.experience_rev == u64::MAX || self.experience_root != root;
-        if !forced && self.experience_scanned.is_some_and(|t| t.elapsed() < EXPERIENCE_RESCAN) {
-            return;
+
+        if self.experience_scan.is_none() {
+            let same_doc = self.experience_doc_id == doc_id && self.experience_root == root;
+            let forced = self.experience_rev == u64::MAX || !same_doc;
+            if !forced && self.experience_rev == place_rev {
+                return false;
+            }
+            if !forced && !experience_marks_need_rescan(doc, self.experience_journal) {
+                self.experience_rev = place_rev;
+                self.experience_journal = doc.journal_end();
+                return false;
+            }
+            if !forced && self.experience_scanned.is_some_and(|t| t.elapsed() < EXPERIENCE_RESCAN) {
+                return false;
+            }
+            if !same_doc && !self.experience_assets.is_empty() {
+                self.experience_assets.clear();
+                self.experience_anim_count = 0;
+                self.bump_data_gen();
+            }
+            if self.experience_rev == u64::MAX {
+                self.experience_rev = u64::MAX - 1;
+            }
+            self.experience_scan = Some(ExperienceScan::new(doc));
         }
-        self.experience_rev = rev;
-        self.experience_root = root;
-        self.experience_scanned = Some(Instant::now());
-        self.experience_assets = scan_dom_assets(doc);
+
+        let finished = if let Some(scan) = self.experience_scan.as_mut() {
+            scan.step(doc, budget)
+        } else {
+            return false;
+        };
+
+        if finished {
+            if let Some(scan) = self.experience_scan.take() {
+                let doc_id = scan.doc_id;
+                let root = scan.root;
+                let started_place_rev = scan.started_place_rev;
+                let started_journal = scan.started_journal;
+                let entries = scan.finish();
+                self.experience_anim_count =
+                    entries.iter().filter(|a| a.kind == AssetKind::Animation).count();
+                self.experience_assets = entries;
+                self.experience_doc_id = doc_id;
+                self.experience_root = root;
+                self.experience_rev = started_place_rev;
+                self.experience_journal = started_journal;
+                self.experience_scanned = Some(Instant::now());
+                self.bump_data_gen();
+            }
+            false
+        } else {
+            true
+        }
+    }
+
+    fn active_source_len(&self) -> usize {
+        match &self.persist.scope {
+            Scope::Places => self.places.places.len(),
+            Scope::Experience => self.experience_assets.len(),
+            Scope::Local => 0,
+            Scope::RecentUploads => self.persist.recent_uploads.len(),
+            Scope::MyInventory { .. } => self.inventories.get("user").map_or(0, |c| c.items.len()),
+            Scope::Group { group_id, .. } => {
+                let key = format!("group:{group_id}");
+                self.inventories.get(&key).map_or(0, |c| c.items.len())
+            }
+        }
+    }
+
+    /// Returns a cheaply cloned `Arc` to the cached filtered and sorted entries
+    /// for the active scope, recomputing only when inputs actually changed.
+    pub(crate) fn visible_entries_arc(&mut self) -> Arc<Vec<AssetEntry>> {
+        let source_len = self.active_source_len();
+        let cache_hit = self.visible_cache.key.as_ref().is_some_and(|k| {
+            k.data_gen == self.data_gen
+                && k.source_len == source_len
+                && k.scope == self.persist.scope
+                && k.query == self.query
+                && k.sort_by == self.persist.sort_by
+                && k.sort_dir == self.persist.sort_dir
+                && k.ownership == self.persist.ownership
+                && k.type_filters == self.persist.type_filters
+        });
+        if cache_hit {
+            return self.visible_cache.entries.clone();
+        }
+        let entries = Arc::new(self.visible_entries());
+        self.visible_cache.key = Some(VisibleKey {
+            data_gen: self.data_gen,
+            source_len,
+            scope: self.persist.scope.clone(),
+            query: self.query.clone(),
+            sort_by: self.persist.sort_by,
+            sort_dir: self.persist.sort_dir,
+            ownership: self.persist.ownership,
+            type_filters: self.persist.type_filters.clone(),
+        });
+        self.visible_cache.entries = entries.clone();
+        entries
     }
 
     /// Returns the filtered and sorted entries for the active scope.
@@ -1595,7 +1922,8 @@ impl AssetManager {
         let q = self.query.trim();
         if !q.is_empty() {
             let parsed_id = parse_asset_id(q);
-            list.retain(|a| matches_query(a, q, parsed_id));
+            let compiled = CompiledQuery::new(q, parsed_id);
+            list.retain(|a| compiled.matches(a));
             // If user typed an explicit asset ID that isn't in the current list,
             // include the direct lookup result if fetched.
             if let Some(id) = parsed_id {
@@ -1668,20 +1996,21 @@ fn filter_by_folder(items: &[AssetEntry], folder_id: Option<&str>, folders: &[Fo
     let Some(folder) = folders.iter().find(|f| f.id == fid) else {
         return Vec::new();
     };
-    let set: HashSet<u64> = folder.asset_ids.iter().copied().collect();
+    let set: FxHashSet<u64> = folder.asset_ids.iter().copied().collect();
     items.iter().filter(|a| set.contains(&a.id)).cloned().collect()
 }
 
 /// Parses a bare numeric asset ID or `rbxassetid://<id>` or Roblox asset URL.
+/// Zero-allocation fast path so DOM scanning never allocates temporary strings.
 pub fn parse_asset_id(input: &str) -> Option<u64> {
     let s = input.trim();
-    if s.is_empty() {
+    let first = *s.as_bytes().first()?;
+    if first.is_ascii_digit() {
+        return s.parse::<u64>().ok().filter(|&id| id > 0);
+    }
+    if !matches!(first, b'r' | b'R' | b'h' | b'H') {
         return None;
     }
-    if let Ok(id) = s.parse::<u64>() {
-        return (id > 0).then_some(id);
-    }
-    let lower = s.to_ascii_lowercase();
     for prefix in [
         "rbxassetid://",
         "http://www.roblox.com/asset/?id=",
@@ -1689,45 +2018,134 @@ pub fn parse_asset_id(input: &str) -> Option<u64> {
         "https://create.roblox.com/store/asset/",
         "https://www.roblox.com/library/",
     ] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<u64>() {
-                if id > 0 {
-                    return Some(id);
+        let Some(head) = s.get(..prefix.len()) else { continue };
+        if head.eq_ignore_ascii_case(prefix) {
+            let rest = &s[prefix.len()..];
+            let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digit_len > 0 {
+                if let Ok(id) = rest[..digit_len].parse::<u64>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
                 }
             }
+            return None;
         }
     }
     None
 }
 
-fn matches_query(a: &AssetEntry, raw_query: &str, parsed_id: Option<u64>) -> bool {
-    if let Some(id) = parsed_id {
-        if a.id == id {
-            return true;
+/// Case-insensitive ASCII substring search without allocating a lowercased copy.
+#[inline]
+pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let last_start = h.len() - n.len();
+    let mut i = 0;
+    while i <= last_start {
+        if h[i].to_ascii_lowercase() == first {
+            let mut j = 1;
+            while j < n.len() && h[i + j].to_ascii_lowercase() == n[j] {
+                j += 1;
+            }
+            if j == n.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Checks whether the decimal representation of `id` contains `needle` without allocating.
+#[inline]
+pub(super) fn id_contains_str(mut id: u64, needle: &str) -> bool {
+    if !needle.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    if id == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while id > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (id % 10) as u8;
+            id /= 10;
         }
     }
-    let q = raw_query.to_ascii_lowercase();
-    for token in q.split_whitespace() {
-        if let Some(t) = token.strip_prefix("type:") {
-            if !a.kind.label().to_ascii_lowercase().contains(t) && !a.kind.plural().to_ascii_lowercase().contains(t) {
-                return false;
-            }
-        } else if let Some(c) = token.strip_prefix("creator:") {
-            if !a.creator_name.to_ascii_lowercase().contains(c) {
-                return false;
-            }
-        } else {
-            let hit = a.name.to_ascii_lowercase().contains(token)
-                || a.creator_name.to_ascii_lowercase().contains(token)
-                || a.kind.label().to_ascii_lowercase().contains(token)
-                || a.id.to_string().contains(token);
-            if !hit {
-                return false;
+    let s = std::str::from_utf8(&buf[pos..]).unwrap_or("");
+    s.contains(needle)
+}
+
+enum QueryTerm {
+    Type(String),
+    Creator(String),
+    Any(String),
+}
+
+struct CompiledQuery {
+    parsed_id: Option<u64>,
+    terms: Vec<QueryTerm>,
+}
+
+impl CompiledQuery {
+    fn new(raw_query: &str, parsed_id: Option<u64>) -> Self {
+        let lower = raw_query.to_ascii_lowercase();
+        let terms = lower
+            .split_whitespace()
+            .map(|token| {
+                if let Some(t) = token.strip_prefix("type:") {
+                    QueryTerm::Type(t.to_string())
+                } else if let Some(c) = token.strip_prefix("creator:") {
+                    QueryTerm::Creator(c.to_string())
+                } else {
+                    QueryTerm::Any(token.to_string())
+                }
+            })
+            .collect();
+        Self { parsed_id, terms }
+    }
+
+    fn matches(&self, a: &AssetEntry) -> bool {
+        if let Some(id) = self.parsed_id {
+            if a.id == id {
+                return true;
             }
         }
+        for term in &self.terms {
+            match term {
+                QueryTerm::Type(t) => {
+                    if !contains_ascii_ci(a.kind.label(), t) && !contains_ascii_ci(a.kind.plural(), t) {
+                        return false;
+                    }
+                }
+                QueryTerm::Creator(c) => {
+                    if !contains_ascii_ci(&a.creator_name, c) {
+                        return false;
+                    }
+                }
+                QueryTerm::Any(token) => {
+                    let hit = contains_ascii_ci(&a.name, token)
+                        || contains_ascii_ci(&a.creator_name, token)
+                        || contains_ascii_ci(a.kind.label(), token)
+                        || id_contains_str(a.id, token);
+                    if !hit {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
-    true
 }
 
 /// Natural alphanumeric comparison (case-insensitive): "Part 2" < "Part 11".
@@ -1771,67 +2189,105 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Scans all instances in `doc` and extracts every referenced Roblox asset.
-pub fn scan_dom_assets(doc: &Document) -> Vec<AssetEntry> {
-    struct Acc {
-        kind: AssetKind,
-        name: String,
-        usages: Vec<Ref>,
+#[inline]
+fn extract_prop_asset_id(pname: &str, val: &Variant) -> Option<u64> {
+    let raw_str: Option<&str> = match val {
+        Variant::Content(c) => c.as_uri(),
+        Variant::ContentId(c) => Some(c.as_str()),
+        Variant::String(s)
+            if pname.ends_with("Id")
+                || pname == "AnimationContent"
+                || pname.contains("Texture")
+                || pname == "Image" =>
+        {
+            Some(s.as_str())
+        }
+        _ => None,
+    };
+    raw_str.and_then(parse_asset_id)
+}
+
+#[inline]
+fn record_dom_usage(
+    map: &mut FxHashMap<u64, ScanAcc>,
+    id: u64,
+    class: &str,
+    pname: &str,
+    inst_name: &str,
+    r: Ref,
+) {
+    let entry = map.entry(id).or_insert_with(|| ScanAcc {
+        kind: infer_dom_asset_kind(class, pname),
+        name: format!("{inst_name} ({id})"),
+        usages: Vec::new(),
+    });
+    // DFS visits each instance once and scans all of its properties consecutively,
+    // so checking the last pushed Ref deduplicates in O(1) instead of O(N).
+    if entry.usages.last() != Some(&r) {
+        entry.usages.push(r);
     }
-    let mut map: BTreeMap<u64, Acc> = BTreeMap::new();
-    let mut stack = vec![doc.dom.root_ref()];
-    while let Some(r) = stack.pop() {
-        let Some(inst) = doc.dom.get_by_ref(r) else { continue };
-        let class = inst.class.as_str();
-        for (prop, val) in &inst.properties {
-            let pname = prop.as_str();
-            let raw_str: Option<&str> = match val {
-                Variant::Content(c) => c.as_uri(),
-                Variant::ContentId(c) => Some(c.as_str()),
-                Variant::String(s) if pname.ends_with("Id") || pname.contains("Texture") || pname == "Image" => {
-                    Some(s.as_str())
+}
+
+fn experience_scan_roots(doc: &Document) -> Vec<Ref> {
+    let root_ref = doc.dom.root_ref();
+    let Some(root) = doc.dom.get_by_ref(root_ref) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::with_capacity(root.children().len());
+    for &c in root.children().iter().rev() {
+        if let Some(inst) = doc.dom.get_by_ref(c) {
+            if UNSAVED_SERVICES.contains(&inst.class.as_str()) {
+                continue;
+            }
+            roots.push(c);
+        }
+    }
+    roots
+}
+
+fn prop_val_may_hold_asset(pname: &str, val: Option<&Variant>) -> bool {
+    match val {
+        None => true,
+        Some(Variant::Content(_) | Variant::ContentId(_)) => true,
+        Some(Variant::String(_)) => {
+            pname.ends_with("Id")
+                || pname == "AnimationContent"
+                || pname.contains("Texture")
+                || pname == "Image"
+        }
+        Some(_) => false,
+    }
+}
+
+fn experience_marks_need_rescan(doc: &Document, since_journal: u64) -> bool {
+    let Some(marks) = doc.marks_since(since_journal) else {
+        return true;
+    };
+    for &mark in marks {
+        match mark {
+            Mark::Tree(_) => return true,
+            Mark::Prop(r, prop) => {
+                let val = doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&prop));
+                if prop_val_may_hold_asset(prop.as_str(), val) {
+                    return true;
                 }
-                _ => None,
-            };
-            let Some(s) = raw_str else { continue };
-            let Some(id) = parse_asset_id(s) else { continue };
-            let kind = infer_dom_asset_kind(class, pname);
-            let entry = map.entry(id).or_insert_with(|| Acc {
-                kind,
-                name: format!("{} ({id})", inst.name),
-                usages: Vec::new(),
-            });
-            if !entry.usages.contains(&r) {
-                entry.usages.push(r);
             }
         }
-        for &child in inst.children() {
-            stack.push(child);
-        }
     }
-    map.into_iter()
-        .map(|(id, acc)| AssetEntry {
-            id,
-            name: acc.name,
-            kind: acc.kind,
-            creator_name: "In Experience".into(),
-            creator_id: 0,
-            creator_verified: false,
-            created: String::new(),
-            updated: String::new(),
-            description: format!("Referenced by {} instance(s) in this place.", acc.usages.len()),
-            is_start_place: false,
-            usages: acc.usages,
-            is_creation: false,
-            raw: None,
-        })
-        .collect()
+    false
+}
+
+/// Scans all saved-service instances in `doc` and extracts every referenced Roblox asset.
+pub fn scan_dom_assets(doc: &Document) -> Vec<AssetEntry> {
+    let mut scan = ExperienceScan::new(doc);
+    scan.step(doc, None);
+    scan.finish()
 }
 
 fn infer_dom_asset_kind(class: &str, prop: &str) -> AssetKind {
     match (class, prop) {
         ("Sound", _) | (_, "SoundId") => AssetKind::Audio,
-        ("Animation", _) | (_, "AnimationId") => AssetKind::Animation,
+        ("Animation" | "AnimationPlayer", _) | (_, "AnimationId" | "AnimationContent") => AssetKind::Animation,
         ("VideoFrame", _) | (_, "Video") => AssetKind::Video,
         ("PackageLink", _) | (_, "PackageId") => AssetKind::Package,
         (_, "MeshId") => AssetKind::MeshPart,
@@ -2006,7 +2462,7 @@ mod tests {
             universe_id: 42,
             name: "Dungeon".into(),
             open_after: true,
-            result: Ok(200),
+            result: Ok((200, None)),
         });
         assert!(am.poll());
         assert!(am.place_dialog.is_none());
@@ -2015,6 +2471,27 @@ mod tests {
         assert_eq!(sub.name, "Dungeon");
         assert!(!sub.is_start_place);
         assert!(am.actions.iter().any(|a| matches!(a, Action::OpenPlace(200))));
+
+        // Created without its name: the dialog closes too, or its button
+        // would create a second place.
+        am.place_dialog = Some(PlaceDialog::Create {
+            universe_id: 42,
+            name: "Bad name".into(),
+            open_after: false,
+            submitting: true,
+            error: None,
+            focus_requested: true,
+        });
+        let _ = am.pool.tx.send(Msg::PlaceCreated {
+            universe_id: 42,
+            name: "Bad name".into(),
+            open_after: false,
+            result: Ok((201, Some("Place 201 was created, but its name was refused".into()))),
+        });
+        assert!(am.poll());
+        assert!(am.place_dialog.is_none());
+        assert!(am.places.places.iter().any(|p| p.id == 201));
+        assert!(am.log.iter().any(|(bad, line)| *bad && line.contains("its name was refused")));
 
         // Successful rename updates cached entry and emits PlaceRenamed.
         am.place_dialog = Some(PlaceDialog::Rename {
@@ -2065,5 +2542,212 @@ mod tests {
         assert_eq!(am.places.root_place_id, Some(300));
         assert!(!am.places.places.iter().find(|p| p.id == 100).unwrap().is_start_place);
         assert!(am.places.places.iter().find(|p| p.id == 300).unwrap().is_start_place);
+    }
+
+    #[test]
+    fn parse_asset_id_edge_cases() {
+        assert_eq!(parse_asset_id("  12345  "), Some(12345));
+        assert_eq!(parse_asset_id("RbXaSsEtId://987654321"), Some(987654321));
+        assert_eq!(parse_asset_id("HTTP://WWW.ROBLOX.COM/ASSET/?ID=42&version=1"), Some(42));
+        assert_eq!(parse_asset_id("https://www.roblox.com/asset/?id=777"), Some(777));
+        assert_eq!(parse_asset_id("https://www.roblox.com/library/999/Name"), Some(999));
+        assert_eq!(parse_asset_id("rbxasset://textures/face.png"), None);
+        assert_eq!(parse_asset_id("rbxassetid://0"), None);
+        assert_eq!(parse_asset_id("rbxassetid://abc"), None);
+        assert_eq!(parse_asset_id(""), None);
+    }
+
+    #[test]
+    fn scan_dom_assets_scales_linearly_on_50k_shared_usages_and_skips_unsaved_services() {
+        use rbx_dom_weak::types::ContentId;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let core_gui = doc.dom.insert(
+            doc.dom.root_ref(),
+            InstanceBuilder::new("CoreGui").with_name("CoreGui"),
+        );
+        doc.dom.insert(
+            core_gui,
+            InstanceBuilder::new("ImageLabel")
+                .with_name("PluginIcon")
+                .with_property("Image", ContentId::from("rbxassetid://999999")),
+        );
+
+        const N: usize = 50_000;
+        for i in 0..N {
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("MeshPart")
+                    .with_name(format!("Tree{i}"))
+                    .with_property("MeshId", ContentId::from("rbxassetid://111222"))
+                    .with_property("TextureID", ContentId::from("rbxassetid://111222")),
+            );
+        }
+        doc.dom.share_properties();
+
+        let t0 = Instant::now();
+        let entries = scan_dom_assets(&doc);
+        let elapsed = t0.elapsed();
+        eprintln!("50k shared-usage scan_dom_assets elapsed: {elapsed:?}");
+
+        assert_eq!(entries.len(), 1, "CoreGui plugin asset must be skipped");
+        assert_eq!(entries[0].id, 111222);
+        assert_eq!(entries[0].usages.len(), N, "duplicate property refs on the same instance must dedupe");
+        let unique: FxHashSet<Ref> = entries[0].usages.iter().copied().collect();
+        assert_eq!(unique.len(), N);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "50k shared-usage scan took {:?} (expected linear time)",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn incremental_experience_scan_matches_sync_and_skips_non_asset_edits() {
+        use rbx_dom_weak::types::{ContentId, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Crate")
+                .with_property("MeshId", ContentId::from("rbxassetid://555"))
+                .with_property("TextureID", ContentId::from("rbxassetid://666")),
+        );
+        for i in 0..3000 {
+            doc.insert(
+                ws,
+                InstanceBuilder::new("Decal")
+                    .with_name(format!("D{i}"))
+                    .with_property("Texture", ContentId::from("rbxassetid://777")),
+            );
+        }
+        doc.dom.share_properties();
+
+        let sync = scan_dom_assets(&doc);
+        let mut am = AssetManager::default();
+        let mut slices = 0usize;
+        while am.step_experience_scan(&doc, Some(Duration::from_nanos(1))) {
+            slices += 1;
+            assert!(slices < 10_000, "incremental scan must terminate");
+        }
+        assert!(slices >= 1, "tiny budget should take multiple slices on 3k instances");
+        assert_eq!(am.experience_assets.len(), sync.len());
+        for (a, b) in am.experience_assets.iter().zip(sync.iter()) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.usages.len(), b.usages.len());
+        }
+
+        // A non-asset property edit (Size) bumps place_revision, but journal fast-skip
+        // must avoid starting a new DOM scan.
+        am.experience_scanned = None;
+        doc.set_props(
+            "Resize",
+            vec![(part, rbx_dom_weak::ustr("Size"), Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))],
+            None,
+        );
+        assert!(!am.step_experience_scan(&doc, Some(Duration::from_nanos(1))));
+        assert!(!am.is_experience_scanning());
+        assert_eq!(am.experience_rev, doc.place_revision);
+
+        // An asset property edit (MeshId) MUST trigger a rescan.
+        am.experience_scanned = None;
+        doc.set_props(
+            "SwapMesh",
+            vec![(part, rbx_dom_weak::ustr("MeshId"), Variant::ContentId(ContentId::from("rbxassetid://888")))],
+            None,
+        );
+        while am.step_experience_scan(&doc, Some(Duration::from_millis(5))) {}
+        assert!(am.experience_assets.iter().any(|e| e.id == 888));
+        assert!(!am.experience_assets.iter().any(|e| e.id == 555));
+    }
+
+    #[test]
+    fn visible_cache_reuses_arc_and_invalidates_on_changes() {
+        let mut am = AssetManager::default();
+        am.persist.scope = Scope::Experience;
+        am.experience_assets = vec![
+            AssetEntry {
+                id: 10,
+                name: "Part 11".into(),
+                kind: AssetKind::MeshPart,
+                creator_name: "Alice".into(),
+                creator_id: 1,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+            AssetEntry {
+                id: 20,
+                name: "Part 2".into(),
+                kind: AssetKind::Audio,
+                creator_name: "Bob".into(),
+                creator_id: 2,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+        ];
+        am.bump_data_gen();
+
+        let first = am.visible_entries_arc();
+        let second = am.visible_entries_arc();
+        assert!(Arc::ptr_eq(&first, &second), "unchanged state must reuse cached Arc");
+        assert_eq!(first.iter().map(|e| e.id).collect::<Vec<_>>(), vec![20, 10]);
+
+        am.query = "type:audio".into();
+        let filtered = am.visible_entries_arc();
+        assert!(!Arc::ptr_eq(&first, &filtered));
+        assert_eq!(filtered.iter().map(|e| e.id).collect::<Vec<_>>(), vec![20]);
+
+        am.query = "10".into();
+        let by_id = am.visible_entries_arc();
+        assert_eq!(by_id.iter().map(|e| e.id).collect::<Vec<_>>(), vec![10]);
+    }
+
+    #[test]
+    fn scan_dom_assets_classifies_animation_content_as_animation() {
+        use rbx_dom_weak::types::Content;
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        doc.insert(
+            ws,
+            InstanceBuilder::new("Animation")
+                .with_name("EquipAnim")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://14038853412")),
+                ),
+        );
+        doc.insert(
+            ws,
+            InstanceBuilder::new("AnimationPlayer")
+                .with_name("WalkPlayer")
+                .with_property(
+                    "AnimationContent",
+                    Variant::Content(Content::from_uri("rbxassetid://24038853412")),
+                ),
+        );
+        let assets = scan_dom_assets(&doc);
+        let a1 = assets.iter().find(|a| a.id == 14038853412).expect("EquipAnim");
+        let a2 = assets.iter().find(|a| a.id == 24038853412).expect("WalkPlayer");
+        assert_eq!(a1.kind, AssetKind::Animation);
+        assert_eq!(a2.kind, AssetKind::Animation);
     }
 }

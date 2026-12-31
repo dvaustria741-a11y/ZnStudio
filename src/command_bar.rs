@@ -1,16 +1,15 @@
-//! Modular [`NativePlugin`] implementing Roblox Studio 0.748's **Command Bar**.
+//! Modular [`NativePlugin`] implementing the **Command Bar**.
 //!
-//! matched to Studio (`
-//! and `STUDIO-PANELS.md`):
+//! Layout and behaviour (`STUDIO-PANELS.md`):
 //! - Full-width slim bottom strip (36 px default, vertically resizable for multi-line
-//!   snippets) docked directly above the status bar and below all dock panes.
+//!  snippets) docked directly above the status bar and below all dock panes.
 //! - Left 3-dot grip (`rgb(100, 102, 110)`), dark input well (`rgb(32, 34, 39)`)
 //!   with monospace Luau syntax highlighting (`crate::script_editor::highlight`),
 //!   and right pill cluster (`rgb(19, 19, 22)`) holding:
 //!   1. Saved commands (bookmark) popup
 //!   2. Command history (clock-arrow) popup
 //!   3. Run button (play triangle + "Run", disabled muted state when blank)
-//! - Shortcuts: `Ctrl+9` opens & focuses; `Enter` (single-line) or `Ctrl+Enter`
+//! - Shortcuts: `Ctrl+9` opens & focuses; `Enter` (when enabled) or `Ctrl+Enter`
 //!   (always) runs at `security::COMMAND` identity; `Shift+Enter` inserts newline;
 //!   `Ctrl+Up/Down` (or `Up/Down` on single-line) cycles command history.
 
@@ -24,13 +23,32 @@ use crate::plugin_host::native::{
     NativeHostCtx, NativePlugin, NativePluginEntry, NativePluginMeta, NativePluginRequest,
 };
 use rustudio_engine::theme;
+use crate::studio_settings as settings;
+
+use crate::script_editor::{autocomplete, code_assist, edit_ops};
+use rustudio_core::time::{Duration, Instant};
 
 /// Stable plugin id under [`crate::plugin_host::PluginHost`].
 pub const PLUGIN_ID: &str = "rustudio_CommandBar";
 /// Shell capability / ribbon action id owned by this plugin.
 pub const CAPABILITY: &str = "command_bar";
 
-const MAX_HISTORY: usize = 100;
+// egui's consume_key(NONE, Enter) also matches Shift+Enter. Leave modified
+// newlines for TextEdit and never run a command on a held key's repeats.
+fn consume_run_key(events: &mut Vec<egui::Event>, enter_exec: bool) -> bool {
+    let mut run = false;
+    events.retain(|event| {
+        if let egui::Event::Key { key: Key::Enter, pressed: true, modifiers, repeat, .. } = event {
+            if !modifiers.shift && !modifiers.alt && (modifiers.command || modifiers.ctrl || enter_exec) {
+                run |= !repeat;
+                return false;
+            }
+        }
+        true
+    });
+    run
+}
+
 const DEFAULT_HEIGHT: f32 = 36.0;
 const MIN_HEIGHT: f32 = 36.0;
 const MAX_HEIGHT: f32 = 220.0;
@@ -177,6 +195,18 @@ pub struct CommandBarPlugin {
     initialized: bool,
     /// Path to `command_bar.json` when persistence is active.
     state_path: Option<PathBuf>,
+    /// Cached `(font_name, size_bits, font_pack_rev, FontId)` for `CommandBarFont`.
+    cached_font: Option<(String, u32, u64, FontId)>,
+    /// Autocomplete dropdown state.
+    completion: autocomplete::State,
+    /// Inline AI suggestion (Code Assist) state.
+    assist: code_assist::BufferState,
+    assist_worker: code_assist::CodeAssistManager,
+    /// Signed-in Roblox account, supplied by the host each frame.
+    account_id: Option<u64>,
+    account_client: Option<rustudio_core::assets::SharedClient>,
+    /// Code Assist errors waiting for the host to log them.
+    assist_logs: Vec<String>,
 }
 
 impl Default for CommandBarPlugin {
@@ -194,11 +224,115 @@ impl Default for CommandBarPlugin {
             history_filter: String::new(),
             initialized: false,
             state_path: None,
+            cached_font: None,
+            completion: Default::default(),
+            assist: Default::default(),
+            assist_worker: Default::default(),
+            account_id: None,
+            account_client: None,
+            assist_logs: Vec::new(),
         }
     }
 }
 
 impl CommandBarPlugin {
+    fn command_font(&mut self, ctx: &egui::Context) -> FontId {
+        let size = settings::font_px("Studio", "CommandBarFont");
+        let Some(settings::Val::Font(name, _)) = settings::get("Studio", "CommandBarFont") else {
+            return FontId::monospace(size);
+        };
+        let size_bits = size.to_bits();
+        let font_rev = rustudio_engine::ti::font_pack_rev();
+        if let Some((ref cached_name, cached_size, cached_rev, ref cached_id)) = self.cached_font {
+            if cached_name == &name && cached_size == size_bits && cached_rev == font_rev {
+                return cached_id.clone();
+            }
+        }
+        let family = if name.eq_ignore_ascii_case("fira mono")
+            || name.eq_ignore_ascii_case("monospace")
+        {
+            egui::FontFamily::Monospace
+        } else if name.eq_ignore_ascii_case("builder sans")
+            || name.eq_ignore_ascii_case("proportional")
+        {
+            egui::FontFamily::Proportional
+        } else {
+            ctx.fonts(|fonts| {
+                fonts.families().into_iter().find(|family| {
+                    matches!(family, egui::FontFamily::Name(n) if n.eq_ignore_ascii_case(&name))
+                })
+            })
+            .unwrap_or(egui::FontFamily::Monospace)
+        };
+        let font_id = FontId::new(size, family);
+        self.cached_font = Some((name, size_bits, font_rev, font_id.clone()));
+        font_id
+    }
+
+    pub fn set_account(&mut self, id: Option<u64>, client: Option<rustudio_core::assets::SharedClient>) {
+        self.account_id = id;
+        self.account_client = client;
+    }
+
+    pub fn take_assist_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.assist_logs)
+    }
+
+    /// Tab / Shift+Tab indent and outdent, Alt+Up / Alt+Down move lines.
+    /// Returns true if one of them edited the text.
+    fn handle_edit_keys(&mut self, ctx: &egui::Context, id: egui::Id) -> bool {
+        use egui::text::{CCursor, CCursorRange};
+        use egui::Modifiers;
+
+        let Some(mut state) = egui::TextEdit::load_state(ctx, id) else {
+            return false;
+        };
+        let Some(range) = state.cursor.char_range() else {
+            return false;
+        };
+        // Modified keys first: `consume_key(NONE, ..)` also matches Shift / Alt.
+        let (up, down, outdent, tab) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::ALT, Key::ArrowUp),
+                i.consume_key(Modifiers::ALT, Key::ArrowDown),
+                i.consume_key(Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::NONE, Key::Tab),
+            )
+        });
+        if !(up || down || outdent || tab) {
+            return false;
+        }
+
+        let byte_of = |t: &str, ch: usize| t.char_indices().nth(ch).map_or(t.len(), |(b, _)| b);
+        let pri = byte_of(&self.input, range.primary.index.0);
+        let sec = byte_of(&self.input, range.secondary.index.0);
+        let (a, b) = (sec.min(pri), sec.max(pri));
+        let snapshot = self.input.clone();
+
+        let (new_sec, new_pri, changed) = if up || down {
+            edit_ops::move_lines(&mut self.input, sec, pri, up)
+        } else if outdent || self.input[a..b].contains('\n') {
+            edit_ops::indent_lines(&mut self.input, sec, pri, "\t", 4, outdent)
+        } else {
+            self.input.replace_range(a..b, "\t");
+            (a + 1, a + 1, true)
+        };
+        if changed {
+            edit_ops::push_undo(&mut state, &snapshot, sec, pri);
+            let cursor = |byte: usize| CCursor::new(self.input[..byte].chars().count());
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(cursor(new_sec), cursor(new_pri))));
+            state.store(ctx, id);
+        }
+        changed
+    }
+
+    fn dismiss_suggestions(&mut self) {
+        self.completion.dismiss();
+        self.assist.clear_all();
+    }
+
     fn default_state_path() -> PathBuf {
         rustudio_core::paths::config()
             .join("rustudio")
@@ -210,13 +344,23 @@ impl CommandBarPlugin {
             return;
         }
         self.initialized = true;
-        if interactive && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+        if interactive && !rustudio_core::deterministic() {
             let path = Self::default_state_path();
             let loaded = load_state(&path);
             self.open = loaded.open;
             self.history = loaded.history;
+            self.limit_history();
             self.bookmarks = loaded.bookmarks;
             self.state_path = Some(path);
+        }
+    }
+
+    fn limit_history(&mut self) {
+        let limit = settings::studio("CommandBarHistoryLen", 50.0).max(0.0) as usize;
+        let excess = self.history.len().saturating_sub(limit);
+        if excess > 0 {
+            self.history.drain(..excess);
+            self.history_idx = None;
         }
     }
 
@@ -249,13 +393,11 @@ impl CommandBarPlugin {
             self.history.remove(pos);
         }
         self.history.push(cmd.clone());
-        if self.history.len() > MAX_HISTORY {
-            let drop_n = self.history.len() - MAX_HISTORY;
-            self.history.drain(0..drop_n);
-        }
+        self.limit_history();
         self.history_idx = None;
         self.draft.clear();
         self.popup = ActivePopup::None;
+        self.dismiss_suggestions();
         self.save();
         Some(NativePluginRequest::RunLuau { code: cmd })
     }
@@ -311,13 +453,9 @@ impl CommandBarPlugin {
         !trimmed.is_empty() && self.bookmarks.iter().any(|b| b == trimmed)
     }
 
-    fn desired_bar_height(&self) -> f32 {
-        let lines = self.input.lines().count().max(1);
-        let auto_h = if lines <= 1 {
-            DEFAULT_HEIGHT
-        } else {
-            (18.0 * lines as f32 + 16.0).clamp(DEFAULT_HEIGHT, MAX_HEIGHT)
-        };
+    fn desired_bar_height(&self, row_height: f32) -> f32 {
+        let lines = self.input.split('\n').count();
+        let auto_h = (row_height.max(18.0) * lines as f32 + 17.0).max(DEFAULT_HEIGHT);
         self.bar_height.max(auto_h).clamp(MIN_HEIGHT, MAX_HEIGHT)
     }
 
@@ -661,7 +799,10 @@ impl NativePlugin for CommandBarPlugin {
             return;
         }
 
-        let height = self.desired_bar_height();
+        self.limit_history();
+        let font = self.command_font(&ctx);
+        let height = self.desired_bar_height(ctx.fonts_mut(|f| f.row_height(&font)));
+        let enter_exec = settings::flag("Studio", "CommandBarEnterExec", false);
         let mut run_clicked = false;
         let mut history_anchor: Option<Rect> = None;
         let mut bookmark_anchor: Option<Rect> = None;
@@ -726,16 +867,36 @@ impl NativePlugin for CommandBarPlugin {
                 let is_focused = ctx.memory(|m| m.has_focus(input_id));
                 let is_multiline = self.input.contains('\n');
                 let mut history_step: i8 = 0;
+
+                let ac_cfg = autocomplete::Cfg::from_settings();
+                let ca_cfg = code_assist::Cfg::from_settings();
+                self.assist_worker.ensure_worker(
+                    self.account_id,
+                    self.account_client.clone(),
+                    ca_cfg.enabled,
+                    &ctx,
+                );
+                let logs = self.assist_worker.poll_single(&self.input, &mut self.assist);
+                self.assist_logs.extend(logs);
+
+                let mut before = self.input.clone();
+                let mut ac_action = autocomplete::KeyAction::None;
+                let mut ca_action = code_assist::KeyAction::None;
                 if is_focused {
-                    let ctrl_enter = ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::COMMAND, Key::Enter)
-                            || i.consume_key(egui::Modifiers::CTRL, Key::Enter)
-                    });
-                    let plain_enter = !is_multiline
-                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
-                    if ctrl_enter || plain_enter {
-                        run_clicked = true;
+                    // Suggestions get Tab / Enter / Up / Down / Esc before the bar does.
+                    ac_action = autocomplete::handle_keys(
+                        &ctx, input_id, &mut self.input, &mut self.completion, &ac_cfg, "\t", &mut None,
+                    );
+                    ca_action = code_assist::handle_keys(
+                        &ctx, input_id, &mut self.input, &mut self.assist, &ca_cfg, self.completion.open, false,
+                    );
+                    if self.handle_edit_keys(&ctx, input_id) {
+                        self.history_idx = None;
+                        self.dismiss_suggestions();
+                        before = self.input.clone();
                     }
+
+                    run_clicked |= ctx.input_mut(|i| consume_run_key(&mut i.events, enter_exec));
                     let up = ctx.input_mut(|i| {
                         i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp)
                             || i.consume_key(egui::Modifiers::COMMAND, Key::ArrowUp)
@@ -756,6 +917,9 @@ impl NativePlugin for CommandBarPlugin {
                     self.history_prev();
                 } else if history_step > 0 {
                     self.history_next();
+                }
+                if history_step != 0 {
+                    self.dismiss_suggestions();
                 }
 
                 // Draw input well with subtle divider border on light themes.
@@ -778,33 +942,47 @@ impl NativePlugin for CommandBarPlugin {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_input));
                 child.set_clip_rect(inner_input);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
-                    let font = FontId::monospace(13.0);
-                    let mut job = crate::script_editor::highlight(text.as_str(), None, font);
+                    let mut job = crate::script_editor::highlight(text.as_str(), None, font.clone());
                     job.wrap.max_width = wrap_width;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let edit_resp = egui::ScrollArea::vertical()
+                let edit_out = egui::ScrollArea::vertical()
                     .id_salt("command_bar_scroll")
                     .max_height(inner_input.height())
                     .show(&mut child, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.input)
+                        egui::TextEdit::multiline(&mut self.input)
                                 .id(input_id)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(inner_input.width())
                                 .desired_rows(1)
-                                .font(FontId::monospace(13.0))
+                                .font(font.clone())
                                 .hint_text(
                                     RichText::new(
-                                        "Execute a command with Ctrl+Enter or use Ctrl+Up/Down for history",
+                                        if enter_exec { "Enter to run, Shift+Enter for a new line" }
+                                        else { "Ctrl+Enter to run, Ctrl+Up/Down for history" },
                                     )
-                                    .font(FontId::monospace(12.5))
+                                    .font(font.clone())
                                     .color(placeholder_fg()),
                                 )
-                                .layouter(&mut layouter),
-                        )
+                                .layouter(&mut layouter)
+                                .lock_focus(true)
+                                .show(ui)
                     })
                     .inner;
+                let caret = edit_out.cursor_range.map(|c| {
+                    let byte = self
+                        .input
+                        .char_indices()
+                        .nth(c.primary.index.0)
+                        .map_or(self.input.len(), |(b, _)| b);
+                    let rect = edit_out
+                        .galley
+                        .pos_from_cursor(c.primary)
+                        .translate(edit_out.galley_pos.to_vec2());
+                    (byte, rect)
+                });
+                let galley_pos = edit_out.galley_pos;
+                let edit_resp = edit_out.response.response;
                 if edit_resp.changed() {
                     self.history_idx = None;
                 }
@@ -814,6 +992,148 @@ impl NativePlugin for CommandBarPlugin {
                 }
                 if is_focused && ctx.input(|i| i.key_pressed(Key::Escape)) && self.popup == ActivePopup::None {
                     edit_resp.surrender_focus();
+                }
+
+                // Autocomplete dropdown and inline AI suggestion.
+                let changed = history_step == 0 && before != self.input;
+                let manual = ac_action == autocomplete::KeyAction::ManualTrigger;
+                if ac_action == autocomplete::KeyAction::Accepted {
+                    self.completion.dismiss();
+                } else if manual || (changed && (ac_cfg.on_type || self.completion.open)) {
+                    match caret {
+                        Some((at, _)) => self.completion.refresh_local(
+                            &self.input, at, Some(host_ctx.doc), None, &[], &ac_cfg, manual,
+                        ),
+                        None => self.completion.dismiss(),
+                    }
+                } else if self.completion.open && caret.map(|c| c.0) != self.completion.last_cursor {
+                    self.completion.dismiss();
+                }
+
+                let colors = autocomplete::ThemeColors::from_settings();
+                let caret_rect = caret.map(|c| c.1);
+                if let Some(idx) = autocomplete::show_popup(
+                    &ctx, input_id, caret_rect, ctx.content_rect(), &mut self.completion,
+                    &font, &colors, ac_cfg.show_doc_view,
+                ) {
+                    autocomplete::accept_index(
+                        &ctx, input_id, &mut self.input, &mut self.completion, idx,
+                        autocomplete::AcceptKey::Click, &ac_cfg, "\t", &mut None,
+                    );
+                    ctx.memory_mut(|m| m.request_focus(input_id));
+                    ctx.request_repaint();
+                } else if self.completion.open && !edit_resp.has_focus() {
+                    let over_popup = ctx.input(|i| {
+                        i.pointer.interact_pos().is_some_and(|p| {
+                            self.completion.popup_rect.is_some_and(|r| r.contains(p))
+                                || self.completion.doc_rect.is_some_and(|r| r.contains(p))
+                        })
+                    });
+                    if over_popup {
+                        ctx.memory_mut(|m| m.request_focus(input_id));
+                    } else {
+                        self.completion.dismiss();
+                    }
+                }
+
+                // Schedule an AI request.
+                let at = caret.map(|c| c.0);
+                let manual_ai = ca_action == code_assist::KeyAction::ManualInvoke;
+                if !ca_cfg.enabled {
+                    self.assist.clear_all();
+                } else if manual_ai
+                    || (ca_cfg.auto_trigger && (changed || ca_action == code_assist::KeyAction::Accepted))
+                {
+                    // Keep a streamed continuation that Tab has just promoted.
+                    let keep = ca_action == code_assist::KeyAction::Accepted && self.assist.has_ghost_text();
+                    if !keep {
+                        self.assist.clear_all();
+                        if let Some(at) = at {
+                            if manual_ai || !self.input.trim().is_empty() {
+                                let ctx_type = code_assist::classify_lang_context(&self.input, at);
+                                let reason = if manual_ai {
+                                    code_assist::TriggerReason::Manual
+                                } else {
+                                    code_assist::TriggerReason::OnType
+                                };
+                                let delay = if manual_ai { 0 } else { reason.debounce_ms(ctx_type) };
+                                self.assist.debounce = Some(code_assist::PendingDebounce {
+                                    fire_at: Instant::now() + Duration::from_millis(delay),
+                                    reason,
+                                    ctx_type,
+                                    cursor_byte: at,
+                                    text_len: self.input.len(),
+                                });
+                                ctx.request_repaint_after(Duration::from_millis(delay));
+                            }
+                        }
+                    }
+                } else if at != self.assist.last_cursor_byte && edit_resp.has_focus() {
+                    self.assist.clear_all();
+                }
+                self.assist.last_cursor_byte = at;
+
+                // Send it once the debounce has elapsed.
+                if self.assist.debounce.as_ref().is_some_and(|p| Instant::now() >= p.fire_at) {
+                    if let Some(p) = self.assist.debounce.take() {
+                        if p.text_len == self.input.len() && at == Some(p.cursor_byte) {
+                            let script = rbx_dom_weak::types::Ref::none();
+                            let req = code_assist::build_request(
+                                &host_ctx.doc.dom, script, &self.input, p.cursor_byte,
+                                p.ctx_type, &[], &Default::default(),
+                            );
+                            let request_id = req.request_id.clone();
+                            if self.assist_worker.send_request(script, req, p.reason.is_manual()) {
+                                self.assist.in_flight = Some(code_assist::InFlightRequest {
+                                    request_id,
+                                    anchor_byte: p.cursor_byte,
+                                    started_at: Instant::now(),
+                                    manual: p.reason.is_manual(),
+                                    got_stream_first: false,
+                                    text_snapshot_len: self.input.len(),
+                                });
+                            } else if p.reason.is_manual() && !self.assist_worker.is_signed_in() {
+                                self.assist_logs.push("Sign in to Roblox to use Code Assist".into());
+                            }
+                        }
+                    }
+                } else if let Some(p) = &self.assist.debounce {
+                    ctx.request_repaint_after(p.fire_at.saturating_duration_since(Instant::now()));
+                }
+
+                if let Some((at, rect)) = caret {
+                    let row_h = ctx.fonts_mut(|f| f.row_height(&font));
+                    let action = code_assist::paint_ghost_and_tooltip(
+                        &ctx, child.painter(), inner_input, input_id, &self.input, at, rect,
+                        galley_pos, row_h, &font, input_bg(), placeholder_fg(),
+                        self.completion.open, &mut self.assist,
+                    );
+                    match action {
+                        code_assist::TooltipAction::Accept => {
+                            code_assist::commit_ghost_text(&ctx, input_id, &mut self.input, &mut self.assist);
+                            self.completion.dismiss();
+                        }
+                        code_assist::TooltipAction::Dismiss => {
+                            self.assist.clear_all();
+                            ctx.memory_mut(|m| m.request_focus(input_id));
+                        }
+                        code_assist::TooltipAction::None => {}
+                    }
+                }
+
+                // Stop Escape from dropping focus while there is something to dismiss.
+                let escape = self.completion.open
+                    || self.assist.has_ghost_text()
+                    || self.assist.in_flight.is_some();
+                ctx.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        input_id,
+                        egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape },
+                    )
+                });
+
+                if self.popup != ActivePopup::None {
+                    self.dismiss_suggestions();
                 }
 
                 // Right action pill cluster, vertically centered in the 36px strip.
@@ -966,6 +1286,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn return_shortcut_respects_setting_and_preserves_shift_enter() {
+        use egui::Modifiers;
+        for (modifiers, enabled, run) in [
+            (Modifiers::NONE, false, false),
+            (Modifiers::NONE, true, true),
+            (Modifiers::SHIFT, true, false),
+            (Modifiers::CTRL, false, true),
+            (Modifiers::COMMAND, false, true),
+        ] {
+            let mut events = vec![egui::Event::Key {
+                key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers,
+            }];
+            assert_eq!(consume_run_key(&mut events, enabled), run);
+            assert_eq!(events.is_empty(), run);
+        }
+    }
+
+    #[test]
     fn history_cycling_preserves_unsent_draft_and_deduplicates() {
         let mut cb = CommandBarPlugin::default();
         assert!(cb.submit("print(1)".into()).is_some());
@@ -998,6 +1336,54 @@ mod tests {
         assert!(cb.is_bookmarked("print('hi')"));
         cb.toggle_bookmark("print('hi')");
         assert!(!cb.is_bookmarked("print('hi')"));
+    }
+
+    /// In Play a command runs in the DataModel in front, the server's or a
+    /// client's, switched in one view or by focusing a client's own window.
+    #[test]
+    fn command_bar_runs_on_the_side_in_front_in_play() {
+        use rustudio_engine::runtime::{RunMode, Side};
+        for windows in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app =
+                crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+            let ed = &mut app.ed;
+            ed.game.fixed_dt = Some(1.0 / 60.0);
+            ed.game.default_player_scripts = false;
+            ed.start_play(RunMode::Play);
+            let joined = (0..600).any(|_| {
+                ed.play_tick(&ctx, 1.0 / 60.0);
+                ed.game.run_luau_client(0, "assert(game.Players.LocalPlayer.PlayerGui)").is_none()
+            });
+            assert!(joined, "the client joined");
+            if windows {
+                // (the main view is the server's then)
+                ed.show_play_side(Side::Server);
+                ed.game.play.as_mut().unwrap().multi_window = true;
+            }
+            for side in [Side::Client, Side::Server, Side::Client] {
+                if windows {
+                    ed.game.play.as_mut().unwrap().focused_client = (side == Side::Client).then_some(0);
+                } else {
+                    ed.show_play_side(side);
+                }
+                let name = format!("{}{side:?}", if windows { "Window" } else { "View" });
+                ed.run_command_bar_luau(&format!("Instance.new('Sound', workspace).Name = '{name}' print('made {name}')"));
+                for _ in 0..10 {
+                    ed.play_tick(&ctx, 1.0 / 60.0);
+                }
+                let has = format!("assert(workspace:FindFirstChild('{name}'))");
+                assert_eq!(ed.game.run_luau_client(0, &has), None, "{name}: the client has it");
+                let on_server = ed.game.run_luau(Side::Server, &has).is_none();
+                assert_eq!(on_server, side == Side::Server, "{name}: on the server");
+                let line = format!("[{side:?}] made {name}");
+                assert!(
+                    ed.game.log.iter().any(|l| l.text.starts_with(&line)),
+                    "{line}: {:?}",
+                    ed.game.log.iter().map(|l| &l.text).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]

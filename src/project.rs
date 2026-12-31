@@ -112,15 +112,38 @@ impl Snap {
 /// Warnings while reading (Argon logs them and goes on).
 pub type Warnings = Vec<String>;
 
-/// A service by the reflection database, or one of the two player-script
-/// containers Argon and Rojo also infer from the name (Argon util.rs).
-pub fn is_service(name: &str) -> bool {
+/// A top-level `DataModel` service in the reflection database.
+fn is_datamodel_service(name: &str) -> bool {
     rustudio_core::doc::db()
         .classes
         .get(name)
         .is_some_and(|c| c.tags.contains(&rbx_reflection::ClassTag::Service))
+}
+
+/// A service by the reflection database, or one of the two player-script
+/// containers Argon and Rojo also infer from the name (Argon util.rs).
+pub fn is_service(name: &str) -> bool {
+    is_datamodel_service(name)
         || name == "StarterPlayerScripts"
         || name == "StarterCharacterScripts"
+}
+
+/// Whether a project node named `name` under `parent_class` should infer its
+/// class from its name when `$className` is omitted: `DataModel` services
+/// directly under `DataModel`, and `StarterPlayerScripts` /
+/// `StarterCharacterScripts` directly under `StarterPlayer`.
+fn inferred_container_class(parent_class: &str, name: &str) -> Option<&'static str> {
+    if parent_class == "DataModel" && is_datamodel_service(name) {
+        return rustudio_core::doc::db().classes.get(name).map(|c| c.name.as_ref());
+    }
+    if parent_class == "StarterPlayer" {
+        return match name {
+            "StarterPlayerScripts" => Some("StarterPlayerScripts"),
+            "StarterCharacterScripts" => Some("StarterCharacterScripts"),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// The project files in a folder (default.project.json first).
@@ -517,9 +540,16 @@ impl<'a> Reader<'a> {
         let Some(v) = self.json(data) else { return };
         if may_set_class {
             if let Some(c) = v.get("className").and_then(|c| c.as_str()) {
-                s.class = c.to_string();
-            } else if is_service(&s.name) {
-                s.class = s.name.clone();
+                if rustudio_core::doc::is_creatable_class(c) {
+                    s.class = c.to_string();
+                } else {
+                    self.warnings.push(format!(
+                        "{}: className {:?} is not a creatable Roblox class; keeping {}",
+                        data.display(),
+                        c,
+                        s.class
+                    ));
+                }
             }
         }
         if let Some(props) = v.get("properties").and_then(|p| p.as_object()) {
@@ -557,18 +587,34 @@ impl<'a> Reader<'a> {
         let tree = v.get("tree")?;
         let outer = self.argon;
         self.argon = argon_project(p, &v);
-        let s = self.node(&name, tree, p, &mut Vec::new());
+        let s = self.node(&name, tree, p, &mut Vec::new(), "");
         self.argon = outer || self.argon;
         Some(s)
     }
 
     /// A project node: `$className`, `$path`, `$properties`, `$attributes`,
     /// `$tags`, `$keepUnknowns` / `$ignoreUnknownInstances`, children.
-    pub fn node(&mut self, name: &str, n: &J, project: &Path, json_path: &mut Vec<String>) -> Snap {
+    pub fn node(&mut self, name: &str, n: &J, project: &Path, json_path: &mut Vec<String>, parent_class: &str) -> Snap {
         let explicit = n.get("$className").and_then(|c| c.as_str());
+        let inferred = inferred_container_class(parent_class, name);
         let class = explicit
             .map(String::from)
-            .unwrap_or_else(|| if is_service(name) { name.to_string() } else { "Folder".to_string() });
+            .or_else(|| inferred.map(String::from))
+            .unwrap_or_else(|| "Folder".to_string());
+        if let Some(c) = explicit {
+            let valid_container = parent_class.is_empty()
+                || (parent_class == "DataModel" && is_datamodel_service(c))
+                || (parent_class == "StarterPlayer"
+                    && matches!(c, "StarterPlayerScripts" | "StarterCharacterScripts"));
+            if !valid_container && !rustudio_core::doc::is_creatable_class(c) {
+                self.warnings.push(format!(
+                    "{}: node {:?} specifies non-creatable $className {:?}",
+                    project.display(),
+                    name,
+                    c
+                ));
+            }
+        }
         let mut s = Snap::new(name, &class);
         s.origin = Some(Origin::Node {
             project: project.to_path_buf(),
@@ -584,7 +630,7 @@ impl<'a> Reader<'a> {
             match inside.then(|| self.snapshot(&full)).flatten() {
                 Some(mut ps) => {
                     ps.name = name.to_string();
-                    if ps.class == "Folder" {
+                    if ps.class == "Folder" && (explicit.is_some() || inferred.is_some()) {
                         ps.class = class.clone();
                     }
                     s = ps;
@@ -615,23 +661,28 @@ impl<'a> Reader<'a> {
             .get("$keepUnknowns")
             .or_else(|| n.get("$ignoreUnknownInstances"))
             .and_then(|k| k.as_bool());
+        let is_service_container = inferred.is_some()
+            || (parent_class == "DataModel" && is_datamodel_service(&s.class))
+            || (parent_class == "StarterPlayer"
+                && matches!(s.class.as_str(), "StarterPlayerScripts" | "StarterCharacterScripts"));
         // Unknown instances (the place's own children): Argon keeps them for
         // services only, Rojo for every node without $path; with $path, as
         // the path's data file says (Argon also keeps a service's).
         s.keep_unknowns = keep.unwrap_or(if n.get("$path").is_some() {
-            s.keep_unknowns || is_service(&s.class)
+            s.keep_unknowns || is_service_container
         } else if self.argon {
-            is_service(&s.class)
+            is_service_container
         } else {
             true
         });
         if let Some(obj) = n.as_object() {
+            let child_parent_class = s.class.clone();
             for (k, child) in obj {
                 if k.starts_with('$') || !child.is_object() {
                     continue;
                 }
                 json_path.push(k.clone());
-                let c = self.node(k, child, project, json_path);
+                let c = self.node(k, child, project, json_path, &child_parent_class);
                 json_path.pop();
                 s.children.retain(|x| x.name != *k);
                 s.children.push(c);
@@ -870,5 +921,102 @@ mod tests {
         assert!(matches!(v, Variant::Vector3(_)));
         let (_, v) = resolve("Folder", "Attributes", &serde_json::json!({"Attributes": {"x": 1, "y": "s"}})).unwrap();
         assert!(matches!(v, Variant::Attributes(_)));
+    }
+
+    #[test]
+    fn nested_service_named_folders_stay_folders_while_top_services_infer() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-project-nested-svc-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Packages/Lib")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ReplicatedStorage/Players")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ReplicatedStorage/Chat")).unwrap();
+        std::fs::create_dir_all(dir.join("src/ReplicatedStorage/Lighting")).unwrap();
+        std::fs::create_dir_all(dir.join("src/StarterPlayer/StarterPlayerScripts")).unwrap();
+        std::fs::create_dir_all(dir.join("src/StarterPlayer/StarterCharacterScripts")).unwrap();
+        std::fs::write(dir.join("Packages/Lib/init.luau"), "return {}\n").unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages/init.meta.json"),
+            r#"{"ignoreUnknownInstances": true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/TopbarPlus/Icon/Packages/Signal.lua"),
+            "return {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/Players/init.meta.json"),
+            r#"{"ignoreUnknownInstances": true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/ReplicatedStorage/Chat/init.meta.json"),
+            r#"{"className": "Packages"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("default.project.json"),
+            r#"{
+              "name": "NestedSvc",
+              "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {
+                  "$path": "src/ReplicatedStorage",
+                  "Packages": { "$path": "Packages" },
+                  "Lighting": { "$path": "src/ReplicatedStorage/Lighting" }
+                },
+                "StarterPlayer": {
+                  "StarterPlayerScripts": { "$path": "src/StarterPlayer/StarterPlayerScripts" },
+                  "StarterCharacterScripts": { "$path": "src/StarterPlayer/StarterCharacterScripts" }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut reader = Reader::new(&dir, &[]);
+        let tree = reader.project_file(&dir.join("default.project.json")).unwrap();
+        assert_eq!(tree.class, "DataModel");
+
+        fn find<'a>(s: &'a Snap, name: &str) -> &'a Snap {
+            s.children.iter().find(|c| c.name == name).unwrap()
+        }
+        let rs = find(&tree, "ReplicatedStorage");
+        assert_eq!(rs.class, "ReplicatedStorage");
+        let pkgs = find(rs, "Packages");
+        assert_eq!(pkgs.class, "Folder", "nested Packages $path must be Folder, not Packages service");
+        assert_eq!(find(rs, "Lighting").class, "Folder");
+        assert_eq!(find(rs, "Players").class, "Folder");
+        // Explicit non-creatable className in init.meta.json warns and stays Folder.
+        assert_eq!(find(rs, "Chat").class, "Folder");
+        assert!(reader.warnings.iter().any(|w| w.contains("not a creatable Roblox class")));
+
+        let topbar = find(rs, "TopbarPlus");
+        let icon = find(topbar, "Icon");
+        let icon_pkgs = find(icon, "Packages");
+        assert_eq!(icon_pkgs.class, "Folder", "init.meta.json without className must keep Folder");
+        assert!(icon_pkgs.keep_unknowns);
+
+        let sp = find(&tree, "StarterPlayer");
+        assert_eq!(sp.class, "StarterPlayer");
+        assert_eq!(find(sp, "StarterPlayerScripts").class, "StarterPlayerScripts");
+        assert_eq!(find(sp, "StarterCharacterScripts").class, "StarterCharacterScripts");
+
+        // Core creatable helper sanity check.
+        assert!(rustudio_core::doc::is_creatable_class("Folder"));
+        assert!(rustudio_core::doc::is_creatable_class("ModuleScript"));
+        assert!(rustudio_core::doc::is_creatable_class("SurfaceAppearance"));
+        assert!(!rustudio_core::doc::is_creatable_class("Packages"));
+        assert!(!rustudio_core::doc::is_creatable_class("ReplicatedStorage"));
+        assert!(!rustudio_core::doc::is_creatable_class("DataModel"));
+        assert!(!rustudio_core::doc::is_creatable_class("StarterPlayerScripts"));
+        assert!(!rustudio_core::doc::is_creatable_class("NoSuchClass"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

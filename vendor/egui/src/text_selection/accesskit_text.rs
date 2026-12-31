@@ -59,11 +59,11 @@ pub fn update_accesskit_for_text_widget(
     let mut prev_row_ended_with_newline = true;
 
     for (row_index, row) in galley.rows.iter().enumerate() {
-        let glyph_count = row.glyphs.len();
-        let mut value = String::with_capacity(glyph_count);
-        let mut character_lengths = Vec::<u8>::with_capacity(glyph_count);
-        let mut character_positions = Vec::<f32>::with_capacity(glyph_count);
-        let mut character_widths = Vec::<f32>::with_capacity(glyph_count);
+        let char_count = row.char_count_excluding_newline().0;
+        let mut value = String::with_capacity(char_count);
+        let mut character_lengths = Vec::<u8>::with_capacity(char_count);
+        let mut character_positions = Vec::<f32>::with_capacity(char_count);
+        let mut character_widths = Vec::<f32>::with_capacity(char_count);
         let mut word_starts = Vec::<usize>::new();
         // For soft-wrapped continuation rows, treat the start as a word
         // boundary so the first word character gets a `word_starts` entry.
@@ -71,7 +71,18 @@ pub fn update_accesskit_for_text_widget(
         // implicit word start from AccessKit, so they don't need this.
         let mut was_at_word_end = !prev_row_ended_with_newline;
 
-        for glyph in &row.glyphs {
+        let mut gi = 0;
+        while gi < row.glyphs.len() {
+            let glyph = &row.glyphs[gi];
+            gi += 1;
+            if glyph.extra {
+                continue;
+            }
+            let mut width = glyph.advance_width;
+            while gi < row.glyphs.len() && row.glyphs[gi].extra {
+                width += row.glyphs[gi].advance_width;
+                gi += 1;
+            }
             let is_word_char = is_word_char(glyph.chr);
             if is_word_char && was_at_word_end {
                 word_starts.push(character_lengths.len());
@@ -81,7 +92,7 @@ pub fn update_accesskit_for_text_widget(
             value.push(glyph.chr);
             character_lengths.push((value.len() - old_len) as _);
             character_positions.push(glyph.pos.x - row.pos.x);
-            character_widths.push(glyph.advance_width);
+            character_widths.push(width);
         }
 
         if row.ends_with_newline {

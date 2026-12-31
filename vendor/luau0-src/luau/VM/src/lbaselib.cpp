@@ -250,10 +250,15 @@ static int luaB_setfenv(lua_State* L)
     lua_setsafeenv(L, -1, false);
     if (lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0)
     {
-        // change environment of current thread
-        lua_pushthread(L);
-        lua_insert(L, -2);
-        lua_setfenv(L, -2);
+        // rustudio: the environment getfenv(0) reads (threadenv) and the
+        // threads this one makes inherit; the thread keeps the host globals
+        lua_getfield(L, LUA_REGISTRYINDEX, "rs_thread_envs");
+        if (lua_istable(L, -1))
+        {
+            lua_pushthread(L);
+            lua_pushvalue(L, 2);
+            lua_rawset(L, -3);
+        }
         return 0;
     }
     else if (lua_iscfunction(L, -2) || isengineat(L, -2) || lua_setfenv(L, -2) == 0)

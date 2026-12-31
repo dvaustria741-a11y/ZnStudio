@@ -71,6 +71,17 @@ impl SaveAssetKind {
             Self::Animation => None,
         }
     }
+
+    /// Studio's Asset Configuration dialog passes `PublishAsPackage = "false"`
+    /// in `additionalParameters` when publishing a new standalone Model so
+    /// Roblox creates a regular Model (distributable on the Creator Store)
+    /// instead of defaulting to a Package.
+    pub fn additional_parameters(self, overwrite: bool) -> &'static [(&'static str, &'static str)] {
+        match (self, overwrite) {
+            (Self::Model, false) => &[("PublishAsPackage", "false")],
+            _ => &[],
+        }
+    }
 }
 
 /// Infers whether `sel` should be published as an `Animation` (single
@@ -966,7 +977,7 @@ fn default_creator_label() -> Option<String> {
     crate::anim_editor::publish::default_creator_label()
 }
 
-fn open_session() -> Result<Session, String> {
+pub(crate) fn open_session() -> Result<Session, String> {
     if let Some(shared) = rustudio_core::assets::session_client() {
         if let Ok(guard) = shared.lock() {
             if let Some(client) = guard.as_ref() {
@@ -1103,18 +1114,22 @@ pub async fn upload_async(api: &CloudApi, job: &UploadJob) -> Result<UploadedAss
         return Err("Selection encoded to empty bytes.".into());
     }
     let out = api
-        .upload_asset_ex_async(&AssetUploadRequest {
-            asset_type: job.kind.api_type(),
-            display_name: title,
-            description: job.description.trim(),
-            group_id: job.group_id,
-            asset_id: job.overwrite_asset_id,
-            expected_price: job.kind.expected_price(),
-            filename: job.kind.filename(),
-            mime: "model/x-rbxm",
-            bytes: &job.rbxm_bytes,
-            resolve_image_id: false,
-        })
+        .upload_asset_ex_with_params_async(
+            &AssetUploadRequest {
+                asset_type: job.kind.api_type(),
+                display_name: title,
+                description: job.description.trim(),
+                group_id: job.group_id,
+                asset_id: job.overwrite_asset_id,
+                expected_price: job.kind.expected_price(),
+                filename: job.kind.filename(),
+                mime: "model/x-rbxm",
+                bytes: &job.rbxm_bytes,
+                resolve_image_id: false,
+            },
+            job.kind
+                .additional_parameters(job.overwrite_asset_id.is_some()),
+        )
         .await
         .map_err(|e| format_upload_error(e.0))?;
     rustudio_core::studio_vfs::insert_rbx_asset(
@@ -1233,18 +1248,22 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
         return Err("Selection encoded to empty bytes.".into());
     }
     let out = api
-        .upload_asset_ex(&AssetUploadRequest {
-            asset_type: job.kind.api_type(),
-            display_name: title,
-            description: job.description.trim(),
-            group_id: job.group_id,
-            asset_id: job.overwrite_asset_id,
-            expected_price: job.kind.expected_price(),
-            filename: job.kind.filename(),
-            mime: "model/x-rbxm",
-            bytes: &job.rbxm_bytes,
-            resolve_image_id: false,
-        })
+        .upload_asset_ex_with_params(
+            &AssetUploadRequest {
+                asset_type: job.kind.api_type(),
+                display_name: title,
+                description: job.description.trim(),
+                group_id: job.group_id,
+                asset_id: job.overwrite_asset_id,
+                expected_price: job.kind.expected_price(),
+                filename: job.kind.filename(),
+                mime: "model/x-rbxm",
+                bytes: &job.rbxm_bytes,
+                resolve_image_id: false,
+            },
+            job.kind
+                .additional_parameters(job.overwrite_asset_id.is_some()),
+        )
         .map_err(|e| format_upload_error(e.0))?;
 
     let cache_path = rustudio_core::assets::cache_path(AssetRef {
@@ -1439,6 +1458,17 @@ mod tests {
         assert!(reqs[0].2.contains(r#""assetType":"Model""#));
         assert!(reqs[0].2.contains(r#""expectedPrice":0"#));
         assert!(reqs[0].2.contains(r#""groupId":"321""#));
+        assert!(
+            reqs[0].2.contains(r#"name="additionalParameters""#)
+                && reqs[0].2.contains(r#"{"PublishAsPackage":"false"}"#),
+            "new Model upload must pass PublishAsPackage=false: {}",
+            reqs[0].2
+        );
+        assert!(
+            !reqs[1].2.contains(r#"name="additionalParameters""#),
+            "PATCH overwrite must omit PublishAsPackage additionalParameters: {}",
+            reqs[1].2
+        );
         assert_eq!(reqs[1].0, "PATCH");
         assert_eq!(reqs[1].1, "/apis/assets/user-auth/v1/assets/77001");
     }
@@ -1526,6 +1556,7 @@ mod tests {
                 description: "Live test animation from Rustudio".into(),
                 group_id: None,
                 overwrite_asset_id: None,
+                universe_id: None,
                 rbxm_bytes: anim_bytes.clone(),
             },
         );
@@ -1538,6 +1569,7 @@ mod tests {
                 description: "Live test animation v2 from Rustudio".into(),
                 group_id: None,
                 overwrite_asset_id: Some(anim_created.asset_id),
+                universe_id: None,
                 rbxm_bytes: anim_bytes,
             },
         );
@@ -1734,5 +1766,76 @@ print("LIVE_ALL_DONE")
         let decoded = rustudio_physics::physics_mesh::decode(&phys.data).expect("decode CSGPHS v8 from live CDN mesh");
         eprintln!("[cdn] CSGPHS v8 encoded & decoded from live CDN mesh OK (vol={:.3}): {:?}", phys.unscaled_volume, std::mem::discriminant(&decoded));
         assert!(phys.unscaled_volume > 1.0);
+    }
+
+    #[test]
+    #[ignore = "live Roblox API check: verifies Save to Roblox creates a non-package Model"]
+    fn live_save_model_is_not_a_package() {
+        let config = AccountConfig::load().expect("AccountConfig::load");
+        let client = Client::open(config).expect("Client::open");
+        let api = CloudApi::new(client.session.downloader(), Endpoints::default(), None);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let m = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("rustudio_nonpkg_test"));
+        doc.dom.insert(m, InstanceBuilder::new("Part").with_name("Part"));
+        let (model_bytes, stripped) =
+            encode_selection_for_upload(&doc, &[m], SaveAssetKind::Model).expect("encode");
+        assert_eq!(stripped, 0);
+
+        let uploaded = upload_with(
+            &api,
+            &UploadJob {
+                kind: SaveAssetKind::Model,
+                title: "rustudio_nonpkg_test".into(),
+                description: "Live check for PublishAsPackage=false".into(),
+                group_id: None,
+                overwrite_asset_id: None,
+                rbxm_bytes: model_bytes,
+            },
+        )
+        .expect("live non-package Model upload failed");
+        eprintln!("[live] uploaded non-package model: {uploaded:?}");
+
+        let details_url = format!(
+            "{}/toolbox-service/v1/items/details?assetIds={}",
+            api.ep.apis, uploaded.asset_id
+        );
+        let (st_det, body_det) = api.session.get(&details_url).expect("toolbox details");
+        eprintln!("[live] toolbox details HTTP {st_det}: {body_det}");
+
+        let pkg_url = format!(
+            "{}/packages-api/v1/packages/assets/versions/metadata/get",
+            api.ep.apis
+        );
+        let pkg_req = serde_json::json!([{ "assetId": uploaded.asset_id, "assetVersionNumber": 1 }]).to_string();
+        let (st_pkg, body_pkg) = api
+            .session
+            .send_csrf("POST", &pkg_url, "application/json", pkg_req.as_bytes())
+            .expect("packages-api check");
+        eprintln!("[live] packages-api HTTP {st_pkg}: {body_pkg}");
+
+        let develop_url = format!(
+            "{}/v1/assets?assetIds={}",
+            api.ep.develop, uploaded.asset_id
+        );
+        let (st_dev, body_dev) = api.session.get(&develop_url).expect("develop assets");
+        eprintln!("[live] develop assets HTTP {st_dev}: {body_dev}");
+
+        // Compare against earlier model uploaded without PublishAsPackage=false (if still accessible)
+        let old_det_url = format!(
+            "{}/toolbox-service/v1/items/details?assetIds=76711807080643",
+            api.ep.apis
+        );
+        if let Ok((st_old, body_old)) = api.session.get(&old_det_url) {
+            eprintln!("[live] old model 76711807080643 details HTTP {st_old}: {body_old}");
+        }
+
+        let dev_json: serde_json::Value = serde_json::from_str(&body_dev).expect("parse develop json");
+        let is_pkg_dev = dev_json["data"][0]["isPackage"].as_bool();
+        let det_json: serde_json::Value = serde_json::from_str(&body_det).unwrap_or_default();
+        let is_pkg_det = det_json["data"][0]["asset"]["isPackage"].as_bool();
+        assert_ne!(is_pkg_dev, Some(true), "develop API still reports isPackage=true: {body_dev}");
+        assert_ne!(is_pkg_det, Some(true), "toolbox API still reports isPackage=true: {body_det}");
     }
 }

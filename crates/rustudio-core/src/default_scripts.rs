@@ -64,49 +64,79 @@ use crate::rig_type::RigType;
 
 const VFS_STUDIO_ROOT: &str = "/__studio_vfs__";
 
-/// The Studio install the default scripts are read from.
-pub fn studio_dir() -> Option<PathBuf> {
+/// All usable Studio install roots in priority order. Complete installs (those
+/// with `ReflectionMetadata.xml`) are ordered ahead of incomplete ones so a
+/// partial download (e.g. an interrupted Vinegar update) never shadows a
+/// complete Studio directory.
+pub fn studio_dirs() -> Vec<PathBuf> {
     if crate::studio_vfs::is_loaded() {
-        return Some(PathBuf::from(VFS_STUDIO_ROOT));
+        return vec![PathBuf::from(VFS_STUDIO_ROOT)];
     }
-    let has = |p: &Path| p.join("ExtraContent/scripts/PlayerScripts").is_dir();
+    let has = |p: &Path| {
+        let ps = p.join("ExtraContent/scripts/PlayerScripts");
+        ps.join("PlayerScripts.rbxp").is_file()
+            || ps.join("StarterPlayerScripts/PlayerModule.lua").is_file()
+            || ps.join("StarterPlayerScripts/PlayerScriptsLoader.lua").is_file()
+    };
     if let Ok(p) = std::env::var("RUSTUDIO_STUDIO_DIR") {
         let p = PathBuf::from(p);
-        return has(&p).then_some(p);
+        return has(&p).then_some(p).into_iter().collect();
     }
-    // Vinegar's Studio (kept current by Vinegar): its newest version folder.
-    if let Some(home) = std::env::var_os("HOME") {
-        let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
-        if let Ok(rd) = std::fs::read_dir(&versions) {
-            let newest = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| has(p))
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            if let Some(p) = newest {
-                return Some(p);
-            }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    // Vinegar's Studio (kept current by Vinegar): newest version folders first.
+    let versions = crate::paths::home().join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
+    if let Ok(rd) = std::fs::read_dir(&versions) {
+        let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| has(p))
+            .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+            .collect();
+        dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, p) in dirs {
+            push(p);
         }
     }
     // The person's content link usually points 's own content/.
     if let Ok(target) = std::fs::canonicalize(crate::paths::data().join("rustudio/content")) {
         if let Some(root) = target.parent() {
             if has(root) {
-                return Some(root.to_path_buf());
+                push(root.to_path_buf());
             }
         }
     }
     // Roblox Studio installed on this Mac (RobloxStudio.app).
     if let Some(d) = crate::paths::installed_studio() {
-        return Some(d);
+        push(d);
     }
     // Studio's content downloaded by rustudio itself (studio_content.rs).
     if let Some(d) = crate::studio_content::installed() {
         if has(&d) {
-            return Some(d);
+            push(d);
         }
     }
     let bundled = crate::paths::data().join("rustudio/studio");
-    has(&bundled).then_some(bundled)
+    if has(&bundled) {
+        push(bundled);
+    }
+    prioritize_complete_studio_dirs(candidates)
+}
+
+fn prioritize_complete_studio_dirs(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (mut complete, incomplete): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|p| p.join("ReflectionMetadata.xml").is_file());
+    complete.extend(incomplete);
+    complete
+}
+
+/// The Studio install the default scripts are read from.
+pub fn studio_dir() -> Option<PathBuf> {
+    studio_dirs().into_iter().next()
 }
 
 const PLAYER_SCRIPTS: &str = "ExtraContent/scripts/PlayerScripts";
@@ -490,15 +520,51 @@ fn enable_server_authority(doc: &mut Document, module: Ref) {
 /// Installs the default player scripts into the StarterPlayer tree. Returns
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
-    let Some(root_dir) = studio_dir() else {
+    let fallback = |doc: &mut Document| -> Vec<&'static str> {
         if crate::authority::mode(doc) == crate::authority::Mode::Server {
             let mut added = insert_own_loader(doc);
             added.extend(insert_server_authority_fallback(doc));
-            return Ok(added);
+            added
+        } else {
+            insert_fallback_player_scripts(doc)
         }
-        return Ok(insert_fallback_player_scripts(doc));
     };
-    insert_player_scripts_from(doc, &root_dir)
+    let Some(root_dir) = studio_dir() else {
+        return Ok(fallback(doc));
+    };
+    let root = doc.dom.root_ref();
+    let wants_default_pm = doc
+        .find_child(root, "StarterPlayer")
+        .is_none_or(|sp| doc.prop(sp, "CreateDefaultPlayerModule") != Some(Variant::Bool(false)));
+    let has_player_module = |doc: &Document| -> bool {
+        let Some(sp) = doc.find_child(doc.dom.root_ref(), "StarterPlayer") else {
+            return false;
+        };
+        if child_named(doc, sp, "PlayerModule").is_some() {
+            return true;
+        }
+        child_named(doc, sp, "StarterPlayerScripts")
+            .is_some_and(|sps| child_named(doc, sps, "PlayerModule").is_some())
+    };
+    match insert_player_scripts_from(doc, &root_dir) {
+        Ok(mut added) => {
+            if wants_default_pm && !has_player_module(doc) {
+                log::warn!(
+                    "Studio PlayerScripts at {} did not provide PlayerModule; falling back to built-in PlayerModule",
+                    root_dir.display()
+                );
+                added.extend(fallback(doc));
+            }
+            Ok(added)
+        }
+        Err(err) => {
+            log::warn!(
+                "Could not load Studio PlayerModule from {} ({err}); falling back to built-in PlayerModule",
+                root_dir.display()
+            );
+            Ok(fallback(doc))
+        }
+    }
 }
 
 /// Minimal built-in fallback `PlayerModule` used when Roblox Studio content is
@@ -517,6 +583,7 @@ local moveVector = Vector3.zero
 local touchX, touchY = 0, 0
 local touchJump = false
 local thumbTouch = nil
+local jumpTouch = nil
 local touchGui = nil
 
 local function getHumanoid()
@@ -551,6 +618,7 @@ function Controls:Disable()
 		touchX, touchY = 0, 0
 		touchJump = false
 		thumbTouch = nil
+		jumpTouch = nil
 		local hum = getHumanoid()
 		if hum then
 			hum:Move(Vector3.zero, false)
@@ -651,10 +719,21 @@ if player then
 			touchY = -dy / maxR
 		end
 
+		local function clearThumb()
+			thumbTouch = nil
+			touchX, touchY = 0, 0
+			knob.Position = UDim2.fromScale(0.5, 0.5)
+		end
+
 		outer.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.Touch and not thumbTouch and controlsEnabled then
 				thumbTouch = input
 				updateStick(input.Position)
+			end
+		end)
+		outer.InputEnded:Connect(function(input)
+			if input == thumbTouch then
+				clearThumb()
 			end
 		end)
 		UserInputService.InputChanged:Connect(function(input)
@@ -664,11 +743,19 @@ if player then
 				end
 			end
 		end)
+		UserInputService.TouchMoved:Connect(function(input)
+			if input == thumbTouch and controlsEnabled then
+				updateStick(input.Position)
+			end
+		end)
 		UserInputService.InputEnded:Connect(function(input)
 			if input == thumbTouch then
-				thumbTouch = nil
-				touchX, touchY = 0, 0
-				knob.Position = UDim2.fromScale(0.5, 0.5)
+				clearThumb()
+			end
+		end)
+		UserInputService.TouchEnded:Connect(function(input)
+			if input == thumbTouch then
+				clearThumb()
 			end
 		end)
 
@@ -690,15 +777,35 @@ if player then
 		jumpCorner.CornerRadius = UDim.new(0.5, 0)
 		jumpCorner.Parent = jumpBtn
 
+		local function clearJump()
+			jumpTouch = nil
+			touchJump = false
+		end
+
 		jumpBtn.InputBegan:Connect(function(input)
 			if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) and controlsEnabled then
+				if input.UserInputType == Enum.UserInputType.Touch then
+					jumpTouch = input
+				end
 				touchJump = true
 			end
 		end)
 		jumpBtn.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
-				touchJump = false
+			if input == jumpTouch or input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				clearJump()
 			end
+		end)
+		jumpBtn.MouseButton1Up:Connect(clearJump)
+		UserInputService.InputEnded:Connect(function(input)
+			if input == jumpTouch or (jumpTouch == nil and input.UserInputType == Enum.UserInputType.MouseButton1) then
+				clearJump()
+			end
+		end)
+		UserInputService.WindowFocusReleased:Connect(function()
+			clearJump()
+			thumbTouch = nil
+			touchX, touchY = 0, 0
+			knob.Position = UDim2.fromScale(0.5, 0.5)
 		end)
 
 		sg.Parent = pg
@@ -715,7 +822,7 @@ if player then
 		if gpe then return end
 		if input.UserInputType == Enum.UserInputType.MouseButton2 then
 			mouseDrag = true
-		elseif input.UserInputType == Enum.UserInputType.Touch and input ~= thumbTouch and not camTouch then
+		elseif input.UserInputType == Enum.UserInputType.Touch and input ~= thumbTouch and input ~= jumpTouch and not camTouch then
 			camTouch = input
 			camTouchLast = input.Position
 		end
@@ -1364,14 +1471,14 @@ pub fn uses_rbx_avatar_abilities(doc: &Document) -> bool {
     if lua_character_controller_on(doc) {
         return true;
     }
-    let root = doc.dom.root_ref();
-    doc.dom.descendants_of(root).any(|inst| {
+    let names_them = |inst: &rbx_dom_weak::Instance| {
         matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript")
             && matches!(
                 inst.properties.get(&crate::ukey!("Source")),
                 Some(Variant::String(s)) if s.contains("@rbx/AvatarAbilities")
             )
-    })
+    };
+    !doc.dom.find(doc.dom.root_ref(), rbx_dom_weak::TreeOrder::ByLevel, &[], names_them).is_empty()
 }
 
 /// Mounts `PlatformLibraries.rbx.AvatarAbilities` (and `AvatarAbilitiesServerScript`
@@ -1508,25 +1615,25 @@ pub fn insert_character_scripts(
     if lua_character_controller_on(doc) && insert_ability_manager_actor(doc, character) {
         added.push("AbilityManagerActor");
     }
-    let Some(root_dir) = studio_dir() else {
-        return added;
-    };
-    let avatar = root_dir.join("content/avatar/scripts");
-    if child_named(doc, character, "Health").is_none()
-        && insert_model(
-            doc,
-            &avatar.join("humanoidHealthRegenScript.rbxmx"),
-            "Health",
-            character,
-        )
-        .is_some()
-    {
-        added.push("Health");
+    let root_dir = studio_dir();
+    if let Some(root) = &root_dir {
+        let avatar = root.join("content/avatar/scripts");
+        if child_named(doc, character, "Health").is_none()
+            && insert_model(
+                doc,
+                &avatar.join("humanoidHealthRegenScript.rbxmx"),
+                "Health",
+                character,
+            )
+            .is_some()
+        {
+            added.push("Health");
+        }
     }
     let animate = if crate::authority::mode(doc) == crate::authority::Mode::Server {
-        insert_server_authority_animate(doc, &root_dir, character, rig)
+        root_dir.is_some_and(|root| insert_server_authority_animate(doc, &root, character, rig))
     } else {
-        insert_animate(doc, character, rig)
+        insert_classic_animate(doc, character, rig, root_dir.as_deref())
     };
     if animate {
         added.push("Animate");
@@ -1554,9 +1661,9 @@ fn insert_server_authority_animate(doc: &mut Document, root_dir: &Path, characte
         read(&dir.join("RunAnimate.Client.lua")),
     ) else {
         // (An install without it: the classic Animate.)
-        return insert_animate(doc, character, rig);
+        return insert_classic_animate(doc, character, rig, Some(root_dir));
     };
-    if !insert_animate(doc, character, rig) {
+    if !insert_classic_animate(doc, character, rig, Some(root_dir)) {
         return false;
     }
     let Some(animate) = child_named(doc, character, "Animate") else { return false };
@@ -1588,15 +1695,86 @@ fn insert_server_authority_animate(doc: &mut Document, root_dir: &Path, characte
 /// (Studio's CreateHumanoidModelFromDescription models carry it, without
 /// Health). True when it was added.
 pub fn insert_animate(doc: &mut Document, character: Ref, rig: RigType) -> bool {
-    let Some(root_dir) = studio_dir() else {
+    insert_classic_animate(doc, character, rig, studio_dir().as_deref())
+}
+
+fn insert_classic_animate(doc: &mut Document, character: Ref, rig: RigType, root: Option<&Path>) -> bool {
+    if child_named(doc, character, "Animate").is_some() {
         return false;
-    };
+    }
     let animate = match rig {
         RigType::R15 => "humanoidAnimateR15_DEPRECATED_20260813.rbxm",
         RigType::R6 => "humanoidAnimatePlayEmote.rbxm",
     };
-    child_named(doc, character, "Animate").is_none()
-        && insert_model(doc, &root_dir.join("content/avatar/scripts").join(animate), "Animate", character).is_some()
+    if let Some(root) = root {
+        let path = root.join("content/avatar/scripts").join(animate);
+        if insert_model(doc, &path, "Animate", character).is_some() {
+            return true;
+        }
+    }
+    let r = doc.dom.insert(character, built_in_animate(rig));
+    doc.mark_tree(r);
+    true
+}
+
+/// Even unparented description models have an editable Animate tree before
+/// their first frame. Order, weights and public animation ids: Studio 0.747
+/// server and client captures (roblox-engine-emulator, description_rigs).
+pub fn built_in_animate(rig: RigType) -> InstanceBuilder {
+    fn clip(name: &str, id: u64) -> InstanceBuilder {
+        let uri = rbx_dom_weak::types::ContentId::from(format!("http://www.roblox.com/asset/?id={id}"));
+        InstanceBuilder::new("Animation").with_name(name).with_property("AnimationId", uri)
+    }
+    fn slot(name: &str, anim: &str, id: u64) -> InstanceBuilder {
+        InstanceBuilder::new("StringValue").with_name(name).with_child(clip(anim, id))
+    }
+    fn weighted(name: &str, clips: &[(u64, f64)]) -> InstanceBuilder {
+        let mut group = InstanceBuilder::new("StringValue").with_name(name);
+        for (index, &(id, weight)) in clips.iter().enumerate() {
+            let value = InstanceBuilder::new("NumberValue").with_name("Weight").with_property("Value", weight);
+            group = group.with_child(clip(&format!("Animation{}", index + 1), id).with_child(value));
+        }
+        group
+    }
+    let play = InstanceBuilder::new("BindableFunction").with_name("PlayEmote");
+    let damp = InstanceBuilder::new("NumberValue").with_name("ScaleDampeningPercent").with_property("Value", 1.0f64);
+    let animate = script("LocalScript", "Animate", include_str!("default_animate.luau").to_string());
+    match rig {
+        RigType::R6 => animate
+            .with_child(weighted("idle", &[(180435571, 9.0), (180435792, 1.0)]))
+            .with_child(slot("walk", "WalkAnim", 180426354))
+            .with_child(slot("run", "RunAnim", 180426354))
+            .with_child(slot("jump", "JumpAnim", 125750702))
+            .with_child(slot("climb", "ClimbAnim", 180436334))
+            .with_child(slot("toolnone", "ToolNoneAnim", 182393478))
+            .with_child(slot("fall", "FallAnim", 180436148))
+            .with_child(slot("sit", "SitAnim", 178130996))
+            .with_child(play)
+            .with_child(damp),
+        RigType::R15 => animate
+            .with_child(slot("cheer", "CheerAnim", 507770677))
+            .with_child(slot("climb", "ClimbAnim", 507765644))
+            .with_child(weighted("dance", &[(507771019, 10.0), (507771955, 10.0), (507772104, 10.0)]))
+            .with_child(weighted("dance2", &[(507776043, 10.0), (507776720, 10.0), (507776879, 10.0)]))
+            .with_child(weighted("dance3", &[(507777268, 10.0), (507777451, 10.0), (507777623, 10.0)]))
+            .with_child(slot("fall", "FallAnim", 507767968))
+            .with_child(weighted("idle", &[(507766388, 9.0), (507766666, 1.0)]))
+            .with_child(slot("jump", "JumpAnim", 507765000))
+            .with_child(slot("laugh", "LaughAnim", 507770818))
+            .with_child(slot("point", "PointAnim", 507770453))
+            .with_child(slot("sit", "SitAnim", 2506281703))
+            .with_child(slot("toollunge", "ToolLungeAnim", 522638767))
+            .with_child(slot("toolnone", "ToolNoneAnim", 507768375))
+            .with_child(slot("toolslash", "ToolSlashAnim", 522635514))
+            .with_child(slot("wave", "WaveAnim", 507770239))
+            .with_child(damp)
+            .with_child(slot("run", "RunAnim", 913376220))
+            .with_child(slot("swim", "Swim", 913384386))
+            .with_child(slot("swimidle", "SwimIdle", 913389285))
+            .with_child(slot("walk", "WalkAnim", 913402848))
+            .with_child(play)
+            .with_child(slot("mood", "Animation1", 14366558676)),
+    }
 }
 
 #[cfg(test)]
@@ -1911,7 +2089,9 @@ mod tests {
 
     #[test]
     fn default_scripts_from_studio_folder() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         fn len(d: &Document, r: Ref) -> usize {
             match d.prop(r, "Source") {
                 Some(Variant::String(s)) => s.len(),
@@ -2004,7 +2184,9 @@ mod tests {
     /// Automatic place keeps them off, as the project file has them.
     #[test]
     fn server_authority_enables_the_player_module_scripts() {
-        let Some(_) = studio_dir() else { return }; // no Studio install on this machine
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let enabled = |server: bool| {
             let mut d = place_with_flag(2);
             if server {
@@ -2035,7 +2217,9 @@ mod tests {
     /// server-authority Animate.
     #[test]
     fn server_authority_characters_get_the_server_authority_animate() {
-        let Some(_) = studio_dir() else { return };
+        if !crate::test_files::has_studio() {
+            return;
+        }
         let animate = |server: bool| {
             let mut d = Document::new_place();
             if server {
@@ -2061,6 +2245,27 @@ mod tests {
         let (d, ch) = animate(false);
         let a = child_named(&d, ch, "Animate").unwrap();
         assert_eq!(d.class_of(a).unwrap().as_str(), "LocalScript");
+    }
+
+    #[test]
+    fn offline_animate_keeps_custom_scripts_and_separate_rig_slots() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let custom = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let own = d.dom.insert(custom, script("LocalScript", "Animate", "print('custom')".into()));
+        assert!(!insert_classic_animate(&mut d, custom, RigType::R15, None));
+        assert_eq!(d.dom.get_by_ref(custom).unwrap().children(), &[own]);
+        for (rig, walk, swim) in [(RigType::R6, 180426354, false), (RigType::R15, 913402848, true)] {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            assert!(insert_classic_animate(&mut d, model, rig, None));
+            let animate = child_named(&d, model, "Animate").unwrap();
+            let walk_slot = child_named(&d, animate, "walk").unwrap();
+            let anim = child_named(&d, walk_slot, "WalkAnim").unwrap();
+            assert_eq!(d.prop(anim, "AnimationId"), Some(Variant::ContentId(
+                rbx_dom_weak::types::ContentId::from(format!("http://www.roblox.com/asset/?id={walk}"))
+            )));
+            assert_eq!(child_named(&d, animate, "swim").is_some(), swim);
+        }
     }
 
     #[test]
@@ -2135,5 +2340,21 @@ mod tests {
             Variant::Bool(false),
         );
         assert!(insert_fallback_player_scripts(&mut disabled).is_empty());
+    }
+
+    #[test]
+    fn studio_dirs_prefers_complete_install_over_incomplete() {
+        let base = std::env::temp_dir().join(format!("rs-studio-dirs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let incomplete = base.join("incomplete");
+        let complete = base.join("complete");
+        std::fs::create_dir_all(&incomplete).unwrap();
+        std::fs::create_dir_all(&complete).unwrap();
+        std::fs::write(complete.join("ReflectionMetadata.xml"), "<roblox/>").unwrap();
+
+        let ordered = prioritize_complete_studio_dirs(vec![incomplete.clone(), complete.clone()]);
+        assert_eq!(ordered, vec![complete, incomplete]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

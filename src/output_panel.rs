@@ -676,7 +676,7 @@ enum OutputAction {
 
 impl OutputState {
     fn search(&mut self, ui: &mut egui::Ui, width: f32) {
-        ui.add(
+        crate::editor_chrome::field(ui,
             egui::TextEdit::singleline(&mut self.filter)
                 .id(egui::Id::new("output_filter_edit"))
                 .hint_text("Filter...")
@@ -794,6 +794,9 @@ impl OutputState {
                 {
                     crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     self.touch_select = !self.touch_select;
+                    if self.touch_select {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::new("output_text")));
+                    }
                 }
                 if inline_search {
                     self.search(ui, ui.available_width().min(240.0));
@@ -1499,6 +1502,72 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
             ui.memory_mut(|m| m.surrender_focus(id));
         }
 
+        // Apply incoming native platform text-selection commands (e.g. iOS UIKit
+        // `UITextInteraction` grabber drags, double-tap word select, loupe moves)
+        // mapped back through the previous frame's visible line map.
+        if ui.memory(|m| m.has_focus(id)) {
+            let my_raw_id = id.value();
+            let cmds: Vec<egui::widgets::text_edit::RustudioNativeTextCommand> =
+                ui.ctx().data_mut(|d| {
+                    let key = egui::Id::new(egui::widgets::text_edit::RUSTUDIO_NATIVE_TEXT_CMDS_KEY);
+                    let Some(mut all) = d
+                        .get_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(key)
+                    else {
+                        return Vec::new();
+                    };
+                    let mut mine = Vec::new();
+                    let mut rest = Vec::new();
+                    for cmd in all.drain(..) {
+                        let target = match &cmd {
+                            egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                                widget_id_raw,
+                                ..
+                            }
+                            | egui::widgets::text_edit::RustudioNativeTextCommand::ReplaceRange {
+                                widget_id_raw,
+                                ..
+                            } => *widget_id_raw,
+                        };
+                        if target == my_raw_id {
+                            mine.push(cmd);
+                        } else {
+                            rest.push(cmd);
+                        }
+                    }
+                    if rest.is_empty() {
+                        d.remove_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(
+                            key,
+                        );
+                    } else {
+                        d.insert_temp(key, rest);
+                    }
+                    mine
+                });
+            if !cmds.is_empty() {
+                if let Some(line_map) = ui.ctx().data(|d| {
+                    d.get_temp::<Vec<(usize, usize, usize)>>(id.with("rustudio_output_line_map"))
+                }) {
+                    for cmd in cmds {
+                        if let egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                            start_char,
+                            end_char,
+                            ..
+                        } = cmd
+                        {
+                            if let (Some(a), Some(b)) = (
+                                output_flat_char_to_pos(&line_map, start_char),
+                                output_flat_char_to_pos(&line_map, end_char),
+                            ) {
+                                st.sel.anchor = a;
+                                st.sel.head = b;
+                                st.sel.drag = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Paint the selection under each drawn line (and across collapsed groups).
         let (lo, hi) = if st.sel.anchor <= st.sel.head {
             (st.sel.anchor, st.sel.head)
@@ -1563,6 +1632,143 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                 }
             }
         }
+
+        // Publish visible Output log geometry for native iOS UIKit text selection
+        // (`UITextInput` / `UITextInteraction` grabbers, magnifying loupe, and native
+        // Copy / Select All callout menu — read-only, keyboard stays hidden).
+        if ui.memory(|m| m.has_focus(id)) {
+            let to_global = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            let scale = to_global.scaling;
+            let field_rect = to_global * view;
+            let mut text = String::new();
+            let mut snap_rows = Vec::new();
+            let mut line_map: Vec<(usize, usize, usize)> = Vec::new();
+            let mut cur_char: usize = 0;
+            let mut cur_utf16: u32 = 0;
+            let has_sel = lo != hi;
+            let mut sel_start_utf16: Option<u32> = None;
+            let mut sel_end_utf16: Option<u32> = None;
+            let mut sel_start_char: Option<usize> = None;
+            let mut sel_end_char: Option<usize> = None;
+
+            for drawn_row in &rows {
+                let DrawnKind::Line { log_idx, pos, galley, .. } = &drawn_row.kind else {
+                    continue;
+                };
+                if !line_map.is_empty() {
+                    if let Some(prev) = snap_rows.last_mut() {
+                        let prev: &mut egui::widgets::text_edit::RustudioFocusedTextRow = prev;
+                        prev.ends_with_newline = true;
+                    }
+                    text.push('\n');
+                    cur_char += 1;
+                    cur_utf16 = cur_utf16.saturating_add(1);
+                }
+                let line_start_char = cur_char;
+                let mut line_col: usize = 0;
+                if has_sel && sel_start_utf16.is_none() && *log_idx > lo.0 {
+                    sel_start_utf16 = Some(cur_utf16);
+                    sel_start_char = Some(cur_char);
+                }
+                if has_sel && sel_end_utf16.is_none() && *log_idx > hi.0 {
+                    sel_end_utf16 = Some(cur_utf16);
+                    sel_end_char = Some(cur_char);
+                }
+
+                for prow in &galley.rows {
+                    let row_start_utf16 = cur_utf16;
+                    let row_origin = to_global
+                        * (*pos + prow.pos.to_vec2() - egui::vec2(galley.rect.left(), 0.0));
+                    let row_h = prow.row.size.y.max(row_height) * scale;
+                    let row_w = prow.row.size.x * scale;
+                    let mut x_offsets = Vec::with_capacity(prow.row.glyphs.len() + 2);
+                    for glyph in prow.row.glyphs.iter().filter(|g| !g.extra) {
+                        if has_sel && sel_start_utf16.is_none() && (*log_idx, line_col) >= lo {
+                            sel_start_utf16 = Some(cur_utf16);
+                            sel_start_char = Some(cur_char);
+                        }
+                        if has_sel && sel_end_utf16.is_none() && (*log_idx, line_col) >= hi {
+                            sel_end_utf16 = Some(cur_utf16);
+                            sel_end_char = Some(cur_char);
+                        }
+                        let u16_len = glyph.chr.len_utf16() as u32;
+                        let gx = row_origin.x + glyph.pos.x * scale;
+                        x_offsets.push(gx);
+                        if u16_len == 2 {
+                            x_offsets.push(gx);
+                        }
+                        text.push(glyph.chr);
+                        cur_char += 1;
+                        line_col += 1;
+                        cur_utf16 = cur_utf16.saturating_add(u16_len);
+                    }
+                    let row_end_utf16 = cur_utf16;
+                    if has_sel && sel_start_utf16.is_none() && (*log_idx, line_col) >= lo {
+                        sel_start_utf16 = Some(cur_utf16);
+                        sel_start_char = Some(cur_char);
+                    }
+                    if has_sel && sel_end_utf16.is_none() && (*log_idx, line_col) >= hi {
+                        sel_end_utf16 = Some(cur_utf16);
+                        sel_end_char = Some(cur_char);
+                    }
+                    x_offsets.push(row_origin.x + row_w);
+                    snap_rows.push(egui::widgets::text_edit::RustudioFocusedTextRow {
+                        rect: egui::Rect::from_min_size(row_origin, egui::vec2(row_w, row_h)),
+                        start_utf16: row_start_utf16,
+                        end_utf16: row_end_utf16,
+                        ends_with_newline: prow.ends_with_newline,
+                        x_offsets,
+                    });
+                    if prow.ends_with_newline {
+                        text.push('\n');
+                        cur_char += 1;
+                        line_col += 1;
+                        cur_utf16 = cur_utf16.saturating_add(1);
+                    }
+                }
+                line_map.push((*log_idx, line_start_char, cur_char - line_start_char));
+            }
+
+            let (sel_s_u16, sel_e_u16, sel_s_c, sel_e_c) = if has_sel {
+                let s16 = sel_start_utf16.unwrap_or(cur_utf16);
+                let e16 = sel_end_utf16.unwrap_or(cur_utf16).max(s16);
+                let sc = sel_start_char.unwrap_or(cur_char);
+                let ec = sel_end_char.unwrap_or(cur_char).max(sc);
+                (s16, e16, sc, ec)
+            } else {
+                (0, 0, 0, 0)
+            };
+
+            let snap = egui::widgets::text_edit::RustudioFocusedTextSnapshot {
+                frame: ui.ctx().cumulative_frame_nr(),
+                widget_id: id,
+                layer_id: ui.layer_id(),
+                editable: false,
+                multiline: true,
+                password: false,
+                field_rect,
+                window_base_char: 0,
+                total_chars: cur_char,
+                text,
+                sel_start_utf16: sel_s_u16,
+                sel_end_utf16: sel_e_u16,
+                sel_start_char: sel_s_c,
+                sel_end_char: sel_e_c,
+                rows: snap_rows,
+                keep_selection_responder: true,
+                requires_egui_focus: true,
+            };
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(id.with("rustudio_output_line_map"), line_map);
+                d.insert_temp(
+                    egui::Id::new(egui::widgets::text_edit::RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY),
+                    snap,
+                );
+            });
+        }
     });
 
     let shown = &index.shown;
@@ -1604,6 +1810,19 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
     }
     st.rows = index;
     drawn
+}
+
+fn output_flat_char_to_pos(line_map: &[(usize, usize, usize)], flat_char: usize) -> Option<TextPos> {
+    if line_map.is_empty() {
+        return None;
+    }
+    for &(log_idx, start_char, len) in line_map {
+        if flat_char <= start_char + len {
+            return Some((log_idx, flat_char.saturating_sub(start_char).min(len)));
+        }
+    }
+    let &(last_log, _, last_len) = line_map.last()?;
+    Some((last_log, last_len))
 }
 
 #[cfg(test)]
@@ -2295,5 +2514,68 @@ mod tests {
         assert!(info.b() > info.r());
 
         theme::set_palette(&prev);
+    }
+
+    #[test]
+    fn output_panel_publishes_native_snapshot_and_applies_selection_command() {
+        use egui::widgets::text_edit::{
+            RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+            RustudioFocusedTextSnapshot, RustudioNativeTextCommand,
+        };
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut st = OutputState::default();
+        let log = vec![
+            line(Level::Info, "hello world"),
+            line(Level::Info, "second line"),
+        ];
+        let out_id = egui::Id::new("output_text");
+
+        let run_frame = |st: &mut OutputState| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 240.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    log_view(ui, st, &log);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        ctx.memory_mut(|m| m.request_focus(out_id));
+        run_frame(&mut st);
+
+        let snap = ctx
+            .data(|d| {
+                d.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("focused Output Panel must publish native text snapshot");
+        assert_eq!(snap.widget_id, out_id);
+        assert!(!snap.editable);
+        assert!(snap.keep_selection_responder);
+        assert_eq!(snap.text, "hello world\nsecond line");
+        assert_eq!(snap.rows.len(), 2);
+
+        // Select "world\nsec" (chars 6..15 in "hello world\nsecond line").
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: out_id.value(),
+                    start_char: 6,
+                    end_char: 15,
+                }],
+            );
+        });
+        run_frame(&mut st);
+        assert_eq!(st.selected_text(&log).as_deref(), Some("world\nsec"));
     }
 }

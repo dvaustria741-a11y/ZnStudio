@@ -7,8 +7,9 @@
 //! alone: server physics and replication own them.
 //!
 //! WeldConstraint and RigidConstraint hold their parts too (one assembly in
-//! Studio): a WeldConstraint keeps the offset its parts had when it is first
-//! seen here, a RigidConstraint Attachment0 · Attachment1⁻¹. Without them a
+//! Studio): a WeldConstraint uses its latched `CFrame0` offset when active
+//! (falling back to the offset its parts had when first seen here), a
+//! RigidConstraint Attachment0 · Attachment1⁻¹. Without them a
 //! Laser Tag view model's Trim pieces, welded to its animated Body, stayed in
 //! the rest pose while the Body swung through Reload.
 
@@ -64,6 +65,10 @@ struct RigPoseScratch {
     /// The rigs a frame's marks reached (`rig_marks`).
     hit: Vec<Ref>,
     writes: Vec<(Ref, Xform)>,
+    /// Rig limbs whose `CFrame` changed during `pose_rigs_with`, fed into
+    /// `solve_rest` so client-only assemblies welded to a limb update in the
+    /// same pass even when only the rig root or a joint `Transform` was marked.
+    rig_written: Vec<Ref>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
     kept: Vec<bool>,
 }
@@ -152,7 +157,7 @@ pub struct ClientJoints {
     /// tree change was 3 ms a frame).
     joints: HashSet<Ref>,
     /// Root parts of animated rigs (a Humanoid's HumanoidRootPart, an
-    /// AnimationController model's PrimaryPart) the server owns, found
+    /// AnimationController model's PrimaryPart or `joints_root`) the server owns, found
     /// every 60 frames.
     rigs: Vec<Ref>,
     frame: u64,
@@ -219,6 +224,13 @@ pub struct ClientJoints {
     lod: Lod,
     /// The rig this peer simulates itself (`set_own_root`): never skipped.
     own_root: Option<Ref>,
+    /// Rigs currently simulated as articulated multi-body ragdolls (`Ragdoll` / `Physics` /
+    /// `PlatformStanding` with disabled rig joints) whose limbs are replicated from physics
+    /// rather than rigidly posed by `Motor6D`s.
+    articulated_rigs: HashSet<Ref>,
+    /// Set when `articulated_rigs` changes so `solve()` never early-returns before
+    /// re-posing a rig that just exited ragdoll.
+    articulated_dirty: bool,
     /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
     posed_once: HashSet<Ref>,
     /// Joints and parts read by `solve_rest`: when no journal mark touches any
@@ -513,6 +525,8 @@ fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
                 | "CurrentAngle"
                 | "C0"
                 | "C1"
+                | "CFrame0"
+                | "State"
                 | "Part0"
                 | "Part1"
                 | "Attachment0"
@@ -540,6 +554,21 @@ impl ClientJoints {
     /// root another peer simulates [verified: matches Roblox].
     pub fn set_own_root(&mut self, root: Option<Ref>) {
         self.own_root = root;
+    }
+
+    /// Rigs whose limbs are driven by articulated ragdoll physics (`Ragdoll` / `Physics`)
+    /// rather than rigid `Motor6D` kinematics.
+    pub fn set_articulated_rigs(&mut self, rigs: impl IntoIterator<Item = Ref>) {
+        let rigs: HashSet<Ref> = rigs.into_iter().collect();
+        if self.articulated_rigs == rigs {
+            return;
+        }
+        let changed: Vec<Ref> = self.articulated_rigs.symmetric_difference(&rigs).copied().collect();
+        self.articulated_rigs = rigs;
+        self.articulated_dirty = true;
+        for m in changed {
+            self.unpose(m);
+        }
     }
 
     /// Whether this frame skips posing a rig under the LOD (`Lod`), staggered
@@ -582,12 +611,14 @@ impl ClientJoints {
             if cd.id == self.doc_id
                 && self.frame > 0
                 && !self.controllers_dirty
+                && !self.articulated_dirty
                 && self.rest_solved
                 && !list.iter().any(is_rig_or_joint_mark)
             {
                 return;
             }
         }
+        self.articulated_dirty = false;
         {
             let _s = rustudio_core::bench::scope("cj_rig_marks");
             self.note_rig_trees(cd, &marks);
@@ -599,7 +630,9 @@ impl ClientJoints {
         }
         {
             let _s = rustudio_core::bench::scope("cj_solve_rest");
-            self.solve_rest(cd, c2s, marks);
+            let rig_written = std::mem::take(&mut self.pose_scratch.rig_written);
+            self.solve_rest(cd, c2s, marks, &rig_written);
+            self.pose_scratch.rig_written = rig_written;
         }
         // What this solve wrote is its own output, not news to it: only the
         // CFrames of the parts it placed (no tree changes), all already in
@@ -692,7 +725,7 @@ impl ClientJoints {
         posed.get(&model).is_some_and(|p| p.pose == pose)
     }
 
-    fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks) {
+    fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks, rig_written: &[Ref]) {
         let ws = cd.find_child(cd.dom.root_ref(), "Workspace");
         // Under Workspace, or under a WorldModel (a ViewportFrame's world:
         // Studio solves joints and plays animations there, not elsewhere
@@ -720,13 +753,34 @@ impl ClientJoints {
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
-                            rest_dirty = true;
-                            structure = true;
-                            for r in cd.subtree(t) {
-                                if wanted(cd, r) {
-                                    self.joints.insert(r);
-                                } else {
-                                    self.joints.remove(&r);
+                            // Only invalidate `rest_static` when this tree change
+                            // actually alters `self.joints` or touches a tracked
+                            // joint/part/attachment in `self.rest_reads` (skipping
+                            // unrelated VFX/UI/sound/non-jointed subtrees).
+                            let in_dom_or_limbo = cd.instance_any(t).is_some();
+                            if !in_dom_or_limbo {
+                                if self.joints.contains(&t)
+                                    || self.rest_reads.contains(&t)
+                                    || self.joints.iter().any(|j| !cd.exists(*j))
+                                {
+                                    rest_dirty = true;
+                                    structure = true;
+                                    self.joints.retain(|j| wanted(cd, *j));
+                                }
+                            } else {
+                                for r in cd.subtree(t) {
+                                    let changed = if wanted(cd, r) {
+                                        self.joints.insert(r)
+                                    } else {
+                                        self.joints.remove(&r)
+                                    };
+                                    if changed
+                                        || self.rest_reads.contains(&r)
+                                        || cd.class_any(r).as_deref() == Some("Attachment")
+                                    {
+                                        rest_dirty = true;
+                                        structure = true;
+                                    }
                                 }
                             }
                         }
@@ -773,6 +827,19 @@ impl ClientJoints {
                     .map(|i| i.referent())
                     .filter(|r| wanted(cd, *r))
                     .collect();
+            }
+        }
+        if !structure && !rig_written.is_empty() {
+            if let Some(st) = self.rest_static.as_ref() {
+                for &r in rig_written {
+                    if !self.rest_reads.contains(&r) {
+                        continue;
+                    }
+                    match st.part_piece.get(&r) {
+                        Some(&p) => pieces.push(p),
+                        None => rest_dirty = true,
+                    }
+                }
             }
         }
         if structure {
@@ -1032,6 +1099,9 @@ impl ClientJoints {
             return rustudio_core::body::joint_frames_for(cd, joint);
         }
         if !rustudio_core::body::joint_enabled(cd, j) {
+            if class == "WeldConstraint" {
+                self.welds.remove(&j);
+            }
             return None;
         }
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
@@ -1041,6 +1111,10 @@ impl ClientJoints {
             return Some((p0, p1, c0, c1));
         }
         let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
+        if let Some(rel) = rustudio_core::body::weld_offset(cd, j) {
+            self.welds.insert(j, (p0, p1, rel));
+            return Some((p0, p1, rel, ident));
+        }
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -1199,6 +1273,27 @@ impl ClientJoints {
             st.keys.extend([(p0, StaticRead::Part), (p1, StaticRead::Part)]);
             st.edges.push(StaticEdge { joint: j, parts: [p0, p1], c0, c1, next: [usize::MAX; 2] });
         }
+        // Of several joints between two parts, only the one that holds them
+        // counts (`body::outranked_joint`), such as a Weld beside the
+        // RootJoint.
+        let ranks: Vec<u8> = st
+            .edges
+            .iter()
+            .map(|e| cd.class_of(e.joint).map_or(u8::MAX, |c| rustudio_core::body::union_rank(c.as_str())))
+            .collect();
+        let mut best: HashMap<[Ref; 2], u8> = HashMap::default();
+        for (e, &rank) in st.edges.iter().zip(&ranks) {
+            let [a, b] = e.parts;
+            let key = if best.contains_key(&[b, a]) { [b, a] } else { [a, b] };
+            best.entry(key).and_modify(|r| *r = rank.min(*r)).or_insert(rank);
+        }
+        if best.len() < st.edges.len() {
+            let mut ranks = ranks.iter();
+            st.edges.retain(|e| {
+                let [a, b] = e.parts;
+                ranks.next() == best.get(&[a, b]).or_else(|| best.get(&[b, a]))
+            });
+        }
         for (edge_index, edge) in st.edges.iter_mut().enumerate().rev() {
             // Encoding the side in the link also handles joints authored
             // in reverse order. Keep one link for a self-joint.
@@ -1286,6 +1381,7 @@ impl ClientJoints {
         drop(lists);
         self.frame += 1;
         let mut scratch = std::mem::take(&mut self.pose_scratch);
+        scratch.rig_written.clear();
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
@@ -1294,6 +1390,10 @@ impl ClientJoints {
                 continue;
             };
             if !include_rig(root, model) {
+                continue;
+            }
+            if self.articulated_rigs.contains(&model) {
+                self.unpose(model);
                 continue;
             }
             // (A root left unparented when its character was destroyed:
@@ -1499,6 +1599,7 @@ impl ClientJoints {
                 inst.properties.insert(cframe, Variant::CFrame(xf.to_cframe()));
             }
             cd.mark_prop(p, cframe);
+            scratch.rig_written.push(p);
         }
         self.pose_scratch = scratch;
         self.rigs = rigs;
@@ -1518,7 +1619,8 @@ fn rig_controllers(cd: &Document) -> Vec<Ref> {
 }
 
 /// Each controller's rig root (its model's HumanoidRootPart child, else the
-/// model's PrimaryPart), once each, in the controllers' order.
+/// model's PrimaryPart, else an AnimationController's `joints_root`), once
+/// each, in the controllers' order.
 fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
     let mut out = Vec::new();
     let mut seen: HashSet<Ref> = HashSet::default();
@@ -1532,6 +1634,7 @@ fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
             m.children().iter().copied().find(|r| cd.dom.get_by_ref(*r).is_some_and(|p| p.name == "HumanoidRootPart"))
         });
         let root = root.or_else(|| part_ref(cd, model, ukey!("PrimaryPart")));
+        let root = root.or_else(|| (i.class == "AnimationController").then(|| joints_root(cd, model)).flatten());
         if let Some(r) = root {
             if seen.insert(r) {
                 out.push(r);
@@ -1539,6 +1642,31 @@ fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
         }
     }
     out
+}
+
+/// The part a model without a PrimaryPart is posed from: of its own parts
+/// that a motor joins, an anchored one, else the first that no motor moves.
+/// (Studio Play 2026-12-25: without a PrimaryPart, a part on a Motor6D to an
+/// anchored one follows its animation on the server and the client.)
+fn joints_root(cd: &Document, model: Ref) -> Option<Ref> {
+    if cd.dom.get_by_ref(model).is_none_or(|m| m.class == "Workspace") {
+        return None;
+    }
+    let end = |j: Ref, part: Ustr, attachment: Ustr| {
+        part_ref(cd, j, part).or_else(|| attachment_in_part(cd, part_ref(cd, j, attachment)?).map(|(p, _)| p))
+    };
+    let (mut bases, mut moved) = (Vec::new(), HashSet::default());
+    for j in cd.dom.descendants_of(model).filter(|i| matches!(i.class.as_str(), "Motor6D" | "Motor" | "AnimationConstraint")) {
+        let ends = (
+            end(j.referent(), ukey!("Part0"), ukey!("Attachment0")),
+            end(j.referent(), ukey!("Part1"), ukey!("Attachment1")),
+        );
+        let (Some(p0), Some(p1)) = ends else { continue };
+        bases.extend([p0, p1]);
+        moved.insert(p1);
+    }
+    bases.retain(|p| cd.dom.get_by_ref(*p).is_some_and(|i| i.parent() == model));
+    bases.iter().copied().find(|p| anchored(cd, *p)).or_else(|| bases.into_iter().find(|p| !moved.contains(p)))
 }
 
 #[cfg(test)]
@@ -1550,6 +1678,46 @@ mod tests {
 
     fn at(x: f32, y: f32, z: f32) -> CFrame {
         CFrame::new(Vector3::new(x, y, z), Matrix3::identity())
+    }
+
+    /// An AnimationController prop whose model has no PrimaryPart: the part on
+    /// its joint moves on the client and the server, from the anchored part or,
+    /// with nothing anchored, from the one no motor moves.
+    #[test]
+    fn a_prop_without_a_primary_part_is_posed_from_its_joints_root() {
+        for base_anchored in [true, false] {
+            let mut d = Document::new_place();
+            let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            let moving = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 11.0, 0.0)));
+            let base = d.dom.insert(
+                model,
+                InstanceBuilder::new("Part").with_property("Anchored", base_anchored).with_property("CFrame", at(0.0, 10.0, 0.0)),
+            );
+            let joints = d.dom.insert(model, InstanceBuilder::new("Folder"));
+            d.dom.insert(
+                joints,
+                InstanceBuilder::new("Motor6D")
+                    .with_property("Part0", base)
+                    .with_property("Part1", moving)
+                    .with_property("C0", at(0.0, 1.0, 0.0))
+                    .with_property("C1", at(0.0, 0.0, 0.0))
+                    .with_property("Transform", at(0.0, 2.0, 0.0)),
+            );
+            d.dom.insert(model, InstanceBuilder::new("AnimationController"));
+            let y = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos.y;
+            for server in [false, true] {
+                d.dom.get_by_ref_mut(moving).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(0.0, 11.0, 0.0)));
+                d.mark_all();
+                if server {
+                    ClientJoints::default().solve_server_rigs(&mut d, &Default::default());
+                } else {
+                    let c2s = replicated(&d);
+                    ClientJoints::default().solve(&mut d, &c2s);
+                }
+                assert_eq!((y(&d, base), y(&d, moving)), (10.0, 13.0), "anchored {base_anchored}, server {server}");
+            }
+        }
     }
 
     /// A Laser Tag view model: anchored Root → Motor6D (animated) → Body,
@@ -1631,6 +1799,47 @@ mod tests {
         d.mark_prop(joint, ustr("Transform"));
         joints.solve(&mut d, &replicated);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(2.0, 5.0, 0.0));
+    }
+
+    /// A Weld beside the RootJoint holds the torso at the root on the client
+    /// too, whatever the RootJoint's Transform does (`body::outranked_joint`).
+    /// Once the Weld is gone the RootJoint holds it again.
+    #[test]
+    fn a_weld_beside_the_root_joint_holds_the_torso() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let part = |name: &str| InstanceBuilder::new("Part").with_name(name).with_property("CFrame", at(0.0, 5.0, 0.0));
+        let root = d.dom.insert(model, part("HumanoidRootPart"));
+        let torso = d.dom.insert(model, part("Torso"));
+        let motor = d.dom.insert(
+            root,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("Transform", at(0.0, -2.0, 0.0)),
+        );
+        let replicated: rustudio_core::RefMap = [root, torso, motor].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+        let mut joints = ClientJoints::default();
+        joints.solve(&mut d, &replicated);
+        let torso_at = |d: &Document| cframe(d, torso, ukey!("CFrame")).unwrap().pos;
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 3.0, 0.0));
+
+        let weld = d.dom.insert(root, InstanceBuilder::new("Weld").with_property("Part0", torso).with_property("Part1", root));
+        d.mark_tree(weld);
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 5.0, 0.0));
+        d.dom.get_by_ref_mut(motor).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(0.0, -1.0, 0.0)));
+        d.mark_prop(motor, ustr("Transform"));
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 5.0, 0.0));
+
+        d.dom.destroy(weld);
+        d.mark_tree(weld);
+        joints.solve(&mut d, &replicated);
+        assert_eq!(torso_at(&d), Vec3::new(0.0, 4.0, 0.0));
     }
 
     /// A rig posed again with the same reads (a Transform changed) takes its
@@ -2165,6 +2374,249 @@ mod tests {
         };
         assert_eq!(posed_frames(false), 4);
         assert_eq!(posed_frames(true), 16);
+    }
+
+    /// A client-only accessory parented outside the character (in a Workspace
+    /// Folder) and attached to a character limb via WeldConstraint must update
+    /// in the same `solve()` call when only `HumanoidRootPart.CFrame` (e.g.
+    /// sub-tick interpolation or shift-lock rotation) or a `Motor6D.Transform`
+    /// is marked — even when the limb itself was not marked beforehand.
+    #[test]
+    fn external_weld_follows_rig_root_and_transform_changes() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let torso = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("CFrame", at(0.0, 6.0, 0.0)),
+        );
+        let waist = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, 1.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        // Client-only folder & accessory outside the character model.
+        let visuals = d.dom.insert(ws, InstanceBuilder::new("Folder").with_name("EquippedItemVisuals"));
+        let acc_model = d.dom.insert(visuals, InstanceBuilder::new("Model").with_name("Necklace"));
+        let handle = d.dom.insert(
+            acc_model,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", at(0.0, 6.5, -0.5)),
+        );
+        d.dom.insert(
+            acc_model,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", torso)
+                .with_property("Part1", handle),
+        );
+        let replicated: rustudio_core::RefMap =
+            [character, hum, root, torso, waist].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &replicated);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.0, 6.0, 0.0)).length() < 1e-4);
+        assert!((pos(&d, handle) - Vec3::new(0.0, 6.5, -0.5)).length() < 1e-4);
+
+        // 1) Move ONLY HumanoidRootPart (UpperTorso is NOT marked).
+        d.dom
+            .get_by_ref_mut(root)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame"), Variant::CFrame(at(10.0, 5.0, -3.0)));
+        d.mark_prop(root, ustr("CFrame"));
+        cj.solve(&mut d, &replicated);
+        assert!(
+            (pos(&d, torso) - Vec3::new(10.0, 6.0, -3.0)).length() < 1e-4,
+            "torso did not follow root: {:?}",
+            pos(&d, torso)
+        );
+        assert!(
+            (pos(&d, handle) - Vec3::new(10.0, 6.5, -3.5)).length() < 1e-4,
+            "external welded accessory trailed behind root move: {:?}",
+            pos(&d, handle)
+        );
+
+        // 2) Rotate ONLY Waist.Transform by 90° around Y (neither root nor torso is marked).
+        let rot_y90 = CFrame::new(
+            Vector3::new(0.0, 0.0, 0.0),
+            Matrix3 {
+                x: Vector3::new(0.0, 0.0, -1.0),
+                y: Vector3::new(0.0, 1.0, 0.0),
+                z: Vector3::new(1.0, 0.0, 0.0),
+            },
+        );
+        d.dom
+            .get_by_ref_mut(waist)
+            .unwrap()
+            .properties
+            .insert(ustr("Transform"), Variant::CFrame(rot_y90));
+        d.mark_prop(waist, ustr("Transform"));
+        cj.solve(&mut d, &replicated);
+        // Matrix3 rows [(0,0,-1), (0,1,0), (1,0,0)] rotate local (0, +0.5, -0.5) to (+0.5, +0.5, 0) from torso (10, 6, -3).
+        assert!(
+            (pos(&d, handle) - Vec3::new(10.5, 6.5, -3.0)).length() < 1e-4,
+            "external welded accessory did not follow Motor6D.Transform: {:?}",
+            pos(&d, handle)
+        );
+    }
+
+    /// When a script creates a `WeldConstraint` attached to an animated limb,
+    /// `CFrame0` + `State` bit 2 are latched at activation time. If the rig's
+    /// root or `Motor6D.Transform` updates before `ClientJoints::solve` first
+    /// sees the weld, `pose_rigs_with` moves the limb before `solve_rest` runs,
+    /// so `ClientJoints` must honor `CFrame0` instead of re-capturing a drifted
+    /// `Part0⁻¹ · Part1`. Updating `CFrame0` later (e.g. via `Part.Position`)
+    /// must also refresh the solved offset.
+    #[test]
+    fn weld_constraint_uses_latched_cframe0_when_limb_moves_before_first_solve() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let character = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        let hum = d.dom.insert(character, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let torso = d.dom.insert(
+            character,
+            InstanceBuilder::new("Part")
+                .with_name("UpperTorso")
+                .with_property("CFrame", at(0.0, 6.0, 0.0)),
+        );
+        let waist = d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", root)
+                .with_property("Part1", torso)
+                .with_property("C0", at(0.0, 1.0, 0.0))
+                .with_property("C1", at(0.0, 0.0, 0.0))
+                .with_property("Transform", at(0.0, 0.0, 0.0)),
+        );
+        let replicated: rustudio_core::RefMap =
+            [character, hum, root, torso, waist].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &replicated);
+
+        // Script spawns an external welded accessory at localOffset = (0, 0.5, -0.8)
+        // from torso (0, 6, 0), latching CFrame0 + State=3.
+        let visuals = d.dom.insert(ws, InstanceBuilder::new("Folder").with_name("ExternalVisuals"));
+        let handle = d.dom.insert(
+            visuals,
+            InstanceBuilder::new("Part")
+                .with_name("Necklace")
+                .with_property("CFrame", at(0.0, 6.5, -0.8)),
+        );
+        let weld = d.dom.insert(
+            handle,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", torso)
+                .with_property("Part1", handle)
+                .with_property("CFrame0", at(0.0, 0.5, -0.8))
+                .with_property("State", Variant::Int32(3)),
+        );
+        d.mark_tree(visuals);
+
+        // Before ClientJoints::solve runs, Animator advances Waist.Transform
+        // (tilting/shifting torso by 0.2 studs in X).
+        d.dom
+            .get_by_ref_mut(waist)
+            .unwrap()
+            .properties
+            .insert(ustr("Transform"), Variant::CFrame(at(0.2, 0.0, 0.0)));
+        d.mark_prop(waist, ustr("Transform"));
+
+        cj.solve(&mut d, &replicated);
+        let pos = |doc: &Document, p| cframe(doc, p, ukey!("CFrame")).unwrap().pos;
+        assert!((pos(&d, torso) - Vec3::new(0.2, 6.0, 0.0)).length() < 1e-4);
+        assert!(
+            (pos(&d, handle) - Vec3::new(0.2, 6.5, -0.8)).length() < 1e-4,
+            "weld drifted from latched CFrame0: {:?}",
+            pos(&d, handle)
+        );
+
+        // Later updating CFrame0 (as Part.Position does) updates the solved pose.
+        d.dom
+            .get_by_ref_mut(weld)
+            .unwrap()
+            .properties
+            .insert(ustr("CFrame0"), Variant::CFrame(at(0.0, 1.0, -0.4)));
+        d.mark_prop(weld, ustr("CFrame0"));
+        cj.solve(&mut d, &replicated);
+        assert!(
+            (pos(&d, handle) - Vec3::new(0.2, 7.0, -0.4)).length() < 1e-4,
+            "updated CFrame0 did not take effect: {:?}",
+            pos(&d, handle)
+        );
+    }
+
+    #[test]
+    fn solve_rest_skips_rebuild_on_unrelated_tree_mutations() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let anchor = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Anchor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("CFrame", Variant::CFrame(at(10.0, 5.0, 0.0))),
+        );
+        let child = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Child")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let _weld = d.dom.insert(
+            anchor,
+            InstanceBuilder::new("Weld")
+                .with_property("Part0", Variant::Ref(anchor))
+                .with_property("Part1", Variant::Ref(child))
+                .with_property("C0", Variant::CFrame(at(0.0, 2.0, 0.0))),
+        );
+        let pos = |d: &Document, r: Ref| cframe(d, r, ukey!("CFrame")).unwrap().pos;
+        let c2s = rustudio_core::RefMap::default();
+        let mut cj = ClientJoints::default();
+        d.mark_all();
+        cj.solve(&mut d, &c2s);
+        assert!((pos(&d, child) - Vec3::new(10.0, 7.0, 0.0)).length() < 1e-4);
+        assert!(cj.rest_static.is_some());
+
+        // Inserting and removing an unrelated VFX folder/part must keep `rest_static` intact.
+        let vfx = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("Vfx"));
+        d.mark_tree(vfx);
+        cj.solve(&mut d, &c2s);
+        assert!(cj.rest_static.is_some(), "unrelated part creation must not drop rest_static");
+        d.dom.destroy(vfx);
+        d.mark_tree(vfx);
+        cj.solve(&mut d, &c2s);
+        assert!(cj.rest_static.is_some(), "unrelated part removal must not drop rest_static");
+
+        // Moving the anchored part must still update the welded child immediately.
+        d.set_prop_live(anchor, ustr("CFrame"), Variant::CFrame(at(20.0, 5.0, 0.0)));
+        cj.solve(&mut d, &c2s);
+        assert!((pos(&d, child) - Vec3::new(20.0, 7.0, 0.0)).length() < 1e-4);
     }
 
     /// Timing of 200 characters' poses with every limb's Transform changing

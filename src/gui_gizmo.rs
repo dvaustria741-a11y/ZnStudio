@@ -28,8 +28,8 @@ use rustudio_engine::theme;
 
 use crate::app::Editor;
 
-const HANDLE_RADIUS_DESKTOP: f32 = 4.5;
-const HANDLE_RADIUS_TOUCH: f32 = 8.0;
+const HANDLE_RADIUS_DESKTOP: f32 = 4.0;
+const HANDLE_RADIUS_TOUCH: f32 = 5.0;
 const HANDLE_HIT_DESKTOP: f32 = 9.0;
 const HANDLE_HIT_TOUCH: f32 = 22.0;
 const ANCHOR_HIT_DESKTOP: f32 = 8.5;
@@ -138,6 +138,10 @@ pub struct InlineTextEdit {
 pub struct GuiGizmoState {
     pub drag: Option<GuiGizmoDrag>,
     pub inline_text: Option<InlineTextEdit>,
+    inline_history: egui::util::undoer::Undoer<String>,
+    /// Screen-space rect of the floating GUI quick-action toolbar (used to block
+    /// viewport/gizmo click-through when tapping toolbar buttons).
+    toolbar_rect: Option<Rect>,
 }
 
 impl GuiGizmoState {
@@ -147,6 +151,11 @@ impl GuiGizmoState {
 
     pub fn is_editing_text(&self) -> bool {
         self.inline_text.is_some()
+    }
+
+    pub(crate) fn inline_history_available(&self, redo: bool) -> Option<bool> {
+        let text = &self.inline_text.as_ref()?.text;
+        Some(if redo { self.inline_history.has_redo(text) } else { self.inline_history.has_undo(text) })
     }
 }
 
@@ -158,6 +167,12 @@ struct CanvasMapper {
 
 impl CanvasMapper {
     fn from_editor(ed: &Editor, rect: Rect) -> Self {
+        if let Some(dev) = &ed.game.device {
+            return Self {
+                origin: dev.safe_rect_dev().min,
+                pointer_map: Some(dev.pointer_transform()),
+            };
+        }
         let origin = ed.game.gui.device.map_or(rect.min, |d| d.screen.min);
         Self {
             origin,
@@ -1096,6 +1111,72 @@ impl Editor {
             .any(|p| p.running && p.name.eq_ignore_ascii_case(&target))
     }
 
+    /// Edit mode: the wheel over a StarterGui ScrollingFrame scrolls its canvas
+    /// (Shift scrolls sideways). Returns true if a frame took the wheel, so the
+    /// camera should not zoom.
+    pub(crate) fn scroll_edit_gui(&mut self, rect: Rect, p: Pos2, notches: f32, shift: bool) -> bool {
+        if self.game.is_playing() || !self.ui.show_gui || !self.starter_gui_shown() {
+            return false;
+        }
+        let at = CanvasMapper::from_editor(self, rect).to_canvas(p);
+        let doc = &self.game.doc;
+        let shown = |mut r: Ref| {
+            while let Some(inst) = doc.dom.get_by_ref(r) {
+                let off = |name| matches!(doc.prop(r, name), Some(Variant::Bool(false)));
+                if off("Visible") || (inst.class.as_str() == "ScreenGui" && off("Enabled")) {
+                    return false;
+                }
+                r = inst.parent();
+            }
+            true
+        };
+
+        // The smallest scrollable frame under the pointer is the innermost one.
+        let target = self
+            .game
+            .gui
+            .layout
+            .iter()
+            .filter_map(|(&r, &gb)| {
+                if doc.class_of(r).as_deref() != Some("ScrollingFrame")
+                    || !is_screen_gui_object(doc, r)
+                    || !point_in_box_canvas(gb, at)
+                    || !shown(r)
+                {
+                    return None;
+                }
+                let canvas = gb.canvas?;
+                let window = gb.window.unwrap_or(gb.size);
+                let max = [(canvas[0] - window[0]).max(0.0), (canvas[1] - window[1]).max(0.0)];
+                (max[0] > 0.0 || max[1] > 0.0).then_some((r, gb.size[0].abs() * gb.size[1].abs(), max))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((r, _, max)) = target else {
+            return false;
+        };
+
+        let mut pos = match doc.prop(r, "CanvasPosition") {
+            Some(Variant::Vector2(v)) => [v.x, v.y],
+            _ => [0.0, 0.0],
+        };
+        let axis = if (shift && max[0] > 0.0) || max[1] <= 0.0 { 0 } else { 1 };
+        let next = (pos[axis].clamp(0.0, max[axis]) - notches * rustudio_core::mech::GUI_SCROLL_PX_PER_NOTCH)
+            .clamp(0.0, max[axis]);
+        if next != pos[axis] {
+            pos[axis] = next;
+            self.game.doc.set_props(
+                "Scroll canvas",
+                vec![(
+                    r,
+                    ustr("CanvasPosition"),
+                    Variant::Vector2(RbxVec2::new(pos[0], pos[1])),
+                )],
+                Some(format!("canvas:{r:?}")),
+            );
+        }
+        true
+    }
+
     fn native_ui_editor_active(&self) -> bool {
         !self.game.is_playing()
             && !self.clean_view
@@ -1103,6 +1184,16 @@ impl Editor {
             && self.starter_gui_shown()
             && self.native_tool_loaded(crate::plugin_host::builtin_suite::UI_EDITOR_ID)
             && !self.roblox_builtin_running("UIEditor")
+    }
+
+    /// True when Arrow keys should nudge selected edit-mode `ScreenGui`
+    /// `GuiObject`s instead of flying the 3D viewport camera.
+    pub(crate) fn gui_gizmo_owns_arrows(&self, ctx: &egui::Context) -> bool {
+        self.native_ui_editor_active()
+            && self.gui_gizmo.drag.is_none()
+            && self.gui_gizmo.inline_text.is_none()
+            && !ctx.input(|i| i.pointer.secondary_down())
+            && !selected_screen_guis(self).is_empty()
     }
 
     /// Screen-space bounding rect of the currently selected GUI gizmo (including
@@ -1183,6 +1274,9 @@ impl Editor {
         } else {
             (None, false, false, None)
         };
+        if self.gui_gizmo.toolbar_rect.is_some_and(|tb| tb.contains(p)) {
+            return true;
+        }
         if gizmo_box.is_some_and(|gb| {
             hit_test_handles(gb, anchor_opt, allow_resize, allow_rotate, mapper, p, hit_px, anchor_hit_px)
                 .is_some()
@@ -1340,6 +1434,7 @@ impl Editor {
 
     pub(crate) fn finish_inline_text(&mut self, commit: bool) {
         let Some(ed) = self.gui_gizmo.inline_text.take() else { return };
+        self.gui_gizmo.inline_history.clear();
         self.game.gui.blur_inline_edit(ed.r);
         if !commit {
             if let Some(orig) = ed.orig {
@@ -1352,6 +1447,16 @@ impl Editor {
             self.game.doc.set_prop_live(ed.r, ustr("Text"), new_v.clone());
             self.game.doc.record_props("Edit Text", vec![(ed.r, ustr("Text"), ed.orig, new_v)]);
         }
+    }
+
+    pub(crate) fn step_inline_history(&mut self, ctx: &egui::Context, redo: bool) {
+        let Some(ed) = self.gui_gizmo.inline_text.as_mut() else { return };
+        let history = &mut self.gui_gizmo.inline_history;
+        let next = if redo { history.redo(&ed.text) } else { history.undo(&ed.text) };
+        let Some(next) = next else { return };
+        ed.text.clone_from(next);
+        self.game.doc.set_prop_live(ed.r, ustr("Text"), Variant::String(next.clone()));
+        self.game.gui.focus_inline_edit(ctx, &self.game.doc, ed.r, None, false);
     }
 
     pub(crate) fn start_inline_text(
@@ -1384,6 +1489,8 @@ impl Editor {
         self.game
             .gui
             .focus_inline_edit(ctx, &self.game.doc, r, click_canvas, select_all);
+        self.gui_gizmo.inline_history.clear();
+        self.gui_gizmo.inline_history.add_undo(&text);
         self.gui_gizmo.inline_text = Some(InlineTextEdit {
             r,
             text,
@@ -1531,6 +1638,13 @@ impl Editor {
         if blocked || self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some() {
             return false;
         }
+        if let Some(tb) = self.gui_gizmo.toolbar_rect {
+            if pointer.is_some_and(|p| tb.contains(p))
+                || ctx.input(|i| i.pointer.press_origin().is_some_and(|p| tb.contains(p)))
+            {
+                return true;
+            }
+        }
 
         let selected = selected_screen_guis(self);
 
@@ -1570,22 +1684,36 @@ impl Editor {
         }
 
         // 1a. Active direct in-place text editing (native caret & selection inside the element).
-        if let Some(ed) = self.gui_gizmo.inline_text.clone() {
+        if let Some((ed_r, ed_multiline)) = self.gui_gizmo.inline_text.as_ref().map(|ed| (ed.r, ed.multiline)) {
+            let bindings = self.ui.shortcuts.non_global_bindings();
+            let history = ctx.input_mut(|i| {
+                bindings.iter().find_map(|&(ks, action)| {
+                    matches!(action, "undo" | "redo")
+                        .then(|| i.consume_shortcut(&ks).then_some(action == "redo"))
+                        .flatten()
+                })
+            });
+            if let Some(redo) = history {
+                self.step_inline_history(ctx, redo);
+            }
             let step = self
                 .game
                 .gui
-                .inline_edit_keyboard(ctx, &self.game.doc, ed.r, ed.multiline);
+                .inline_edit_keyboard(ctx, &self.game.doc, ed_r, ed_multiline);
             if let Some(new_text) = step.text {
                 if let Some(live) = self.gui_gizmo.inline_text.as_mut() {
                     live.text = new_text.clone();
                 }
                 self.game
                     .doc
-                    .set_prop_live(ed.r, ustr("Text"), Variant::String(new_text));
+                    .set_prop_live(ed_r, ustr("Text"), Variant::String(new_text));
             }
             if let Some(commit) = step.finish {
                 self.finish_inline_text(commit);
                 return true;
+            }
+            if let Some(live) = self.gui_gizmo.inline_text.as_ref() {
+                self.gui_gizmo.inline_history.feed_state(ctx.input(|i| i.time), &live.text);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(530));
 
@@ -1594,11 +1722,14 @@ impl Editor {
                     self.game
                         .gui
                         .layout
-                        .get(&ed.r)
+                        .get(&ed_r)
                         .map(|&gb| point_in_box_canvas(gb, mapper.to_canvas(p)))
                 })
                 .unwrap_or(false);
-            if hovered_handle.is_none() && in_box {
+            // Preserve a text selection drag past resize handles and outside
+            // the box. The press origin determines the operation for the drag.
+            let selecting = !primary_pressed && primary_down && self.game.gui.inline_selecting(ed_r);
+            if selecting || (hovered_handle.is_none() && in_box) {
                 ctx.set_cursor_icon(CursorIcon::Text);
                 let double_clicked = resp.double_clicked_by(PointerButton::Primary) && !alt;
                 let pressed = primary_pressed && !alt;
@@ -1607,7 +1738,7 @@ impl Editor {
                     self.game.gui.inline_edit_pointer(
                         ctx,
                         &self.game.doc,
-                        ed.r,
+                        ed_r,
                         mapper.to_canvas(p_screen),
                         pressed,
                         double_clicked,
@@ -1756,9 +1887,25 @@ impl Editor {
                     .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
                 #[cfg(not(test))]
                 let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-                let touch_drag_nav = cfg!(any(target_os = "android", target_os = "ios"))
-                    || mobile_on
-                    || rustudio_core::rustudio_settings::touch_device();
+                let touch_drag_nav = !gui_precise_pointer()
+                    && (cfg!(any(target_os = "android", target_os = "ios"))
+                        || mobile_on
+                        || rustudio_core::rustudio_settings::touch_device());
+                if !ctrl && !shift && self.game.doc.selection.len() == 1 && selected.len() == 1 {
+                    if let Some(hit) = self.screen_gui_at(p_screen).filter(|&r| {
+                        hit_selected == Some(r)
+                            && self.game.doc.class_of(r).is_some_and(|c| c.as_str() == "TextBox")
+                            && self.game.gui.textbox_text_at(r, start_canvas)
+                    }) {
+                        self.start_inline_text(ctx, hit, Some(start_canvas), false);
+                        if let Some(cur) = ctx.input(|i| i.pointer.interact_pos()) {
+                            self.game.gui.inline_edit_pointer(
+                                ctx, &self.game.doc, hit, mapper.to_canvas(cur), false, false, true, false,
+                            );
+                        }
+                        return true;
+                    }
+                }
                 let move_refs = if hit_selected.is_some() {
                     selected
                 } else if !touch_drag_nav {
@@ -2276,9 +2423,39 @@ impl Editor {
         self.gui_gizmo.drag = Some(drag);
     }
 
+    /// Outlines the `selected` ScreenGui objects where the GUI was laid out.
+    fn draw_gui_selection(&self, painter: &Painter, rect: Rect, selected: &[Ref]) {
+        let mapper = CanvasMapper::from_editor(self, rect);
+        let thick = crate::studio_settings::selection_outline_px().clamp(1.0, 4.0);
+        let multi = selected.len() > 1;
+        for &r in selected {
+            let Some(&gb) = self.game.gui.layout.get(&r) else { continue };
+            let (_, _, _, corners) = box_frame(gb);
+            let pts: Vec<Pos2> = corners.iter().map(|&c| mapper.to_screen(c)).collect();
+            let col = if multi && Some(&r) == selected.last() {
+                crate::studio_settings::color("Studio", "Active Color", Color32::from_rgb(255, 128, 0))
+            } else {
+                theme::select()
+            };
+            let width = if multi { (thick * 0.8).max(1.0) } else { thick.min(1.5) };
+            // Subtle dark halo behind the selection border keeps outlines crisp
+            // against both bright white and dark UI frames.
+            painter.add(Shape::closed_line(
+                pts.clone(),
+                Stroke::new(width + 1.5, Color32::from_rgba_unmultiplied(12, 16, 24, 150)),
+            ));
+            painter.add(Shape::closed_line(pts, Stroke::new(width, col)));
+        }
+    }
+
     /// Paints the 2D GUI gizmo overlays and inline text editor (when open).
     pub(crate) fn draw_gui_gizmos(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect, pointer: Option<Pos2>) {
+        self.gui_gizmo.toolbar_rect = None;
         if !self.native_ui_editor_active() {
+            // (a running game's GUI has no handles, only its selection shown)
+            if self.game.is_playing() && self.ui.show_gui {
+                self.draw_gui_selection(&painter.with_clip_rect(rect), rect, &selected_screen_guis(self));
+            }
             return;
         }
 
@@ -2353,14 +2530,7 @@ impl Editor {
         }
 
         // 3. Selection outlines for all selected ScreenGui GuiObjects.
-        for &r in &selected {
-            let Some(&gb) = self.game.gui.layout.get(&r) else { continue };
-            let (_, _, _, corners) = box_frame(gb);
-            let pts: Vec<Pos2> = corners.iter().map(|&c| mapper.to_screen(c)).collect();
-            let col = if multi && Some(r) == primary_sel { active_sel_color } else { sel_color };
-            let width = if multi { (sel_thick * 0.8).max(1.0) } else { sel_thick };
-            clip_painter.add(Shape::closed_line(pts, Stroke::new(width, col)));
-        }
+        self.draw_gui_selection(&clip_painter, rect, &selected);
 
         // 4. Active gizmo box (single object or multi-select group box), handles & AnchorPoint.
         let (gizmo_box, layout_badge, allow_resize, allow_rotate, anchor_opt) = if selected.len() == 1 {
@@ -2438,9 +2608,11 @@ impl Editor {
                             | GuiDragKind::GroupRotate { snapped_90: true, .. }
                     )
                 });
-                let stem_col = if snapped_90 { snap_color } else { sel_color };
-                clip_painter.line_segment([top_s, rot_s], Stroke::new(1.5, stem_col));
-                let r_rad = if touch { ROTATE_HANDLE_RADIUS + 2.5 } else { ROTATE_HANDLE_RADIUS };
+                let dark_ink = Color32::from_rgb(24, 28, 36);
+                let stem_col = if snapped_90 { snap_color } else { Color32::from_rgba_unmultiplied(235, 240, 250, 220) };
+                clip_painter.line_segment([top_s, rot_s], Stroke::new(2.5, dark_ink));
+                clip_painter.line_segment([top_s, rot_s], Stroke::new(1.25, stem_col));
+                let r_rad = if touch { ROTATE_HANDLE_RADIUS + 1.0 } else { ROTATE_HANDLE_RADIUS };
                 clip_painter.circle_filled(
                     rot_s,
                     r_rad,
@@ -2449,35 +2621,48 @@ impl Editor {
                     } else if rot_hot {
                         active_handle_color
                     } else {
-                        Color32::WHITE
+                        dark_ink
                     },
                 );
-                clip_painter.circle_stroke(rot_s, r_rad, Stroke::new(1.5, stem_col));
+                clip_painter.circle_stroke(rot_s, r_rad, Stroke::new(1.5, if rot_hot { active_handle_color } else { Color32::WHITE }));
             }
 
-            // 8 resize handles.
+            // 8 resize handles (crisp dark-filled / white-bordered squares).
             if allow_resize {
+                let dark_ink = Color32::from_rgb(22, 26, 34);
                 for &(hx, hy) in &RESIZE_HANDLES {
                     let h = GuiHandle::Resize { hx, hy };
                     let p = mapper.to_screen(handle_canvas_pos(gb, hx, hy));
                     let hot = hovered_h == Some(h) || active_h == Some(h);
-                    let fill = if hot { active_handle_color } else { Color32::WHITE };
+                    let fill = if hot { active_handle_color } else { dark_ink };
+                    let border = if hot { dark_ink } else { Color32::WHITE };
                     let hr = Rect::from_center_size(p, Vec2::splat(handle_r * 2.0));
                     clip_painter.rect_filled(hr, 1.5, fill);
-                    clip_painter.rect_stroke(hr, 1.5, Stroke::new(1.5, sel_color), StrokeKind::Outside);
+                    clip_painter.rect_stroke(hr, 1.5, Stroke::new(1.25, border), StrokeKind::Outside);
                 }
             }
 
-            // Draggable AnchorPoint crosshair/circle (single selection).
+            // Draggable AnchorPoint dot/crosshair (single selection).
+            // Skip overlapping a corner/edge handle when idle so corner handles stay clean.
             if let Some(anchor) = anchor_opt {
                 let ap_hot = hovered_h == Some(GuiHandle::AnchorPoint) || active_h == Some(GuiHandle::AnchorPoint);
-                let ap = mapper.to_screen(anchor_canvas_pos(gb, anchor));
-                let fill = if ap_hot { active_handle_color } else { Color32::WHITE };
-                let ring = if ap_hot { active_sel_color } else { sel_color };
-                clip_painter.circle_filled(ap, 3.8, fill);
-                clip_painter.circle_stroke(ap, 4.8, Stroke::new(1.5, ring));
-                clip_painter.line_segment([ap - Vec2::new(6.5, 0.0), ap + Vec2::new(6.5, 0.0)], Stroke::new(1.1, ring));
-                clip_painter.line_segment([ap - Vec2::new(0.0, 6.5), ap + Vec2::new(0.0, 6.5)], Stroke::new(1.1, ring));
+                let on_handle_point = (anchor[0] == 0.0 || anchor[0] == 0.5 || anchor[0] == 1.0)
+                    && (anchor[1] == 0.0 || anchor[1] == 0.5 || anchor[1] == 1.0)
+                    && !(anchor[0] == 0.5 && anchor[1] == 0.5);
+                if ap_hot || !on_handle_point {
+                    let ap = mapper.to_screen(anchor_canvas_pos(gb, anchor));
+                    let dark_ink = Color32::from_rgb(22, 26, 34);
+                    let fill = if ap_hot { active_handle_color } else { dark_ink };
+                    let ring = if ap_hot { active_sel_color } else { Color32::WHITE };
+                    clip_painter.circle_filled(ap, 3.0, fill);
+                    clip_painter.circle_stroke(ap, 3.5, Stroke::new(1.25, ring));
+                }
+            }
+
+            // Floating GUI quick-action bar below (or above) the selected GuiObject
+            // when idle: Scale↔Offset, Center, Fill Parent, Z-Index -/+, Duplicate, Delete.
+            if self.gui_gizmo.drag.is_none() && self.gui_gizmo.inline_text.is_none() && !selected.is_empty() {
+                self.draw_gui_quick_toolbar(ctx, rect, gb, mapper, &selected);
             }
         }
 
@@ -2516,11 +2701,223 @@ impl Editor {
             }
         }
     }
+
+    /// Floating quick-action toolbar docked neatly under (or above) the active
+    /// ScreenGui selection for 1-tap Scale↔Offset conversion, centering,
+    /// filling parent, ZIndex adjustments, duplicate, and delete.
+    fn draw_gui_quick_toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        vp_rect: Rect,
+        gb: GuiBox,
+        mapper: CanvasMapper,
+        selected: &[Ref],
+    ) {
+        let (_, _, _, corners) = box_frame(gb);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &c in &corners {
+            let s = mapper.to_screen(c);
+            min_x = min_x.min(s.x);
+            max_x = max_x.max(s.x);
+            min_y = min_y.min(s.y);
+            max_y = max_y.max(s.y);
+        }
+        let btn_sz = 26.0_f32;
+        let gap = 4.0_f32;
+        let pad_x = 8.0_f32;
+        let pad_y = 5.0_f32;
+        let count = 7_usize;
+        let bar_w = count as f32 * btn_sz + (count - 1) as f32 * gap + pad_x * 2.0;
+        let bar_h = btn_sz + pad_y * 2.0;
+        let cx = ((min_x + max_x) * 0.5).clamp(vp_rect.min.x + bar_w * 0.5 + 6.0, (vp_rect.max.x - bar_w * 0.5 - 6.0).max(vp_rect.min.x + bar_w * 0.5 + 6.0));
+        let below_y = max_y + 16.0;
+        let y = if below_y + bar_h + 6.0 <= vp_rect.max.y {
+            below_y
+        } else {
+            (min_y - ROTATE_STEM_PX - bar_h - 14.0).max(vp_rect.min.y + 6.0)
+        };
+        let pos = Pos2::new((cx - bar_w * 0.5).round(), y.round());
+
+        let mut act: Option<&'static str> = None;
+        let area = egui::Area::new(egui::Id::new("gui_gizmo_quick_toolbar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 20, 26, 240))
+                    .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32)))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let mut qbtn = |glyph: &str, tip: &str, danger: bool| -> bool {
+                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(btn_sz), egui::Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        5.0,
+                                        if danger {
+                                            Color32::from_rgba_unmultiplied(220, 50, 50, 55)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+                                        },
+                                    );
+                                }
+                                let col = if danger {
+                                    Color32::from_rgb(245, 110, 110)
+                                } else {
+                                    Color32::from_rgb(232, 236, 245)
+                                };
+                                rustudio_engine::ti::paint(ui.painter(), r.shrink(5.0), glyph, col);
+                                resp.on_hover_text(tip).clicked()
+                            };
+                            if qbtn("percentage", "Convert Position & Size between Scale and Offset", false) {
+                                act = Some("scale_offset");
+                            }
+                            if qbtn("focus-centered", "Center in Parent (AnchorPoint 0.5, Position 0.5)", false) {
+                                act = Some("center");
+                            }
+                            if qbtn("arrows-maximize", "Fill Parent (Size 1,0,1,0)", false) {
+                                act = Some("fill");
+                            }
+                            if qbtn("arrow-bar-to-up", "Bring Forward (ZIndex + 1)", false) {
+                                act = Some("z_up");
+                            }
+                            if qbtn("arrow-bar-to-down", "Send Backward (ZIndex - 1)", false) {
+                                act = Some("z_down");
+                            }
+                            if qbtn("copy", "Duplicate GUI Object", false) {
+                                act = Some("duplicate");
+                            }
+                            if qbtn("trash", "Delete GUI Object", true) {
+                                act = Some("delete");
+                            }
+                        });
+                    });
+            });
+        self.gui_gizmo.toolbar_rect = Some(area.response.rect);
+
+        let Some(action) = act else { return };
+        let apply_changes = |ed: &mut Editor, label: &str, changes: Vec<(Ref, rbx_dom_weak::Ustr, Option<Variant>, Variant)>| {
+            if changes.is_empty() {
+                return;
+            }
+            for &(r, key, _, ref val) in &changes {
+                ed.game.doc.set_prop_live(r, key, val.clone());
+            }
+            ed.game.doc.record_props(label, changes);
+        };
+        match action {
+            "duplicate" => {
+                self.ui_action(ctx, "duplicate");
+            }
+            "delete" => {
+                self.ui_action(ctx, "delete");
+            }
+            "scale_offset" => {
+                let mut changes = Vec::new();
+                for &r in selected {
+                    let Some(t) = self.make_gui_drag_target(r) else { continue };
+                    let p_size = Vec2::new(t.parent_size.x.max(1.0), t.parent_size.y.max(1.0));
+                    let cur_pos = t.start_pos;
+                    let cur_size = t.start_size;
+                    let mostly_offset = cur_size.x.offset.abs() > 0 || cur_size.y.offset.abs() > 0
+                        || cur_pos.x.offset.abs() > 0 || cur_pos.y.offset.abs() > 0;
+                    let (new_pos, new_size) = if mostly_offset {
+                        let px = cur_pos.x.scale + cur_pos.x.offset as f32 / p_size.x;
+                        let py = cur_pos.y.scale + cur_pos.y.offset as f32 / p_size.y;
+                        let sx = cur_size.x.scale + cur_size.x.offset as f32 / p_size.x;
+                        let sy = cur_size.y.scale + cur_size.y.offset as f32 / p_size.y;
+                        (
+                            UDim2::new(UDim::new((px * 1000.0).round() / 1000.0, 0), UDim::new((py * 1000.0).round() / 1000.0, 0)),
+                            UDim2::new(UDim::new((sx * 1000.0).round() / 1000.0, 0), UDim::new((sy * 1000.0).round() / 1000.0, 0)),
+                        )
+                    } else {
+                        let px = (cur_pos.x.scale * p_size.x + cur_pos.x.offset as f32).round() as i32;
+                        let py = (cur_pos.y.scale * p_size.y + cur_pos.y.offset as f32).round() as i32;
+                        let sx = (cur_size.x.scale * p_size.x + cur_size.x.offset as f32).round() as i32;
+                        let sy = (cur_size.y.scale * p_size.y + cur_size.y.offset as f32).round() as i32;
+                        (
+                            UDim2::new(UDim::new(0.0, px), UDim::new(0.0, py)),
+                            UDim2::new(UDim::new(0.0, sx), UDim::new(0.0, sy)),
+                        )
+                    };
+                    changes.push((r, ustr("Position"), t.orig_pos, Variant::UDim2(new_pos)));
+                    changes.push((r, ustr("Size"), t.orig_size, Variant::UDim2(new_size)));
+                }
+                apply_changes(self, "Convert GUI Scale/Offset", changes);
+            }
+            "center" => {
+                let mut changes = Vec::new();
+                for &r in selected {
+                    changes.push((r, ustr("AnchorPoint"), self.game.doc.prop(r, "AnchorPoint"), Variant::Vector2(RbxVec2::new(0.5, 0.5))));
+                    changes.push((r, ustr("Position"), self.game.doc.prop(r, "Position"), Variant::UDim2(UDim2::new(UDim::new(0.5, 0), UDim::new(0.5, 0)))));
+                }
+                apply_changes(self, "Center GUI", changes);
+            }
+            "fill" => {
+                let mut changes = Vec::new();
+                for &r in selected {
+                    changes.push((r, ustr("AnchorPoint"), self.game.doc.prop(r, "AnchorPoint"), Variant::Vector2(RbxVec2::new(0.0, 0.0))));
+                    changes.push((r, ustr("Position"), self.game.doc.prop(r, "Position"), Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))));
+                    changes.push((r, ustr("Size"), self.game.doc.prop(r, "Size"), Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))));
+                }
+                apply_changes(self, "Fill Parent GUI", changes);
+            }
+            "z_up" | "z_down" => {
+                let delta = if action == "z_up" { 1 } else { -1 };
+                let mut changes = Vec::new();
+                for &r in selected {
+                    let old = self.game.doc.prop(r, "ZIndex");
+                    let cur = match old {
+                        Some(Variant::Int32(v)) => v,
+                        Some(Variant::Int64(v)) => v as i32,
+                        _ => 1,
+                    };
+                    changes.push((r, ustr("ZIndex"), old, Variant::Int32(cur.saturating_add(delta))));
+                }
+                apply_changes(self, if delta > 0 { "Bring GUI Forward" } else { "Send GUI Backward" }, changes);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_text_undo_and_redo_do_not_move_the_document_history() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        let tb = ed.game.doc.insert(
+            ed.game.doc.dom.root_ref(),
+            rbx_dom_weak::InstanceBuilder::new("TextBox").with_property("Text", "before"),
+        );
+        ctx.run_ui(Default::default(), |ui| {
+            ed.start_inline_text(ui.ctx(), tb, None, false);
+            assert!(!ed.action_state("undo").0);
+            ed.gui_gizmo.inline_text.as_mut().unwrap().text = "after".into();
+            ed.game.doc.set_prop_live(tb, ustr("Text"), Variant::String("after".into()));
+            assert!(ed.action_state("undo").0);
+            ed.ui_action(ui.ctx(), "undo");
+            assert_eq!(ed.game.doc.prop(tb, "Text"), Some(Variant::String("before".into())));
+            assert!(ed.action_state("redo").0);
+            ed.ui_action(ui.ctx(), "redo");
+            assert_eq!(ed.game.doc.prop(tb, "Text"), Some(Variant::String("after".into())));
+            ed.finish_inline_text(true);
+        }).textures_delta.clear();
+        assert_eq!(ed.game.doc.undo().as_deref(), Some("Edit Text"));
+        assert_eq!(ed.game.doc.prop(tb, "Text"), Some(Variant::String("before".into())));
+    }
 
     #[test]
     fn udim_delta_preserves_scale_only_and_offset_modes() {
@@ -2723,5 +3120,90 @@ mod tests {
         assert!((dx - (-2.0)).abs() < 1e-3);
         assert_eq!(rulers.len(), 2);
         assert_eq!(rulers[0].label, "50");
+    }
+
+    #[test]
+    fn canvas_mapper_aligns_gizmo_with_device_emulator_safe_area_insets() {
+        use rustudio_core::devices::Orientation;
+
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let ed = &mut app.ed;
+        ed.harness.no_plugins = false;
+        ed.clean_view = false;
+        ed.sync_native_builtins();
+        let sg = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "StarterGui")
+            .unwrap_or_else(|| ed.game.doc.insert(
+                ed.game.doc.dom.root_ref(),
+                rbx_dom_weak::InstanceBuilder::new("StarterGui"),
+            ));
+        let screen_gui = ed.game.doc.insert(sg, rbx_dom_weak::InstanceBuilder::new("ScreenGui"));
+        let frame = ed.game.doc.insert(
+            screen_gui,
+            rbx_dom_weak::InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 10)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 80))),
+        );
+        ed.game.doc.selection = vec![frame];
+        ed.device_sim.shown = true;
+        ed.device_sim.select(Some("iphone_16"));
+
+        let panel = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1280.0, 720.0));
+
+        // 1) Landscape: Dynamic Island is on the left (`safe.left > 0`).
+        ed.device_sim.orientation = Orientation::Landscape;
+        let dev_land = ed.device_sim.view(panel, 1.0).expect("iPhone 16 landscape view");
+        assert!(dev_land.safe.left > 0.0, "iPhone 16 landscape must have left safe-area inset");
+        ed.game.device = Some(dev_land.clone());
+        ed.game.gui.device = Some(rustudio_engine::gui::DeviceFrame {
+            screen: dev_land.screen_rect_dev(),
+            scale: dev_land.k,
+        });
+        ed.game.gui.pointer_map = Some(dev_land.pointer_transform());
+        let gb = GuiBox { pos: [20.0, 10.0], size: [120.0, 80.0], rot: 0.0, ..Default::default() };
+        ed.game.gui.layout.insert(frame, gb);
+
+        let mapper = CanvasMapper::from_editor(ed, dev_land.screen_win);
+        let expected_tl = dev_land.to_window(dev_land.safe_rect_dev().min + Vec2::new(20.0, 10.0));
+        let actual_tl = mapper.to_screen(Pos2::new(20.0, 10.0));
+        assert!(
+            (actual_tl - expected_tl).length() < 1e-3,
+            "landscape gizmo top-left {actual_tl:?} must match rendered safe-area pos {expected_tl:?}"
+        );
+        assert!(
+            (mapper.to_canvas(actual_tl) - Pos2::new(20.0, 10.0)).length() < 1e-3,
+            "to_canvas must round-trip back to canvas coordinates"
+        );
+        let center_rendered = dev_land.to_window(dev_land.safe_rect_dev().min + Vec2::new(80.0, 50.0));
+        let shifted_into_notch = dev_land.to_window(Pos2::new(20.0 + 5.0, 50.0));
+        assert!(
+            ed.gui_gizmo_wants_pointer(dev_land.screen_win, center_rendered),
+            "pointer over rendered Frame must hit gizmo"
+        );
+        assert!(
+            !ed.gui_gizmo_wants_pointer(dev_land.screen_win, shifted_into_notch),
+            "pointer in notch/left-shifted region must NOT hit gizmo"
+        );
+
+        // 2) Portrait: Dynamic Island is at the top (`safe.top > 0`).
+        ed.device_sim.orientation = Orientation::Portrait;
+        let dev_port = ed.device_sim.view(panel, 1.0).expect("iPhone 16 portrait view");
+        assert!(dev_port.safe.top > 0.0, "iPhone 16 portrait must have top safe-area inset");
+        ed.game.device = Some(dev_port.clone());
+        ed.game.gui.device = Some(rustudio_engine::gui::DeviceFrame {
+            screen: dev_port.screen_rect_dev(),
+            scale: dev_port.k,
+        });
+        ed.game.gui.pointer_map = Some(dev_port.pointer_transform());
+
+        let mapper_p = CanvasMapper::from_editor(ed, dev_port.screen_win);
+        let expected_tl_p = dev_port.to_window(dev_port.safe_rect_dev().min + Vec2::new(20.0, 10.0));
+        let actual_tl_p = mapper_p.to_screen(Pos2::new(20.0, 10.0));
+        assert!(
+            (actual_tl_p - expected_tl_p).length() < 1e-3,
+            "portrait gizmo top-left {actual_tl_p:?} must match rendered safe-area pos {expected_tl_p:?}"
+        );
     }
 }

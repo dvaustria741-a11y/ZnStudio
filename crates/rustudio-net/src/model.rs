@@ -184,7 +184,7 @@ fn parse_attribute(name: &str, value: &[u8]) -> AttributeChange {
 
 /// The DataModel name of wire property `wire` (the replicator's renames:
 /// `size` → `Size`, `Color3uint8` → `Color`, …; content properties keep
-/// their own name).
+/// their own name, except a PackageLink's).
 fn local_name(wire: &str) -> &str {
     match wire {
         "size" | "size_xml" => "Size",
@@ -208,6 +208,11 @@ fn local_name(wire: &str) -> &str {
         // [verified: a captured stream: a server sent a rifle's `ScaleFactor = 0.042` and
         // `StarterCharacter ScaleFactor = 2.0`]. Only Model replicates one.
         "ScaleFactor" => "Scale",
+        // PackageLink.PackageContent and PackageId are NotReplicated
+        // (api-dump.json), so the link has to arrive under a hidden name.
+        // rbx-dom's database has these two. Which one servers use hasn't been
+        // measured.
+        "PackageIdSerialize" | "PackageContentSerialize" => "PackageContent",
         _ => wire,
     }
 }
@@ -701,6 +706,10 @@ fn clear_stale_local_twin(inst: &mut rbx_dom_weak::Instance, name: &str) {
         ("Humanoid", "Health_XML") => {
             inst.properties.remove(&ustr("Health"));
         }
+        ("DoubleConstrainedValue" | "IntConstrainedValue", "value") => {
+            inst.properties.remove(&ustr("Value"));
+            inst.properties.remove(&ustr("ConstrainedValue"));
+        }
         ("Sound", "PlaybackSpeed") => {
             inst.properties.remove(&ustr("Pitch"));
         }
@@ -1057,7 +1066,7 @@ fn to_variant(v: &PropValue, name: &str) -> Option<Variant> {
         };
         return Some(Variant::Tags(rbx_types::Tags::decode(bytes).ok()?));
     }
-    if name.ends_with("Content") || matches!(name, "MeshId" | "TextureID" | "HSRAssetId") {
+    if name.ends_with("Content") || matches!(name, "MeshId" | "TextureID" | "HSRAssetId" | "DisplayImage") {
         if let PropValue::String(uri) = v {
             return Some(Variant::Content(if uri.is_empty() {
                 rbx_types::Content::default()
@@ -1220,6 +1229,44 @@ mod tests {
             props.get(&rbx_dom_weak::ustr("TextureContent")),
             Some(&Variant::Content(rbx_types::Content::from_uri("rbxassetid://12345678")))
         );
+    }
+
+    /// These asset links arrive as text, in a new instance or as a later
+    /// change, and have to be stored as Content. Kept as text, they stopped a
+    /// .rbxl save, and with PackageIdSerialize a saved .rbxlx didn't open.
+    #[test]
+    fn live_asset_links_can_be_saved_and_opened_again() {
+        use rbx_types::Content;
+        use rustudio_core::doc::Document;
+        for (class, wire, name) in [
+            ("PackageLink", "PackageIdSerialize", "PackageContent"),
+            ("PackageLink", "PackageContentSerialize", "PackageContent"),
+            ("InputBinding", "DisplayImage", "DisplayImage"),
+        ] {
+            let stored = |dom: &WeakDom| {
+                let inst = dom.descendants().find(|i| i.class == class).unwrap();
+                inst.properties.get(&ustr(name)).cloned()
+            };
+            let mut m = LiveModel::new();
+            m.apply(RepOp::NewInstance { id: 1, class: "DataModel".into(), parent: None, props: vec![] });
+            m.apply(RepOp::NewInstance { id: 2, class: "Workspace".into(), parent: Some(1), props: vec![] });
+            for (step, uri) in ["rbxassetid://9111823334", "rbxassetid://12345678", ""].into_iter().enumerate() {
+                let value = PropValue::String(uri.into());
+                m.apply(match step {
+                    0 => RepOp::NewInstance { id: 3, class: class.into(), parent: Some(2), props: vec![(wire.into(), value)] },
+                    _ => RepOp::ChangeProperty { id: 3, name: wire.into(), value },
+                });
+                let link = if uri.is_empty() { Content::none() } else { Content::from_uri(uri) };
+                let link = Some(Variant::Content(link));
+                assert_eq!(stored(m.dom()), link, "{wire} {uri:?}");
+                let doc = Document::from_play_dom(m.dom().clone(), "Live".into());
+                for xml in [false, true] {
+                    let bytes = doc.encode_all(xml).unwrap_or_else(|e| panic!("{wire} {uri:?}, xml {xml}: {e}"));
+                    let saved = Document::decode(&bytes).unwrap_or_else(|e| panic!("{wire} {uri:?}, xml {xml}: {e}"));
+                    assert_eq!(stored(&saved), link, "{wire} {uri:?}, xml {xml}");
+                }
+            }
+        }
     }
 
     /// SetAttribute(name, nil) arrives as the nil type byte alone (captured

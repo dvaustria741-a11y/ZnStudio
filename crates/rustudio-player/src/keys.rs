@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 /// The physical key positions held this frame.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PhysicalKeys {
     down: BTreeSet<egui::Key>,
 }

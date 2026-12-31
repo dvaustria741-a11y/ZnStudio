@@ -4,6 +4,10 @@ use egui::{pos2, vec2, Color32, Context, Rect, Sense, Stroke, Ui, ViewportComman
 use rustudio_engine::theme;
 
 pub fn enabled() -> bool {
+    supports_integrated_frame() && !crate::editor_chrome::native_frame()
+}
+
+pub(crate) fn supports_integrated_frame() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         cfg!(any(windows, target_os = "linux"))
@@ -13,12 +17,13 @@ pub fn enabled() -> bool {
 
 /// The setup and compact Start screens have no desktop header.
 pub fn sync(ctx: &Context, desktop_header: bool) {
-    if !enabled() {
+    if !supports_integrated_frame() {
         return;
     }
+    let desktop_header = desktop_header && !crate::editor_chrome::native_frame();
     let old = ctx.data_mut(|d| {
         let id = egui::Id::new("desktop-header");
-        let old = d.get_temp::<bool>(id).unwrap_or(true);
+        let old = d.get_temp::<bool>(id).unwrap_or_else(enabled);
         d.insert_temp(id, desktop_header);
         old
     });
@@ -210,26 +215,89 @@ pub fn resize(ui: &mut Ui) {
     }
 }
 
+// Pure coordinate / non-client maximize button helpers (tested on all targets).
+#[cfg(any(windows, test))]
+mod win_hit_test {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NcMaximizeEvent {
+        DownOnMaxButton,
+        UpOnMaxButton,
+        DownElsewhere,
+        UpElsewhere,
+        Cancel,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NcMaximizeAction {
+        PassThrough,
+        Consume,
+        ToggleMaximize,
+    }
+
+    pub fn scale_hit_rect(rect: egui::Rect, pixels_per_point: f32) -> egui::Rect {
+        if !rect.is_positive() || !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return egui::Rect::NOTHING;
+        }
+        egui::Rect::from_min_max(rect.min * pixels_per_point, rect.max * pixels_per_point)
+    }
+
+    pub fn lparam_to_screen_point(l: isize) -> (i32, i32) {
+        (l as i16 as i32, (l >> 16) as i16 as i32)
+    }
+
+    pub fn handle_nc_maximize(pressed: &mut bool, event: NcMaximizeEvent) -> NcMaximizeAction {
+        match event {
+            NcMaximizeEvent::DownOnMaxButton => {
+                *pressed = true;
+                NcMaximizeAction::Consume
+            }
+            NcMaximizeEvent::UpOnMaxButton => {
+                if std::mem::replace(pressed, false) {
+                    NcMaximizeAction::ToggleMaximize
+                } else {
+                    NcMaximizeAction::Consume
+                }
+            }
+            NcMaximizeEvent::DownElsewhere
+            | NcMaximizeEvent::UpElsewhere
+            | NcMaximizeEvent::Cancel => {
+                *pressed = false;
+                NcMaximizeAction::PassThrough
+            }
+        }
+    }
+}
+
 // Windows 11 needs an actual non-client maximize hit for its Snap Layouts flyout.
-// Keep all other hits, including Close, on the usual winit/egui path.
+// Handle non-client left clicks on HTMAXBUTTON directly so clicking Maximize works
+// cleanly when WS_CAPTION is stripped and DefWindowProcW does not paint a classic button.
 #[cfg(windows)]
 pub mod windows {
+    use super::win_hit_test::{
+        handle_nc_maximize, lparam_to_screen_point, scale_hit_rect, NcMaximizeAction,
+        NcMaximizeEvent,
+    };
     use std::cell::Cell;
     use windows_sys::Win32::{
         Foundation::{HWND, POINT},
         Graphics::Gdi::ScreenToClient,
         UI::{
             Shell::{DefSubclassProc, SetWindowSubclass},
-            WindowsAndMessaging::{HTMAXBUTTON, WM_NCHITTEST},
+            WindowsAndMessaging::{
+                IsZoomed, PostMessageW, HTMAXBUTTON, SC_MAXIMIZE, SC_RESTORE, WM_CANCELMODE,
+                WM_CAPTURECHANGED, WM_LBUTTONUP, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_SYSCOMMAND,
+            },
         },
     };
 
     thread_local! {
         static MAXIMIZE: Cell<egui::Rect> = const { Cell::new(egui::Rect::NOTHING) };
+        static MAXIMIZE_PRESSED: Cell<bool> = const { Cell::new(false) };
     }
 
     pub fn set_button(rect: egui::Rect, scale: f32) {
-        MAXIMIZE.set(egui::Rect::from_min_max(rect.min * scale, rect.max * scale));
+        MAXIMIZE.set(scale_hit_rect(rect, scale));
     }
 
     pub fn install(hwnd: std::num::NonZeroIsize) {
@@ -248,17 +316,133 @@ pub mod windows {
         _: usize,
         _: usize,
     ) -> isize {
-        if msg == WM_NCHITTEST {
-            let mut p = POINT {
-                x: l as i16 as i32,
-                y: (l >> 16) as i16 as i32,
-            };
-            if unsafe { ScreenToClient(hwnd, &mut p) } != 0
-                && MAXIMIZE.get().contains(egui::pos2(p.x as f32, p.y as f32))
-            {
-                return HTMAXBUTTON as isize;
+        match msg {
+            WM_NCHITTEST => {
+                let (x, y) = lparam_to_screen_point(l);
+                let mut p = POINT { x, y };
+                if unsafe { ScreenToClient(hwnd, &mut p) } != 0
+                    && MAXIMIZE.get().contains(egui::pos2(p.x as f32, p.y as f32))
+                {
+                    return HTMAXBUTTON as isize;
+                }
             }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_LBUTTONUP | WM_CAPTURECHANGED
+            | WM_CANCELMODE => {
+                let event = match msg {
+                    WM_NCLBUTTONDOWN if w == HTMAXBUTTON as usize => {
+                        NcMaximizeEvent::DownOnMaxButton
+                    }
+                    WM_NCLBUTTONDOWN => NcMaximizeEvent::DownElsewhere,
+                    WM_NCLBUTTONUP if w == HTMAXBUTTON as usize => NcMaximizeEvent::UpOnMaxButton,
+                    WM_NCLBUTTONUP | WM_LBUTTONUP => NcMaximizeEvent::UpElsewhere,
+                    _ => NcMaximizeEvent::Cancel,
+                };
+                let mut pressed = MAXIMIZE_PRESSED.get();
+                let action = handle_nc_maximize(&mut pressed, event);
+                MAXIMIZE_PRESSED.set(pressed);
+                match action {
+                    NcMaximizeAction::PassThrough => {}
+                    NcMaximizeAction::Consume => return 0,
+                    NcMaximizeAction::ToggleMaximize => {
+                        let cmd = if unsafe { IsZoomed(hwnd) } != 0 {
+                            SC_RESTORE
+                        } else {
+                            SC_MAXIMIZE
+                        };
+                        unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, cmd as usize, 0) };
+                        return 0;
+                    }
+                }
+            }
+            _ => {}
         }
         unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::win_hit_test::{
+        handle_nc_maximize, lparam_to_screen_point, scale_hit_rect, NcMaximizeAction,
+        NcMaximizeEvent,
+    };
+    use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn scale_hit_rect_handles_dpi_and_invalid_inputs() {
+        let logical = Rect::from_min_size(pos2(1188.0, 0.0), vec2(46.0, 32.0));
+        let scaled = scale_hit_rect(logical, 1.5);
+        assert_eq!(scaled.min, pos2(1782.0, 0.0));
+        assert_eq!(scaled.max, pos2(1851.0, 48.0));
+
+        assert_eq!(scale_hit_rect(Rect::NOTHING, 1.5), Rect::NOTHING);
+        assert_eq!(scale_hit_rect(logical, 0.0), Rect::NOTHING);
+        assert_eq!(scale_hit_rect(logical, f32::NAN), Rect::NOTHING);
+    }
+
+    #[test]
+    fn lparam_to_screen_point_preserves_negative_secondary_monitor_coords() {
+        let x: i16 = -320;
+        let y: i16 = -40;
+        let l = ((y as u16 as usize) << 16 | (x as u16 as usize)) as isize;
+        assert_eq!(lparam_to_screen_point(l), (-320, -40));
+    }
+
+    #[test]
+    fn nc_maximize_click_sequence_toggles_only_on_press_and_release_over_button() {
+        let mut pressed = false;
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::DownOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+        assert!(pressed);
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::UpOnMaxButton),
+            NcMaximizeAction::ToggleMaximize
+        );
+        assert!(!pressed);
+
+        // Stray button-up without prior button-down on HTMAXBUTTON must not toggle.
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::UpOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+        assert!(!pressed);
+
+        // Press on button then drag off and release elsewhere cancels the toggle.
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::DownOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::UpElsewhere),
+            NcMaximizeAction::PassThrough
+        );
+        assert!(!pressed);
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::UpOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+
+        // Non-client press elsewhere or capture/cancel clears any pending press.
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::DownOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::DownElsewhere),
+            NcMaximizeAction::PassThrough
+        );
+        assert!(!pressed);
+
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::DownOnMaxButton),
+            NcMaximizeAction::Consume
+        );
+        assert_eq!(
+            handle_nc_maximize(&mut pressed, NcMaximizeEvent::Cancel),
+            NcMaximizeAction::PassThrough
+        );
+        assert!(!pressed);
     }
 }

@@ -1,5 +1,4 @@
-//! Roblox Studio's Game Settings / Experience Settings API client
-//! API client:
+//! Experience Settings (Game Settings) API client:
 //! - `GameInfoController`: `develop/v2/universes/{id}/configuration`,
 //!   `develop/v1/universes/{id}/icon`, `games/v1/games/{id}/media`,
 //!   `publish/v1/games/{id}/icon`, `publish/v1/games/{id}/thumbnail/image`,
@@ -26,6 +25,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::cloud::{error_message, json as parse_json, CloudApi, CreatorKind, TeamCreateStatus};
+#[cfg(target_arch = "wasm32")]
+use crate::monetization::{
+    build_create_dev_product_multipart, build_create_dev_product_v1_json,
+    build_create_game_pass_multipart, build_update_dev_product_multipart,
+    build_update_dev_product_v1_json, build_update_game_pass_multipart,
+    finalize_created_dev_product, finalize_created_game_pass, parse_dev_products_page,
+    parse_game_passes_page, parse_subscriptions_page,
+};
+use crate::monetization::{next_page_token, pct_encode, MAX_AUTO_PAGES};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::monetization::MonetizationApi;
+pub use crate::monetization::{
+    CreateDevProductRequest, CreateGamePassRequest, ExperienceSubscription, GamePass,
+    MonetizationImageUpload, UpdateDevProductRequest, UpdateGamePassRequest,
+};
 use crate::{Error, Result};
 
 /// Studio's exact multipart boundary (`FileUtils.lua:136`).
@@ -215,20 +229,28 @@ pub struct AgeGuidelines {
 /// Communication / Spatial Voice / Camera settings (`voice.roblox.com`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CommunicationSettings {
+    /// True once `GET voice/v1/settings` succeeded (avoids showing a false
+    /// "not enabled" warning on transient HTTP failures).
+    pub user_settings_loaded: bool,
     pub user_avatar_chat_enabled: bool,
     pub audio_enabled: bool,
     pub video_enabled: bool,
     pub chat_group_api_enabled: bool,
 }
 
-/// One Developer Product (`apis/developer-products/v2/universes/{id}/developerproducts`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// One Developer Product (`apis/developer-products/v2/universes/{id}/developer-products/creator`
+/// or legacy `/developerproducts`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DeveloperProduct {
     pub id: u64,
     pub product_id: u64,
     pub name: String,
     pub price_in_robux: u64,
     pub description: String,
+    pub icon_image_asset_id: Option<u64>,
+    pub is_for_sale: bool,
+    pub is_regional_pricing_enabled: bool,
+    pub store_page_enabled: bool,
 }
 
 /// One Experience Badge (`badges/v1/universes/{id}/badges`).
@@ -251,6 +273,8 @@ pub struct MonetizationSummary {
     pub active_vip_subscriptions: u64,
     pub rewarded_ads_eligible: Option<bool>,
     pub dev_products: Vec<DeveloperProduct>,
+    pub game_passes: Vec<GamePass>,
+    pub subscriptions: Vec<ExperienceSubscription>,
     pub badges: Vec<ExperienceBadge>,
 }
 
@@ -422,6 +446,18 @@ pub mod creator_hub {
     pub fn developer_products(universe_id: u64) -> String {
         format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/monetization/developer-products")
     }
+    pub fn passes(universe_id: u64) -> String {
+        format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/monetization/passes")
+    }
+    pub fn subscriptions(universe_id: u64) -> String {
+        format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/monetization/subscriptions")
+    }
+    pub fn monetization(universe_id: u64) -> String {
+        format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/monetization/overview")
+    }
+    pub fn private_servers(universe_id: u64) -> String {
+        format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/monetization/private-servers")
+    }
     pub fn badges(universe_id: u64) -> String {
         format!("https://create.roblox.com/dashboard/creations/experiences/{universe_id}/associated-items?activeTab=Badge")
     }
@@ -488,8 +524,26 @@ fn bool_field(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
+fn parse_user_avatar_chat_enabled(v: &Value) -> bool {
+    // `voice.roblox.com/v1/settings` returns `isVoiceEnabled` / `isAvatarVideoEnabled`
+    // (keep `isAvatarChatEnabled` as a fallback).
+    bool_field(v, "isVoiceEnabled")
+        || bool_field(v, "isAvatarVideoEnabled")
+        || bool_field(v, "isAvatarChatEnabled")
+}
+
 fn u64_field(v: &Value, k: &str) -> Option<u64> {
     v.get(k).and_then(Value::as_u64)
+}
+
+fn parse_badge(b: &Value) -> Option<ExperienceBadge> {
+    Some(ExperienceBadge {
+        id: u64_field(b, "id")?,
+        name: str_field(b, "name"),
+        description: str_field(b, "description"),
+        enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        icon_image_id: u64_field(b, "iconImageId").unwrap_or(0),
+    })
 }
 
 fn parse_configuration(universe_id: u64, cfg: &Value, univ: Option<&Value>) -> UniverseConfiguration {
@@ -891,7 +945,8 @@ impl CloudApi {
     pub fn fetch_communication_settings(&self, universe_id: u64) -> CommunicationSettings {
         let mut out = CommunicationSettings::default();
         if let Ok(v) = self.get_json(&format!("{}/v1/settings", self.ep.voice), "voice user settings") {
-            out.user_avatar_chat_enabled = bool_field(&v, "isAvatarChatEnabled");
+            out.user_settings_loaded = true;
+            out.user_avatar_chat_enabled = parse_user_avatar_chat_enabled(&v);
         }
         if let Ok(v) = self.get_json(
             &format!("{}/v1/settings/universe/{universe_id}", self.ep.voice),
@@ -918,90 +973,106 @@ impl CloudApi {
             .unwrap_or(MeshTextureAmpStatus::Unknown)
     }
 
-    pub fn fetch_monetization_summary(&self, universe_id: u64) -> MonetizationSummary {
-        let mut out = MonetizationSummary { tax_rate: 0.3, ..Default::default() };
-        if let Ok(v) = self.get_json(&format!("{}/v1/resale-tax-rate", self.ep.economy), "resale tax rate") {
-            if let Some(r) = v.get("taxRate").and_then(Value::as_f64) {
-                out.tax_rate = r;
+    /// Returns a [`MonetizationApi`] client sharing this API's session and endpoints.
+    pub fn monetization(&self) -> MonetizationApi {
+        MonetizationApi::with_endpoints(self.session.downloader(), self.ep.clone())
+    }
+
+    /// Fetches all Developer Products for a universe (paginated, degrading to empty on error).
+    pub fn fetch_developer_products(&self, universe_id: u64) -> Vec<DeveloperProduct> {
+        self.monetization()
+            .list_all_developer_products(universe_id)
+            .unwrap_or_default()
+    }
+
+    /// Fetches all Game Passes for a universe (paginated, degrading to empty on error).
+    pub fn fetch_game_passes(&self, universe_id: u64) -> Vec<GamePass> {
+        self.monetization()
+            .list_all_game_passes(universe_id)
+            .unwrap_or_default()
+    }
+
+    /// Fetches all Experience Subscriptions for a universe (paginated, degrading to empty on error).
+    pub fn fetch_subscriptions(&self, universe_id: u64) -> Vec<ExperienceSubscription> {
+        self.monetization()
+            .list_all_subscriptions(universe_id)
+            .unwrap_or_default()
+    }
+
+    /// Fetches all Experience Badges for a universe (paginated, degrading gracefully on error).
+    pub fn fetch_badges(&self, universe_id: u64) -> Vec<ExperienceBadge> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_AUTO_PAGES {
+            let mut url = format!("{}/v1/universes/{universe_id}/badges?limit=100", self.ep.badges);
+            if let Some(ref c) = cursor {
+                url.push_str("&cursor=");
+                url.push_str(&pct_encode(c));
             }
-            if let Some(m) = u64_field(&v, "minimumFee") {
-                out.minimum_fee = m;
-            }
-        }
-        if let Ok(v) = self.get_json(
-            &format!("{}/v1/universes/{universe_id}/configuration/vip-servers", self.ep.develop),
-            "vip servers",
-        ) {
-            out.active_vip_servers = u64_field(&v, "activeServersCount").unwrap_or(0);
-            out.active_vip_subscriptions = u64_field(&v, "activeSubscriptionsCount").unwrap_or(0);
-        }
-        if let Ok(v) = self.get_json(
-            &format!(
-                "{}/developer-ads-stats-api/v1/universe-suitability-criteria/{universe_id}",
-                self.ep.apis
-            ),
-            "rewarded ads eligibility",
-        ) {
-            out.rewarded_ads_eligible = v.get("isUniverseEligible").and_then(Value::as_bool);
-        }
-        if let Ok(v) = self.get_json(
-            &format!("{}/developer-products/v2/universes/{universe_id}/developerproducts", self.ep.apis),
-            "developer products",
-        ) {
-            if let Some(arr) = v.get("developerProducts").and_then(Value::as_array) {
-                out.dev_products = arr
-                    .iter()
-                    .filter_map(|p| {
-                        let id = p.get("id").or_else(|| p.get("ProductId")).and_then(Value::as_u64)?;
-                        let product_id = p.get("ProductId").or_else(|| p.get("productId")).and_then(Value::as_u64).unwrap_or(id);
-                        let name = p
-                            .get("Name")
-                            .or_else(|| p.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let price = p
-                            .get("PriceInRobux")
-                            .or_else(|| p.get("priceInRobux"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let description = p
-                            .get("Description")
-                            .or_else(|| p.get("description"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        Some(DeveloperProduct {
-                            id,
-                            product_id,
-                            name,
-                            price_in_robux: price,
-                            description,
-                        })
-                    })
-                    .collect();
-            }
-        }
-        if let Ok(v) = self.get_json(
-            &format!("{}/v1/universes/{universe_id}/badges?limit=50", self.ep.badges),
-            "badges",
-        ) {
+            let Ok(v) = self.get_json(&url, "badges") else {
+                break;
+            };
             if let Some(arr) = v.get("data").and_then(Value::as_array) {
-                out.badges = arr
-                    .iter()
-                    .filter_map(|b| {
-                        Some(ExperienceBadge {
-                            id: u64_field(b, "id")?,
-                            name: str_field(b, "name"),
-                            description: str_field(b, "description"),
-                            enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                            icon_image_id: u64_field(b, "iconImageId").unwrap_or(0),
-                        })
-                    })
-                    .collect();
+                all.extend(arr.iter().filter_map(parse_badge));
+            }
+            match next_page_token(&v) {
+                Some(nc) if cursor.as_deref() != Some(nc.as_str()) => cursor = Some(nc),
+                _ => break,
             }
         }
-        out
+        all
+    }
+
+    pub fn fetch_monetization_summary(&self, universe_id: u64) -> MonetizationSummary {
+        std::thread::scope(|s| {
+            let h_tax = s.spawn(|| {
+                self.get_json(&format!("{}/v1/resale-tax-rate", self.ep.economy), "resale tax rate")
+                    .ok()
+            });
+            let h_vip = s.spawn(|| {
+                self.get_json(
+                    &format!("{}/v1/universes/{universe_id}/configuration/vip-servers", self.ep.develop),
+                    "vip servers",
+                )
+                .ok()
+            });
+            let h_ads = s.spawn(|| {
+                self.get_json(
+                    &format!(
+                        "{}/developer-ads-stats-api/v1/universe-suitability-criteria/{universe_id}",
+                        self.ep.apis
+                    ),
+                    "rewarded ads eligibility",
+                )
+                .ok()
+            });
+            let h_dp = s.spawn(|| self.fetch_developer_products(universe_id));
+            let h_gp = s.spawn(|| self.fetch_game_passes(universe_id));
+            let h_sub = s.spawn(|| self.fetch_subscriptions(universe_id));
+            let h_badges = s.spawn(|| self.fetch_badges(universe_id));
+
+            let mut out = MonetizationSummary { tax_rate: 0.3, ..Default::default() };
+            if let Some(v) = h_tax.join().unwrap_or(None) {
+                if let Some(r) = v.get("taxRate").and_then(Value::as_f64) {
+                    out.tax_rate = r;
+                }
+                if let Some(m) = u64_field(&v, "minimumFee") {
+                    out.minimum_fee = m;
+                }
+            }
+            if let Some(v) = h_vip.join().unwrap_or(None) {
+                out.active_vip_servers = u64_field(&v, "activeServersCount").unwrap_or(0);
+                out.active_vip_subscriptions = u64_field(&v, "activeSubscriptionsCount").unwrap_or(0);
+            }
+            if let Some(v) = h_ads.join().unwrap_or(None) {
+                out.rewarded_ads_eligible = v.get("isUniverseEligible").and_then(Value::as_bool);
+            }
+            out.dev_products = h_dp.join().unwrap_or_default();
+            out.game_passes = h_gp.join().unwrap_or_default();
+            out.subscriptions = h_sub.join().unwrap_or_default();
+            out.badges = h_badges.join().unwrap_or_default();
+            out
+        })
     }
 
     /// `PATCH develop/v2/universes/{id}/configuration` with only changed fields.
@@ -1172,7 +1243,7 @@ impl CloudApi {
         Ok(())
     }
 
-    /// Creates a Developer Product (`POST apis/developer-products/v1/universes/{id}/developerproducts`).
+    /// Creates a Developer Product (v2 multipart with automatic v1 JSON fallback).
     pub fn create_developer_product(
         &self,
         universe_id: u64,
@@ -1180,35 +1251,28 @@ impl CloudApi {
         price_in_robux: u64,
         description: &str,
     ) -> Result<DeveloperProduct> {
-        let url = format!(
-            "{}/developer-products/v1/universes/{universe_id}/developerproducts",
-            self.ep.apis
-        );
-        let body = json!({
-            "name": name,
-            "price": price_in_robux,
-            "priceInRobux": price_in_robux,
-            "description": description,
-        })
-        .to_string();
-        let (status, text) = self.session.post_csrf(&url, "application/json", body.as_bytes())?;
-        if !(200..300).contains(&status) {
-            let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
-            return Err(Error::new(format!("Create developer product returned HTTP {status}{why}")));
-        }
-        let v = parse_json(&text).unwrap_or_default();
-        let id = v.get("id").or_else(|| v.get("productId")).and_then(Value::as_u64).unwrap_or(0);
-        let product_id = v.get("productId").or_else(|| v.get("ProductId")).and_then(Value::as_u64).unwrap_or(id);
-        Ok(DeveloperProduct {
-            id,
-            product_id,
-            name: name.to_string(),
+        self.create_developer_product_full(&CreateDevProductRequest {
+            universe_id,
+            name,
+            description,
             price_in_robux,
-            description: description.to_string(),
+            is_for_sale: true,
+            is_regional_pricing_enabled: false,
+            store_page_enabled: false,
+            icon: None,
         })
     }
 
-    /// Updates a Developer Product (`POST apis/developer-products/v1/universes/{id}/developerproducts/{pid}/update`).
+    /// Creates a Developer Product with full Creator Monetization fields & optional icon.
+    pub fn create_developer_product_full(
+        &self,
+        req: &CreateDevProductRequest<'_>,
+    ) -> Result<DeveloperProduct> {
+        let (dp, _) = self.monetization().create_developer_product(req)?;
+        Ok(dp)
+    }
+
+    /// Updates a Developer Product (v2 multipart with automatic v1 JSON fallback).
     pub fn update_developer_product(
         &self,
         universe_id: u64,
@@ -1217,22 +1281,51 @@ impl CloudApi {
         price_in_robux: u64,
         description: &str,
     ) -> Result<()> {
-        let url = format!(
-            "{}/developer-products/v1/universes/{universe_id}/developerproducts/{product_id}/update",
-            self.ep.apis
-        );
-        let body = json!({
-            "Name": name,
-            "PriceInRobux": price_in_robux,
-            "Description": description,
+        self.update_developer_product_full(&UpdateDevProductRequest {
+            universe_id,
+            product_id,
+            name: Some(name),
+            description: Some(description),
+            price_in_robux: Some(price_in_robux),
+            is_for_sale: None,
+            is_regional_pricing_enabled: None,
+            store_page_enabled: None,
+            icon: None,
         })
-        .to_string();
-        let (status, text) = self.session.post_csrf(&url, "application/json", body.as_bytes())?;
-        if !(200..300).contains(&status) {
-            let why = error_message(&text).map(|m| format!(": {m}")).unwrap_or_default();
-            return Err(Error::new(format!("Update developer product returned HTTP {status}{why}")));
-        }
+    }
+
+    /// Updates a Developer Product with full Creator Monetization fields & optional icon.
+    pub fn update_developer_product_full(&self, req: &UpdateDevProductRequest<'_>) -> Result<()> {
+        self.monetization().update_developer_product(req)?;
         Ok(())
+    }
+
+    /// Creates a Game Pass (`POST apis/game-passes/v1/universes/{universe_id}/game-passes`).
+    pub fn create_game_pass(&self, req: &CreateGamePassRequest<'_>) -> Result<GamePass> {
+        let (gp, _) = self.monetization().create_game_pass(req)?;
+        Ok(gp)
+    }
+
+    /// Updates a Game Pass (`PATCH apis/game-passes/v1/universes/{universe_id}/game-passes/{id}`,
+    /// with fallback to `POST /details`).
+    pub fn update_game_pass(&self, req: &UpdateGamePassRequest<'_>) -> Result<()> {
+        self.monetization().update_game_pass(req)?;
+        Ok(())
+    }
+
+    /// Downloads a Game Pass thumbnail PNG (`GET thumbnails/v1/game-passes`).
+    pub fn fetch_game_pass_thumbnail_bytes(&self, pass_id: u64, size: &str) -> Result<Vec<u8>> {
+        let v = self.monetization().get_game_pass_thumbnails(&[pass_id], size)?;
+        let image_url = v
+            .pointer("/data/0/imageUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("Game pass thumbnail image URL missing"))?;
+        let (status, bytes) = self.session.fetch_bytes(image_url, false)?;
+        if status != 200 {
+            return Err(Error::new(format!("Thumbnail download returned HTTP {status}")));
+        }
+        Ok(bytes)
     }
 
     /// Downloads an asset thumbnail PNG (used for Experience Icon & Screenshots preview).
@@ -1554,7 +1647,8 @@ impl CloudApi {
             .get_json(&format!("{}/v1/settings", self.ep.voice), "voice user settings")
             .await
         {
-            out.user_avatar_chat_enabled = bool_field(&v, "isAvatarChatEnabled");
+            out.user_settings_loaded = true;
+            out.user_avatar_chat_enabled = parse_user_avatar_chat_enabled(&v);
         }
         if let Ok(v) = self
             .get_json(
@@ -1584,27 +1678,150 @@ impl CloudApi {
             .unwrap_or(MeshTextureAmpStatus::Unknown)
     }
 
+    /// Fetches all Developer Products for a universe (paginated, v2 creator with legacy fallback).
+    pub async fn fetch_developer_products_async(&self, universe_id: u64) -> Vec<DeveloperProduct> {
+        let mut all = Vec::new();
+        let mut token: Option<String> = None;
+        let mut use_legacy = false;
+        for _ in 0..MAX_AUTO_PAGES {
+            let val = if use_legacy {
+                let mut url = format!(
+                    "{}/developer-products/v2/universes/{universe_id}/developerproducts?limit=100",
+                    self.ep.apis
+                );
+                if let Some(ref tok) = token {
+                    url.push_str("&cursor=");
+                    url.push_str(&pct_encode(tok));
+                }
+                let Ok(v) = self.get_json(&url, "developer products").await else {
+                    break;
+                };
+                v
+            } else {
+                let mut primary = format!(
+                    "{}/developer-products/v2/universes/{universe_id}/developer-products/creator?pageSize=100",
+                    self.ep.apis
+                );
+                if let Some(ref tok) = token {
+                    primary.push_str("&pageToken=");
+                    primary.push_str(&pct_encode(tok));
+                }
+                match self.get_json(&primary, "developer products").await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        use_legacy = true;
+                        let mut fallback = format!(
+                            "{}/developer-products/v2/universes/{universe_id}/developerproducts?limit=100",
+                            self.ep.apis
+                        );
+                        if let Some(ref tok) = token {
+                            fallback.push_str("&cursor=");
+                            fallback.push_str(&pct_encode(tok));
+                        }
+                        let Ok(v) = self.get_json(&fallback, "developer products").await else {
+                            break;
+                        };
+                        v
+                    }
+                }
+            };
+            let (page, next) = parse_dev_products_page(&val);
+            all.extend(page);
+            match next {
+                Some(nt) if token.as_deref() != Some(nt.as_str()) => token = Some(nt),
+                _ => break,
+            }
+        }
+        all
+    }
+
+    /// Fetches all Game Passes for a universe (paginated, degrading to empty on error).
+    pub async fn fetch_game_passes_async(&self, universe_id: u64) -> Vec<GamePass> {
+        let mut all = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_AUTO_PAGES {
+            let mut url = format!(
+                "{}/game-passes/v1/universes/{universe_id}/game-passes?passView=Full&pageSize=100",
+                self.ep.apis
+            );
+            if let Some(ref tok) = token {
+                url.push_str("&pageToken=");
+                url.push_str(&pct_encode(tok));
+            }
+            let Ok(v) = self.get_json(&url, "game passes").await else {
+                break;
+            };
+            let (page, next) = parse_game_passes_page(&v);
+            all.extend(page);
+            match next {
+                Some(nt) if token.as_deref() != Some(nt.as_str()) => token = Some(nt),
+                _ => break,
+            }
+        }
+        all
+    }
+
+    /// Fetches all Experience Subscriptions for a universe (paginated, degrading to empty on error).
+    pub async fn fetch_subscriptions_async(&self, universe_id: u64) -> Vec<ExperienceSubscription> {
+        let mut all = Vec::new();
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_AUTO_PAGES {
+            let mut url = format!(
+                "{}/experience-subscriptions/v1/experiences/{universe_id}/experience-subscriptions",
+                self.ep.apis
+            );
+            if let Some(ref tok) = token {
+                url.push_str("?pageToken=");
+                url.push_str(&pct_encode(tok));
+            }
+            let Ok(v) = self.get_json(&url, "experience subscriptions").await else {
+                break;
+            };
+            let (page, next) = parse_subscriptions_page(&v);
+            all.extend(page);
+            match next {
+                Some(nt) if token.as_deref() != Some(nt.as_str()) => token = Some(nt),
+                _ => break,
+            }
+        }
+        all
+    }
+
+    /// Fetches all Experience Badges for a universe (paginated, degrading gracefully on error).
+    pub async fn fetch_badges_async(&self, universe_id: u64) -> Vec<ExperienceBadge> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_AUTO_PAGES {
+            let mut url = format!("{}/v1/universes/{universe_id}/badges?limit=100", self.ep.badges);
+            if let Some(ref c) = cursor {
+                url.push_str("&cursor=");
+                url.push_str(&pct_encode(c));
+            }
+            let Ok(v) = self.get_json(&url, "badges").await else {
+                break;
+            };
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                all.extend(arr.iter().filter_map(parse_badge));
+            }
+            match next_page_token(&v) {
+                Some(nc) if cursor.as_deref() != Some(nc.as_str()) => cursor = Some(nc),
+                _ => break,
+            }
+        }
+        all
+    }
+
     pub async fn fetch_monetization_summary_async(
         &self,
         universe_id: u64,
     ) -> MonetizationSummary {
-        let mut out = MonetizationSummary {
-            tax_rate: 0.3,
-            ..Default::default()
+        let tax_fut = async {
+            self.get_json(&format!("{}/v1/resale-tax-rate", self.ep.economy), "resale tax rate")
+                .await
+                .ok()
         };
-        if let Ok(v) = self
-            .get_json(&format!("{}/v1/resale-tax-rate", self.ep.economy), "resale tax rate")
-            .await
-        {
-            if let Some(r) = v.get("taxRate").and_then(Value::as_f64) {
-                out.tax_rate = r;
-            }
-            if let Some(m) = u64_field(&v, "minimumFee") {
-                out.minimum_fee = m;
-            }
-        }
-        if let Ok(v) = self
-            .get_json(
+        let vip_fut = async {
+            self.get_json(
                 &format!(
                     "{}/v1/universes/{universe_id}/configuration/vip-servers",
                     self.ep.develop
@@ -1612,12 +1829,10 @@ impl CloudApi {
                 "vip servers",
             )
             .await
-        {
-            out.active_vip_servers = u64_field(&v, "activeServersCount").unwrap_or(0);
-            out.active_vip_subscriptions = u64_field(&v, "activeSubscriptionsCount").unwrap_or(0);
-        }
-        if let Ok(v) = self
-            .get_json(
+            .ok()
+        };
+        let ads_fut = async {
+            self.get_json(
                 &format!(
                     "{}/developer-ads-stats-api/v1/universe-suitability-criteria/{universe_id}",
                     self.ep.apis
@@ -1625,81 +1840,41 @@ impl CloudApi {
                 "rewarded ads eligibility",
             )
             .await
-        {
+            .ok()
+        };
+        let dp_fut = self.fetch_developer_products_async(universe_id);
+        let gp_fut = self.fetch_game_passes_async(universe_id);
+        let sub_fut = self.fetch_subscriptions_async(universe_id);
+        let badges_fut = self.fetch_badges_async(universe_id);
+
+        let ((tax_v, vip_v), ((ads_v, dev_products), (game_passes, (subscriptions, badges)))) = join2(
+            join2(tax_fut, vip_fut),
+            join2(join2(ads_fut, dp_fut), join2(gp_fut, join2(sub_fut, badges_fut))),
+        )
+        .await;
+
+        let mut out = MonetizationSummary {
+            tax_rate: 0.3,
+            dev_products,
+            game_passes,
+            subscriptions,
+            badges,
+            ..Default::default()
+        };
+        if let Some(v) = tax_v {
+            if let Some(r) = v.get("taxRate").and_then(Value::as_f64) {
+                out.tax_rate = r;
+            }
+            if let Some(m) = u64_field(&v, "minimumFee") {
+                out.minimum_fee = m;
+            }
+        }
+        if let Some(v) = vip_v {
+            out.active_vip_servers = u64_field(&v, "activeServersCount").unwrap_or(0);
+            out.active_vip_subscriptions = u64_field(&v, "activeSubscriptionsCount").unwrap_or(0);
+        }
+        if let Some(v) = ads_v {
             out.rewarded_ads_eligible = v.get("isUniverseEligible").and_then(Value::as_bool);
-        }
-        if let Ok(v) = self
-            .get_json(
-                &format!(
-                    "{}/developer-products/v2/universes/{universe_id}/developerproducts",
-                    self.ep.apis
-                ),
-                "developer products",
-            )
-            .await
-        {
-            if let Some(arr) = v.get("developerProducts").and_then(Value::as_array) {
-                out.dev_products = arr
-                    .iter()
-                    .filter_map(|p| {
-                        let id = p
-                            .get("id")
-                            .or_else(|| p.get("ProductId"))
-                            .and_then(Value::as_u64)?;
-                        let product_id = p
-                            .get("ProductId")
-                            .or_else(|| p.get("productId"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(id);
-                        let name = p
-                            .get("Name")
-                            .or_else(|| p.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let price = p
-                            .get("PriceInRobux")
-                            .or_else(|| p.get("priceInRobux"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let description = p
-                            .get("Description")
-                            .or_else(|| p.get("description"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        Some(DeveloperProduct {
-                            id,
-                            product_id,
-                            name,
-                            price_in_robux: price,
-                            description,
-                        })
-                    })
-                    .collect();
-            }
-        }
-        if let Ok(v) = self
-            .get_json(
-                &format!("{}/v1/universes/{universe_id}/badges?limit=50", self.ep.badges),
-                "badges",
-            )
-            .await
-        {
-            if let Some(arr) = v.get("data").and_then(Value::as_array) {
-                out.badges = arr
-                    .iter()
-                    .filter_map(|b| {
-                        Some(ExperienceBadge {
-                            id: u64_field(b, "id")?,
-                            name: str_field(b, "name"),
-                            description: str_field(b, "description"),
-                            enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                            icon_image_id: u64_field(b, "iconImageId").unwrap_or(0),
-                        })
-                    })
-                    .collect();
-            }
         }
         out
     }
@@ -1969,21 +2144,41 @@ impl CloudApi {
         price_in_robux: u64,
         description: &str,
     ) -> Result<DeveloperProduct> {
-        let url = format!(
-            "{}/developer-products/v1/universes/{universe_id}/developerproducts",
-            self.ep.apis
-        );
-        let body = json!({
-            "name": name,
-            "price": price_in_robux,
-            "priceInRobux": price_in_robux,
-            "description": description,
+        self.create_developer_product_full_async(&CreateDevProductRequest {
+            universe_id,
+            name,
+            description,
+            price_in_robux,
+            is_for_sale: true,
+            is_regional_pricing_enabled: false,
+            store_page_enabled: false,
+            icon: None,
         })
-        .to_string();
-        let (status, text) = self
-            .session
-            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
-            .await?;
+        .await
+    }
+
+    pub async fn create_developer_product_full_async(
+        &self,
+        req: &CreateDevProductRequest<'_>,
+    ) -> Result<DeveloperProduct> {
+        let (ct, body) = build_create_dev_product_multipart(req)?;
+        let primary = format!(
+            "{}/developer-products/v2/universes/{}/developer-products",
+            self.ep.apis, req.universe_id
+        );
+        let (status, text) = self.session.post_csrf_async(&primary, &ct, &body, &[]).await?;
+        let (status, text) = if status == 404 || status == 405 {
+            let fallback = format!(
+                "{}/developer-products/v1/universes/{}/developerproducts",
+                self.ep.apis, req.universe_id
+            );
+            let json_body = build_create_dev_product_v1_json(req).to_string();
+            self.session
+                .post_csrf_async(&fallback, "application/json", json_body.as_bytes(), &[])
+                .await?
+        } else {
+            (status, text)
+        };
         if !(200..300).contains(&status) {
             let why = error_message(&text)
                 .map(|m| format!(": {m}"))
@@ -1993,23 +2188,7 @@ impl CloudApi {
             )));
         }
         let v = parse_json(&text).unwrap_or_default();
-        let id = v
-            .get("id")
-            .or_else(|| v.get("productId"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let product_id = v
-            .get("productId")
-            .or_else(|| v.get("ProductId"))
-            .and_then(Value::as_u64)
-            .unwrap_or(id);
-        Ok(DeveloperProduct {
-            id,
-            product_id,
-            name: name.to_string(),
-            price_in_robux,
-            description: description.to_string(),
-        })
+        Ok(finalize_created_dev_product(&v, req))
     }
 
     pub async fn update_developer_product_async(
@@ -2020,20 +2199,42 @@ impl CloudApi {
         price_in_robux: u64,
         description: &str,
     ) -> Result<()> {
-        let url = format!(
-            "{}/developer-products/v1/universes/{universe_id}/developerproducts/{product_id}/update",
-            self.ep.apis
-        );
-        let body = json!({
-            "Name": name,
-            "PriceInRobux": price_in_robux,
-            "Description": description,
+        self.update_developer_product_full_async(&UpdateDevProductRequest {
+            universe_id,
+            product_id,
+            name: Some(name),
+            description: Some(description),
+            price_in_robux: Some(price_in_robux),
+            is_for_sale: None,
+            is_regional_pricing_enabled: None,
+            store_page_enabled: None,
+            icon: None,
         })
-        .to_string();
-        let (status, text) = self
-            .session
-            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
-            .await?;
+        .await
+    }
+
+    pub async fn update_developer_product_full_async(
+        &self,
+        req: &UpdateDevProductRequest<'_>,
+    ) -> Result<()> {
+        let (ct, body) = build_update_dev_product_multipart(req)?;
+        let primary = format!(
+            "{}/developer-products/v2/universes/{}/developer-products/{}",
+            self.ep.apis, req.universe_id, req.product_id
+        );
+        let (status, text) = self.session.send_csrf_async("PATCH", &primary, &ct, &body).await?;
+        let (status, text) = if status == 404 || status == 405 {
+            let fallback = format!(
+                "{}/developer-products/v1/universes/{}/developerproducts/{}/update",
+                self.ep.apis, req.universe_id, req.product_id
+            );
+            let json_body = build_update_dev_product_v1_json(req).to_string();
+            self.session
+                .post_csrf_async(&fallback, "application/json", json_body.as_bytes(), &[])
+                .await?
+        } else {
+            (status, text)
+        };
         if !(200..300).contains(&status) {
             let why = error_message(&text)
                 .map(|m| format!(": {m}"))
@@ -2043,6 +2244,77 @@ impl CloudApi {
             )));
         }
         Ok(())
+    }
+
+    pub async fn create_game_pass_async(&self, req: &CreateGamePassRequest<'_>) -> Result<GamePass> {
+        let (ct, body) = build_create_game_pass_multipart(req)?;
+        let url = format!(
+            "{}/game-passes/v1/universes/{}/game-passes",
+            self.ep.apis, req.universe_id
+        );
+        let (status, text) = self.session.post_csrf_async(&url, &ct, &body, &[]).await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Create game pass returned HTTP {status}{why}"
+            )));
+        }
+        let v = parse_json(&text).unwrap_or_default();
+        Ok(finalize_created_game_pass(&v, req))
+    }
+
+    pub async fn update_game_pass_async(&self, req: &UpdateGamePassRequest<'_>) -> Result<()> {
+        let (ct, body) = build_update_game_pass_multipart(req)?;
+        let primary = format!(
+            "{}/game-passes/v1/universes/{}/game-passes/{}",
+            self.ep.apis, req.universe_id, req.game_pass_id
+        );
+        let (status, text) = self.session.send_csrf_async("PATCH", &primary, &ct, &body).await?;
+        let (status, text) = if status == 404 || status == 405 {
+            let fallback = format!(
+                "{}/game-passes/v1/game-passes/{}/details",
+                self.ep.apis, req.game_pass_id
+            );
+            self.session.post_csrf_async(&fallback, &ct, &body, &[]).await?
+        } else {
+            (status, text)
+        };
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Update game pass returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_game_pass_thumbnail_bytes_async(
+        &self,
+        pass_id: u64,
+        size: &str,
+    ) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/v1/game-passes?gamePassIds={pass_id}&size={}&format=Png&isCircular=false",
+            self.ep.thumbnails,
+            pct_encode(size),
+        );
+        let v = self.get_json(&url, "game pass thumbnail").await?;
+        let image_url = v
+            .pointer("/data/0/imageUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("Game pass thumbnail image URL missing"))?;
+        let (status, bytes) = self.session.fetch_bytes_async(image_url, false).await?;
+        if status != 200 {
+            return Err(Error::new(format!(
+                "Thumbnail download returned HTTP {status}"
+            )));
+        }
+        Ok(bytes)
     }
 
     pub async fn fetch_asset_thumbnail_bytes_async(
@@ -2140,7 +2412,10 @@ mod tests {
             ("GET", p) if p.starts_with("/apis/experience-genre-api/v1/Creator/ExperienceGenre") => {
                 MockReply::json(200, r#"{"genre":"game.obby_and_platformer.classic_obby"}"#)
             }
-            ("GET", "/voice/v1/settings") => MockReply::json(200, r#"{"isAvatarChatEnabled": true}"#),
+            ("GET", "/voice/v1/settings") => MockReply::json(
+                200,
+                r#"{"isVoiceEnabled": true, "isUserOptIn": true, "isAvatarVideoEnabled": false}"#,
+            ),
             ("GET", "/voice/v1/settings/universe/777") => MockReply::json(
                 200,
                 r#"{"isUniverseEnabledForVoice":true,"isUniverseEnabledForAvatarVideo":false,"isChatGroupsApiEnabled":true}"#,
@@ -2157,9 +2432,17 @@ mod tests {
             ("GET", "/apis/developer-ads-stats-api/v1/universe-suitability-criteria/777") => {
                 MockReply::json(200, r#"{"isUniverseEligible":true}"#)
             }
-            ("GET", "/apis/developer-products/v2/universes/777/developerproducts") => MockReply::json(
+            ("GET", p) if p.starts_with("/apis/developer-products/v2/universes/777/developerproducts") => MockReply::json(
                 200,
                 r#"{"developerProducts":[{"id":11,"ProductId":22,"Name":"2x Coins","PriceInRobux":50,"Description":"Double coins"}]}"#,
+            ),
+            ("GET", p) if p.starts_with("/apis/game-passes/v1/universes/777/game-passes") => MockReply::json(
+                200,
+                r#"{"gamePasses":[{"gamePassId":701,"productId":702,"name":"VIP Pass","description":"Perks","price":120,"isForSale":true,"iconAssetId":703}]}"#,
+            ),
+            ("GET", "/apis/experience-subscriptions/v1/experiences/777/experience-subscriptions") => MockReply::json(
+                200,
+                r#"{"experienceSubscriptions":[{"id":"EXP-777","name":"Club","description":"Monthly","subscriptionPeriod":"Month","priceTier":"Tier1","displayPrice":"$4.99","state":"Active"}]}"#,
             ),
             ("GET", p) if p.starts_with("/badges/v1/universes/777/badges") => MockReply::json(
                 200,
@@ -2205,6 +2488,7 @@ mod tests {
             format_genre_slug(snap.experience_genre.as_deref().unwrap()),
             "Game > Obby & Platformer > Classic Obby"
         );
+        assert!(snap.communication.user_settings_loaded);
         assert!(snap.communication.user_avatar_chat_enabled);
         assert!(snap.communication.audio_enabled);
         assert!(!snap.communication.video_enabled);
@@ -2213,6 +2497,11 @@ mod tests {
         assert_eq!(snap.monetization.active_vip_servers, 3);
         assert_eq!(snap.monetization.dev_products.len(), 1);
         assert_eq!(snap.monetization.dev_products[0].name, "2x Coins");
+        assert!(snap.monetization.dev_products[0].is_for_sale);
+        assert_eq!(snap.monetization.game_passes.len(), 1);
+        assert_eq!(snap.monetization.game_passes[0].name, "VIP Pass");
+        assert_eq!(snap.monetization.subscriptions.len(), 1);
+        assert_eq!(snap.monetization.subscriptions[0].id, "EXP-777");
         assert_eq!(snap.monetization.badges.len(), 1);
         assert!(snap.has_published_version);
         assert_eq!(snap.team_create.enabled, Some(true));
@@ -2481,5 +2770,144 @@ mod tests {
         cfg.apply_patch_response(&json!({}));
         assert!(cfg.studio_access_to_apis_allowed);
         assert_eq!(cfg.name, "Keep Me");
+    }
+
+    #[test]
+    fn fetch_monetization_summary_populates_all_sections_and_paginates() {
+        let srv = MockServer::start(Arc::new(|req: &MockRequest| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/economy/v1/resale-tax-rate") => {
+                MockReply::json(200, r#"{"taxRate":0.3,"minimumFee":1}"#)
+            }
+            ("GET", "/develop/v1/universes/900/configuration/vip-servers") => {
+                MockReply::json(200, r#"{"activeServersCount":4,"activeSubscriptionsCount":9}"#)
+            }
+            ("GET", "/apis/developer-ads-stats-api/v1/universe-suitability-criteria/900") => {
+                MockReply::json(200, r#"{"isUniverseEligible":true}"#)
+            }
+            ("GET", "/apis/developer-products/v2/universes/900/developer-products/creator?pageSize=100") => {
+                MockReply::json(
+                    200,
+                    r#"{"developerProducts":[{"id":1,"productId":101,"name":"Pack A","priceInRobux":25,"description":"A","iconImageAssetId":501,"isForSale":true,"isRegionalPricingEnabled":true,"storePageEnabled":true}],"nextPageToken":"dp2"}"#,
+                )
+            }
+            ("GET", "/apis/developer-products/v2/universes/900/developer-products/creator?pageSize=100&pageToken=dp2") => {
+                MockReply::json(
+                    200,
+                    r#"{"developerProducts":[{"id":2,"productId":102,"name":"Pack B","priceInRobux":99,"description":"B","isForSale":false}]}"#,
+                )
+            }
+            ("GET", "/apis/game-passes/v1/universes/900/game-passes?passView=Full&pageSize=100") => {
+                MockReply::json(
+                    200,
+                    r#"{"gamePasses":[{"gamePassId":301,"productId":401,"name":"VIP","description":"Gold","price":250,"isForSale":true,"isRegionalPricingEnabled":true,"iconAssetId":601}]}"#,
+                )
+            }
+            ("GET", "/apis/experience-subscriptions/v1/experiences/900/experience-subscriptions") => {
+                MockReply::json(
+                    200,
+                    r#"{"experienceSubscriptions":[{"id":"EXP-900","name":"Monthly VIP","description":"Perks","subscriptionPeriod":"Month","priceTier":"Tier2","priceInRobux":499,"displayPrice":"$4.99","state":"Active","iconImageAssetId":701}]}"#,
+                )
+            }
+            ("GET", "/badges/v1/universes/900/badges?limit=100") => {
+                MockReply::json(
+                    200,
+                    r#"{"data":[{"id":801,"name":"First Win","description":"Won once","enabled":true,"iconImageId":901}],"nextPageCursor":"b2"}"#,
+                )
+            }
+            ("GET", "/badges/v1/universes/900/badges?limit=100&cursor=b2") => {
+                MockReply::json(
+                    200,
+                    r#"{"data":[{"id":802,"name":"Master","description":"Won 10x","enabled":false,"iconImageId":902}]}"#,
+                )
+            }
+            ("POST", "/apis/game-passes/v1/universes/900/game-passes") => {
+                MockReply::json(200, r#"{"gamePassId":302,"iconAssetId":602}"#)
+            }
+            ("PATCH", "/apis/game-passes/v1/universes/900/game-passes/302") => {
+                MockReply::json(200, "{}")
+            }
+            _ => MockReply::json(404, "{}"),
+        }))
+        .expect("mock server");
+
+        let api = test_api(&srv);
+        let mon = api.fetch_monetization_summary(900);
+        assert!((mon.tax_rate - 0.3).abs() < f64::EPSILON);
+        assert_eq!(mon.minimum_fee, 1);
+        assert_eq!(mon.active_vip_servers, 4);
+        assert_eq!(mon.active_vip_subscriptions, 9);
+        assert_eq!(mon.rewarded_ads_eligible, Some(true));
+
+        assert_eq!(mon.dev_products.len(), 2);
+        assert_eq!(mon.dev_products[0].product_id, 101);
+        assert_eq!(mon.dev_products[0].icon_image_asset_id, Some(501));
+        assert!(mon.dev_products[0].is_for_sale);
+        assert!(mon.dev_products[0].is_regional_pricing_enabled);
+        assert!(mon.dev_products[0].store_page_enabled);
+        assert!(!mon.dev_products[1].is_for_sale);
+
+        assert_eq!(mon.game_passes.len(), 1);
+        assert_eq!(mon.game_passes[0].id, 301);
+        assert_eq!(mon.game_passes[0].price_in_robux, Some(250));
+        assert!(mon.game_passes[0].is_regional_pricing_enabled);
+
+        assert_eq!(mon.subscriptions.len(), 1);
+        assert_eq!(mon.subscriptions[0].id, "EXP-900");
+        assert!(mon.subscriptions[0].active);
+
+        assert_eq!(mon.badges.len(), 2);
+        assert_eq!(mon.badges[0].id, 801);
+        assert_eq!(mon.badges[1].id, 802);
+        assert!(!mon.badges[1].enabled);
+
+        // Targeted refresh helpers
+        assert_eq!(api.fetch_developer_products(900).len(), 2);
+        assert_eq!(api.fetch_game_passes(900).len(), 1);
+        assert_eq!(api.fetch_subscriptions(900).len(), 1);
+        assert_eq!(api.fetch_badges(900).len(), 2);
+
+        // CloudApi convenience wrappers for game passes
+        let created = api
+            .create_game_pass(&CreateGamePassRequest {
+                universe_id: 900,
+                name: "Super Jump",
+                description: "Jump higher",
+                price_in_robux: Some(50),
+                is_for_sale: true,
+                is_regional_pricing_enabled: false,
+                icon: None,
+            })
+            .expect("create game pass");
+        assert_eq!(created.id, 302);
+        assert_eq!(created.icon_image_asset_id, Some(602));
+        api.update_game_pass(&UpdateGamePassRequest {
+            universe_id: 900,
+            game_pass_id: 302,
+            name: Some("Mega Jump"),
+            description: None,
+            price_in_robux: Some(75),
+            is_for_sale: None,
+            is_regional_pricing_enabled: None,
+            icon: None,
+        })
+        .expect("update game pass");
+
+        // Creator Hub deep links
+        assert_eq!(
+            creator_hub::passes(900),
+            "https://create.roblox.com/dashboard/creations/experiences/900/monetization/passes"
+        );
+        assert_eq!(
+            creator_hub::subscriptions(900),
+            "https://create.roblox.com/dashboard/creations/experiences/900/monetization/subscriptions"
+        );
+        assert_eq!(
+            creator_hub::monetization(900),
+            "https://create.roblox.com/dashboard/creations/experiences/900/monetization/overview"
+        );
+        assert_eq!(
+            creator_hub::private_servers(900),
+            "https://create.roblox.com/dashboard/creations/experiences/900/monetization/private-servers"
+        );
     }
 }

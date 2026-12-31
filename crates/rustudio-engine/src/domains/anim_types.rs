@@ -5,8 +5,9 @@
 //!   rotation of the CFrame; LeftTangent / RightTangent start at 0 (not nil,
 //!   unlike FloatCurveKey) and tostring gives
 //!   `{Linear, 1, x, y, z, R00 … R22, left, right}` with %.9g numbers.
-//! - `ValueCurveKey.new(time, value, interp = Cubic)`: Time, Value,
-//!   Interpolation; tostring gives "" (Studio prints nothing for it).
+//! - `ValueCurveKey.new(time, value, interp = Constant)`: Time, Value,
+//!   Interpolation, tangents; tostring gives "" (Studio prints nothing for
+//!   it). See LValueCurveKey for its writes (REE proxy_values, Studio 0.747).
 
 use glam::{Mat3, Vec3};
 use mlua::{Lua, MetaMethod, UserData, UserDataFields, UserDataMethods, Value};
@@ -99,56 +100,125 @@ impl UserData for LRotationCurveKey {
     }
 }
 
+/// ValueCurveKey as Studio 0.747 has it (REE proxy_values "key-*"): a
+/// time a write that is no number leaves unreadable (nil, equal to
+/// nothing), a left tangent any mode takes, a right one only Cubic (which
+/// leaving Cubic drops); a nil tangent write changes nothing.
 #[derive(Clone)]
 pub struct LValueCurveKey {
-    pub time: f32,
+    pub time: Option<f32>,
     pub value: Value,
     pub interp: LEnumItem,
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+}
+
+/// A key interpolation an EnumItem of KeyInterpolationMode gives, nothing
+/// else ("Invalid value for enum", "Invalid type 'Material' for enum").
+fn key_interp(v: &Value) -> mlua::Result<LEnumItem> {
+    const ENUM: &str = "KeyInterpolationMode";
+    let item = match v {
+        Value::UserData(u) => u.borrow::<LEnumItem>().ok().map(|e| e.clone()),
+        _ => None,
+    };
+    match item {
+        Some(e) if e.enum_type == ENUM => Ok(e),
+        Some(e) => Err(rt_err(format!("Invalid type '{}' for enum '{ENUM}'", e.enum_type))),
+        None => Err(rt_err(format!("Invalid value for enum '{ENUM}'"))),
+    }
+}
+
+/// A tangent write's number: a numeric string reads as its number, anything
+/// else is NaN ("key-tangent-writes ... ok 2 | ok nan | ok nan").
+fn key_tangent(lua: &Lua, v: Value) -> mlua::Result<f32> {
+    Ok(lua.coerce_number(v)?.map_or(f32::NAN, |n| n as f32))
 }
 
 impl UserData for LValueCurveKey {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "ValueCurveKey");
-        f.add_field_method_get("Time", |_, this| Ok(this.time as f64));
-        f.add_field_method_set("Time", |_, this, v: f32| {
-            this.time = v;
+        f.add_field_method_get("Time", |_, this| Ok(this.time.map(|t| t as f64)));
+        f.add_field_method_set("Time", |lua, this, v: Value| {
+            this.time = lua.coerce_number(v)?.map(|n| n as f32);
             Ok(())
         });
         f.add_field_method_get("Value", |lua, this| {
             crate::runtime::table_copy::materialize_value(lua, &this.value)
         });
         f.add_field_method_set("Value", |lua, this, v: Value| {
+            if v.is_nil() {
+                return Err(rt_err("Failed to get input value for setValue of ValueCurveKey"));
+            }
             this.value = crate::runtime::table_copy::capture_value(lua, &v, 3)?;
             Ok(())
         });
         f.add_field_method_get("Interpolation", |lua, this| enum_value(lua, this.interp.clone()));
         f.add_field_method_set("Interpolation", |_, this, v: Value| {
-            this.interp = enum_arg(Some(&v), "KeyInterpolationMode", "Cubic")?;
-            Ok(())
-        });
-        f.add_field_method_get("LeftTangent", |_, _| Ok(Value::Nil));
-        f.add_field_method_set("LeftTangent", |_, this, _v: Value| {
+            this.interp = key_interp(&v)?;
             if this.interp.name != "Cubic" {
-                return Err(rt_err(
-                    "Attempting to set a left tangent value on a curve key for which the interpolation mode is not Cubic",
-                ));
+                this.right = None;
             }
             Ok(())
         });
-        f.add_field_method_get("RightTangent", |_, _| Ok(Value::Nil));
-        f.add_field_method_set("RightTangent", |_, this, _v: Value| {
+        f.add_field_method_get("LeftTangent", |_, this| Ok(this.left.map(|t| t as f64)));
+        f.add_field_method_set("LeftTangent", |lua, this, v: Value| {
+            if !v.is_nil() {
+                this.left = Some(key_tangent(lua, v)?);
+            }
+            Ok(())
+        });
+        f.add_field_method_get("RightTangent", |_, this| Ok(this.right.map(|t| t as f64)));
+        f.add_field_method_set("RightTangent", |lua, this, v: Value| {
+            if v.is_nil() {
+                return Ok(());
+            }
             if this.interp.name != "Cubic" {
                 return Err(rt_err(
                     "Attempting to set a right tangent value on a curve key for which the interpolation mode is not Cubic",
                 ));
             }
+            this.right = Some(key_tangent(lua, v)?);
             Ok(())
         });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok(""));
+        // Studio returns a fresh key for each read, but compares the fields
+        // by value. Captured tables retain their separate identities; a
+        // function equals nothing ("key-eq ... ok false true false true").
+        m.add_meta_method(MetaMethod::Eq, |_, this, other: mlua::AnyUserData| {
+            let Ok(other) = other.borrow::<LValueCurveKey>() else { return Ok(false) };
+            let value_eq = !matches!(this.value, Value::Function(_)) && this.value.equals(&other.value)?;
+            Ok(this.time.is_some_and(|t| Some(t) == other.time)
+                && this.interp == other.interp
+                && this.left == other.left
+                && this.right == other.right
+                && value_eq)
+        });
     }
+}
+
+/// A key with no value (a script-made ValueCurve's GetKeyAtIndex, which
+/// ValueCurveKey.new cannot make).
+pub fn empty_value_key(lua: &Lua) -> mlua::Result<mlua::Function> {
+    lua.create_function(|_, ()| {
+        Ok(LValueCurveKey {
+            time: Some(0.0),
+            value: Value::Nil,
+            interp: key_interp_named("Constant"),
+            left: None,
+            right: None,
+        })
+    })
+}
+
+fn key_interp_named(name: &str) -> LEnumItem {
+    LEnumItem::from_name("KeyInterpolationMode", name).unwrap_or(LEnumItem {
+        enum_type: "KeyInterpolationMode".into(),
+        name: name.into(),
+        value: 0,
+    })
 }
 /// Studio's cast-failure name for a Lua value ("double", "string", …).
 pub fn cast_name(v: &Value) -> String {
@@ -194,19 +264,23 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     vck.set(
         "new",
         lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            // (REE proxy_values "key-errors": 2 or 3 arguments, a nil value
+            // refused; "key-time": a time that is no number is 0; "key-new":
+            // Constant unless given)
             let n = args.len();
-            let t_val = args.first().cloned().unwrap_or(Value::Nil);
-            let time = match &t_val {
-                Value::Number(n) => *n as f32,
-                Value::Integer(n) => *n as f32,
-                v => return Err(rt_err(format!("Unable to cast {} to float", cast_name(v)))),
+            if !(2..=3).contains(&n) {
+                return Err(rt_err("ValueCurveKey.new expects 2 or 3 input arguments"));
+            }
+            let time = lua.coerce_number(args[0].clone())?.unwrap_or(0.0) as f32;
+            if args[1].is_nil() {
+                return Err(rt_err("Failed to get value for second argument in ValueCurveKey"));
+            }
+            let interp = match args.get(2) {
+                Some(v) => key_interp(v)?,
+                None => key_interp_named("Constant"),
             };
-            let raw_val = args.get(1).cloned().unwrap_or(Value::Nil);
-            let mode = args.get(2);
-            let interp = enum_arg(mode, "KeyInterpolationMode", "Cubic")?;
-            let height = n.max(2);
-            let value = crate::runtime::table_copy::capture_value(lua, &raw_val, height)?;
-            Ok(LValueCurveKey { time, value, interp })
+            let value = crate::runtime::table_copy::capture_value(lua, &args[1], n)?;
+            Ok(LValueCurveKey { time: Some(time), value, interp, left: None, right: None })
         })?,
     )?;
     g.set("ValueCurveKey", vck)?;

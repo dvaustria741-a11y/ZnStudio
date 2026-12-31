@@ -112,8 +112,13 @@ pub struct Cascade {
     pub radius: f32,
     /// The radius the shaders test against (radius − the blur's reach).
     pub test_radius: f32,
-    /// Blur level (1..24): the kernel's reach in texels.
+    /// Blur level (0..=24): 0 = unblurred sharp depth-to-EVSM, 1..=24 = kernel table.
     pub level: u32,
+    /// Continuous blur radius in tile texels (`0.0` skips the blur pass;
+    /// `0.0..1.0` smoothly blends between identity and level 1).
+    pub blur_texels: f32,
+    /// Effective `Lighting.ShadowSoftness` used to build this cascade.
+    pub softness: f32,
     /// Texels across its square tile, and the tile's corner in the atlas.
     pub tile: u32,
     pub origin: [u32; 2],
@@ -121,6 +126,48 @@ pub struct Cascade {
     pub right: Vec3,
     pub up: Vec3,
     pub travel: Vec3,
+}
+
+/// World-space blur reach in studs for `Lighting.ShadowSoftness` (`0..=1`).
+/// Produces zero blur at `softness == 0.0`, ramps smoothly across `0.0..0.05`
+/// so sharp values like `0.02` don't snap to a wide floor, and matches the
+/// linear formula (`softness * 1.71 + 0.05`) identically for `softness >= 0.05`.
+pub fn softness_blur_studs(softness: f32) -> f32 {
+    let s = if softness.is_finite() {
+        softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
+    if s <= 0.0 {
+        return 0.0;
+    }
+    let base = mech::SHADOW_SOFTNESS_BLUR[1] * (s / 0.05).min(1.0);
+    s * mech::SHADOW_SOFTNESS_BLUR[0] + base
+}
+
+/// Separable EVSM kernel weights `(hw, vw, vo)` for a continuous texel radius:
+/// `<= 0.0` is identity (no blur), `(0.0, 1.0)` blends smoothly between identity
+/// and level 1, and `>= 1.0` selects the rounded table entry (`1..=24`).
+pub fn evsm_kernel_weights(blur_texels: f32) -> ([f32; 9], [f32; 5], [f32; 4]) {
+    if !blur_texels.is_finite() || blur_texels <= 0.0 {
+        let mut hw = [0.0; 9];
+        let mut vw = [0.0; 5];
+        hw[0] = 1.0;
+        vw[0] = 1.0;
+        return (hw, vw, [0.0; 4]);
+    }
+    if blur_texels < 1.0 {
+        let t = blur_texels;
+        let mut hw = [0.0; 9];
+        let mut vw = [0.0; 5];
+        hw[0] = 1.0 - t * (1.0 - EVSM_H_WEIGHTS[0][0]);
+        hw[1] = t * EVSM_H_WEIGHTS[0][1];
+        vw[0] = 1.0 - t * (1.0 - EVSM_V_WEIGHTS[0][0]);
+        vw[1] = t * EVSM_V_WEIGHTS[0][1];
+        return (hw, vw, EVSM_V_OFFSETS[0]);
+    }
+    let k = ((blur_texels + 0.5) as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+    (EVSM_H_WEIGHTS[k], EVSM_V_WEIGHTS[k], EVSM_V_OFFSETS[k])
 }
 
 /// Light space as Studio's look-at builds it: up is +Y, or +Z
@@ -143,7 +190,12 @@ fn light_basis(travel: Vec3) -> (Vec3, Vec3) {
 pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softness: f32) -> [Cascade; CASCADES] {
     let travel = -sun.normalize_or(Vec3::Y);
     let (right, up) = light_basis(travel);
-    let blur = softness * mech::SHADOW_SOFTNESS_BLUR[0] + mech::SHADOW_SOFTNESS_BLUR[1];
+    let softness = if softness.is_finite() {
+        softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
+    let blur = softness_blur_studs(softness);
     let hyp = (tan_half[0] * tan_half[0] + tan_half[1] * tan_half[1]).sqrt();
     let origins = mech::SUN_CASCADE_ORIGINS;
     std::array::from_fn(|i| {
@@ -164,26 +216,72 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
             s.as_vec3()
         };
         let tile = mech::SUN_CASCADE_TILES[i];
-        // The blur's reach in texels, the blur width through
-        // the cascade's projection (1 / radius) times its tile, rounded.
-        let level = ((tile as f32 * blur / radius + 0.5) as u32).clamp(1, EVSM_H_WEIGHTS.len() as u32);
-        Cascade { centre, radius, test_radius: radius - blur, level, tile, origin: origins[i], right, up, travel }
+        // The blur's reach in texels: 0 at softness == 0 (no blur pass),
+        // continuous fractional radius in (0, 1), and discrete table levels 1..=24 above.
+        let blur_texels = if blur <= 0.0 {
+            0.0
+        } else {
+            (tile as f32 * blur / radius).min(EVSM_H_WEIGHTS.len() as f32)
+        };
+        let level = if blur_texels <= 0.0 {
+            0
+        } else {
+            ((blur_texels + 0.5) as u32).min(EVSM_H_WEIGHTS.len() as u32)
+        };
+        Cascade {
+            centre,
+            radius,
+            test_radius: radius - blur,
+            level,
+            blur_texels,
+            softness,
+            tile,
+            origin: origins[i],
+            right,
+            up,
+            travel,
+        }
     })
 }
 
 impl Cascade {
-    /// Keep stationary receivers on the same shadow texels as the camera
-    /// moves. Only the near cascade follows the camera continuously.
-    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
-        let step = 2.0 * self.radius as f64 / (self.tile / atlas_scale.max(1)).max(1) as f64;
-        if !step.is_finite() || step <= 0.0 { return; }
+    /// Scales the tile resolution down by `divisor` while keeping the blur
+    /// radius consistent in world studs.
+    pub fn scale_tile(&mut self, divisor: u32) {
+        let d = divisor.max(1);
+        if d <= 1 {
+            return;
+        }
+        self.tile = (self.tile / d).max(1);
+        self.blur_texels /= d as f32;
+        self.level = if self.blur_texels <= 0.0 {
+            0
+        } else {
+            ((self.blur_texels + 0.5) as u32).min(EVSM_H_WEIGHTS.len() as u32)
+        };
+    }
+
+    /// Keep stationary receivers on the same shadow texels (and depth grid) as
+    /// the camera moves. Only the near cascade follows the camera continuously;
+    /// cascades 1..3 already snap all three light-space axes in `cascades()`.
+    pub fn stabilize_for_side(&mut self, side: u32) {
+        let step = 2.0 * self.radius as f64 / side.max(1) as f64;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
         let centre = self.centre.as_dvec3();
         let correction = |axis: Vec3| {
             let a = axis.as_dvec3();
             let offset = centre.dot(a);
             a * ((offset / step).round() * step - offset)
         };
-        self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
+        self.centre = (centre + correction(self.right) + correction(self.up) + correction(self.travel)).as_vec3();
+    }
+
+    /// Keep stationary receivers on the same shadow texels as the camera
+    /// moves. Only the near cascade follows the camera continuously.
+    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
+        self.stabilize_for_side((self.tile / atlas_scale.max(1)).max(1));
     }
 
     fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
@@ -261,6 +359,34 @@ pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4
     )
 }
 
+// GLES 3.2 §8.17: a depth texture without comparison requires nearest
+// filtering. A samplerless texelFetch leaves GL's default filters in effect,
+// so an incomplete texture can return zero for every caster (even clear sky).
+// Sample texel centres in the full depth texture, not the smaller active tile.
+pub(crate) fn blur_shader(gl: bool) -> String {
+    let read = if gl {
+        r#"
+@group(0) @binding(1) var depth_tex: texture_2d<f32>;
+@group(0) @binding(2) var depth_sampler: sampler;
+fn read_depth(px: vec2<i32>) -> f32 {
+    let uv = (vec2<f32>(px) + 0.5) / vec2<f32>(textureDimensions(depth_tex));
+    return textureSampleLevel(depth_tex, depth_sampler, uv, 0.0).x;
+}
+"#
+    } else {
+        r#"
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+fn read_depth(px: vec2<i32>) -> f32 {
+    return textureLoad(depth_tex, px, 0);
+}
+"#
+    };
+    format!(
+        "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{read}{BLUR_WGSL}",
+        mech::EVSM_POS_EXP, mech::EVSM_NEG_EXP
+    )
+}
+
 const BLUR_WGSL: &str = r#"
 struct SunPass {
     vp: mat4x4<f32>,
@@ -271,7 +397,6 @@ struct SunPass {
     centre: vec4<f32>,          // the cascade's sphere centre (grass sink)
 };
 @group(0) @binding(0) var<uniform> u: SunPass;
-@group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(1) @binding(0) var moments_tex: texture_2d<f32>;
 @group(1) @binding(1) var moments_sampler: sampler;
 
@@ -282,10 +407,17 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
-    let z = 2.0 * textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0) - 1.0;
+    let z = 2.0 * read_depth(clamp(px, vec2<i32>(0), vec2<i32>(hi))) - 1.0;
     let ep = exp(EVSM_POS_EXP * z);
     let en = -exp(-EVSM_NEG_EXP * z);
     return vec4<f32>(ep, ep * ep, en, en * en);
+}
+
+// Direct depth-to-EVSM conversion straight into the atlas tile (no blur when ShadowSoftness == 0).
+@fragment
+fn fs_direct(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(floor(p.xy - u.rect.zw));
+    return moments(px);
 }
 
 // ShadowEvsmHBlurDFS_N: depth to moments, blurred across.
@@ -343,10 +475,27 @@ struct Drawn {
     scene: u64,
 }
 
+struct SunBlurTemp {
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    v_bg: wgpu::BindGroup,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+impl Drop for SunBlurTemp {
+    fn drop(&mut self) {
+        self.tex.destroy();
+    }
+}
+
 /// The atlas, its passes and which tiles are current.
 pub struct SunShadows {
     pub atlas_view: wgpu::TextureView,
-    temp_view: wgpu::TextureView,
+    /// Intermediate blur target (`side x side` `Rgba16Float`), allocated lazily
+    /// on the first cascade that actually blurs (`ShadowSoftness > 0`).
+    temp: Option<SunBlurTemp>,
+    temp_side: u32,
     /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
     /// WebGL2 / RFP contexts capped at 2048): atlas `[3200, 2048]` and tiles
     /// `[384, 768, 1024, 2048]` divide cleanly by 2 or 4 while keeping
@@ -357,8 +506,11 @@ pub struct SunShadows {
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
     h_layout: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     h_bg: wgpu::BindGroup,
-    v_bg: wgpu::BindGroup,
+    v_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    direct_pipe: wgpu::RenderPipeline,
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
@@ -370,10 +522,12 @@ pub struct SunShadows {
 
 impl SunShadows {
     /// `depth`: the square depth map the cascades are drawn into one at a
-    /// time (at least the largest scaled tile across).
-    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView) -> Self {
+    /// time (at least the largest scaled tile across); `depth_side` is its
+    /// texel dimension so OOM-reduced depth maps stay in bounds.
+    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView, depth_side: u32) -> Self {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let max_atlas = mech::SUN_SHADOW_ATLAS[0].max(mech::SUN_SHADOW_ATLAS[1]);
+        let max_tile = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
         let mut scale = if max_atlas <= max_dim {
             1
         } else if max_atlas / 2 <= max_dim {
@@ -381,6 +535,9 @@ impl SunShadows {
         } else {
             4
         };
+        while (max_tile / scale).max(1) > depth_side.max(1) && scale < max_tile {
+            scale = scale.saturating_mul(2);
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if rustudio_core::rustudio_settings::mobile_ui() {
@@ -393,30 +550,50 @@ impl SunShadows {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~86 MB) on mobile unified memory.
-            scale = scale.max(2);
+            // 1/16th VRAM (~5 MB) on 2 GB ultra-low-RAM iOS devices (matching
+            // mobile WebGL2), 1/4th VRAM (~20 MB) on other mobile devices.
+            scale = scale.max(mobile_sun_shadow_scale(rustudio_core::platform::ios_is_ultra_low_ram()));
         }
-        let tex = |label: &str, [w, h]: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: ATLAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+        let make_tex = |label: &str, [w, h]: [u32; 2]| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ATLAS_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         };
-        let side = (mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1) / scale).max(1);
-        let atlas_size = [
-            (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
-            (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
-        ];
-        let atlas_view = tex("sun shadow atlas", atlas_size);
-        let temp_view = tex("sun shadow blur", [side, side]);
+        let (atlas_view, temp_side) = loop {
+            let side = (max_tile / scale).max(1);
+            let atlas_size = [
+                (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
+                (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
+            ];
+            let can_shrink = side > 1 || atlas_size[0] > 1 || atlas_size[1] > 1;
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let atlas_tex = make_tex("sun shadow atlas", atlas_size);
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("sun shadow atlas", &err.to_string());
+                if can_shrink {
+                    scale = scale.saturating_mul(2);
+                    continue;
+                }
+            } else if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "sun shadow atlas allocation failed (scale={scale}): {err}");
+                if can_shrink {
+                    scale = scale.saturating_mul(2);
+                    continue;
+                }
+            }
+            break (atlas_tex.create_view(&Default::default()), side);
+        };
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
             size: CASCADES as u64 * PASS_STRIDE,
@@ -433,14 +610,6 @@ impl SunShadows {
             },
             count: None,
         };
-        let pass_binding = wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &pass_buf,
-                offset: 0,
-                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
-            }),
-        };
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow pass"),
             entries: &[pass_entry],
@@ -448,29 +617,31 @@ impl SunShadows {
         let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sun shadow pass"),
             layout: &pass_layout,
-            entries: &[pass_binding.clone()],
+            entries: &[Self::pass_binding(&pass_buf)],
+        });
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut h_entries = vec![
+            pass_entry,
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ];
+        let depth_sampler = gl.then(|| {
+            h_entries.push(crate::gpu_caps::depth_sampler_layout_entry(2));
+            crate::gpu_caps::depth_nearest_sampler(device)
         });
         let h_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur across"),
-            entries: &[
-                pass_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &h_entries,
         });
-        let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur across"),
-            layout: &h_layout,
-            entries: &[pass_binding, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) }],
-        });
+        let h_bg = Self::depth_group(device, &h_layout, &pass_buf, depth, depth_sampler.as_ref());
         let v_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun shadow blur down"),
             entries: &[
@@ -498,23 +669,10 @@ impl SunShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur down"),
-            layout: &v_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&temp_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
-                crate::gpu_caps::shader_for(device, &format!(
-                    "const EVSM_POS_EXP: f32 = {:?};\nconst EVSM_NEG_EXP: f32 = {:?};\n{BLUR_WGSL}",
-                    mech::EVSM_POS_EXP,
-                    mech::EVSM_NEG_EXP
-                ))
-                .into(),
+                crate::gpu_caps::shader_for(device, &blur_shader(gl)).into(),
             ),
         });
         let pipe = |label: &str, entry: &str, layouts: &[Option<&wgpu::BindGroupLayout>]| {
@@ -545,18 +703,23 @@ impl SunShadows {
                 cache: crate::pipeline_cache::current(),
             })
         };
+        let direct_pipe = pipe("sun shadow direct evsm", "fs_direct", &[Some(&h_layout)]);
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
         SunShadows {
             atlas_view,
-            temp_view,
+            temp: None,
+            temp_side,
             scale,
             pass_buf,
             pass_layout,
             pass_bg,
             h_layout,
+            depth_sampler,
             h_bg,
-            v_bg,
+            v_layout,
+            sampler,
+            direct_pipe,
             h_pipe,
             v_pipe,
             drawn: [None; CASCADES],
@@ -567,17 +730,72 @@ impl SunShadows {
         }
     }
 
+    /// Lazily allocates the intermediate blur texture only when a cascade
+    /// actually needs EVSM blurring (`ShadowSoftness > 0`).
+    fn ensure_temp(&mut self, device: &wgpu::Device) -> bool {
+        if self.temp.is_some() {
+            return true;
+        }
+        if crate::gpu_health::oom_seen() {
+            return false;
+        }
+        let side = self.temp_side.max(1);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow blur"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ATLAS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur down"),
+            layout: &self.v_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("sun shadow blur", &err.to_string());
+            return false;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "sun shadow blur allocation failed ({side}x{side}): {err}");
+            return false;
+        }
+        self.temp = Some(SunBlurTemp { tex, view, v_bg });
+        true
+    }
+
+    /// Releases the intermediate blur target (e.g. when switching places).
+    pub fn release_temp(&mut self) {
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if let Some(old) = self.temp.take() {
+            old.tex.destroy();
+            return;
+        }
+        self.temp = None;
+    }
+
     /// Scaled square tile size in texels for cascade `tile`.
     pub fn tile_side(&self, tile: u32) -> u32 {
         (tile / self.scale).max(1)
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
-    /// always; the others when they moved or the scene changed (`scene`
-    /// counts changes of what stands still). With moving casters
+    /// always; the others when they moved or the scene changed (`scenes[i]`
+    /// counts changes of what stands still for cascade `i`). With moving casters
     /// (`moving`) they also come round in turn: one of them a frame,
     /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
-    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scenes: &[u64; CASCADES], moving: bool) -> [bool; CASCADES] {
         let tiles = cascades.map(|c| c.tile);
         if self.last_tiles != Some(tiles) {
             self.last_tiles = Some(tiles);
@@ -593,7 +811,7 @@ impl SunShadows {
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
-            let now = Drawn { cascade: cascades[i], scene };
+            let now = Drawn { cascade: cascades[i], scene: scenes[i] };
             let moved_or_edited = self.drawn[i] != Some(now);
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
@@ -667,10 +885,10 @@ impl SunShadows {
 
     /// Uploads the passes' constants; before any of them is encoded.
     pub fn upload(&self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
-        let mut data = vec![0u8; (CASCADES as u64 * PASS_STRIDE) as usize];
+        let mut data = [0u8; CASCADES * PASS_STRIDE as usize];
         for (i, c) in cascades.iter().enumerate() {
-            let scaled_level = ((c.level + self.scale / 2) / self.scale).max(1);
-            let k = (scaled_level as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+            let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
+            let (hw, vw, vo) = evsm_kernel_weights(scaled_blur);
             let tile = self.tile_side(c.tile);
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
@@ -679,11 +897,11 @@ impl SunShadows {
                 rect: [tile as f32, 0.0, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
-                vo: EVSM_V_OFFSETS[k],
+                vo,
                 centre: c.centre.extend(0.0).to_array(),
             };
-            raw.hw[..9].copy_from_slice(&EVSM_H_WEIGHTS[k]);
-            raw.vw[..5].copy_from_slice(&EVSM_V_WEIGHTS[k]);
+            raw.hw[..9].copy_from_slice(&hw);
+            raw.vw[..5].copy_from_slice(&vw);
             let o = i * PASS_STRIDE as usize;
             data[o..o + std::mem::size_of::<PassRaw>()].copy_from_slice(bytemuck::bytes_of(&raw));
         }
@@ -698,36 +916,52 @@ impl SunShadows {
     /// Creates a horizontal-blur bind group reading an alternate depth map
     /// (such as a `SunCache` slot's exact-sized `side x side` depth texture).
     pub fn bind_depth(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        Self::depth_group(device, &self.h_layout, &self.pass_buf, depth, self.depth_sampler.as_ref())
+    }
+
+    fn pass_binding(pass_buf: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: pass_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
+            }),
+        }
+    }
+
+    fn depth_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        pass_buf: &wgpu::Buffer,
+        depth: &wgpu::TextureView,
+        sampler: Option<&wgpu::Sampler>,
+    ) -> wgpu::BindGroup {
+        let mut entries = vec![
+            Self::pass_binding(pass_buf),
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        if let Some(sampler) = sampler {
+            entries.push(wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) });
+        }
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur across (cached)"),
-            layout: &self.h_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.pass_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
-            ],
+            label: Some("sun shadow blur across"),
+            layout,
+            entries: &entries,
         })
     }
 
     /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
     /// in its atlas tile.
-    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
-        self.blur_from(encoder, c, i, None);
+    pub fn blur(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_from(device, encoder, c, i, None);
     }
 
     /// Like [`Self::blur`], reading `depth_bg` (from [`Self::bind_depth`]) when
     /// provided instead of the shared depth map.
     pub fn blur_from(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         c: &Cascade,
         i: usize,
@@ -753,8 +987,21 @@ impl SunShadows {
                 multiview_mask: None,
             })
         }
+        let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
+        if scaled_blur <= 1e-4 || !self.ensure_temp(device) {
+            // Sharp shadows (ShadowSoftness == 0) or OOM fallback: write unblurred
+            // EVSM moments directly into the atlas tile in one pass without temp_tex.
+            let mut pass = begin(encoder, &self.atlas_view);
+            pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
+            pass.set_scissor_rect(ox, oy, tile, tile);
+            pass.set_pipeline(&self.direct_pipe);
+            pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
+            pass.draw(0..3, 0..1);
+            return;
+        }
+        let Some(temp) = self.temp.as_ref() else { return };
         {
-            let mut pass = begin(encoder, &self.temp_view);
+            let mut pass = begin(encoder, &temp.view);
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, tile, tile);
             pass.set_pipeline(&self.h_pipe);
@@ -766,9 +1013,17 @@ impl SunShadows {
         pass.set_scissor_rect(ox, oy, tile, tile);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
-        pass.set_bind_group(1, &self.v_bg, &[]);
+        pass.set_bind_group(1, &temp.v_bg, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// Downscale divisor applied to the sun-shadow EVSM atlas on mobile devices.
+/// 2 GB ultra-low-RAM iOS devices use `4` (~5 MiB, matching mobile WebGL2);
+/// other mobile devices use `2` (~20 MiB).
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+fn mobile_sun_shadow_scale(ultra_low_ram_ios: bool) -> u32 {
+    if ultra_low_ram_ios { 4 } else { 2 }
 }
 
 #[cfg(test)]
@@ -838,6 +1093,35 @@ mod tests {
     }
 
     #[test]
+    fn near_cascade_texels_stay_locked_during_camera_motion_and_rotation() {
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882).normalize();
+        let receiver = Vec3::new(3.7, 0.0, -8.2);
+        let side = mech::SUN_CASCADE_TILES[0];
+        let mut base = cascades(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Z, [1.2, 0.7], sun, 0.0)[0];
+        base.stabilize_for_side(side);
+        let base_uv = base.local_rel().project_point3(receiver - base.centre);
+        let base_px = [base_uv.x * side as f32, base_uv.y * side as f32];
+
+        for step_idx in 1..40 {
+            let t = step_idx as f32 * 0.03;
+            let cam = Vec3::new(t * 2.3, 5.0 + (t * 1.7).sin() * 0.4, -t * 1.9);
+            let yaw = t * 0.6;
+            let pitch = -0.35 + (t * 0.8).sin() * 0.15;
+            let forward = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()).normalize();
+            let mut c = cascades(cam, forward, [1.2, 0.7], sun, 0.0)[0];
+            c.stabilize_for_side(side);
+            let uv = c.local_rel().project_point3(receiver - c.centre);
+            let px = [uv.x * side as f32, uv.y * side as f32];
+            let dx = px[0] - base_px[0];
+            let dy = px[1] - base_px[1];
+            assert!(
+                (dx - dx.round()).abs() < 1e-3 && (dy - dy.round()).abs() < 1e-3,
+                "step {step_idx}: sub-texel drift dx={dx} dy={dy}"
+            );
+        }
+    }
+
+    #[test]
     fn cascade_relative_projection_stays_exact_at_one_million_studs() {
         let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882).normalize();
         let cam = Vec3::new(1_000_000.0, 100.0, -1_000_000.0);
@@ -850,5 +1134,60 @@ mod tests {
         let uv = rel_m.project_point3(p_rel);
         let want_u = 0.5 + 5.0 * 0.5 / c[0].radius;
         assert!((uv.x - want_u).abs() < 1e-6, "UV error at 1M studs: got {}, want {want_u}", uv.x);
+    }
+
+    #[test]
+    fn mobile_sun_shadow_scale_compacts_ultra_low_ram_ios() {
+        assert_eq!(mobile_sun_shadow_scale(false), 2);
+        assert_eq!(mobile_sun_shadow_scale(true), 4);
+    }
+
+    #[test]
+    fn sharp_shadow_softness_skips_blur_and_scales_smoothly() {
+        let ty = 35f32.to_radians().tan();
+        let tx = (1.13571f32 * 1.13571 - ty * ty).sqrt();
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882);
+        let cam = Vec3::new(40.0, 150.0, 300.0);
+        let fwd = Vec3::new(0.9, -0.3, 0.1).normalize();
+
+        // ShadowSoftness == 0.0 must produce zero blur across every cascade.
+        let c0 = cascades(cam, fwd, [tx, ty], sun, 0.0);
+        for (i, c) in c0.iter().enumerate() {
+            assert_eq!(c.level, 0, "cascade {i} level at softness 0");
+            assert_eq!(c.blur_texels, 0.0, "cascade {i} blur_texels at softness 0");
+            assert_eq!(c.test_radius, c.radius, "cascade {i} test_radius at softness 0");
+        }
+
+        // ShadowSoftness == 0.02 must scale smoothly below level 1 instead of
+        // clamping every cascade to a 3x3 blur.
+        let c02 = cascades(cam, fwd, [tx, ty], sun, 0.02);
+        assert!(c02[0].blur_texels > 0.0 && c02[0].blur_texels < 1.0, "c0={}", c02[0].blur_texels);
+        assert!(c02[0].blur_texels > c02[2].blur_texels && c02[2].blur_texels > c02[3].blur_texels);
+
+        // Scaling tiles down must scale blur_texels proportionally so world blur stays consistent.
+        let mut half = cascades(cam, fwd, [tx, ty], sun, 0.2)[0];
+        let full_blur = half.blur_texels;
+        let full_tile = half.tile;
+        half.scale_tile(2);
+        assert_eq!(half.tile, full_tile / 2);
+        assert!((half.blur_texels - full_blur * 0.5).abs() < 1e-5);
+        assert!(half.level < 7);
+    }
+
+    #[test]
+    fn evsm_kernel_weights_sum_to_one_across_radii() {
+        for r in [0.0f32, 0.01, 0.25, 0.5, 0.9, 1.0, 3.0, 7.0, 24.0] {
+            let (hw, vw, _) = evsm_kernel_weights(r);
+            let h_sum = hw[0] + 2.0 * hw[1..].iter().sum::<f32>();
+            let v_sum = vw[0] + 2.0 * vw[1..].iter().sum::<f32>();
+            assert!((h_sum - 1.0).abs() < 1e-5, "r={r}: h_sum={h_sum}");
+            assert!((v_sum - 1.0).abs() < 1e-5, "r={r}: v_sum={v_sum}");
+            if r == 0.0 {
+                assert_eq!(hw[0], 1.0);
+                assert_eq!(hw[1], 0.0);
+                assert_eq!(vw[0], 1.0);
+                assert_eq!(vw[1], 0.0);
+            }
+        }
     }
 }

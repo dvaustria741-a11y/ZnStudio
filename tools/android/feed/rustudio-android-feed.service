@@ -1,0 +1,16 @@
+[Unit]
+Description=Verify stable Rustudio Android releases and update the public manifest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=rustudio
+ExecStart=/usr/bin/python3 -I /usr/local/lib/rustudio/android-feed.py /opt/rustudio-web/android/latest.json
+TimeoutStartSec=15min
+Nice=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/rustudio-web/android

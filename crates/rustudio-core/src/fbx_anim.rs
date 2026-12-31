@@ -10,7 +10,7 @@
 //!   an AnimationStack: "Import failed").
 //! - The take: the file's first AnimationStack. Its time range is the
 //!   Takes entry of the stack's name (LocalTime) when there is one, else the
-//!   stack's LocalStart / LocalStop (GlobalSettings TimeSpan is not used).
+//!  stack's LocalStart / LocalStop (GlobalSettings TimeSpan is not ).
 //! - Frames: the TimeMode's rate (TimeMode 6: 30 fps, 11: 24, 9: 29.97;
 //!   14, custom: CustomFrameRate, 12.5 when it is below 1 or missing);
 //!   `round(length / period) + 1` frames with the period a float (7.5 fps

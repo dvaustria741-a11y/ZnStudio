@@ -368,7 +368,7 @@ impl Inst {
                 }
                 vec![c]
             }
-            // I.15: BodyPosition's creator → Studio (LinearSpring, 3 rows)
+            // I.15: BodyPosition's creator (LinearSpring, 3 rows)
             Class::BodyPosition { .. } => vec![Conn::new(Kind::LinearSpring(d::LinearSpring { part: Vec3::ZERO, target: Vec3::ZERO, max_force: Vec3::ZERO, k: 0.0, d: 0.0 }), key(next))],
             // I.13 (constructor): the Line , Plane , Vector wrappers'
             // Single / Double / Triple-axis connectors
@@ -618,7 +618,7 @@ impl Inst {
                         s.max_torque = clamp_f(g.servo_max_torque); // slot 11 Studio →
                     }
                     if let Kind::Cone(c) = &mut self.conns[8].kind {
-                        // slot 8: = Rot(ax, rad((U+L)/2))·perp, α () = rad|U−L|·0.5
+                        // slot 8: = Rot(ax, rad((U+L)/2))·perp, α = rad|U−L|·0.5
                         c.axis_a = Quat::from_axis_angle(ax, rad((g.upper + g.lower) * 0.5)) * perp;
                         c.axis_b = bperp;
                         c.alpha = rad((g.upper - g.lower).abs()) * 0.5;
@@ -916,7 +916,7 @@ impl Inst {
                     m.p_b = b.pos;
                 }
                 if let Kind::DoubleLinVel(m) = &mut self.conns[1].kind {
-                    // [J3] the Plane wrapper (), JOINT I.13 [J3]:
+                    // [J3] the Plane wrapper , JOINT I.13 [J3]:
                     // ForceLimitMode / MaxForce / MaxPlanarAxesForce (Studio / ec620 / ec630):
                     // Magnitude → = = clampF(MaxForce), bit 1 set; PerAxis →
                     // clampF(MaxPlanarAxesForce.x / .y), bit 1 clear. ForceLimitsEnabled → bit 0
@@ -1344,7 +1344,7 @@ impl Inst {
                 ((p0 - p1).length() - *winch_target).abs() > LIN
             }
             // Legacy movers, edge = mover; `a` = the part's frame in its body.
-            // BodyGyro Studio: MaxTorque (), P (); u = R_partᵀ·(goal Y),
+            // BodyGyro Studio: MaxTorque , P ; u = R_partᵀ·(goal Y),
             // θ1 = atan2(√(ux² + uz²), uy); then v = R_partᵀ·(−goal Z), θ2 = atan2(√(vx² + vy²), −vz).
             Class::BodyGyro { cframe, max_torque, p, .. } => {
                 if max_torque.length_squared() < EPS2 || *p < EPS {
@@ -1358,7 +1358,7 @@ impl Inst {
                 let v = r.transpose() * -cframe.z_axis;
                 deg(Vec3::new(v.x, v.y, 0.0).length().atan2(-v.z)).abs() > DEG
             }
-            // BodyPosition Studio: MaxForce (), P (); |p_part − Position|² > 1e-4.
+            // BodyPosition Studio: MaxForce , P ; |p_part − Position|² > 1e-4.
             Class::BodyPosition { position, max_force, p, .. } => {
                 if max_force.length_squared() < EPS2 || *p < EPS {
                     return false;

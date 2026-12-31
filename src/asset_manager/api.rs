@@ -1,11 +1,21 @@
 //! Web API helpers for the Asset Manager: universe places, user/group
 //! inventories and creations, single-asset lookup, and file upload.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
+use rustc_hash::FxHashSet;
 use rustudio_account::cloud::{AssetUploadRequest, CloudApi, CloudPlace, Endpoints, UploadedAsset};
 use rustudio_account::session::Session;
+
+#[cfg(not(target_arch = "wasm32"))]
+const INVENTORY_CONCURRENCY: usize = 4;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,14 +56,14 @@ pub async fn fetch_places_async(
 
 /// Creates a new sub-place inside `universe_id` and sets its name.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn create_place(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
+pub fn create_place(session: &Session, universe_id: u64, name: &str) -> Result<(u64, Option<String>), String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
     api.create_place(universe_id, name).map_err(|e| e.0)
 }
 
 /// Creates a new sub-place inside `universe_id` and sets its name (browser async).
 #[cfg(target_arch = "wasm32")]
-pub async fn create_place_async(session: &Session, universe_id: u64, name: &str) -> Result<u64, String> {
+pub async fn create_place_async(session: &Session, universe_id: u64, name: &str) -> Result<(u64, Option<String>), String> {
     let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
     api.create_place_async(universe_id, name).await.map_err(|e| e.0)
 }
@@ -73,39 +83,81 @@ pub async fn rename_place_async(session: &Session, place_id: u64, name: &str) ->
 }
 
 /// Fetches the first page of a user's or group's creations + inventory across
-/// the core Asset Manager asset kinds.
+/// the core Asset Manager asset kinds in parallel (up to 4 concurrent requests).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_inventory_first_page(
     h: &dyn Http,
     group_id: Option<u64>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursors = HashMap::new();
-    let mut first_err: Option<Failure> = None;
-
+    let mut tasks = Vec::new();
     for &kind in &AssetKind::INVENTORY_KINDS {
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
         for is_creation in [true, false] {
-            if cancel() {
-                return (items, cursors, Some(Failure::Cancelled));
-            }
-            let source = if is_creation {
-                Source::Creations { group: group_id }
-            } else {
-                Source::Inventory { group: group_id }
-            };
-            let req = ListReq {
-                source,
-                kind: tb_kind,
-                query: String::new(),
-                category_path: None,
-                sub_type: None,
-                filters: Filters::default(),
-            };
-            match tb_api::fetch_page(h, &req, None, cancel) {
-                Ok(page) => {
+            tasks.push((tasks.len(), kind, tb_kind, is_creation));
+        }
+    }
+    let total = tasks.len();
+    let queue = Mutex::new(VecDeque::from(tasks));
+    let results: Mutex<Vec<Option<Result<crate::toolbox::model::Page, Failure>>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let signed_out = AtomicBool::new(false);
+    let workers = INVENTORY_CONCURRENCY.min(total.max(1));
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let results = &results;
+            let signed_out = &signed_out;
+            s.spawn(move || {
+                let stop = || cancel.load(Ordering::Relaxed) || signed_out.load(Ordering::Relaxed);
+                loop {
+                    if stop() {
+                        break;
+                    }
+                    let task = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((slot, _kind, tb_kind, is_creation)) = task else { break };
+                    let source = if is_creation {
+                        Source::Creations { group: group_id }
+                    } else {
+                        Source::Inventory { group: group_id }
+                    };
+                    let req = ListReq {
+                        source,
+                        kind: tb_kind,
+                        query: String::new(),
+                        category_path: None,
+                        sub_type: None,
+                        filters: Filters::default(),
+                    };
+                    let res = tb_api::fetch_page(h, &req, None, &stop);
+                    if matches!(res, Err(Failure::SignedOut)) {
+                        signed_out.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard[slot] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut items = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut cursors = HashMap::new();
+    let mut first_err: Option<Failure> = None;
+
+    let mut slot = 0usize;
+    let mut settled = results.into_inner().unwrap_or_default();
+    for &kind in &AssetKind::INVENTORY_KINDS {
+        if kind.to_toolbox_kind().is_none() {
+            continue;
+        }
+        for is_creation in [true, false] {
+            let res = settled.get_mut(slot).and_then(Option::take);
+            slot += 1;
+            match res {
+                Some(Ok(page)) => {
                     cursors.insert((kind, is_creation), page.next);
                     for a in &page.assets {
                         if seen.insert(a.id) {
@@ -113,17 +165,31 @@ pub fn fetch_inventory_first_page(
                         }
                     }
                 }
-                Err(Failure::SignedOut) => return (items, cursors, Some(Failure::SignedOut)),
-                Err(Failure::Cancelled) => return (items, cursors, Some(Failure::Cancelled)),
-                Err(e) => {
+                Some(Err(Failure::SignedOut)) => return (items, cursors, Some(Failure::SignedOut)),
+                Some(Err(Failure::Cancelled)) => {
+                    if signed_out.load(Ordering::Relaxed) {
+                        return (items, cursors, Some(Failure::SignedOut));
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return (items, cursors, Some(Failure::Cancelled));
+                    }
+                }
+                Some(Err(e)) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
+                None => {}
             }
         }
     }
 
+    if signed_out.load(Ordering::Relaxed) {
+        return (items, cursors, Some(Failure::SignedOut));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return (items, cursors, Some(Failure::Cancelled));
+    }
     let err = if items.is_empty() { first_err } else { None };
     (items, cursors, err)
 }
@@ -137,7 +203,7 @@ pub async fn fetch_inventory_first_page_async(
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
     use std::sync::atomic::Ordering;
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut cursors = HashMap::new();
     let mut first_err: Option<Failure> = None;
 
@@ -190,33 +256,64 @@ pub fn fetch_inventory_next_page(
     h: &dyn Http,
     group_id: Option<u64>,
     prev_cursors: &HashMap<(AssetKind, bool), Option<String>>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut next_cursors = prev_cursors.clone();
-    let mut first_err = None;
-
+    let mut tasks = Vec::new();
     for (&(kind, is_creation), cursor) in prev_cursors {
         let Some(cur) = cursor.as_deref() else { continue };
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        if cancel() {
-            return (items, next_cursors, Some(Failure::Cancelled));
-        }
-        let source = if is_creation {
-            Source::Creations { group: group_id }
-        } else {
-            Source::Inventory { group: group_id }
-        };
-        let req = ListReq {
-            source,
-            kind: tb_kind,
-            query: String::new(),
-            category_path: None,
-            sub_type: None,
-            filters: Filters::default(),
-        };
-        match tb_api::fetch_page(h, &req, Some(cur), cancel) {
+        tasks.push((tasks.len(), kind, tb_kind, is_creation, cur.to_string()));
+    }
+    let total = tasks.len();
+    let queue = Mutex::new(VecDeque::from(tasks));
+    let results: Mutex<Vec<Option<(AssetKind, bool, Result<crate::toolbox::model::Page, Failure>)>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let workers = INVENTORY_CONCURRENCY.min(total.max(1));
+
+    if total > 0 {
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let queue = &queue;
+                let results = &results;
+                s.spawn(move || {
+                    let stop = || cancel.load(Ordering::Relaxed);
+                    loop {
+                        if stop() {
+                            break;
+                        }
+                        let task = queue.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some((slot, kind, tb_kind, is_creation, cur)) = task else { break };
+                        let source = if is_creation {
+                            Source::Creations { group: group_id }
+                        } else {
+                            Source::Inventory { group: group_id }
+                        };
+                        let req = ListReq {
+                            source,
+                            kind: tb_kind,
+                            query: String::new(),
+                            category_path: None,
+                            sub_type: None,
+                            filters: Filters::default(),
+                        };
+                        let res = tb_api::fetch_page(h, &req, Some(&cur), &stop);
+                        if let Ok(mut guard) = results.lock() {
+                            guard[slot] = Some((kind, is_creation, res));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut items = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut next_cursors = prev_cursors.clone();
+    let mut first_err = None;
+
+    for entry in results.into_inner().unwrap_or_default().into_iter().flatten() {
+        let (kind, is_creation, res) = entry;
+        match res {
             Ok(page) => {
                 next_cursors.insert((kind, is_creation), page.next);
                 for a in &page.assets {
@@ -225,6 +322,7 @@ pub fn fetch_inventory_next_page(
                     }
                 }
             }
+            Err(Failure::Cancelled) => return (items, next_cursors, Some(Failure::Cancelled)),
             Err(e) => {
                 next_cursors.insert((kind, is_creation), None);
                 if first_err.is_none() {
@@ -234,6 +332,9 @@ pub fn fetch_inventory_next_page(
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return (items, next_cursors, Some(Failure::Cancelled));
+    }
     let err = if items.is_empty() { first_err } else { None };
     (items, next_cursors, err)
 }
@@ -248,7 +349,7 @@ pub async fn fetch_inventory_next_page_async(
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
     use std::sync::atomic::Ordering;
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut next_cursors = prev_cursors.clone();
     let mut first_err = None;
 
@@ -326,7 +427,8 @@ fn classify_extension(ext: &str) -> Option<(&'static str, AssetKind, &'static st
         "flac" => Some(("Audio", AssetKind::Audio, "audio/flac")),
         "rbxm" | "rbxmx" => Some(("Model", AssetKind::Model, "model/x-rbxm")),
         "fbx" => Some(("Model", AssetKind::MeshPart, "model/fbx")),
-        "obj" => Some(("Model", AssetKind::MeshPart, "model/obj")),
+        // The GLB importer returns the Model ID, not its child mesh ID.
+        "obj" => Some(("Model", AssetKind::Model, "model/obj")),
         "gltf" => Some(("Model", AssetKind::MeshPart, "model/gltf+json")),
         "glb" => Some(("Model", AssetKind::MeshPart, "model/gltf-binary")),
         "zip" => Some(("Model", AssetKind::Model, "application/zip")),
@@ -394,6 +496,8 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
     use rbx_dom_weak::types::Variant;
     let mut ids = Vec::new();
     let mut packs = Vec::new();
+    let mut seen_ids = FxHashSet::default();
+    let mut seen_packs = FxHashSet::default();
     for inst in dom.descendants() {
         for (k, v) in &inst.properties {
             let uri = match v {
@@ -405,11 +509,11 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
             let Some(uri) = uri else { continue };
             let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
             if a.id != 0 {
-                if !ids.contains(&a.id) {
+                if seen_ids.insert(a.id) {
                     ids.push(a.id);
                 }
                 if matches!(k.as_str(), "TexturePack" | "TexturePackContent")
-                    && !packs.contains(&a.id)
+                    && seen_packs.insert(a.id)
                 {
                     packs.push(a.id);
                 }
@@ -417,6 +521,68 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
         }
     }
     (ids, packs)
+}
+
+/// Keep the original file available for local insertion and retries. Only the
+/// upload payload changes when Roblox requires a different format.
+struct ImportUpload<'a> {
+    item: &'a ImportItem,
+    filename: String,
+    mime: &'static str,
+    bytes: Cow<'a, [u8]>,
+}
+
+impl<'a> ImportUpload<'a> {
+    fn prepare(item: &'a ImportItem) -> Result<Self, String> {
+        if item.mime == "application/zip" {
+            return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
+        }
+        let bytes = match item.bytes.as_deref() {
+            Some(bytes) => Cow::Borrowed(bytes),
+            #[cfg(not(target_arch = "wasm32"))]
+            None => Cow::Owned(std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?),
+            #[cfg(target_arch = "wasm32")]
+            None => return Err("File bytes unavailable for browser upload".into()),
+        };
+        let filename = item.path.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+        if item.mime == "model/obj" {
+            if item.asset_type != "Model" {
+                return Err("OBJ files can only be uploaded as Models.".into());
+            }
+            // Roblox rejects raw OBJ. Use the same axis and scale conversion
+            // as Local Assets, without reading or uploading sibling files.
+            let mesh = rustudio_core::mesh::parse_obj(&bytes)?;
+            let glb = crate::mesh_export::local_mesh_pack_glb(&[(&item.display_name, &mesh)])?;
+            return Ok(Self {
+                item,
+                filename: Path::new(filename).with_extension("glb").to_string_lossy().into_owned(),
+                mime: "model/gltf-binary",
+                bytes: Cow::Owned(glb),
+            });
+        }
+        Ok(Self { item, filename: filename.to_owned(), mime: item.mime, bytes })
+    }
+
+    fn request(
+        &self,
+        group_id: Option<u64>,
+        asset_id: Option<u64>,
+        expected_price: Option<u64>,
+        resolve_image_id: bool,
+    ) -> AssetUploadRequest<'_> {
+        AssetUploadRequest {
+            asset_type: self.item.asset_type,
+            display_name: &self.item.display_name,
+            description: &self.item.description,
+            group_id,
+            asset_id,
+            expected_price,
+            filename: &self.filename,
+            mime: self.mime,
+            bytes: &self.bytes,
+            resolve_image_id,
+        }
+    }
 }
 
 /// Upload an import item. Permission grants are separate, explicit operations.
@@ -438,35 +604,10 @@ pub fn upload_import_item_ex(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
-    if item.mime == "application/zip" {
-        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
-    }
-    let owned;
-    let bytes: &[u8] = if let Some(b) = &item.bytes {
-        b.as_slice()
-    } else {
-        owned = std::fs::read(&item.path).map_err(|e| format!("Could not read file: {e}"))?;
-        &owned
-    };
-    let filename = item
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
+    let upload = ImportUpload::prepare(item)?;
+    let request = upload.request(group_id, asset_id, expected_price, resolve_image_id);
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.upload_asset_ex(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
-        group_id,
-        asset_id,
-        expected_price,
-        filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .map_err(|e| e.0)
+    api.upload_asset_ex(&request).map_err(|e| e.0)
 }
 
 /// Uploads one `ImportItem` from browser memory. Permission grants require a separate review.
@@ -487,31 +628,103 @@ pub async fn upload_import_item_ex_async(
     expected_price: Option<u64>,
     resolve_image_id: bool,
 ) -> Result<UploadedAsset, String> {
-    if item.mime == "application/zip" {
-        return Err("ZIP archives can be inserted locally; upload individual assets or a .glb to Roblox.".into());
-    }
-    let bytes = item
-        .bytes
-        .as_deref()
-        .ok_or_else(|| "File bytes unavailable for browser upload".to_string())?;
-    let filename = item
-        .path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
+    let upload = ImportUpload::prepare(item)?;
+    let request = upload.request(group_id, asset_id, expected_price, resolve_image_id);
     let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.upload_asset_ex_async(&AssetUploadRequest {
-        asset_type: item.asset_type,
-        display_name: &item.display_name,
-        description: &item.description,
-        group_id,
-        asset_id,
-        expected_price,
-        filename,
-        mime: item.mime,
-        bytes,
-        resolve_image_id,
-    })
-    .await
-    .map_err(|e| e.0)
+    api.upload_asset_ex_async(&request).await.map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+
+    const OBJ: &[u8] = b"v 0 0 0 1 0 0\nv 2 0 0\nv 0 3 0\nvt 0.25 0.75\nf 1/1 2/1 3/1\n";
+
+    #[test]
+    fn obj_upload_converts_in_memory_geometry_and_preserves_source() {
+        use rustudio_core::asset_import::{import_local_bytes, TargetKind};
+
+        let mut item = classify_import_bytes("prop.v1.OBJ", OBJ.to_vec()).unwrap();
+        item.display_name = "Triangle".into();
+        item.description = "Test model".into();
+        let upload = ImportUpload::prepare(&item).unwrap();
+        let req = upload.request(None, Some(42), Some(0), false);
+        assert_eq!(item.kind, AssetKind::Model);
+        assert_eq!(req.asset_type, "Model");
+        assert_eq!(req.display_name, "Triangle");
+        assert_eq!(req.description, "Test model");
+        assert_eq!(req.asset_id, Some(42));
+        assert_eq!(req.expected_price, Some(0));
+        assert_eq!(req.filename, "prop.v1.glb");
+        assert_eq!(req.mime, "model/gltf-binary");
+        assert_eq!(&req.bytes[..4], b"glTF");
+        let len = u32::from_le_bytes(req.bytes[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&req.bytes[20..20 + len]).unwrap();
+        assert_eq!(json["nodes"][0]["name"], "Triangle");
+        let attrs = &json["meshes"][0]["primitives"][0]["attributes"];
+        for key in ["POSITION", "NORMAL", "TEXCOORD_0", "COLOR_0"] {
+            assert!(attrs[key].is_number(), "missing {key}");
+        }
+        let dom = import_local_bytes(req.filename, req.bytes, None, TargetKind::Workspace).unwrap();
+        assert_eq!(dom.descendants().filter(|i| i.class == "MeshPart").count(), 1);
+        assert_eq!(item.bytes.as_deref(), Some(OBJ));
+    }
+
+    #[test]
+    fn obj_upload_rejects_invalid_faces_before_network_and_leaves_other_formats_alone() {
+        let bad = classify_import_bytes("broken.obj", b"v 0 0 0\nf 1 2 3".to_vec()).unwrap();
+        assert!(matches!(ImportUpload::prepare(&bad), Err(e) if e.contains("obj line 2")));
+        let png = classify_import_bytes("icon.png", vec![1, 2, 3]).unwrap();
+        let upload = ImportUpload::prepare(&png).unwrap();
+        assert!(matches!(upload.bytes, Cow::Borrowed(_)));
+        assert_eq!(upload.filename, "icon.png");
+        assert_eq!(upload.mime, "image/png");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn obj_upload_from_disk_sends_glb_multipart_to_cloud() {
+        use rustudio_account::{mock::{MockReply, MockServer}, Cookie, Profile};
+
+        let path = std::env::temp_dir().join(format!("rustudio-upload-{}.obj", std::process::id()));
+        std::fs::write(&path, OBJ).unwrap();
+        let item = classify_import_file(&path).unwrap();
+        let upload = ImportUpload::prepare(&item);
+        std::fs::remove_file(&path).unwrap();
+        let upload = upload.unwrap();
+        let server = MockServer::start(std::sync::Arc::new(|_| {
+            MockReply::json(200, r#"{"done":true,"response":{"assetId":"800"}}"#)
+        })).unwrap();
+        let session = Session::unchecked(
+            Cookie::new("mock-obj").unwrap(),
+            Profile { id: 17, name: "demo".into(), display_name: "Demo".into() },
+        );
+        let api = CloudApi::new(session, Endpoints::mock(&server.base), None);
+        let result = api.upload_asset_ex(&upload.request(Some(77), None, None, false)).unwrap();
+        assert_eq!(result.asset_id, 800);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let body = String::from_utf8_lossy(&requests[0].body);
+        assert!(body.contains(".glb\"\r\nContent-Type: model/gltf-binary\r\n\r\nglTF"));
+        assert!(!body.contains("model/obj"));
+    }
+
+    #[test]
+    fn extract_dom_asset_ids_deduplicates_linearly() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        for i in 0..20_000 {
+            let id = (i % 500) + 1;
+            let mut b = InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", ContentId::from(format!("rbxassetid://{id}")));
+            if i % 10 == 0 {
+                b = b.with_property("TexturePack", ContentId::from(format!("rbxassetid://{}", 100_000 + ((i / 10) % 50))));
+            }
+            dom.insert(root, b);
+        }
+        let (ids, packs) = extract_dom_asset_ids(&dom);
+        assert_eq!(ids.len(), 550);
+        assert_eq!(packs.len(), 50);
+    }
 }

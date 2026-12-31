@@ -292,6 +292,11 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     } else {
         (Value::Nil, Value::Nil)
     };
+    // The stores' and MessagingService's nesting check (remote_xfer::check_nesting).
+    lua.globals().set(
+        "__rs_nesting",
+        lua.create_function(|_, (v, height): (Value, usize)| crate::runtime::remote_xfer::check_nesting(&v, height))?,
+    )?;
     lua.load(local::SOURCE)
         .set_name("=rustudio.data.local")
         .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode))?;
@@ -514,7 +519,7 @@ shared.__snapshot_done=true
     #[test]
     fn local_writes_and_unpublished_errors() {
         let lua = Lua::new();
-        lua.load("__rs_lua_methods={}; game={PlaceId=0}; function warn(...) end")
+        lua.load("__rs_lua_methods={}; game={PlaceId=0}; function warn(...) end; function __rs_nesting() end")
             .exec()
             .unwrap();
         lua.load(local::SOURCE).call::<()>(false).unwrap();

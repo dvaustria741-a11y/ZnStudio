@@ -1,13 +1,13 @@
 //! Luau + live Roblox DataModel static analysis, hover docs, signature help,
 //! and go-to-definition for the Script Editor.
 //!
-//! Combines Luau's recovering syntax parser (`runtime::check_diagnostics`) with
+//! Combines Luau's recovering syntax parser and native Luau Analysis with
 //! a fast lexical scope + Roblox reflection + live `WeakDom` pass so pasted or
 //! edited scripts immediately catch missing DataModel paths, unknown globals,
 //! unused locals, invalid Enum/API members, unreachable code, and deprecated
 //! calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use rbx_dom_weak::types::Ref;
@@ -37,6 +37,7 @@ pub struct DeclSymbol {
     pub span: Range<usize>,
     pub type_label: String,
     pub params: Option<Vec<String>>,
+    pub return_type: Option<String>,
     pub scope_start: usize,
     pub scope_end: usize,
 }
@@ -87,7 +88,11 @@ enum VarType {
     EnumType(String),
     Library(&'static str),
     Datatype(&'static str),
-    Function { params: Vec<String> },
+    // Value types are distinct from constructor globals like Vector3.new.
+    Annotated(String),
+    Array(Box<VarType>),
+    Record { name: String, fields: std::sync::Arc<HashMap<String, VarType>> },
+    Function { params: Vec<String>, ret: Option<Box<VarType>> },
 }
 
 impl VarType {
@@ -99,7 +104,13 @@ impl VarType {
             VarType::EnumType(e) => format!("Enum.{e}"),
             VarType::Library(l) => format!("library {l}"),
             VarType::Datatype(d) => (*d).to_string(),
-            VarType::Function { params } => format!("({}) -> ()", params.join(", ")),
+            VarType::Annotated(name) => name.clone(),
+            VarType::Record { name, .. } => name.clone(),
+            VarType::Array(element) => format!("{{{}}}", element.label()),
+            VarType::Function { params, ret } => {
+                let result = ret.as_ref().map_or_else(|| "()".into(), |ty| ty.label());
+                format!("({}) -> {result}", params.join(", "))
+            }
         }
     }
 }
@@ -120,7 +131,7 @@ struct LocalBinding {
 
 // ------------------------------------------------------------------ built-in tables
 
-const LUAU_ROBLOX_GLOBALS: &[&str] = &[
+pub(super) const LUAU_ROBLOX_GLOBALS: &[&str] = &[
     // Luau standard functions & libraries
     "assert", "collectgarbage", "coroutine", "debug", "error", "gcinfo",
     "getfenv", "getmetatable", "ipairs", "loadstring", "math", "newproxy",
@@ -308,7 +319,7 @@ fn builtin_signature(name: &str) -> Option<(&'static [&'static str], &'static st
         "debug.traceback" => (&["message: string?", "level: number?"], "string"),
         "pcall" => (&["f: (...any) -> ...any", "...: any"], "(boolean, ...any)"),
         "xpcall" => (&["f: (...any) -> ...any", "err: (any) -> any", "...: any"], "(boolean, ...any)"),
-        "require" => (&["module: ModuleScript | number"], "any"),
+        "require" => (&["module: ModuleScript | string | number"], "any"),
         "print" => (&["...: any"], "()"),
         "warn" => (&["...: any"], "()"),
         "error" => (&["message: any", "level: number?"], "never"),
@@ -495,6 +506,24 @@ fn skip_generic_params(toks: &[STok], src: &str, mut k: usize) -> usize {
     k
 }
 
+/// Skip a call or index including any assertions inside its arguments.
+fn skip_balanced(toks: &[STok], src: &str, mut i: usize, open: &str, close: &str) -> usize {
+    let mut depth = 0;
+    while let Some(t) = toks.get(i) {
+        i += 1;
+        let text = &src[t.range.clone()];
+        if text == open {
+            depth += 1;
+        } else if text == close {
+            depth -= 1;
+            if depth == 0 {
+                break;
+            }
+        }
+    }
+    i
+}
+
 /// Skips a Luau type annotation starting right after `:` until one of `stop_words`
 /// at bracket depth 0 (or a non-continuing newline).
 fn skip_type_annotation_until(toks: &[STok], src: &str, mut k: usize, stop_words: &[&str]) -> usize {
@@ -537,9 +566,8 @@ fn skip_type_annotation_until(toks: &[STok], src: &str, mut k: usize, stop_words
 }
 
 /// Parses a function parameter list `(a: T, b: U)` starting at `k` (after optional `<T>`).
-fn parse_fn_params(toks: &[STok], src: &str, mut k: usize) -> (Vec<String>, Vec<STok>, usize) {
+fn parse_fn_params(toks: &[STok], src: &str, mut k: usize) -> (Vec<usize>, usize) {
     let mut params = Vec::new();
-    let mut param_toks = Vec::new();
     k = skip_generic_params(toks, src, k);
     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == "(") {
         k += 1;
@@ -560,18 +588,229 @@ fn parse_fn_params(toks: &[STok], src: &str, mut k: usize) -> (Vec<String>, Vec<
             } else if ps == ":" && pd == 0 {
                 colon_skip = true;
             } else if !colon_skip && pd == 0 && is_ident(pt, src) {
-                params.push(ps.to_string());
-                param_toks.push(pt.clone());
+                params.push(k);
             }
             k += 1;
         }
     }
-    (params, param_toks, k)
+    (params, k)
+}
+
+/// Resolve the simple annotation forms used by the editor without guessing
+/// a particular member of a union or the result of a generic type function.
+struct Annotations<'a> {
+    src: &'a str,
+    toks: &'a [STok],
+    api: Option<&'a Api>,
+    aliases: HashMap<&'a str, VarType>,
+}
+
+impl<'a> Annotations<'a> {
+    fn text(&self, at: usize) -> Option<&str> {
+        self.toks.get(at).map(|t| &self.src[t.range.clone()])
+    }
+
+    fn resolve(&self, at: usize) -> Option<VarType> {
+        let array = self.text(at) == Some("{") && self.text(at + 2) == Some("}");
+        let name = self.text(at + usize::from(array))?;
+        let mut after = at + if array { 3 } else { 1 };
+        if self.text(after) == Some("?") {
+            after += 1;
+        }
+        if matches!(self.text(after), Some("." | "|" | "&" | "<" | "(")) {
+            return None;
+        }
+        let ty = if let Some(alias) = self.aliases.get(name) {
+            alias.clone()
+        } else if self.api.is_some_and(|db| db.classes.contains_key(name)) {
+            VarType::Instance { class: name.into(), dom_ref: None }
+        } else if is_type_keyword(name) || datatype_members(name).is_some() {
+            VarType::Annotated(name.into())
+        } else {
+            return None;
+        };
+        Some(if array { VarType::Array(Box::new(ty)) } else { ty })
+    }
+
+    fn define_alias(&mut self, name: &'a str, start: usize) {
+        if let Some(ty) = self.resolve(start) {
+            self.aliases.insert(name, ty);
+        } else if self.text(start) == Some("{") {
+            let mut fields = HashMap::new();
+            let mut i = start + 1;
+            while self.text(i + 1) == Some(":") && is_ident(&self.toks[i], self.src) {
+                let field = self.src[self.toks[i].range.clone()].to_string();
+                fields.insert(field, self.resolve(i + 2).unwrap_or(VarType::Unknown));
+                i = skip_type_annotation_until(self.toks, self.src, i + 2, &[",", ";"]);
+                if matches!(self.text(i), Some("," | ";")) {
+                    i += 1;
+                }
+            }
+            if !fields.is_empty()
+                && self.text(i) == Some("}")
+                && !matches!(self.text(i + 1), Some("|" | "&"))
+            {
+                self.aliases.insert(name, VarType::Record { name: name.into(), fields: fields.into() });
+            }
+        }
+    }
+
+    fn apply(&self, at: usize, inferred: VarType) -> VarType {
+        match (self.resolve(at), inferred) {
+            (Some(VarType::Instance { class, .. }), VarType::Instance { dom_ref, .. }) => {
+                VarType::Instance { class, dom_ref }
+            }
+            (Some(ty), _) => ty,
+            (None, ty) => ty,
+        }
+    }
+
+    fn after_colon(&self, at: usize) -> Option<VarType> {
+        if self.text(at) == Some(":") { self.resolve(at + 1) } else { None }
+    }
+
+    fn signature(&self, params: &[usize], after: usize) -> (Vec<String>, Option<Box<VarType>>) {
+        let names = params.iter().map(|&at| {
+            let name = &self.src[self.toks[at].range.clone()];
+            match self.after_colon(at + 1) {
+                Some(ty) => format!("{name}: {}", ty.label()),
+                None => name.to_string(),
+            }
+        }).collect();
+        (names, self.after_colon(after).map(Box::new))
+    }
+
+    fn bind_binding(
+        &self,
+        at: usize,
+        depth: usize,
+        kind: &str,
+        is_param: bool,
+        hovers: &mut Vec<(Range<usize>, HoverInfo)>,
+    ) -> LocalBinding {
+        let pt = &self.toks[at];
+        let name = self.src[pt.range.clone()].to_string();
+        let ty = self.after_colon(at + 1).unwrap_or(VarType::Unknown);
+        hovers.push((pt.range.clone(), HoverInfo {
+            title: format!("{kind} {name}: {}", ty.label()),
+            detail: None,
+            goto: Some(GotoTarget::Local { line: pt.line, col: pt.col }),
+        }));
+        LocalBinding {
+            name, ty, line: pt.line, col: pt.col, span: pt.range.clone(),
+            used: false, is_param, is_const: false, scope_depth: depth,
+        }
+    }
+
+    fn bind_param(
+        &self,
+        at: usize,
+        depth: usize,
+        hovers: &mut Vec<(Range<usize>, HoverInfo)>,
+    ) -> LocalBinding {
+        self.bind_binding(at, depth, "parameter", true, hovers)
+    }
 }
 
 // ------------------------------------------------------------------ main analyzer
 
 pub fn analyze_script(
+    src: &str,
+    name: &str,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+) -> AnalysisResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    let pending = super::luau::Worker::default().start(src, None, None);
+    #[allow(unused_mut)]
+    let mut result = analyze_local(src, name, dom, script_ref);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(items) = pending.and_then(super::luau::Pending::wait) {
+        result.merge_luau(src, items);
+    }
+    result
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AnalysisResult {
+    pub(super) fn merge_luau(&mut self, src: &str, items: Vec<rustudio_luau_analysis::Item>) {
+        use rustudio_luau_analysis::Kind;
+        let lines: Vec<_> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let offset = |(line, col): (usize, usize)| lines.get(line)?.checked_add(col);
+        let mut hovers: HashMap<_, _> = self.hovers.iter().enumerate().map(|(i, (r, _))| (r.clone(), i)).collect();
+        let symbols: HashMap<_, _> = self.symbols.iter().enumerate().map(|(i, s)| (s.span.clone(), i)).collect();
+        let mut globals = HashSet::new();
+        let mut errors = Vec::new();
+        // A broken declaration (notably `local model::Model`) can be parsed
+        // as an uninitialized local. Keep our recovery hint until it parses.
+        let recovering = self.diags.iter().any(|d| d.severity == DiagSeverity::Error);
+        let mut nocheck = false;
+        for item in items {
+            match item.kind {
+                Kind::NoCheck => nocheck = true,
+                Kind::UnknownGlobal => {
+                    globals.insert((item.start.0 + 1, item.start.1 + 1));
+                }
+                Kind::Error if !recovering => {
+                    errors.push(ScriptDiag {
+                        severity: DiagSeverity::Error,
+                        line: item.start.0 + 1,
+                        col: item.start.1 + 1,
+                        end_line: item.end.0 + 1,
+                        end_col: item.end.1 + 1,
+                        message: item.detail,
+                    });
+                }
+                Kind::Local | Kind::Field => {
+                    if recovering && item.detail == "nil" {
+                        continue;
+                    }
+                    let (Some(start), Some(end)) = (offset(item.start), offset(item.end)) else { continue };
+                    let range = start..end;
+                    let Some(name) = src.get(range.clone()).filter(|s| !s.is_empty()) else { continue };
+                    if let Some(&i) = symbols.get(&range) {
+                        self.symbols[i].type_label.clone_from(&item.detail);
+                    }
+                    if let Some(&i) = hovers.get(&range) {
+                        // Preserve API documentation, navigation and live instance information.
+                        let hover = &mut self.hovers[i].1;
+                        if item.kind == Kind::Local {
+                            if let Some((prefix, _)) = hover.title.split_once(": ").filter(|(p, _)| !p.contains('(')) {
+                                hover.title = format!("{prefix}: {}", item.detail);
+                            } else if hover.title.contains("function ") {
+                                hover.detail = Some(item.detail);
+                            }
+                        } else if let Some(prefix) = hover
+                            .title
+                            .strip_suffix(": property")
+                            .or_else(|| hover.title.strip_suffix(": any"))
+                        {
+                            hover.title = format!("{prefix}: {}", item.detail);
+                        }
+                    } else {
+                        let prefix = if item.kind == Kind::Local { "local " } else { "" };
+                        hovers.insert(range.clone(), self.hovers.len());
+                        self.hovers.push((range, HoverInfo {
+                            title: format!("{prefix}{name}: {}", item.detail),
+                            detail: None,
+                            goto: None,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Local scanning also visits type syntax. Only Luau can distinguish
+        // a free global from a generic parameter or a refined binding.
+        self.diags.retain(|d| !d.message.starts_with("Unknown global '")
+            || (!nocheck && globals.contains(&(d.line, d.col))));
+        self.diags.extend(errors);
+        self.diags.sort_by_key(|d| (d.line, d.col, matches!(d.severity, DiagSeverity::Warning)));
+        self.diags.dedup_by(|a, b| a.line == b.line && a.col == b.col && a.message == b.message);
+    }
+}
+
+pub(super) fn analyze_local(
     src: &str,
     name: &str,
     dom: Option<&WeakDom>,
@@ -583,7 +822,7 @@ pub fn analyze_script(
     let globals_set: HashSet<&str> = LUAU_ROBLOX_GLOBALS.iter().copied().collect();
 
     let mut scopes: Vec<Vec<LocalBinding>> = vec![Vec::new()];
-    let mut defined_globals: HashSet<String> = HashSet::new();
+    let mut defined_globals: HashMap<String, VarType> = HashMap::new();
     let mut all_symbols: Vec<DeclSymbol> = Vec::new();
     let mut hovers: Vec<(Range<usize>, HoverInfo)> = Vec::new();
     let mut type_names: HashSet<String> = HashSet::new();
@@ -626,8 +865,12 @@ pub fn analyze_script(
                     col: b.col,
                     span: b.span,
                     type_label: b.ty.label(),
+                    return_type: match &b.ty {
+                        VarType::Function { ret: Some(ty), .. } => Some(ty.label()),
+                        _ => None,
+                    },
                     params: match b.ty {
-                        VarType::Function { params } => Some(params),
+                        VarType::Function { params, .. } => Some(params),
                         _ => None,
                     },
                     scope_start: 0,
@@ -648,13 +891,17 @@ pub fn analyze_script(
         None
     };
 
-    let resolve_root_type = |word: &str, scopes: &[Vec<LocalBinding>]| -> (VarType, Option<GotoTarget>) {
+    let resolve_root_type = |word: &str, scopes: &[Vec<LocalBinding>],
+                             globals: &HashMap<String, VarType>| -> (VarType, Option<GotoTarget>) {
         if let Some((si, bi)) = lookup_local(scopes, word) {
             let b = &scopes[si][bi];
             return (
                 b.ty.clone(),
                 Some(GotoTarget::Local { line: b.line, col: b.col }),
             );
+        }
+        if let Some(ty) = globals.get(word) {
+            return (ty.clone(), None);
         }
         match word {
             "game" | "Game" => (
@@ -712,36 +959,64 @@ pub fn analyze_script(
         }
     };
 
+    let mut annotations = Annotations { src, toks: &toks, api, aliases: HashMap::new() };
+
     // Infer the type of a simple RHS expression starting at `idx` (handles
     // `game:GetService("X")`, `Instance.new("X")`, `script.Parent`, `x.Y`,
     // `x:FindFirstChildOfClass("X")`, `x:WaitForChild("Y")`, `x:Clone()`, etc.).
-    let infer_expr = |start: usize, scopes: &[Vec<LocalBinding>]| -> VarType {
-        let Some(first) = toks.get(start) else { return VarType::Unknown };
+    let infer_expr = |mut start: usize, scopes: &[Vec<LocalBinding>], annotations: &Annotations,
+                      globals: &HashMap<String, VarType>| -> (VarType, usize) {
+        let mut groups = 0;
+        while toks.get(start).is_some_and(|t| &src[t.range.clone()] == "(") {
+            groups += 1;
+            start += 1;
+        }
+        let Some(first) = toks.get(start) else { return (VarType::Unknown, start) };
         let w = &src[first.range.clone()];
         if w == "function" {
-            let mut params = Vec::new();
-            if toks.get(start + 1).is_some_and(|t| &src[t.range.clone()] == "(") {
-                let mut k = start + 2;
-                while let Some(pt) = toks.get(k) {
-                    let ps = &src[pt.range.clone()];
-                    if ps == ")" {
-                        break;
-                    }
-                    if is_ident(pt, src) {
-                        params.push(ps.to_string());
-                    }
-                    k += 1;
-                }
-            }
-            return VarType::Function { params };
+            let (indices, after) = parse_fn_params(&toks, src, start + 1);
+            let (params, ret) = annotations.signature(&indices, after);
+            return (VarType::Function { params, ret }, after);
         }
-        if !is_ident(first, src) {
-            return VarType::Unknown;
-        }
-        let (mut cur, _) = resolve_root_type(w, scopes);
-        let mut j = start + 1;
+        let mut cur = resolve_root_type(w, scopes, globals).0;
+        let mut j = if w == "{" {
+            skip_balanced(&toks, src, start, "{", "}")
+        } else {
+            start + 1
+        };
         while let Some(op) = toks.get(j) {
             let ops = &src[op.range.clone()];
+            if ops == "::" {
+                cur = annotations.apply(j + 1, cur);
+                j = skip_type_annotation_until(
+                    &toks,
+                    src,
+                    j + 1,
+                    &[
+                        ",", ";", "=", "[", "]", ":", "::", "then", "do", "else", "elseif", "end",
+                        "until", "in", "and", "or", "not", "local", "const", "return", "if",
+                        "for", "while", "repeat", "function", "break", "continue", "export",
+                        "+", "*", "/", "%", "^", "~",
+                    ],
+                );
+                continue;
+            }
+            if ops == ")" && groups > 0 {
+                groups -= 1;
+                j += 1;
+                continue;
+            }
+            if matches!(ops, "(" | "[") {
+                let close = if ops == "(" { ")" } else { "]" };
+                let index_is_valid = toks.get(j + 1).is_some_and(|t| t.kind != Tok::Str);
+                j = skip_balanced(&toks, src, j, ops, close);
+                cur = match (ops, cur) {
+                    ("(", VarType::Function { ret: Some(ret), .. }) => *ret,
+                    ("[", VarType::Array(element)) if index_is_valid => *element,
+                    _ => VarType::Unknown,
+                };
+                continue;
+            }
             if ops != "." && ops != ":" {
                 break;
             }
@@ -757,23 +1032,7 @@ pub fn analyze_script(
                     .get(j + 1)
                     .filter(|t| t.kind == Tok::Str)
                     .and_then(|t| unquote_string(&src[t.range.clone()]));
-                // Skip balanced parens
-                let mut depth = 0i32;
-                while let Some(pt) = toks.get(j) {
-                    match &src[pt.range.clone()] {
-                        "(" => depth += 1,
-                        ")" => {
-                            depth -= 1;
-                            j += 1;
-                            if depth <= 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                    j += 1;
-                }
+                j = skip_balanced(&toks, src, j, "(", ")");
                 Some(s_arg)
             } else {
                 None
@@ -863,11 +1122,14 @@ pub fn analyze_script(
                         VarType::Unknown
                     }
                 }
+                VarType::Record { fields, .. } if ops == "." => {
+                    fields.get(mname).cloned().unwrap_or(VarType::Unknown)
+                }
                 VarType::EnumRoot if ops == "." => VarType::EnumType(mname.to_string()),
                 _ => VarType::Unknown,
             };
         }
-        cur
+        (cur, j)
     };
 
     // Walk token stream!
@@ -1009,16 +1271,10 @@ pub fn analyze_script(
             }
         }
 
-        // Type cast `:: ...` (note: tokenizer emits adjacent `:` `:` tokens)
-        let is_double_colon = w == "::"
-            || (w == ":"
-                && toks
-                    .get(i + 1)
-                    .is_some_and(|nt| &src[nt.range.clone()] == ":" && nt.range.start == tok.range.end));
-        if is_double_colon {
+        if w == "::" {
             in_type_annotation = true;
             type_brace_depth = 0;
-            i += if w == "::" { 1 } else { 2 };
+            i += 1;
             continue;
         }
 
@@ -1051,7 +1307,11 @@ pub fn analyze_script(
                     .is_some_and(|t| matches!(&src[t.range.clone()], "=" | "<"))
             {
                 let name_idx = type_idx + 1;
-                type_names.insert(src[toks[name_idx].range.clone()].to_string());
+                let name = &src[toks[name_idx].range.clone()];
+                type_names.insert(name.to_string());
+                if annotations.text(name_idx + 1) == Some("=") {
+                    annotations.define_alias(name, name_idx + 2);
+                }
                 let mut k = name_idx + 1;
                 let mut bd = 0i32;
                 while k < n {
@@ -1230,13 +1490,21 @@ pub fn analyze_script(
             }
             (Tok::Keyword, "local" | "const") => {
                 let is_const = w == "const";
-                let decl_kw = if is_const { "const" } else { "local" };
+                let is_exported = i > 0 && &src[toks[i - 1].range.clone()] == "export";
+                let decl_kw = if is_exported {
+                    if is_const { "export const" } else { "export local" }
+                } else if is_const {
+                    "const"
+                } else {
+                    "local"
+                };
                 // `local function foo(a, b)` / `const function foo<T>(a: T, b)`
                 if toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "function") {
                     if let Some(fn_tok) = toks.get(i + 2).filter(|t| is_ident(t, src)) {
                         let fn_name = src[fn_tok.range.clone()].to_string();
-                        let (params, param_toks, k) = parse_fn_params(&toks, src, i + 3);
-                        let ty = VarType::Function { params: params.clone() };
+                        let (param_toks, k) = parse_fn_params(&toks, src, i + 3);
+                        let (params, ret) = annotations.signature(&param_toks, k);
+                        let ty = VarType::Function { params: params.clone(), ret };
                         let depth = scopes.len();
                         hovers.push((
                             fn_tok.range.clone(),
@@ -1253,36 +1521,16 @@ pub fn analyze_script(
                                 col: fn_tok.col,
                                 span: fn_tok.range.clone(),
                                 ty,
-                                used: false,
+                                used: is_exported,
                                 is_param: false,
                                 is_const,
                                 scope_depth: depth,
                             });
                         }
                         block_stack.push((BlockKind::Block, false));
-                        let mut fn_scope = Vec::new();
-                        for pt in param_toks {
-                            let pn = src[pt.range.clone()].to_string();
-                            hovers.push((
-                                pt.range.clone(),
-                                HoverInfo {
-                                    title: format!("parameter {pn}: any"),
-                                    detail: None,
-                                    goto: Some(GotoTarget::Local { line: pt.line, col: pt.col }),
-                                },
-                            ));
-                            fn_scope.push(LocalBinding {
-                                name: pn,
-                                line: pt.line,
-                                col: pt.col,
-                                span: pt.range,
-                                ty: VarType::Unknown,
-                                used: false,
-                                is_param: true,
-                                is_const: false,
-                                scope_depth: depth + 1,
-                            });
-                        }
+                        let fn_scope = param_toks.into_iter()
+                            .map(|at| annotations.bind_param(at, depth + 1, &mut hovers))
+                            .collect();
                         scopes.push(fn_scope);
                         i = k;
                         // Skip optional return type `: T`
@@ -1298,18 +1546,27 @@ pub fn analyze_script(
                 // `local a, b = expr` / `const a, b = expr` / `if const x = expr then`
                 let is_cond_binding = i > 0
                     && matches!(&src[toks[i - 1].range.clone()], "if" | "elseif" | "while");
-                let mut decls: Vec<STok> = Vec::new();
+                let mut decls = Vec::new();
                 let mut k = i + 1;
                 while let Some(dt) = toks.get(k) {
                     if !is_ident(dt, src) {
                         break;
                     }
-                    decls.push(dt.clone());
                     k += 1;
-                    // Optional `: Type`
-                    if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ":") {
+                    let mut annotation = None;
+                    if toks.get(k).is_some_and(|t| matches!(&src[t.range.clone()], ":" | "::")) {
+                        let sep = &toks[k];
+                        if &src[sep.range.clone()] == "::" {
+                            if let Some(error) = diags.iter_mut().find(|d| {
+                                d.severity == DiagSeverity::Error && d.line == sep.line && d.col == sep.col
+                            }) {
+                                error.message = "Use a single ':' to declare a variable's type. Use '::' after a value to assert its type.".into();
+                            }
+                        }
+                        annotation = Some(k + 1);
                         k = skip_type_annotation_until(&toks, src, k + 1, &[",", "=", ";", "then", "do"]);
                     }
+                    decls.push((dt.clone(), annotation));
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ",") {
                         k += 1;
                     } else {
@@ -1317,15 +1574,21 @@ pub fn analyze_script(
                     }
                 }
                 let has_eq = is_single_eq(&toks, src, k);
-                let first_ty = if has_eq && decls.len() == 1 {
-                    infer_expr(k + 1, &scopes)
-                } else {
-                    VarType::Unknown
-                };
+                // Evaluate initializers in the enclosing scope before declaring any names.
+                let mut rhs = has_eq.then_some(k + 1);
+                let mut bindings = Vec::with_capacity(decls.len());
                 let depth = scopes.len();
-                for (di, dt) in decls.into_iter().enumerate() {
+                for (dt, annotation) in decls {
                     let dname = src[dt.range.clone()].to_string();
-                    let ty = if di == 0 { first_ty.clone() } else { VarType::Unknown };
+                    let mut ty = VarType::Unknown;
+                    if let Some(start) = rhs {
+                        let (inferred, end) = infer_expr(start, &scopes, &annotations, &defined_globals);
+                        ty = inferred;
+                        rhs = (annotations.text(end) == Some(",")).then_some(end + 1);
+                    }
+                    if let Some(at) = annotation {
+                        ty = annotations.apply(at, ty);
+                    }
                     hovers.push((
                         dt.range.clone(),
                         HoverInfo {
@@ -1340,22 +1603,24 @@ pub fn analyze_script(
                         col: dt.col,
                         span: dt.range,
                         ty,
-                        used: false,
+                        used: is_exported,
                         is_param: false,
                         is_const,
                         scope_depth: depth,
                     };
-                    if is_cond_binding {
-                        pending_block_vars.push(binding);
-                    } else if let Some(frame) = scopes.last_mut() {
-                        frame.push(binding);
-                    }
+                    bindings.push(binding);
+                }
+                if is_cond_binding {
+                    pending_block_vars.extend(bindings);
+                } else if let Some(frame) = scopes.last_mut() {
+                    frame.extend(bindings);
                 }
                 i = if has_eq { k + 1 } else { k };
                 continue;
             }
             (Tok::Keyword, "function") => {
-                // Non-local `function foo(a, b)`, `function T:m(a)`, or anonymous `function(a, b)`
+                // Non-local `function foo(a, b)`, `export function foo(a, b)`, `function T:m(a)`, or anonymous `function(a, b)`
+                let is_exported = i > 0 && &src[toks[i - 1].range.clone()] == "export";
                 let mut k = i + 1;
                 while let Some(t) = toks.get(k) {
                     let s = &src[t.range.clone()];
@@ -1366,30 +1631,59 @@ pub fn analyze_script(
                     }
                 }
                 let name_end = k;
-                let (params, param_toks, k) = parse_fn_params(&toks, src, name_end);
-                // Plain global `function foo(...)` — register `foo` so calls don't warn.
+                let (param_toks, k) = parse_fn_params(&toks, src, name_end);
+                // Plain `function foo(...)` or `export function foo(...)`.
                 if name_end == i + 2 {
                     if let Some(fn_tok) = toks.get(i + 1).filter(|t| is_ident(t, src)) {
                         let fn_name = src[fn_tok.range.clone()].to_string();
-                        defined_globals.insert(fn_name.clone());
-                        hovers.push((
-                            fn_tok.range.clone(),
-                            HoverInfo {
-                                title: format!("function {fn_name}({})", params.join(", ")),
-                                detail: None,
-                                goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
-                            },
-                        ));
-                        all_symbols.push(DeclSymbol {
-                            name: fn_name,
-                            line: fn_tok.line,
-                            col: fn_tok.col,
-                            span: fn_tok.range.clone(),
-                            type_label: format!("({}) -> ()", params.join(", ")),
-                            params: Some(params),
-                            scope_start: 0,
-                            scope_end: src.len(),
-                        });
+                        let (params, ret) = annotations.signature(&param_toks, k);
+                        let ty = VarType::Function { params: params.clone(), ret: ret.clone() };
+                        if is_exported {
+                            let depth = scopes.len();
+                            hovers.push((
+                                fn_tok.range.clone(),
+                                HoverInfo {
+                                    title: format!("export function {fn_name}({})", params.join(", ")),
+                                    detail: None,
+                                    goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
+                                },
+                            ));
+                            if let Some(frame) = scopes.last_mut() {
+                                frame.push(LocalBinding {
+                                    name: fn_name,
+                                    line: fn_tok.line,
+                                    col: fn_tok.col,
+                                    span: fn_tok.range.clone(),
+                                    ty,
+                                    used: true,
+                                    is_param: false,
+                                    is_const: true,
+                                    scope_depth: depth,
+                                });
+                            }
+                        } else {
+                            let type_label = ty.label();
+                            defined_globals.insert(fn_name.clone(), ty);
+                            hovers.push((
+                                fn_tok.range.clone(),
+                                HoverInfo {
+                                    title: format!("function {fn_name}({})", params.join(", ")),
+                                    detail: None,
+                                    goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
+                                },
+                            ));
+                            all_symbols.push(DeclSymbol {
+                                name: fn_name,
+                                line: fn_tok.line,
+                                col: fn_tok.col,
+                                span: fn_tok.range.clone(),
+                                type_label,
+                                return_type: ret.map(|t| t.label()),
+                                params: Some(params),
+                                scope_start: 0,
+                                scope_end: src.len(),
+                            });
+                        }
                     }
                 }
                 block_stack.push((BlockKind::Block, false));
@@ -1409,19 +1703,8 @@ pub fn analyze_script(
                         scope_depth: depth,
                     });
                 }
-                for pt in param_toks {
-                    let pn = src[pt.range.clone()].to_string();
-                    fn_scope.push(LocalBinding {
-                        name: pn,
-                        line: pt.line,
-                        col: pt.col,
-                        span: pt.range,
-                        ty: VarType::Unknown,
-                        used: false,
-                        is_param: true,
-                        is_const: false,
-                        scope_depth: depth,
-                    });
+                for at in param_toks {
+                    fn_scope.push(annotations.bind_param(at, depth, &mut hovers));
                 }
                 scopes.push(fn_scope);
                 i = k;
@@ -1440,7 +1723,7 @@ pub fn analyze_script(
                     if !is_ident(vt, src) {
                         break;
                     }
-                    vars.push(vt.clone());
+                    vars.push(k);
                     k += 1;
                     if toks.get(k).is_some_and(|t| &src[t.range.clone()] == ":") {
                         k = skip_type_annotation_until(&toks, src, k + 1, &[",", "=", "in", "do"]);
@@ -1453,19 +1736,8 @@ pub fn analyze_script(
                 }
                 // Queue loop variables so `do` opens their loop-scoped frame.
                 let depth = scopes.len() + 1;
-                for vt in vars {
-                    let vn = src[vt.range.clone()].to_string();
-                    pending_block_vars.push(LocalBinding {
-                        name: vn,
-                        line: vt.line,
-                        col: vt.col,
-                        span: vt.range,
-                        ty: VarType::Unknown,
-                        used: false,
-                        is_param: true,
-                        is_const: false,
-                        scope_depth: depth,
-                    });
+                for at in vars {
+                    pending_block_vars.push(annotations.bind_binding(at, depth, "local", false, &mut hovers));
                 }
                 i = k;
                 continue;
@@ -1497,7 +1769,7 @@ pub fn analyze_script(
                     },
                 ));
             } else if !globals_set.contains(w)
-                && !defined_globals.contains(w)
+                && !defined_globals.contains_key(w)
                 && !type_names.contains(w)
                 && !is_type_keyword(w)
             {
@@ -1527,7 +1799,7 @@ pub fn analyze_script(
                     false
                 };
                 if is_assign {
-                    defined_globals.insert(w.to_string());
+                    defined_globals.insert(w.to_string(), VarType::Unknown);
                 } else {
                     diags.push(ScriptDiag {
                         severity: DiagSeverity::Warning,
@@ -1550,10 +1822,23 @@ pub fn analyze_script(
             }
 
             // Walk member chain `root.A.B:C(...)` and validate against Reflection + live DOM!
-            let (mut cur, _) = resolve_root_type(w, &scopes);
+            let (mut cur, _) = resolve_root_type(w, &scopes, &defined_globals);
             let mut j = i + 1;
             while let Some(op) = toks.get(j) {
                 let ops = &src[op.range.clone()];
+                match (ops, &cur) {
+                    ("[", VarType::Array(element)) if toks.get(j + 1).is_some_and(|t| t.kind != Tok::Str) => {
+                        j = skip_balanced(&toks, src, j, "[", "]");
+                        cur = *element.clone();
+                        continue;
+                    }
+                    ("(", VarType::Function { ret: Some(ret), .. }) => {
+                        j = skip_balanced(&toks, src, j, "(", ")");
+                        cur = *ret.clone();
+                        continue;
+                    }
+                    _ => {}
+                }
                 if ops != "." && ops != ":" {
                     break;
                 }
@@ -1574,6 +1859,15 @@ pub fn analyze_script(
                 };
 
                 let next_cur = match &cur {
+                    VarType::Record { name, fields } if ops == "." => {
+                        let Some(field) = fields.get(mname) else { break };
+                        hovers.push((mem.range.clone(), HoverInfo {
+                            title: format!("{name}.{mname}: {}", field.label()),
+                            detail: None,
+                            goto: None,
+                        }));
+                        field.clone()
+                    }
                     VarType::Instance { class, dom_ref } => {
                         if ops == ":" {
                             if let Some((owner_cls, m)) = api.and_then(|a| api_find_member(a, class, mname)) {
@@ -2130,7 +2424,7 @@ pub fn signature_help_at(
             callee: sym.name.clone(),
             params: sym.params.clone().unwrap_or_default(),
             active_param,
-            ret: None,
+            ret: sym.return_type.clone(),
         });
     }
     None
@@ -2246,6 +2540,80 @@ mod tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn luau_checks_strict_annotations_and_respects_nocheck() {
+        let src = "--!strict\nlocal n: number = 'wrong'\nprint(n)";
+        let result = analyze_script(src, "Test", None, None);
+        let error = result.diags.iter().find(|d| d.severity == DiagSeverity::Error).unwrap();
+        assert_eq!(error.line, 2);
+        assert!(error.message.contains("number") && error.message.contains("string"), "{error:?}");
+        let unchecked = src.replace("--!strict", "--!nocheck");
+        assert!(analyze_script(&unchecked, "Test", None, None).diags.is_empty());
+        let invalid = analyze_script("--!nocheck\nlocal model::Model", "Test", None, None);
+        assert!(invalid.diags.iter().any(|d| d.message.contains("single ':'")));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn luau_refines_references_and_instantiates_generics() {
+        let src = concat!(
+            "--!strict\n",
+            "local function id<T>(v: T): T return v end\n",
+            "local function read(x: string | number)\n",
+            "    if type(x) == 'string' then print('🐝', x) end\n",
+            "end\n",
+            "local box = id({ score = 1 })\n",
+            "read(box.score)"
+        );
+        let result = analyze_script(src, "Test", None, None);
+        assert!(result.diags.is_empty(), "{:?}", result.diags);
+        let hover = |i| result.hover_at(i).unwrap().title.as_str();
+        assert!(hover(src.find("x) end").unwrap()).ends_with("x: string"));
+        assert!(hover(src.rfind("score").unwrap()).ends_with("score: number"));
+        assert!(hover(src.rfind("box").unwrap()).contains("score: number"));
+        assert!(matches!(result.goto_at(src.rfind("box").unwrap()), Some(GotoTarget::Local { line: 6, .. })));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn luau_specializes_instance_construction_services_and_isa() {
+        let src = concat!(
+            "--!strict\n",
+            "local function id<T>(v: T): T return v end\n",
+            "local obj = id(Instance.new('Model'))\n",
+            "local svc = id(game:GetService('Players'))\n",
+            "local function inspect(child: Instance)\n",
+            "    if child:IsA('Model') then print(child.PrimaryPart) end\n",
+            "end\n",
+            "inspect(obj)\nprint(svc)",
+        );
+        let result = analyze_script(src, "Test", None, None);
+        assert!(result.diags.is_empty(), "{:?}", result.diags);
+        for (word, ty) in [("obj", "Model"), ("svc", "Players"), ("child", "Model")] {
+            let hover = result.hover_at(src.rfind(word).unwrap()).unwrap();
+            assert!(hover.title.ends_with(ty), "{word}: {hover:?}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn luau_checks_roblox_inheritance_and_api_property_types() {
+        let src = concat!(
+            "--!strict\n",
+            "local function read(part: BasePart): string return part.Name end\n",
+            "local function display(p: Part) print(read(p)) end\n",
+            "display(Instance.new('Part'))",
+        );
+        let result = analyze_script(src, "Test", None, None);
+        assert!(result.diags.is_empty(), "{:?}", result.diags);
+        let property = result.hover_at(src.find("Name").unwrap()).unwrap();
+        assert!(property.title.ends_with("Name: string"), "{property:?}");
+        let invalid = src.replace("): string", "): number");
+        let result = analyze_script(&invalid, "Test", None, None);
+        assert!(result.diags.iter().any(|d| d.line == 2 && d.message.contains("number")), "{:?}", result.diags);
+    }
+
     #[test]
     fn catches_missing_datamodel_children_unused_locals_and_unknown_globals() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
@@ -2295,6 +2663,71 @@ script.Main:Destroy()
             Some(scr),
         );
         assert!(typed.diags.is_empty(), "expected no false warnings on type cast or arrow type: {:?}", typed.diags);
+    }
+
+    #[test]
+    fn model_annotations_and_assertions_reach_hover_and_member_lookup() {
+        for decl in [
+            "local model: Model",
+            "local model = workspace:WaitForChild(\"Car\") :: Model",
+            "local model = (script.Parent::Model)",
+            "local model = script:FindFirstChild(\"Car\")::Model",
+            "local model = assert(script.Parent) :: Model",
+        ] {
+            let src = format!("{decl}\nprint(model.PrimaryPart)");
+            let res = analyze_script(&src, "Test", None, None);
+            assert!(res.diags.is_empty(), "{decl}: {:?}", res.diags);
+            for at in [src.find("model").unwrap(), src.rfind("model").unwrap()] {
+                assert_eq!(res.hover_at(at).unwrap().title, "local model: Model", "{decl}");
+            }
+            assert!(res.hover_at(src.find("PrimaryPart").unwrap()).unwrap().title.starts_with("Model."));
+        }
+    }
+
+    #[test]
+    fn double_colon_binding_keeps_a_helpful_syntax_error() {
+        let src = "local model::Model\nprint(model.PrimaryPart)";
+        let res = analyze_script(src, "Test", None, None);
+        assert!(res.diags.iter().any(|d| d.severity == DiagSeverity::Error
+            && d.message.contains("single ':'")), "{:?}", res.diags);
+        assert_eq!(res.hover_at(src.rfind("model").unwrap()).unwrap().title, "local model: Model");
+    }
+
+    #[test]
+    fn typed_model_hover_through_bindings_and_containers() {
+        let cases = [
+            "local function park(car: Model)\n print(car.PrimaryPart)\nend\npark(Instance.new('Model'))",
+            "local park = function(car: Model)\n print(car.PrimaryPart)\nend\npark(Instance.new('Model'))",
+            "for _, car: Model in {} do\n print(car.PrimaryPart)\nend",
+            "local function get(): Model\n return Instance.new('Model')\nend\nlocal car = get()\nprint(car.PrimaryPart)",
+            "type Car = Model\nlocal car: Car\nprint(car.PrimaryPart)",
+            "type Garage = { car: Model }\nlocal g: Garage\nprint(g.car.PrimaryPart)",
+            "local get = function(): Model\n return Instance.new('Model')\nend\nlocal car = get()\nprint(car.PrimaryPart)",
+            "local cars: {Model} = {}\nlocal car = cars[1]\nprint(car.PrimaryPart)",
+            "local _, car = Vector3.new(1, 2, 3), script.Parent :: Model\nprint(car.PrimaryPart)",
+        ];
+        let mut missing = Vec::new();
+        for src in cases {
+            let res = analyze_script(src, "Test", None, None);
+            let hover = res.hover_at(src.find("car.PrimaryPart").unwrap());
+            if !hover.is_some_and(|h| h.title.ends_with("car: Model"))
+                || res.hover_at(src.find("PrimaryPart").unwrap()).is_none() || !res.diags.is_empty()
+            {
+                missing.push((src, hover.cloned(), res.diags));
+            }
+        }
+        assert!(missing.is_empty(), "{missing:#?}");
+    }
+
+    #[test]
+    fn annotated_signature_and_indexed_return_retain_types() {
+        let src = "local function list(owner: Player): {Model}\n return {}\nend\nprint(list(nil)[1].PrimaryPart)";
+        let res = analyze_script(src, "Test", None, None);
+        assert!(res.diags.is_empty(), "{:?}", res.diags);
+        let sig = signature_help_at(src, src.find("nil").unwrap(), &res).unwrap();
+        assert_eq!(sig.params, ["owner: Player"]);
+        assert_eq!(sig.ret.as_deref(), Some("{Model}"));
+        assert!(res.hover_at(src.find("PrimaryPart").unwrap()).unwrap().title.starts_with("Model."));
     }
 
     #[test]
@@ -2476,5 +2909,36 @@ end
 "#;
         let res = analyze_script(src, "ConstIdent", None, None);
         assert!(res.diags.is_empty(), "got: {:?}", res.diags);
+    }
+
+    #[test]
+    fn export_values_do_not_warn_unused_and_have_hovers() {
+        struct FlagGuard(bool);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", self.0);
+            }
+        }
+        rustudio_engine::runtime::luau_flags();
+        let prev = rustudio_core::beta::enabled(&rustudio_core::beta::LUAU_EXPORT_CYCLIC);
+        let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", true);
+        let _guard = FlagGuard(prev);
+
+        let src = r#"
+export const VERSION = 1
+export local speed = 16
+export function greet(name: string): string
+    return "hi " .. name
+end
+"#;
+        let res = analyze_script(src, "ExportMod", None, None);
+        assert!(res.diags.is_empty(), "expected zero diagnostics for export module, got: {:?}", res.diags);
+
+        let ver_pos = src.find("VERSION").unwrap();
+        assert!(res.hover_at(ver_pos).unwrap().title.starts_with("export const VERSION:"));
+        let spd_pos = src.find("speed").unwrap();
+        assert!(res.hover_at(spd_pos).unwrap().title.starts_with("export local speed:"));
+        let fn_pos = src.find("greet").unwrap();
+        assert_eq!(res.hover_at(fn_pos).unwrap().title, "export function greet(name: string)");
     }
 }

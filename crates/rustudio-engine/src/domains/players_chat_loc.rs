@@ -901,7 +901,8 @@ fn read_arguments(lua: &Lua, value: &Value) -> mlua::Result<Arguments> {
     let mut named = HashMap::new();
     for pair in table.clone().pairs::<Value, Value>() {
         let (k, item) = pair?;
-        named.insert(lua_key_bytes(lua, &k)?, item);
+        let kb = crate::runtime::ext::table_key_name(lua, table, &k)?;
+        named.insert(kb, item);
     }
     if named.is_empty() {
         return Ok(Arguments::Array(Vec::new()));
@@ -933,17 +934,40 @@ impl Arguments {
     }
 }
 
+/// A parameter as text where the format takes any value (`{1:translate}`,
+/// and `{1}` for what is not a number, string, bool or nil): numbers as
+/// `%.20g`, a table `{}`, an Instance its type, an EnumItem its name, any
+/// other value its tostring (REE tools/parity/expected/
+/// localization_templates.txt "small=\"0.30000000000000004441\" … nan=\"NAN\"
+/// … inst=\"Instance\" | vec=\"1, 2, 3\" … enum=\"Plastic\" … table=\"{}\"").
 fn cast_param_text(lua: &Lua, v: &Value) -> Result<Bytes, String> {
     match v {
         Value::String(s) => Ok(s.as_bytes().to_vec()),
         Value::Integer(n) => Ok(n.to_string().into_bytes()),
-        Value::Number(n) => Ok(crate::ltypes::fmt_g(*n, 14).into_bytes()),
+        Value::Number(n) if n.is_nan() => Ok(b"NAN".to_vec()),
+        Value::Number(n) if n.is_infinite() => Ok(if *n < 0.0 { b"-INF".to_vec() } else { b"INF".to_vec() }),
+        Value::Number(n) => Ok(crate::ltypes::fmt_g(*n, 20).into_bytes()),
         Value::Boolean(b) => Ok(if *b { b"true".to_vec() } else { b"false".to_vec() }),
         Value::Nil => Ok(b"nil".to_vec()),
-        other => match lua.coerce_string(other.clone()) {
-            Ok(Some(s)) => Ok(s.as_bytes().to_vec()),
-            _ => Ok(crate::cmeta::lua_typeof(lua, other).into_bytes()),
-        },
+        Value::Table(_) => Ok(b"{}".to_vec()),
+        other => {
+            let ty = crate::cmeta::lua_typeof(lua, other);
+            if ty == "Instance" {
+                return Ok(ty.into_bytes());
+            }
+            let shown = if ty == "EnumItem" {
+                match other {
+                    Value::UserData(u) => mlua::ObjectLike::get::<Value>(u, "Name").ok(),
+                    _ => None,
+                }
+            } else {
+                lua.globals().get::<mlua::Function>("tostring").and_then(|f| f.call::<Value>(other.clone())).ok()
+            };
+            Ok(match shown {
+                Some(Value::String(s)) => s.as_bytes().to_vec(),
+                _ => ty.into_bytes(),
+            })
+        }
     }
 }
 
@@ -1200,7 +1224,8 @@ fn entries_from_lua(lua: &Lua, v: &Value) -> mlua::Result<Entries> {
         let mut pairs = Vec::new();
         for pair in values.pairs::<Value, Value>() {
             let (k, val) = pair?;
-            pairs.push((lua_key_bytes(lua, &k)?, val));
+            let kb = crate::runtime::ext::table_key_name(lua, &values, &k)?;
+            pairs.push((kb, val));
         }
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, val) in pairs {
@@ -1425,27 +1450,39 @@ pub fn auto_localize(d: &Document, r: Ref, source: &str) -> Option<String> {
     if source.is_empty() {
         return None;
     }
+    static K_AUTO_LOCALIZE: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::Ustr::from("AutoLocalize"));
+    static K_ROOT_LOC_TABLE: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::Ustr::from("RootLocalizationTable"));
     let svc = d.find_child(d.dom.root_ref(), "LocalizationService")?;
     let is_table = |x: Ref| d.dom.get_by_ref(x).is_some_and(|i| i.class == "LocalizationTable");
-    // Walk ancestors for `AutoLocalize == false` and optional `RootLocalizationTable`.
+    // Walk ancestors once using direct property map lookups (avoids repeated
+    // `dom.get_by_ref` + `Ustr::from` hashing on every text label each walk).
     let mut root_table: Option<Ref> = None;
     let mut cur = r;
     for _ in 0..64 {
         if cur.is_none() {
             break;
         }
-        if matches!(d.prop(cur, "AutoLocalize"), Some(Variant::Bool(false))) {
+        let Some(inst) = d.dom.get_by_ref(cur) else { break };
+        if matches!(inst.properties.get(&*K_AUTO_LOCALIZE), Some(Variant::Bool(false))) {
             return None;
         }
         if root_table.is_none() {
-            if let Some(Variant::Ref(t)) = d.prop(cur, "RootLocalizationTable") {
-                if t.is_some() && is_table(t) {
-                    root_table = Some(t);
+            if let Some(Variant::Ref(t)) = inst.properties.get(&*K_ROOT_LOC_TABLE) {
+                if t.is_some() && is_table(*t) {
+                    root_table = Some(*t);
                 }
             }
         }
-        let Some(p) = d.dom.get_by_ref(cur).map(|i| i.parent()) else { break };
-        cur = p;
+        cur = inst.parent();
+    }
+    // Fast-exit before allocating when neither a RootLocalizationTable nor any
+    // LocalizationTable under LocalizationService exists.
+    let svc_inst = d.dom.get_by_ref(svc);
+    let svc_has_table = svc_inst.is_some_and(|si| si.children().iter().any(|&c| is_table(c)));
+    if root_table.is_none() && !svc_has_table {
+        return None;
     }
     // Collect candidate tables (RootLocalizationTable chain or LocalizationService children).
     let mut tables: Vec<Ref> = Vec::new();
@@ -1456,7 +1493,7 @@ pub fn auto_localize(d: &Document, r: Ref, source: &str) -> Option<String> {
             let p = d.dom.get_by_ref(x).map(|i| i.parent()).unwrap_or(Ref::none());
             c = (p.is_some() && is_table(p)).then_some(p);
         }
-    } else if let Some(si) = d.dom.get_by_ref(svc) {
+    } else if let Some(si) = svc_inst {
         let mut stack: Vec<Ref> = si.children().iter().rev().copied().filter(|&c| is_table(c)).collect();
         while let Some(t) = stack.pop() {
             tables.push(t);
@@ -1912,7 +1949,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if class == "LocalizationTable" && key == "Root" {
         let v = match value {
             Value::Nil => Ref::none(),
-            v => opt_inst(v).ok_or_else(|| rt_err("Unable to assign property Root. Object expected"))?,
+            v => opt_inst(v).ok_or_else(|| {
+                rt_err(format!("Unable to assign property Root. Instance expected, got {}", crate::cmeta::type_name(v)))
+            })?,
         };
         store_prop(lua, r, "Root", Variant::Ref(v))?;
         return Ok(true);

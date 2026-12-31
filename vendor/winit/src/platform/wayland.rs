@@ -81,6 +81,14 @@ impl<T> EventLoopBuilderExtWayland for EventLoopBuilder<T> {
 pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+
+    /// rustudio: how many `wl_surface.frame` callbacks may be outstanding
+    /// before `RedrawRequested` is held back (1, upstream's, by default).
+    /// With 2 a frame can begin while the compositor has yet to show the one
+    /// before it. With 0 redraws are not throttled to vblank while the
+    /// compositor keeps answering callbacks (pauses once unanswered so hidden
+    /// windows still stop redrawing). No effect on X11.
+    fn set_max_frame_callbacks_in_flight(&self, frames: u8);
 }
 
 impl WindowExtWayland for Window {
@@ -92,6 +100,20 @@ impl WindowExtWayland for Window {
             crate::platform_impl::Window::X(_) => None,
             #[cfg(wayland_platform)]
             crate::platform_impl::Window::Wayland(window) => window.xdg_toplevel(),
+        }
+    }
+
+    #[inline]
+    fn set_max_frame_callbacks_in_flight(&self, frames: u8) {
+        match &self.window {
+            #[cfg(x11_platform)]
+            crate::platform_impl::Window::X(_) => {
+                let _ = frames;
+            },
+            #[cfg(wayland_platform)]
+            crate::platform_impl::Window::Wayland(window) => {
+                window.set_max_frame_callbacks_in_flight(frames)
+            },
         }
     }
 }

@@ -15,6 +15,9 @@ mod orbital;
 mod web;
 #[cfg(windows_platform)]
 mod windows;
+// rustudio: pure Windows undecorated frame / WM_NCCALCSIZE helpers (tested on all targets).
+#[cfg(any(windows_platform, test))]
+pub(crate) mod windows_frame;
 
 #[cfg(android_platform)]
 use android as platform;

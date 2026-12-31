@@ -2,6 +2,14 @@
 
 Open **Avatar → Clip Editor+** in Edit mode. To use the original editor, choose **Window → Avatar → Legacy Clip Editor**. Select one or more rigs in Explorer. Selecting another rig keeps the previous rig in the scene. The last selection becomes the active rig. Create a clip if the rig has no saved animation. Clip Editor+ keeps the Animation Clip Editor’s DopeSheet and Curves visible when you add rigs. Switch rigs below the joint list.
 
+## Animate Models & Accessories (built-in rigging)
+
+You do not need an external rigging plugin to animate plain `Model`s or `Accessory` instances:
+
+- **Plain `Model` or standalone `Accessory`:** Select it in Explorer while Clip Editor+ has no active rig to show the **Rig & Animate** card (or open **Project → Rig & Accessories** / the link icon on the Clip Editor+ bar). One click adds an `AnimationController` + `Animator`, a `PrimaryPart` root, and native `Motor6D` joints (unanchoring moving parts and fixing duplicate names) in a single **Ctrl+Z** undo step. Expand **Options** to choose **All parts**, **Sub-models as limbs**, or **Whole model**, pick an existing root part, or set the joint pivot.
+- **Accessories on a character rig:** Open the **Rig** tab in Clip Editor+ Tools to see every `Accessory` inside the active rig. Click **Animate** to convert its `AccessoryWeld` / `RigidConstraint` into a native `Motor6D` while preserving its exact world pose (auto-renaming duplicate `Handle` parts if you animate multiple accessories). Re-parent it to another limb, adjust its pivot, **Revert** back to `AccessoryWeld`, or click **Copy runtime helper (Luau)** for games where players equip accessories dynamically at runtime.
+- **Attach external Models/Accessories & Custom Joints:** Select any external `Model`, `Accessory`, or `BasePart` in Explorer while a rig is active and click **Attach & Animate** to mount it to a limb as a `Motor6D` joint. Use **Custom joints (Motor6D)** to create, re-pivot, or delete individual joints directly inside Clip Editor+. Because every joint is a standard Roblox `Motor6D`, animations publish to Roblox and play natively with `Animator:LoadAnimation`.
+
 ## Rotate selected joints
 
 Shift-click or Ctrl-click joints in the viewport to select them together. Press **R** to switch between Move and Rotate. With IK off, use the dropdown beside **Local** or **World** in the timeline toolbar.
@@ -45,8 +53,26 @@ New keys inherit the preceding key’s outgoing interpolation on each channel. B
 - Click **Scene** below the joint list to see all tracks. Click **Clip** to return. **Scene** shows rig summaries, camera, camera effects and property tracks. Drag on the ruler to scrub. Play or Space advances all rigs on the same clock. Shorter clips hold their last pose. Set a longer duration beside the time display when you want to key beyond the last diamond.
 - Click a rig name to edit its joints, IK, events, keyframes or curves in **Clip**. Each rig has its own clip history. Right-click a rig name in Scene to remove it from a multi-rig project.
 - **+ Track** lists properties supported by the Explorer selection and global lighting. Select a part for position and rotation, a ParticleEmitter for rate, time scale and brightness, or a light or post-processing effect for its numeric settings. Choose a track name, scrub, select **+ Key here**, and edit the values. Drag a property or camera diamond to move it to a free frame.
-- **Project → Camera** captures the current viewport with **+ Key view**. Move to another time, reposition the viewport, and add a second key. Enable **Monitor** for a rendered 16:9 preview. **Lock view** drives the main viewport. Edit a key's position, yaw, pitch and field of view. The two draggable handles under the first key adjust how fast the transition progresses. The monitor uses a reduced quality level and does not draw editor overlays or simulate a separate particle system.
+- **Project → Camera** captures the current viewport with **+ Key view**. Move to another time, reposition the viewport, and add a second key. Enable **Monitor** for a rendered 16:9 preview. **Lock view** drives the main viewport. Edit a key's position, yaw, pitch and field of view. The monitor uses a reduced quality level and does not draw editor overlays or simulate a separate particle system.
 - **Project → Motion tools** controls past and future ghosts, their colors, opacity, sample interval and motion paths. Clear **Solid ghosts** for a skeleton view. **Project → Pose library** applies a pose to the active rig. The thumbnails are schematic. Use the blend slider to reduce the amount applied.
+
+## Use Tools on a phone
+
+Tap **Clip+ → Tools**. The scene stays above the controls in portrait and beside them in landscape. Choose **Rig**, **Motion**, **Camera**, **Poses**, or **Track**. Swipe up to reveal more controls. Tap **Timeline** to return to the layout you were using.
+
+- Tap or drag the strip beside Play to scrub. The arrows step one frame at a time. On Camera and Track, tap a white dot to go to a key.
+- In **Camera**, tap **+ Key view**, move to another frame, reposition the camera, and key the next view. Tap **Show in 3D**, then drag the blue **Bend** dot in the scene. Turn on **Move gizmo** to drag the selected dot along a world axis. **Preview** plays from the start of the shot.
+- With a clip active, open **Rig → Body map** to pick joints or **Rig → Precision dial** to adjust rotation and position. **Back** returns to the previous tool. Under **Poses**, tap a thumbnail to apply it or use **Delete saved pose…** to remove a custom pose.
+
+## Curve a camera shot
+
+1. Open **Project → Camera** or click the **Camera** track name in **Scene**. Capture two views at different times with **+ Key view**. The **Path** heading shows the frame range you’re editing. Scrub between any two keys to select that shot.
+2. Tap **Show in 3D**. The editor unlocks the viewport, fits the shot and opens the monitor. The two white squares mark your camera keys. They stay fixed while you edit the curve.
+3. Drag **Bend** to pull the middle of the path around an object. Both gold handles move together. Drag **Start** to change how the camera leaves the first key, or **End** to change how it approaches the second. The gold dots are Bézier controls. The camera follows the blue line and usually does not pass through the gold dots.
+4. Drag the dot freely across the screen or turn on **Move gizmo** and drag an arrow along a world axis. Tap a different dot to move the arrows to it. Arrows follow Studio’s move snapping. Hold Shift on desktop for fine adjustments. You can also drag **X**, **Y** or **Z**, or tap a value and type an offset in studs. These axes stay fixed when you orbit. Increasing **Y** always raises the point. Zero on all three axes returns the point to its position on the straight path. The **Start**, **Bend** and **End** buttons select a dot even if the dots overlap.
+5. Tap **Preview** to play from the first key of this shot. The arrows hide during playback and the white ring follows the camera position. **Speed along path** changes when the camera reaches each point. Aim and field of view come from the camera keys.
+
+**Add arc** gives you a starting curve. **Straighten** resets both handles for this shot. Expand **2D views and presets** to edit the same curve from the side or above. **Sideways** and **Height** use directions relative to the line between the keys. **Flip** mirrors the bend in the selected plane.
 
 ## Run a Luau fragment at a marker
 
@@ -110,7 +136,7 @@ Save the place itself to keep models and linked ModuleScripts. Recovery does not
 
 Use the **Project** menu below the joint list (**More** in narrow layouts) for project files and export. **Save project** writes a local .bee file. Use **Open project** with the same place open. Objects are located by name, class and occurrence among identically named siblings. Keep that hierarchy intact. The file includes animation data and scene tracks, not models, meshes or the place itself. Save the place separately. Clip autosave does not replace saving the scene project.
 
-**Export scene** writes a Luau data module. Requiring it returns the project table, including camera keys, interpolation handles, effects, rig clips, prop switches and property tracks. Times are in ticks at 2400 ticks per second. This export supplies data for custom playback code. The snapshot command inside Poses copies sampled pose data and inline fragment bodies for the active clip. Shared module helpers live in the linked event script.
+**Export scene** writes a Luau data module. Requiring it returns the project table, including camera keys, interpolation handles, effects, rig clips, prop switches and property tracks. Times are in ticks at 2400 ticks per second. This export supplies data for custom playback code. For a curved shot, `camera.path_offsets` stores two XYZ offsets in world-space studs under the starting tick. Add them to the points one-third and two-thirds along the straight segment to get the cubic Bézier control points. Evaluate at the eased time. Missing offsets mean straight travel. The snapshot command inside Poses copies sampled pose data and inline fragment bodies for the active clip. Shared module helpers live in the linked event script.
 
 ## Authoring animations through MCP
 

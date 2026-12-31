@@ -235,6 +235,10 @@ impl Window {
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
     }
+
+    pub(crate) fn set_max_frame_callbacks_in_flight(&self, frames: u8) {
+        self.window_state.lock().unwrap().set_max_frame_callbacks_in_flight(frames);
+    }
 }
 
 impl Window {

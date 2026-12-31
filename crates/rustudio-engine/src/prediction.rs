@@ -2,18 +2,17 @@
 //! and AuroraService client-prediction snapshot history, misprediction
 //! comparison, and rollback reporting under Server Authority.
 //!
-//! Verified 1:1 from observed Studio behaviour:
-//! - `RunService::setPredictionMode`: server warning,
-//!   `AuthorityMode != Server` warning, predictable class check
-//!   (`{FullName} cannot be predicted because it is of type {ClassName}.`),
-//! and assembly/mechanism propagation.
-//! - `RunService::getPredictionStatus`: per-instance status.
+//! Behaviour summary:
+//! - `RunService:SetPredictionMode`: server warning,
+//!  `AuthorityMode != Server` warning, predictable class check
+//!  (`{FullName} cannot be predicted because it is of type {ClassName}.`),
+//!  and assembly/mechanism propagation.
+//! - `RunService:GetPredictionStatus`: per-instance status.
 //! - `AuroraService` physics tolerance compare:
-//!   `tol = 0.1` studs, `dt = 1/60` s, `|dp|² > tol²`, `|dv|² > (tol/dt)²`,
-//!   `|dw|² > (tol/(2*dt))²`, rotation `|a-b| > (|a|+1)*tol*0.5`.
-//! - `AuroraService` misprediction report (,
-//! ): `{ Instance, Properties, Attributes }` and
-//!   `{ ResimulationTime }`.
+//!  `tol = 0.1` studs, `dt = 1/60` s, `|dp|² > tol²`, `|dv|² > (tol/dt)²`,
+//!  `|dw|² > (tol/(2*dt))²`, rotation `|a-b| > (|a|+1)*tol*0.5`.
+//! - `AuroraService` misprediction report:
+//!  `{ Instance, Properties, Attributes }` and `{ ResimulationTime }`.
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -831,7 +830,7 @@ pub fn diff_instance(
     }
 
     // 3. Authoritative attributes set by the server (client-only attributes
-    //    that the server never set are left alone per Studio 0.749).
+    //  that the server never set are left alone per Studio 0.749).
     if let Some(aa) = auth_attrs {
         for (k, av) in aa.iter() {
             let pv = pred.attrs.get(k.as_str());

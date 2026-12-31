@@ -138,7 +138,7 @@ fn status_pill(ui: &mut egui::Ui, text: &str, col: Color32) {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let (dr, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
                 ui.painter().circle_filled(dr.center(), 2.8, col);
-                ui.label(RichText::new(text).size(10.5).strong().color(col));
+                ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(col)).truncate());
             });
         });
 }
@@ -312,8 +312,10 @@ fn number_setting(
     }
 }
 
+const ICON_BUTTON_SIZE: f32 = 24.0;
+
 fn icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str, tint: Option<Color32>) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(ICON_BUTTON_SIZE), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(5), theme::hover_bg());
     }
@@ -839,32 +841,16 @@ impl Editor {
             .inner_margin(Margin::symmetric(10, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    // Icon badge
-                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    let badge_col = if status == Status::Off {
-                        theme::text_dim()
-                    } else {
-                        col
-                    };
-                    ui.painter().rect_filled(
-                        badge,
-                        CornerRadius::same(7),
-                        badge_col.gamma_multiply(if dark { 0.16 } else { 0.12 }),
-                    );
-                    ti::paint(
-                        ui.painter(),
-                        badge.shrink(6.0),
-                        if is_project_folder { "folder-symlink" } else { "folder-code" },
-                        badge_col,
-                    );
-
-                    // Action buttons on right first so title/subtitle truncate cleanly
+                let pill_w = ui.painter()
+                    .layout_no_wrap(word.clone(), FontId::proportional(10.5), col)
+                    .size().x + 28.0;
+                let buttons = if attached { 4.0 } else if is_project_folder { 3.0 } else { 1.0 };
+                let actions_w = buttons * (ICON_BUTTON_SIZE + 2.0);
+                // Reserve the folder icon, a readable project name, and the gap before the pill.
+                let compact = ui.available_width() < 36.0 + 60.0 + 6.0 + pill_w + actions_w;
+                let mut actions = |ui: &mut egui::Ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-
                         if attached {
                             let more = icon_btn(ui, "dots-vertical", "More actions", None);
                             egui::Popup::menu(&more).show(|ui| {
@@ -948,17 +934,43 @@ impl Editor {
                         {
                             do_open_export = true;
                         }
+                    });
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    // Icon badge
+                    let (badge, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                    let badge_col = if status == Status::Off {
+                        theme::text_dim()
+                    } else {
+                        col
+                    };
+                    ui.painter().rect_filled(
+                        badge,
+                        CornerRadius::same(7),
+                        badge_col.gamma_multiply(if dark { 0.16 } else { 0.12 }),
+                    );
+                    ti::paint(
+                        ui.painter(),
+                        badge.shrink(6.0),
+                        if is_project_folder { "folder-symlink" } else { "folder-code" },
+                        badge_col,
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !compact {
+                            actions(ui);
+                        }
 
                         // Title + status pill + subtitle
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-                            let pill_w = ui
-                                .painter()
-                                .layout_no_wrap(word.clone(), FontId::proportional(10.5), col)
-                                .size()
-                                .x
-                                + 28.0;
-                            let name_max_w = (ui.available_width() - pill_w - 6.0).max(40.0);
+                            let name_max_w = if compact {
+                                ui.available_width()
+                            } else {
+                                ui.available_width() - pill_w - ui.spacing().item_spacing.x
+                            };
                             ui.horizontal(|ui| {
                                 let name_resp = ui.add_sized(
                                     Vec2::new(
@@ -984,7 +996,9 @@ impl Editor {
                                 if !details.is_empty() {
                                     name_resp.on_hover_text(&details);
                                 }
-                                status_pill(ui, &word, col);
+                                if !compact {
+                                    status_pill(ui, &word, col);
+                                }
                             });
                             let sub_resp = ui.add(
                                 egui::Label::new(
@@ -1000,6 +1014,20 @@ impl Editor {
                         });
                     });
                 });
+                if compact {
+                    ui.add_space(5.0);
+                    let stack = ui.available_width() < pill_w + actions_w + 6.0;
+                    if stack {
+                        status_pill(ui, &word, col);
+                        ui.add_space(3.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if !stack {
+                            status_pill(ui, &word, col);
+                        }
+                        actions(ui);
+                    });
+                }
 
                 // Live batch progress bar
                 if let Some(q) = &self.file_sync.queue {
@@ -2991,6 +3019,42 @@ mod tests {
         ed.file_sync_answer(true);
         assert!(ed.file_sync.pending.is_none());
         render_panel(&ctx, ed, 360.0); // Synced overview
+
+        let mut queue = crate::file_sync::plan::LiveQueue::new(Default::default());
+        queue.sent = 11160;
+        queue.total = 40865;
+        ed.file_sync.queue = Some(queue);
+        for width in [168.0, 250.0, 280.0, 440.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 240.0));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                ed.file_sync_header(ui);
+            });
+            out.textures_delta.clear();
+            let mut sending = None;
+            let mut icons = Vec::new();
+            for shape in out.shapes {
+                let egui::Shape::Text(text) = shape.shape else { continue };
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                if text.galley.text() == "Sending 11160/40865" {
+                    assert!(!text.galley.elided, "missing counts at {width}");
+                    sending = Some(rect);
+                } else if text.galley.text().chars().count() == 1 {
+                    icons.push(rect);
+                }
+            }
+            let badge = sending.expect("sending status");
+            assert!(screen.contains_rect(badge));
+            assert_eq!(icons.len(), 5, "folder badge and four action icons");
+            for icon in icons {
+                assert!(screen.contains_rect(icon) && !icon.intersects(badge),
+                    "width {width}: icon {icon:?}, sending status {badge:?}");
+            }
+        }
+        ed.file_sync.queue = None;
 
         ed.file_sync.tab = Tab::Mapping;
         render_panel(&ctx, ed, 360.0);

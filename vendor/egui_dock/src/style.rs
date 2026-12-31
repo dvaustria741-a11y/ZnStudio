@@ -201,6 +201,10 @@ pub struct TabBarStyle {
     /// Show a scroll bar when tab bar overflows. By `Default` it's `true`.
     pub show_scroll_bar_on_overflow: bool,
 
+    /// rustudio: show a pinned `▾` tab-picker dropdown at the right end of the
+    /// tab bar when a multi-tab leaf overflows its width. By `Default` it's `false`.
+    pub show_overflow_menu: bool,
+
     /// Tab corner_radius. By `Default` it's [`CornerRadius::default`].
     pub corner_radius: CornerRadius,
 
@@ -258,6 +262,11 @@ pub struct TabStyle {
     /// The tab title or [`TabBarStyle::fill_tab_bar`] may make the tab
     /// wider than this but never shorter.
     pub minimum_width: Option<f32>,
+
+    /// rustudio: only render per-tab action buttons (close × and pop-out) on
+    /// the active tab in a leaf. Inactive tabs remain clickable labels and
+    /// still expose Close/Pop Out via right-click or middle-click.
+    pub buttons_on_active_only: bool,
 }
 
 /// Specifies the look and feel of individual tabs while they are being interacted with.
@@ -484,6 +493,7 @@ impl Default for TabBarStyle {
             height: 24.0,
             inner_margin: Margin::ZERO,
             show_scroll_bar_on_overflow: true,
+            show_overflow_menu: false,
             corner_radius: CornerRadius::default(),
             hline_color: Color32::BLACK,
             fill_tab_bar: false,
@@ -520,6 +530,7 @@ impl Default for TabStyle {
             tab_body: TabBodyStyle::default(),
             hline_below_active_tab_name: false,
             minimum_width: None,
+            buttons_on_active_only: false,
         }
     }
 }
@@ -592,8 +603,9 @@ impl Default for LeafHighlighting {
 impl Style {
     pub(crate) const TAB_ADD_BUTTON_SIZE: f32 = 24.0;
     pub(crate) const TAB_ADD_PLUS_SIZE: f32 = 12.0;
-    pub(crate) const TAB_CLOSE_BUTTON_SIZE: f32 = 24.0;
+    pub(crate) const TAB_CLOSE_BUTTON_SIZE: f32 = 20.0;
     pub(crate) const TAB_CLOSE_X_SIZE: f32 = 9.0;
+    pub(crate) const TAB_OVERFLOW_BUTTON_SIZE: f32 = 22.0;
     pub(crate) const TAB_CLOSE_ALL_BUTTON_SIZE: f32 = 24.0;
     pub(crate) const TAB_CLOSE_ALL_SIZE: f32 = 10.0;
     pub(crate) const TAB_COLLAPSE_BUTTON_SIZE: f32 = 24.0;

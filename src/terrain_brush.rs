@@ -17,6 +17,7 @@
 //! Studio's does (measured in the offline Studio).
 
 use glam::Vec3;
+use serde::{Deserialize, Serialize};
 
 use rustudio_core::terrain::{Voxels, VOXEL, WATER};
 
@@ -56,28 +57,28 @@ pub enum BrushOp {
     Paint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Shape {
     Sphere,
     Cube,
     Cylinder,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Pivot {
     Top,
     Center,
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaneLock {
     Off,
     Auto,
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlattenMode {
     Erode,
     Grow,
@@ -236,13 +237,15 @@ impl Block {
     fn read(v: &Voxels, lo: [i32; 3], n: [i32; 3]) -> Block {
         let len = (n[0].max(0) * n[1].max(0) * n[2].max(0)) as usize;
         let mut b = Block { lo, n, mat: vec![0; len], occ: vec![0.0; len] };
+        let sampler = v.sampler();
+        let mut i = 0usize;
         for z in 0..n[2] {
             for y in 0..n[1] {
                 for x in 0..n[0] {
-                    let (m, o) = v.get(lo[0] + x, lo[1] + y, lo[2] + z);
-                    let i = b.idx(x, y, z);
+                    let (m, o) = sampler.get(lo[0] + x, lo[1] + y, lo[2] + z);
                     b.mat[i] = m;
                     b.occ[i] = if m == 0 { 0.0 } else { o };
+                    i += 1;
                 }
             }
         }
@@ -275,21 +278,27 @@ impl Block {
     /// Writes the cells that differ from what `v` holds.
     fn write(&self, v: &mut Voxels) {
         let mut out = Vec::new();
-        for z in 0..self.n[2] {
-            for y in 0..self.n[1] {
-                for x in 0..self.n[0] {
-                    let i = self.idx(x, y, z);
-                    let w = [self.lo[0] + x, self.lo[1] + y, self.lo[2] + z];
-                    let (m0, o0) = v.get(w[0], w[1], w[2]);
-                    let (m, o) = (self.mat[i], self.occ[i].clamp(0.0, 1.0));
-                    let (m, o) = if m == 0 || o < MIN_OCC { (0, 0.0) } else { (m, o) };
-                    if m != m0 || (o - if m0 == 0 { 0.0 } else { o0 }).abs() > 0.5 / 255.0 {
-                        out.push((w, m, o));
+        {
+            let sampler = v.sampler();
+            let mut i = 0usize;
+            for z in 0..self.n[2] {
+                for y in 0..self.n[1] {
+                    for x in 0..self.n[0] {
+                        let w = [self.lo[0] + x, self.lo[1] + y, self.lo[2] + z];
+                        let (m0, o0) = sampler.get(w[0], w[1], w[2]);
+                        let (m, o) = (self.mat[i], self.occ[i].clamp(0.0, 1.0));
+                        let (m, o) = if m == 0 || o < MIN_OCC { (0, 0.0) } else { (m, o) };
+                        if m != m0 || (o - if m0 == 0 { 0.0 } else { o0 }).abs() > 0.5 / 255.0 {
+                            out.push((w, m, o));
+                        }
+                        i += 1;
                     }
                 }
             }
         }
-        v.edit(out);
+        if !out.is_empty() {
+            v.edit(out);
+        }
     }
 }
 
@@ -472,6 +481,9 @@ const N6: [[i32; 3]; 6] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0], [0, 0, 
 /// adds the 6 neighbours' mean occupancy, Erode takes away the share of
 /// empty space around the voxel, both × strength curve × edge × cosine.
 fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size: f32, st: &mut StrokeState) {
+    if n[0] <= 0 || n[1] <= 0 || n[2] <= 0 {
+        return;
+    }
     let b = Block::read(v, lo, n);
     let mut w = Block { lo, n, mat: b.mat.clone(), occ: b.occ.clone() };
     let rr = b.radius();
@@ -500,12 +512,27 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
     let mut next_mag = size * VR;
     let mut next_start = st.next_start;
     // The plugin's visited index uses S.X twice (kept: it decides which
-    // cells the fill skips).
+    // cells the fill skips). Since all visited coordinates are in-bounds
+    // (0 <= x < n[0], 0 <= y < n[1], 0 <= z < n[2]), keys lie in
+    // [min_key, max_key], so a compact flat bitset preserves exact collisions
+    // in O(1) without hashing.
+    let nx64 = n[0] as i64;
     let key = |x: i32, y: i32, z: i32| -> i64 {
         let (x, y, z) = (x as i64 + 1, y as i64 + 1, z as i64 + 1);
-        x + n[0] as i64 * (y + n[0] as i64 * z)
+        x + nx64 * (y + nx64 * z)
     };
-    let mut visited: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let min_key = key(0, 0, 0);
+    let max_key = key(n[0] - 1, n[1] - 1, n[2] - 1);
+    let bit_span = (max_key - min_key + 1) as usize;
+    let mut visited = vec![0u64; (bit_span + 63) >> 6];
+    let mark_visited = |visited: &mut [u64], x: i32, y: i32, z: i32| -> bool {
+        let bit = (key(x, y, z) - min_key) as usize;
+        let word = &mut visited[bit >> 6];
+        let mask = 1u64 << (bit & 63);
+        let fresh = (*word & mask) == 0;
+        *word |= mask;
+        fresh
+    };
     let mut queue: Vec<[i32; 3]> = Vec::new();
     let (mut has_air, mut has_full) = (false, false);
     for dx in -1..=1 {
@@ -513,7 +540,7 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
             for dz in -1..=1 {
                 let c = [sv[0] + dx, sv[1] + dy, sv[2] + dz];
                 if b.inside(c[0], c[1], c[2]) {
-                    visited.insert(key(c[0], c[1], c[2]));
+                    mark_visited(&mut visited, c[0], c[1], c[2]);
                     let o = b.occ[b.idx(c[0], c[1], c[2])];
                     if o == 0.0 {
                         has_air = true;
@@ -530,32 +557,6 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
     if has_air && has_full {
         found = true;
     }
-    let check_neighbors = |c: [i32; 3]| -> (bool, bool) {
-        let (mut all_empty, mut all_full) = (true, true);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if dx == 0 && dy == 0 && dz == 0 {
-                        continue;
-                    }
-                    let q = [c[0] + dx, c[1] + dy, c[2] + dz];
-                    if b.inside(q[0], q[1], q[2]) {
-                        let o = occ_at(q[0], q[1], q[2]);
-                        if o > 0.0 {
-                            all_empty = false;
-                        }
-                        if o < 1.0 {
-                            all_full = false;
-                        }
-                        if !all_empty && !all_full {
-                            return (false, false);
-                        }
-                    }
-                }
-            }
-        }
-        (all_empty, all_full)
-    };
     let mut guard = 0usize;
     while let Some(c) = queue.pop() {
         guard += 1;
@@ -573,7 +574,7 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
                 found = true;
             }
             if found {
-                visited.clear();
+                visited.fill(0);
             }
         }
         if found {
@@ -649,33 +650,35 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
                 }
             }
         }
-        // addNeighbors
-        let (all_empty, all_full) = check_neighbors(c);
-        let skip = found
-            && ((add && (all_full || ((occ == 0.0 || air_like) && all_empty)))
-                || (!add && (all_empty || (occ == 1.0 && !air_like && all_full))));
-        if skip {
-            continue;
-        }
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if dx == 0 && dy == 0 && dz == 0 {
-                        continue;
-                    }
-                    let q = [c[0] + dx, c[1] + dy, c[2] + dz];
-                    if !b.inside(q[0], q[1], q[2]) {
+        // addNeighbors: a single pass over the 26 neighbors is algebraically
+        // equivalent to `check_neighbors` + enqueue because `skip` holds only
+        // when every in-bounds neighbor fails `cand`.
+        let x0 = (c[0] - 1).max(0);
+        let x1 = (c[0] + 1).min(n[0] - 1);
+        let y0 = (c[1] - 1).max(0);
+        let y1 = (c[1] + 1).min(n[1] - 1);
+        let z0 = (c[2] - 1).max(0);
+        let z1 = (c[2] + 1).min(n[2] - 1);
+        let self_empty = occ == 0.0 || air_like;
+        let self_full = occ == 1.0 && !air_like;
+        for qx in x0..=x1 {
+            for qy in y0..=y1 {
+                for qz in z0..=z1 {
+                    if qx == c[0] && qy == c[1] && qz == c[2] {
                         continue;
                     }
                     let cand = if !found {
                         true
                     } else {
-                        let o = occ_at(q[0], q[1], q[2]);
-                        (add && o < 1.0 && !((occ == 0.0 || air_like) && o == 0.0))
-                            || (!add && o > 0.0 && !(occ == 1.0 && !air_like && o == 1.0))
+                        let o = occ_at(qx, qy, qz);
+                        if add {
+                            o < 1.0 && !(self_empty && o == 0.0)
+                        } else {
+                            o > 0.0 && !(self_full && o == 1.0)
+                        }
                     };
-                    if cand && visited.insert(key(q[0], q[1], q[2])) {
-                        queue.push(q);
+                    if cand && mark_visited(&mut visited, qx, qy, qz) {
+                        queue.push([qx, qy, qz]);
                     }
                 }
             }
@@ -691,9 +694,12 @@ fn sculpt(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
 /// to occupancy, blended by `strength`. Materials: a voxel that fills
 /// takes its most common solid neighbour's.
 pub fn smooth_region(b_mat: &[u8], b_occ: &[f32], n: [i32; 3], strength: f32) -> (Vec<u8>, Vec<f32>) {
+    let len = b_occ.len();
+    if len == 0 || n[0] <= 0 || n[1] <= 0 || n[2] <= 0 {
+        return (b_mat.to_vec(), b_occ.to_vec());
+    }
     let idx = |x: i32, y: i32, z: i32| (x + n[0] * (y + n[1] * z)) as usize;
     let inside = |x: i32, y: i32, z: i32| x >= 0 && y >= 0 && z >= 0 && x < n[0] && y < n[1] && z < n[2];
-    let len = b_occ.len();
     // Distance: partial voxels know theirs; full / empty ones take the
     // nearest surface (chamfer passes), capped at 3 voxels.
     let cap = 3.0 * VR;
@@ -732,8 +738,10 @@ pub fn smooth_region(b_mat: &[u8], b_occ: &[f32], n: [i32; 3], strength: f32) ->
         }
     }
     // Chamfer: distances grow by a voxel per step away from the surface.
+    // Reuse a single ping-pong buffer across all 3 passes (known entries stay
+    // identical in both buffers because `next` starts as a clone of `sdf`).
+    let mut next = sdf.clone();
     for _ in 0..3 {
-        let prev = sdf.clone();
         for z in 0..n[2] {
             for y in 0..n[1] {
                 for x in 0..n[0] {
@@ -741,43 +749,65 @@ pub fn smooth_region(b_mat: &[u8], b_occ: &[f32], n: [i32; 3], strength: f32) ->
                     if known[i] {
                         continue;
                     }
-                    let s = prev[i].signum();
-                    let mut best = prev[i].abs();
+                    let s = sdf[i].signum();
+                    let mut best = sdf[i].abs();
                     for d in N6 {
                         let (a, bb, c) = (x + d[0], y + d[1], z + d[2]);
                         if inside(a, bb, c) {
                             let j = idx(a, bb, c);
-                            if prev[j].signum() == s || prev[j] == 0.0 {
-                                best = best.min(prev[j].abs() + VR);
+                            if sdf[j].signum() == s || sdf[j] == 0.0 {
+                                best = best.min(sdf[j].abs() + VR);
                             } else {
                                 best = best.min(VR * 0.5);
                             }
                         }
                     }
-                    sdf[i] = s * best.min(cap);
+                    next[i] = s * best.min(cap);
                 }
+            }
+        }
+        std::mem::swap(&mut sdf, &mut next);
+    }
+    // Separable 3×3×3 clamped uniform box filter (X -> `next`, Y -> `sdf`, Z inline).
+    let (nx, ny, nz) = (n[0] as usize, n[1] as usize, n[2] as usize);
+    let plane = nx * ny;
+    for z in 0..nz {
+        let base_z = z * plane;
+        for y in 0..ny {
+            let row = base_z + y * nx;
+            for x in 0..nx {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(nx - 1);
+                next[row + x] = sdf[row + xm] + sdf[row + x] + sdf[row + xp];
+            }
+        }
+    }
+    for z in 0..nz {
+        let base_z = z * plane;
+        for y in 0..ny {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(ny - 1);
+            let rm = base_z + ym * nx;
+            let r0 = base_z + y * nx;
+            let rp = base_z + yp * nx;
+            for x in 0..nx {
+                sdf[r0 + x] = next[rm + x] + next[r0 + x] + next[rp + x];
             }
         }
     }
     let mut mat = b_mat.to_vec();
     let mut occ = b_occ.to_vec();
     for z in 0..n[2] {
+        let zm = (z - 1).max(0) as usize * plane;
+        let z0 = z as usize * plane;
+        let zp = (z + 1).min(n[2] - 1) as usize * plane;
         for y in 0..n[1] {
+            let y_off = y as usize * nx;
             for x in 0..n[0] {
-                let i = idx(x, y, z);
-                let (mut sum, mut cnt) = (0.0, 0.0);
-                for dz in -1..=1 {
-                    for dy in -1..=1 {
-                        for dx in -1..=1 {
-                            let (a, bb, c) = (x + dx, y + dy, z + dz);
-                            // Outside the box the field carries on as at the edge.
-                            let (a, bb, c) = (a.clamp(0, n[0] - 1), bb.clamp(0, n[1] - 1), c.clamp(0, n[2] - 1));
-                            sum += sdf[idx(a, bb, c)];
-                            cnt += 1.0;
-                        }
-                    }
-                }
-                let d = sum / cnt;
+                let xy = y_off + x as usize;
+                let i = z0 + xy;
+                let sum = sdf[zm + xy] + sdf[i] + sdf[zp + xy];
+                let d = sum / 27.0;
                 let target = (0.5 + d / VR).clamp(0.0, 1.0);
                 let o0 = if b_mat[i] == 0 { 0.0 } else { b_occ[i] };
                 let o = o0 + (target - o0) * strength;
@@ -816,15 +846,18 @@ fn smooth(v: &mut Voxels, p: &Params, pos: Vec3, lo: [i32; 3], n: [i32; 3], size
     let n2 = n.map(|c| c + 2);
     let big = Block::read(v, lo2, n2);
     let (s_mat, s_occ) = smooth_region(&big.mat, &big.occ, n2, p.strength);
-    let mut w = Block::read(v, lo, n);
+    let len = (n[0].max(0) * n[1].max(0) * n[2].max(0)) as usize;
+    let mut w = Block { lo, n, mat: vec![0; len], occ: vec![0.0; len] };
     let rr = w.radius();
     for z in 0..n[2] {
         for y in 0..n[1] {
             for x in 0..n[0] {
                 let i = w.idx(x, y, z);
                 let j = big.idx(x + 1, y + 1, z + 1);
-                let (o, m) = (w.occ[i], w.mat[i]);
+                let (o, m) = (big.occ[j], big.mat[j]);
                 if p.ignore_water && m == WATER {
+                    w.mat[i] = m;
+                    w.occ[i] = o;
                     continue;
                 }
                 let d = w.offset(x, y, z, pos);
@@ -1222,6 +1255,60 @@ mod tests {
         let i = b.idx(2, 0, 0);
         b.mat[i] = 6; // dx = +1 comes last in the loop
         assert_eq!(auto_material(&b, 1, 1, 1), Some(6));
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    #[test]
+    fn sculpt_and_smooth_parity_snapshot() {
+        // Non-square tall Cylinder sculpt (tests n[0]-twice key quirk + Pivot::Bottom + ignore_water)
+        let mut v = ground(0);
+        v.set([1, 0, 0], WATER, 0.75);
+        v.set([0, 0, 0], 8, 0.5);
+        let mut p = Params::new(BrushOp::Sculpt);
+        p.shape = Shape::Cylinder;
+        p.size = 5.0;
+        p.height = 10.0;
+        p.pivot = Pivot::Bottom;
+        p.ignore_water = true;
+        p.auto_material = true;
+        let mut st = StrokeState::default();
+        for i in 0..12 {
+            step(&mut v, &p, Vec3::new(i as f32 * 1.5, 0.0, 0.0), &mut st);
+        }
+        let h_sculpt_add = (v.count(), fnv1a(&v.encode()));
+        let mut p_erode = p.clone();
+        p_erode.subtract = true;
+        p_erode.pivot = Pivot::Top;
+        let mut st2 = StrokeState::default();
+        for i in 0..12 {
+            step(&mut v, &p_erode, Vec3::new(i as f32 * 1.5, 6.0, 0.0), &mut st2);
+        }
+        let h_sculpt_erode = (v.count(), fnv1a(&v.encode()));
+
+        // Smooth on a jagged terrain with water + bump + pit
+        let mut vs = ground(0);
+        vs.set([0, 0, 0], 8, 1.0);
+        vs.set([1, 0, 0], 8, 0.6);
+        vs.set([2, -1, 0], 0, 0.0);
+        vs.set([-2, 0, 1], WATER, 0.8);
+        let mut ps = Params::new(BrushOp::Smooth);
+        ps.size = 10.0;
+        ps.strength = 0.75;
+        let mut sts = StrokeState::default();
+        step(&mut vs, &ps, Vec3::new(1.0, 0.0, 0.0), &mut sts);
+        let h_smooth = (vs.count(), fnv1a(&vs.encode()));
+
+        assert_eq!(h_sculpt_add, (0x1002, 0x7eb8482730eb9fbf), "sculpt add parity");
+        assert_eq!(h_sculpt_erode, (0x1002, 0xf42f4ca75996be3f), "sculpt erode parity");
+        assert_eq!(h_smooth, (0x1013, 0x25b9096516020eee), "smooth parity");
     }
 }
 

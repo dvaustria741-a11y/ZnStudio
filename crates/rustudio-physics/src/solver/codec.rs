@@ -1,25 +1,14 @@
-//! Studio's pose-compression codec (DFFlagSAuthLocallyCompressPVsSolver, STEP §4.2 [L3]).
+//! Pose-compression codec for Server Authority (`DFFlagSAuthLocallyCompressPVsSolver`).
 //!
-//! Literal port of Studio 0.747.0.7471481: encode Studio, decode Studio,
-//! the vector quantiser Studio, the rotation lattice built once by
-//! Studio (entries by Studio), the rotation
-//! encoder Studio (with CoordinateFrame → axis·angle Studio) and decoder
-//! Studio = Studio then Studio (→ Studio). f32 / f64 as the binary has them,
-//! operations in its order (each step cites the instruction address it was read from).
+//! Quantises position vectors and encodes/decodes unit rotations over a
+//! spherical rotation lattice for compact pose round-tripping.
 //!
-//! Not bit-exact by construction where Studio calls the MSVC UCRT libm (cos, sin, asin, acos,
-//! atan2 in f64; sinf, cosf, atan2f in f32): those are std's (the platform libm) here. They differ
-//! from UCRT by at most an ulp in rare cases; the lattice table only depends on them through
-//! ceil()/round() of values far from a boundary (checked in a test), the codec through round()
-//! of the ring / azimuth index and the last bit of the decoded f32 axis.
-//!
-//! Where it applies (write-back Studio, see STEP §4.2): only when
-//! DFFlagSAuthLocallyCompressPVsSolver AND cfg (= solver, the
-//! server-authority switch set through the solver's slot 31 Studio) are both set.
+//! Where it applies: only when both `DFFlagSAuthLocallyCompressPVsSolver` and
+//! the server-authority compression flag are enabled.
 
 use std::sync::OnceLock;
 
-// ---- constants --------------------------------
+// ---- constants ---------------------------------------------------------------------------------
 /// (0x400921fb54442d18)
 const PI_D: f64 = 3.141592653589793;
 /// (0x401921fb54442d18)
@@ -913,7 +902,7 @@ mod tests {
     fn rec_path(name: &str) -> Option<std::path::PathBuf> {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
-            .join("checks/humanoid-physics/ticks/solver/studio")
+            .join("tests/fixtures/solver")
             .join(name);
         p.exists().then_some(p)
     }

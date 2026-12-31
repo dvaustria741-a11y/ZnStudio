@@ -1,12 +1,13 @@
 #!/bin/sh
 # Install rustudio for the current user on Linux: uses a bundled binary or builds,
 # then adds it to your PATH, your app launcher and your icon theme.
-
-#   ./install.sh               install bundle (or build source) into ~/.local
-#   ./install.sh --no-build    install the binary already in target/release
-#   ./install.sh --prefix DIR  install somewhere else (default: ~/.local)
-#   ./install.sh --uninstall   remove everything this script installed
-
+#
+#   ./install.sh                    install bundle (or build source) into ~/.local
+#   ./install.sh --no-build         install the binary already in target/<profile>
+#   ./install.sh --profile PROFILE  Cargo profile to build/install (default: release; e.g. agent)
+#   ./install.sh --prefix DIR       install somewhere else (default: ~/.local)
+#   ./install.sh --uninstall        remove everything this script installed
+#
 # Your places, settings, sign-in and the downloaded Studio content
 # (~/.local/share/rustudio, ~/.config/rustudio) are never touched.
 set -eu
@@ -18,6 +19,7 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 
 prefix="$HOME/.local"
+profile="release"
 build=1
 repo=$(cd "$(dirname "$0")" && pwd)
 [ ! -f "$repo/rustudio" ] || build=0
@@ -29,9 +31,13 @@ while [ $# -gt 0 ]; do
                   prefix="$2"; shift ;;
         --prefix=) echo "--prefix needs a folder" >&2; exit 1 ;;
         --prefix=*) prefix="${1#--prefix=}" ;;
+        --profile) [ -n "${2-}" ] || { echo "--profile needs a name" >&2; exit 1; }
+                   profile="$2"; shift ;;
+        --profile=) echo "--profile needs a name" >&2; exit 1 ;;
+        --profile=*) profile="${1#--profile=}" ;;
         --no-build) build=0 ;;
         --uninstall) uninstall=1 ;;
-        -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
     esac
     shift
@@ -81,7 +87,13 @@ if [ "$build" = 1 ]; then
         echo "cargo not found: install stable Rust (https://rustup.rs) and try again" >&2
         exit 1
     fi
-    (cd "$repo" && "$cargo" build --release --locked --bin rustudio)
+    if [ "$profile" = "release" ]; then
+        (cd "$repo" && "$cargo" build --release --locked --bin rustudio)
+    elif [ "$profile" = "debug" ] || [ "$profile" = "dev" ]; then
+        (cd "$repo" && "$cargo" build --locked --bin rustudio)
+    else
+        (cd "$repo" && "$cargo" build --profile "$profile" --locked --bin rustudio)
+    fi
 fi
 
 target=${CARGO_TARGET_DIR:-target}
@@ -89,7 +101,9 @@ case "$target" in
     /*) ;;
     *) target="$repo/$target" ;;
 esac
-bin="$target/release/rustudio"
+profile_dir="$profile"
+[ "$profile_dir" != "dev" ] || profile_dir="debug"
+bin="$target/$profile_dir/rustudio"
 [ ! -f "$repo/rustudio" ] || bin="$repo/rustudio"
 if [ ! -x "$bin" ]; then
     echo "no build found at $bin (run without --no-build)" >&2

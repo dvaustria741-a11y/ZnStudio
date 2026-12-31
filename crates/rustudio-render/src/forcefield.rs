@@ -629,6 +629,7 @@ pub struct ForceFieldPass {
     vortex_pipe: wgpu::RenderPipeline,
     sparkle_pipe: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     params: wgpu::Buffer,
     insts: wgpu::Buffer,
     inst_cap: usize,
@@ -648,30 +649,36 @@ impl ForceFieldPass {
             label: Some("forcefield"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let mut entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: crate::gpu_caps::depth_sample_type(device),
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: samples > 1,
+                },
+                count: None,
+            },
+        ];
+        let depth_sampler = gl.then(|| {
+            entries.push(crate::gpu_caps::depth_sampler_layout_entry(2));
+            crate::gpu_caps::depth_nearest_sampler(device)
+        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("forcefield"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: crate::gpu_caps::depth_sample_type(device),
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: samples > 1,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &entries,
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("forcefield"),
@@ -802,6 +809,7 @@ impl ForceFieldPass {
             vortex_pipe,
             sparkle_pipe,
             layout,
+            depth_sampler,
             params,
             insts,
             inst_cap,
@@ -866,13 +874,20 @@ impl ForceFieldPass {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
+        ];
+        if let Some(ref depth_sampler) = self.depth_sampler {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(depth_sampler),
+            });
+        }
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("forcefield"),
             layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-            ],
+            entries: &entries,
         });
 
         let count = inst_data.len() as u32;

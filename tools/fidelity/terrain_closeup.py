@@ -7,8 +7,7 @@ Studio capture includes its 38px device bar, drawn over the 3D view: rustudio
 renders the same full viewport and metrics drop those rows from both. No Studio is saved.
 
 The Studio must draw textured terrain: the offline Studio is served terrain TexturePacks as the
-KTX2 representations Studio asks for (see
-MECHANICS.md "Textured offline Studio reference"); else it draws flat avgAlbedo.
+KTX2 representations Studio asks for; else it draws flat avgAlbedo.
 
 Metrics leave out rustudio's viewport overlays (the "Select · World" chip at
 the top left, the axis gizmo at the bottom left) in both images.

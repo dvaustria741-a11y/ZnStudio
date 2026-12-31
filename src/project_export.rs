@@ -278,7 +278,10 @@ impl Ctx<'_> {
             _ => "",
         };
         let mut stem = file_safe(&name);
-        if stem.eq_ignore_ascii_case("init") || stem.starts_with('.') {
+        if stem.eq_ignore_ascii_case("init")
+            || (stem.starts_with('.')
+                && !(stem == ".config" && kind == Some(FileKind::Module) && !has_kids))
+        {
             stem = format!("{stem}_");
         }
         if !suffix.is_empty() {
@@ -627,5 +630,36 @@ mod real {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(diffs.is_empty());
+    }
+
+    #[test]
+    fn export_preserves_dot_config_luau_filename() {
+        let mut doc = Document::new_place();
+        let rs = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let cfg_src = "return { luau = { aliases = { pkg = './Packages' } } }\n";
+        doc.dom.insert(
+            rs,
+            rbx_dom_weak::InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property("Source", Variant::String(cfg_src.into())),
+        );
+        let dir = std::env::temp_dir().join(format!("rustudio-export-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rep = export(&doc, &dir, &ExportOptions { name: "cfg".into(), ..Default::default() }).unwrap();
+        assert!(dir.join("src/ReplicatedStorage/.config.luau").is_file());
+        let (back, _) = crate::project_sync::open(&rep.project_file).unwrap();
+        crate::project_config::set_active(None);
+        let back_rs = back.find_child(back.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let back_cfg = back
+            .dom
+            .get_by_ref(back_rs)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&c| back.dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))
+            .expect(".config ModuleScript should round-trip");
+        assert_eq!(back.dom.get_by_ref(back_cfg).unwrap().class.as_str(), "ModuleScript");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

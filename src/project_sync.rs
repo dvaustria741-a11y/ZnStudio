@@ -51,6 +51,10 @@ pub struct ProjectState {
     events: Option<mpsc::Receiver<notify::Result<notify::Event>>>,
     /// Changes seen on disk, applied once quiet for the debounce.
     pending: HashSet<PathBuf>,
+    /// Paths that experienced structural filesystem events (create, remove,
+    /// rename) during the current debounce window so rapid delete→recreate
+    /// cycles are never filtered out by byte comparison.
+    pending_structural: HashSet<PathBuf>,
     pending_since: Option<std::time::Instant>,
     /// A non-synced instance changed since load / save (Ctrl+S writes the place).
     pub place_dirty: bool,
@@ -109,6 +113,7 @@ pub fn open(file: &Path) -> Result<(Document, ProjectState), String> {
         watcher: None,
         events: None,
         pending: HashSet::new(),
+        pending_structural: HashSet::new(),
         pending_since: None,
         place_dirty: false,
         reapply_after_play: false,
@@ -164,6 +169,7 @@ pub fn attach(file: &Path, doc: &Document) -> Result<(ProjectState, Snap), Strin
         watcher: None,
         events: None,
         pending: HashSet::new(),
+        pending_structural: HashSet::new(),
         pending_since: None,
         place_dirty: false,
         reapply_after_play: false,
@@ -361,9 +367,18 @@ impl ProjectState {
                 if matches!(ev.kind, notify::EventKind::Access(_)) {
                     continue;
                 }
+                let is_structural = matches!(
+                    ev.kind,
+                    notify::EventKind::Create(_)
+                        | notify::EventKind::Remove(_)
+                        | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
                 for p in ev.paths {
                     if p.components().any(|c| c.as_os_str() == ".git") {
                         continue;
+                    }
+                    if is_structural {
+                        self.pending_structural.insert(p.clone());
                     }
                     self.pending.insert(p);
                     self.pending_since = Some(std::time::Instant::now());
@@ -375,9 +390,13 @@ impl ProjectState {
             return None;
         }
         self.pending_since = None;
+        let structural = std::mem::take(&mut self.pending_structural);
         let changed: HashSet<PathBuf> = std::mem::take(&mut self.pending)
             .into_iter()
             .filter(|p| {
+                if structural.contains(p) {
+                    return true;
+                }
                 let now = std::fs::read(p).ok();
                 let known = self.disk.get(p);
                 match (now, known) {
@@ -576,6 +595,110 @@ mod tests {
         doc.dom.get_by_ref(parent)?.children().iter().copied().find(|c| {
             doc.dom.get_by_ref(*c).is_some_and(|i| i.name == name)
         })
+    }
+
+    /// A project on disk with one script open in a tab that has the keyboard.
+    /// Gives what a frame runs: the tab drawn with these events, then the tick.
+    struct OpenTab {
+        dir: PathBuf,
+        ctx: egui::Context,
+        app: Box<crate::app::RustudioApp>,
+        script: Ref,
+    }
+
+    impl OpenTab {
+        fn new(tag: &str, text: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rustudio-test-tab-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(
+                dir.join("default.project.json"),
+                r#"{"name":"T","tree":{"$className":"DataModel","ReplicatedStorage":{"Src":{"$path":"src"}}}}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.join("src/Main.luau"), text).unwrap();
+            let ctx = egui::Context::default();
+            let mut harness = crate::app::Harness::test_empty();
+            harness.no_plugins = true;
+            harness.no_addons = true;
+            let mut app = Box::new(crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false));
+            app.ed.open_project(&dir.join("default.project.json"));
+            let script = app.ed.game.doc.dom.descendants().find(|i| i.name == "Main").unwrap().referent();
+            let mut tab = OpenTab { dir, ctx, app, script };
+            tab.frame(vec![]);
+            tab.caret(text.chars().count());
+            tab.ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+            tab.frame(vec![]);
+            tab
+        }
+
+        fn caret(&self, at: usize) {
+            let id = egui::Id::new(("script_text", self.script));
+            let mut st = egui::TextEdit::load_state(&self.ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+            st.store(&self.ctx, id);
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let (ed, script) = (&mut self.app.ed, self.script);
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                ed.project_tick();
+                egui::CentralPanel::default().show(ui, |ui| ed.script_tab_ui(ui, script));
+            });
+            out.textures_delta.clear();
+        }
+
+        fn typed(&mut self, text: &str) {
+            self.frame(vec![egui::Event::Text(text.into())]);
+        }
+
+        fn place(&self) -> String {
+            match self.app.ed.game.doc.prop(self.script, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => String::new(),
+            }
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(self.dir.join("src/Main.luau")).unwrap()
+        }
+
+        /// Frames until `done`, at most ten seconds.
+        fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done(self) {
+                assert!(std::time::Instant::now() < end, "{what}: place {:?}, file {:?}", self.place(), self.file());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                self.frame(vec![]);
+            }
+        }
+    }
+
+    impl Drop for OpenTab {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The file changes on disk (another editor, a git pull) while its tab has
+    /// the keyboard: the next key adds to the new text, it doesn't write the
+    /// old one over it.
+    #[test]
+    fn a_focused_script_tab_follows_its_file() {
+        let mut tab = OpenTab::new("follow", "local a = 1\nlocal b = 2");
+        tab.typed("0");
+        tab.until("typing", |t| t.file() == "local a = 1\nlocal b = 20");
+        std::fs::write(tab.dir.join("src/Main.luau"), "-- pulled\nlocal a = 1\nlocal b = 20").unwrap();
+        tab.until("the change on disk", |t| t.place().starts_with("-- pulled"));
+        tab.typed("5");
+        tab.frame(vec![]);
+        assert_eq!(tab.place(), "-- pulled\nlocal a = 1\nlocal b = 205", "the caret stays where it was in the text");
+        assert_eq!(tab.file(), "-- pulled\nlocal a = 1\nlocal b = 205");
     }
 
     /// RUSTUDIO_PROJECTS=dir1:dir2…: each opened, re-read from disk and

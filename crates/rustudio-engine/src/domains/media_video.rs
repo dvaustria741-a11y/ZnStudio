@@ -600,7 +600,7 @@ mod tests {
         // Made with ffmpeg testsrc2 320x240 (the media.md test clips).
         for id in ["8000000000099010", "8000000000099011"] {
             let Some(dir) = dirs_assets() else { return };
-            let Ok(b) = std::fs::read(dir.join(format!("{id}.webm"))) else { return };
+            let Ok(b) = std::fs::read(dir.join(format!("{id}.webm"))) else { return rustudio_core::test_files::skip("the local test clips") };
             let t = demux(Arc::new(b)).expect("demux");
             assert_eq!((t.w, t.h), (320, 240));
             assert!((t.len - 4.0).abs() < 0.02, "{}", t.len);

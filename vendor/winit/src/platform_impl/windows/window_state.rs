@@ -2,12 +2,19 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::icon::Icon;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::platform::{event_loop, util, Fullscreen, SelectedCursor};
+use crate::platform_impl::windows_frame;
 use crate::window::{Theme, WindowAttributes};
 use bitflags::bitflags;
 use std::io;
+use std::mem;
 use std::sync::MutexGuard;
 use windows_sys::Win32::Foundation::{HWND, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWCP_DEFAULT, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWM_WINDOW_CORNER_PREFERENCE,
+};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST,
@@ -281,13 +288,20 @@ impl WindowFlags {
         }
         if self.contains(WindowFlags::CHILD) {
             style |= WS_CHILD; // This is incompatible with WS_POPUP if that gets added eventually.
-
-            // Remove decorations window styles for child
-            if !self.contains(WindowFlags::MARKER_DECORATIONS) {
-                style &= !(WS_CAPTION | WS_BORDER);
-                style_ex &= !WS_EX_WINDOWEDGE;
-            }
         }
+        // rustudio: strip WS_CAPTION, WS_BORDER, and WS_EX_WINDOWEDGE for all undecorated
+        // windows (not just child windows) while keeping WS_SIZEBOX / WS_MAXIMIZEBOX /
+        // WS_MINIMIZEBOX / WS_SYSMENU for Aero Snap, Win11 Snap Layouts, and resizing.
+        // Keeping WS_CAPTION causes DWM and GPU drivers to reserve a ~31-32px titlebar
+        // offset while client mouse input starts at y = 0.
+        (style, style_ex) = windows_frame::strip_undecorated_styles(
+            self.contains(WindowFlags::MARKER_DECORATIONS),
+            style,
+            style_ex,
+            WS_CAPTION,
+            WS_BORDER,
+            WS_EX_WINDOWEDGE,
+        );
         if self.contains(WindowFlags::POPUP) {
             style |= WS_POPUP;
         }
@@ -314,7 +328,8 @@ impl WindowFlags {
     }
 
     /// Adjust the window client rectangle to the return value, if present.
-    fn apply_diff(mut self, window: HWND, mut new: WindowFlags) {
+    pub(crate) fn apply_diff(mut self, window: HWND, mut new: WindowFlags) {
+        let initial_apply = self == WindowFlags::empty();
         self = self.mask();
         new = new.mask();
 
@@ -421,20 +436,105 @@ impl WindowFlags {
                 // Refresh the window frame
                 SetWindowPos(window, 0, 0, 0, 0, 0, flags);
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
+
+                // rustudio: provide native DWM drop shadow and Win11 rounded corners for
+                // undecorated windows without corrupting rcClient in WM_NCCALCSIZE.
+                new.sync_undecorated_dwm_frame(window, (!initial_apply).then_some(self));
+            }
+        }
+    }
+
+    pub(crate) fn sync_undecorated_dwm_frame(self, window: HWND, prev: Option<Self>) {
+        unsafe {
+            let new_fullscreen = self.intersects(
+                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                    | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            );
+            let new_maximized = self.contains(WindowFlags::MAXIMIZED);
+            let new_margins = windows_frame::undecorated_dwm_shadow_margins(
+                self.contains(WindowFlags::MARKER_DECORATIONS),
+                self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                self.contains(WindowFlags::TRANSPARENT),
+                self.contains(WindowFlags::CHILD),
+                new_fullscreen,
+                new_maximized,
+            );
+            let old_margins = match prev {
+                None => Some(windows_frame::FrameMargins::ZERO),
+                Some(old) => {
+                    let old_fullscreen = old.intersects(
+                        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                            | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    );
+                    windows_frame::undecorated_dwm_shadow_margins(
+                        old.contains(WindowFlags::MARKER_DECORATIONS),
+                        old.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                        old.contains(WindowFlags::TRANSPARENT),
+                        old.contains(WindowFlags::CHILD),
+                        old_fullscreen,
+                        old.contains(WindowFlags::MAXIMIZED),
+                    )
+                }
+            };
+            if let Some(m) = new_margins {
+                if old_margins != Some(m) {
+                    let margins = MARGINS {
+                        cxLeftWidth: m.left,
+                        cxRightWidth: m.right,
+                        cyTopHeight: m.top,
+                        cyBottomHeight: m.bottom,
+                    };
+                    DwmExtendFrameIntoClientArea(window, &margins);
+                }
+            }
+            let new_round = windows_frame::undecorated_corner_round_override(
+                self.contains(WindowFlags::MARKER_DECORATIONS),
+                self.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                self.contains(WindowFlags::CHILD),
+                new_fullscreen,
+                new_maximized,
+            );
+            let old_round = match prev {
+                None => Some(false),
+                Some(old) => {
+                    let old_fullscreen = old.intersects(
+                        WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN
+                            | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+                    );
+                    windows_frame::undecorated_corner_round_override(
+                        old.contains(WindowFlags::MARKER_DECORATIONS),
+                        old.contains(WindowFlags::MARKER_UNDECORATED_SHADOW),
+                        old.contains(WindowFlags::CHILD),
+                        old_fullscreen,
+                        old.contains(WindowFlags::MAXIMIZED),
+                    )
+                }
+            };
+            if let Some(round) = new_round {
+                if old_round != Some(round) {
+                    let preference: DWM_WINDOW_CORNER_PREFERENCE =
+                        if round { DWMWCP_ROUND } else { DWMWCP_DEFAULT };
+                    DwmSetWindowAttribute(
+                        window,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        &preference as *const _ as _,
+                        mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as _,
+                    );
+                }
             }
         }
     }
 
     pub fn adjust_rect(self, hwnd: HWND, mut rect: RECT) -> Result<RECT, io::Error> {
-        unsafe {
-            let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let style_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        // rustudio: undecorated windows have zero non-client insets in WM_NCCALCSIZE,
+        // so outer and inner rects are identical.
+        if !self.contains(WindowFlags::MARKER_DECORATIONS) {
+            return Ok(rect);
+        }
 
-            // Frameless style implemented by manually overriding the non-client area in
-            // `WM_NCCALCSIZE`.
-            if !self.contains(WindowFlags::MARKER_DECORATIONS) {
-                style &= !(WS_CAPTION | WS_SIZEBOX);
-            }
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let style_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
 
             util::win_to_err({
                 let b_menu = GetMenu(hwnd) != 0;

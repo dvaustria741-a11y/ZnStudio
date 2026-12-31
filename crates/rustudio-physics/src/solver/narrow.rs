@@ -307,7 +307,7 @@ pub fn first_is_a(s1: &Shape, s2: &Shape, c1: u64, c2: u64) -> bool {
     (c1 < c2) != high
 }
 
-/// Whether narrow.rs makes this pair's contacts (else parry's manifolds are used).
+/// Whether narrow.rs makes this pair's contacts (else parry's manifolds are ).
 pub fn handles(a: &Shape, b: &Shape) -> bool {
     a.class <= CLASS_POLY && b.class <= CLASS_POLY
 }

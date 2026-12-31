@@ -165,6 +165,14 @@ pub const RAW_ERROR: &str = "\x02raw";
 /// Raises the failure on top of the stack as a string. `errtext` is the
 /// stack index of the error-to-string function.
 unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
+    unsafe { fail_as(l, errtext, false) }
+}
+
+/// `fail`; with `named`, a Luau argument error (`invalid argument #2 (`)
+/// names the running C function (`invalid argument #2 to 'QueryDescendants'
+/// (`), as luaL_argerror does for a function called by value rather than
+/// through `__namecall` (REE service_answers).
+unsafe fn fail_as(l: *mut ffi::lua_State, errtext: c_int, named: bool) -> ! {
     unsafe {
         if ffi::lua_type(l, -1) != ffi::LUA_TSTRING {
             ffi::lua_pushvalue(l, errtext);
@@ -184,13 +192,50 @@ unsafe fn fail(l: *mut ffi::lua_State, errtext: c_int) -> ! {
             ffi::lua_error(l);
         }
         if len > 0 && *s == LOCATED as u8 as c_char {
-            ffi::lua_pushlstring(l, s.add(1), len - 1);
+            let body = std::slice::from_raw_parts(s.add(1) as *const u8, len - 1);
+            match named.then(|| with_function_name(l, body)).flatten() {
+                Some(text) => {
+                    ffi::lua_pushlstring(l, text.as_ptr() as *const c_char, text.len());
+                }
+                None => {
+                    ffi::lua_pushlstring(l, s.add(1), len - 1);
+                }
+            }
             ffi::luaL_where(l, 1);
             ffi::lua_insert(l, -2);
             ffi::lua_concat(l, 2);
         }
         ffi::lua_error(l)
     }
+}
+
+/// `invalid argument #N (...` / `missing argument #N (...` with the running
+/// C function's name inserted; None when `body` is no such error, already
+/// names one, or the function has no name.
+unsafe fn with_function_name(l: *mut ffi::lua_State, body: &[u8]) -> Option<Vec<u8>> {
+    let rest = body.strip_prefix(b"invalid argument #").or_else(|| body.strip_prefix(b"missing argument #"))?;
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || !rest[digits..].starts_with(b" (") {
+        return None;
+    }
+    let name = unsafe {
+        let mut ar: ffi::lua_Debug = std::mem::zeroed();
+        if ffi::lua_getinfo(l, 0, c"n".as_ptr(), &mut ar) == 0 || ar.name.is_null() {
+            return None;
+        }
+        CStr::from_ptr(ar.name).to_bytes()
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let at = body.len() - rest.len() + digits;
+    let mut out = Vec::with_capacity(body.len() + name.len() + 6);
+    out.extend_from_slice(&body[..at]);
+    out.extend_from_slice(b" to '");
+    out.extend_from_slice(name);
+    out.push(b'\'');
+    out.extend_from_slice(&body[at..]);
+    Some(out)
 }
 
 /// Upvalues: 1 the implementation, 2 the error-to-string function,
@@ -309,11 +354,16 @@ pub fn wrap(lua: &Lua, inner: Function, checked: bool) -> mlua::Result<Function>
 /// `mlua::Error` failures into clean Roblox-style string errors without
 /// leaking `"runtime error: ..."` or mlua stack tracebacks into `pcall`.
 pub fn wrap_named(lua: &Lua, name: &str, inner: Function) -> mlua::Result<Function> {
+    wrap_named_with(lua, name, inner, false)
+}
+
+/// `wrap_named`, with `wrap`'s `checked` convention for `inner`.
+pub fn wrap_named_with(lua: &Lua, name: &str, inner: Function, checked: bool) -> mlua::Result<Function> {
     let errtext = error_text(lua)?;
     let cname = CString::new(name).unwrap_or_default();
     unsafe {
         lua.exec_raw::<Function>(
-            (inner, errtext, false, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
+            (inner, errtext, checked, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
             |l| {
                 ffi::lua_pushcclosurek(l, meta_trampoline, cname.as_ptr(), 10, None);
             },
@@ -582,7 +632,7 @@ pub fn set_fast_call(lua: &Lua, f: &Function, fast: FastCall, data: [Value; 4]) 
 /// error-to-string function; 3 a Lua implementation (nil: none) called
 /// with the original arguments once 1 passes; 4 the `__type` self must
 /// have (nil: unchecked), refused with Luau's argument error naming the
-/// method.
+/// method; 5 whether 1's argument errors name the method (`fail_as`).
 unsafe extern "C-unwind" fn method_fn(l: *mut ffi::lua_State) -> c_int {
     unsafe {
         if ffi::lua_type(l, ffi::lua_upvalueindex(4)) == ffi::LUA_TSTRING {
@@ -602,12 +652,13 @@ unsafe extern "C-unwind" fn method_fn(l: *mut ffi::lua_State) -> c_int {
                 ffi::lua_insert(l, 1);
             }
             let first = if has_impl { n + 1 } else { 1 };
+            let named = ffi::lua_toboolean(l, ffi::lua_upvalueindex(5)) != 0;
             if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
-                fail(l, ffi::lua_upvalueindex(2));
+                fail_as(l, ffi::lua_upvalueindex(2), named);
             }
             if ffi::lua_toboolean(l, first) == 0 {
                 ffi::lua_settop(l, first + 1);
-                fail(l, ffi::lua_upvalueindex(2));
+                fail_as(l, ffi::lua_upvalueindex(2), named);
             }
             if !has_impl {
                 return ffi::lua_gettop(l) - first;
@@ -635,6 +686,24 @@ pub fn method(
     imp: Option<Function>,
     self_type: Option<&str>,
 ) -> mlua::Result<Function> {
+    method_with(lua, name, check, imp, self_type, false)
+}
+
+/// `method` for an Instance method: `check`'s Luau argument errors name
+/// the method, as Studio's do when the function is called by value
+/// (`Root.QueryDescendants(Root, true)`); `__namecall` leaves them unnamed.
+pub fn instance_method(lua: &Lua, name: &str, check: Option<Function>, imp: Option<Function>) -> mlua::Result<Function> {
+    method_with(lua, name, check, imp, None, true)
+}
+
+fn method_with(
+    lua: &Lua,
+    name: &str,
+    check: Option<Function>,
+    imp: Option<Function>,
+    self_type: Option<&str>,
+    named: bool,
+) -> mlua::Result<Function> {
     let errtext = error_text(lua)?;
     let cname = CString::new(name).unwrap_or_default();
     let self_type = match self_type {
@@ -642,8 +711,8 @@ pub fn method(
         None => Value::Nil,
     };
     unsafe {
-        lua.exec_raw::<Function>((check, errtext, imp, self_type), |l| {
-            ffi::lua_pushcclosurek(l, method_fn, cname.as_ptr(), 4, Some(call_cont));
+        lua.exec_raw::<Function>((check, errtext, imp, self_type, named), |l| {
+            ffi::lua_pushcclosurek(l, method_fn, cname.as_ptr(), 5, Some(call_cont));
         })
     }
 }

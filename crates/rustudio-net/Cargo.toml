@@ -13,7 +13,7 @@ rbx_dom_weak = "4"
 rbx_types = "3"
 # Fast hashing of server referents and instance refs (replication's lookups).
 rustc-hash = "2"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # Vendored rustls with the RbxTransport 0xff00 capability extension patch.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
@@ -50,7 +50,7 @@ md-5 = "0.10"
 # Native RbxTransport (QUIC): quinn + rustls (ring provider) + tokio + zstd.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
 # replicator payloads (schema, initial-stream chunks, instance batches) are zstd frames
 zstd = "0.13"
 ring = "0.17"

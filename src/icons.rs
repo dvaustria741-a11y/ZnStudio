@@ -160,7 +160,14 @@ fn paint_resolved_instance_icon(
         }
     }
     if paint_part_icon(p, r, class, shape) { return; }
-    let (name, color) = crate::class_icons::icon_for(class);
+    let (default_name, color) = crate::class_icons::icon_for(class);
+    // Match Studio's Explorer: Folder icons with an IconTint fill solid with
+    // the tint color instead of rendering as thin outlines.
+    let name = if class == "Folder" && tint.is_some() && default_name == "folder" {
+        "folder-filled"
+    } else {
+        default_name
+    };
     rustudio_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, color, tint);
 }
 

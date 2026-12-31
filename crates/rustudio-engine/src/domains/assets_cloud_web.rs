@@ -204,12 +204,33 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let mut jobs=lua.app_data_mut::<Jobs>().unwrap();jobs.next+=1;let token=jobs.next;jobs.pending.insert(token,rx);drop(jobs);
         crate::runtime::domains::spawn_io(move || {
             let response=(|| {
+                // Resolve offline pins before waiting for a session. Keep the
+                // normal worker, yield, decoding and insertion paths on a hit.
+                if rustudio_core::assets::offline() {
+                    let store = || rustudio_core::assets::local_assets_dir()
+                        .ok_or_else(|| "HTTP 401 (Unauthorized)".to_string());
+                    if let Read::Latest(asset) = &read {
+                        let version = load::latest_version(&store()?, *asset)?;
+                        return Ok(Reply::Json(format!(r#"{{"data":[{{"Id":{version}}}]}}"#)));
+                    }
+                    if name == "LoadAssetVersion" {
+                        let version = id.expect("version request has an id");
+                        return Ok(Reply::Asset(load::version_model(&store()?, version)?, version));
+                    }
+                }
                 if let Some(id)=id {
                     let bytes=if name=="LoadAssetVersion" {
-                        let config=rustudio_account::AccountConfig::load().map_err(|e|e.to_string())?;
-                        let c=rustudio_account::Client::open(config).map_err(|e|e.describe())?;
-                        let url=format!("https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={place}&scriptinsert=1&clientinsert=0");
-                        let (status,bytes)=c.session.fetch_bytes(&url,true).map_err(|e|e.to_string())?;
+                        let session = match crate::runtime::domains::avatar::web::session() {
+                            Some(session) => session,
+                            None if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() => {
+                                return Err("HTTP 401 (Unauthorized)".to_string());
+                            }
+                            None => {
+                                let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
+                                rustudio_account::Client::open(config).map_err(|e| e.describe())?.session
+                            }
+                        };
+                        let (status, bytes) = session.fetch_asset_version(id, place).map_err(|e| e.to_string())?;
                         if !(200..300).contains(&status){return Err(format!("HTTP {status}"))} bytes
                     } else { load::asset_bytes(id).map_err(|e|studio_asset_error(id,&e))? };
                     Ok(Reply::Asset(bytes,id))

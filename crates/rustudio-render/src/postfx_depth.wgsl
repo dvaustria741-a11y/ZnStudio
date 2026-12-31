@@ -26,12 +26,16 @@ fn fx_distance(uv: vec2<f32>) -> f32 {
 
 fn dof_far_coc_uv(uv: vec2<f32>) -> f32 {
     let d = fx_distance(uv);
-    return clamp((d - u.dof.x - u.dof.y - 0.5) / d, 0.0, 1.0);
+    // Studio DepthOfField: far_start = max(FocusDistance + InFocusRadius, 0.001).
+    let far_start = max(u.dof.x + u.dof.y, 0.001);
+    return clamp((d - far_start - 0.5) / d, 0.0, 1.0);
 }
 
 fn dof_near_coc_uv(uv: vec2<f32>) -> f32 {
     let d = fx_distance(uv);
-    return clamp((u.dof.x - u.dof.y + 0.5 - d) / d, 0.0, 1.0);
+    // Studio DepthOfField: near_start = clamp(FocusDistance - InFocusRadius, 0.001, 200.0).
+    let near_start = clamp(u.dof.x - u.dof.y, 0.001, 200.0);
+    return clamp((near_start + 0.5 - d) / d, 0.0, 1.0);
 }
 
 // 1/4-res SunRays sky depth downsample (DownSample4x4MaxFS):
@@ -58,10 +62,12 @@ fn fs_sunrays_depth(in: PostOut) -> @location(0) vec4<f32> {
 }
 
 // Full-res prep for CheapBokehFS (< 0.22): u.extra.x < 0.5 = far, >= 0.5 = near.
+// Studio DOFFullscreen{Far,Near}FieldCoCFS decodes sqrt-encoded scene to linear (4 * rgb^2).
 @fragment
 fn fs_dof_cheap_prep(in: PostOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(tex0));
-    let c = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0).rgb);
+    let enc = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, dims), 0.0).rgb);
+    let c = scene_post_exp_linear(enc);
     let coc = select(dof_far_coc_uv(in.uv), dof_near_coc_uv(in.uv), u.extra.x >= 0.5);
     return vec4<f32>(c, coc);
 }
@@ -74,8 +80,8 @@ fn fs_dof_far_down_h(in: PostOut) -> @location(0) vec4<f32> {
     let dx = u.extra.x;
     let uv0 = uv_clamp(in.uv - vec2<f32>(dx, 0.0), dims);
     let uv1 = uv_clamp(in.uv + vec2<f32>(dx, 0.0), dims);
-    let c0 = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb);
-    let c1 = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb);
+    let c0 = scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb));
+    let c1 = scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb));
     let coc = max(dof_far_coc_uv(uv0), dof_far_coc_uv(uv1));
     return vec4<f32>((c0 + c1) * 0.5, coc);
 }
@@ -92,40 +98,41 @@ fn fs_dof_near_down_h(in: PostOut) -> @location(0) vec4<f32> {
     if (taps == 2) {
         let uv0 = uv_clamp(in.uv - vec2<f32>(0.5 * dx, 0.0), dims);
         let uv1 = uv_clamp(in.uv + vec2<f32>(0.5 * dx, 0.0), dims);
-        color = (scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb)
-               + scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb)) * 0.5;
+        color = (scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv0, 0.0).rgb))
+               + scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv1, 0.0).rgb))) * 0.5;
         coc = max(dof_near_coc_uv(uv0), dof_near_coc_uv(uv1));
     } else {
         for (var i = 0; i < 4; i++) {
             let uv = uv_clamp(in.uv + vec2<f32>((f32(i) - 1.5) * dx, 0.0), dims);
-            color += scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb) * 0.25;
+            color += scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv, 0.0).rgb)) * 0.25;
             coc = max(coc, dof_near_coc_uv(uv));
         }
     }
     return vec4<f32>(color, coc);
 }
 
-// DOFResolveFarFS: tex0 = full-res scene, tex1 = half-res blurred far tent.
-// Studio sets CB1[2].z = 0 in DOFResolveFarFS (single bilinear sample of tent-filtered bokeh).
+// DOFResolveFarFS: tex0 = full-res sqrt-encoded scene, tex1 = half-res linear blurred far tent.
+// Studio blends in linear space and re-encodes sqrt(clamp(lin * 0.25, 0, 1)).
 @fragment
 fn fs_dof_resolve_far(in: PostOut) -> @location(0) vec4<f32> {
     let full_dims = vec2<f32>(textureDimensions(tex0));
     let blur_dims = vec2<f32>(textureDimensions(tex1));
-    let orig = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, full_dims), 0.0).rgb);
+    let orig = scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, full_dims), 0.0).rgb));
     let far_coc = dof_far_coc_uv(in.uv);
     let a = min(far_coc * 1.5, 1.0);
     let w = select(0.0, a * a, u.dof.w > 0.0 && far_coc > 0.0);
     let blurred = max(textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, blur_dims), 0.0).rgb, vec3<f32>(0.0));
-    return vec4<f32>(mix(orig, blurred, w), 1.0);
+    let lin = mix(orig, blurred, w);
+    return vec4<f32>(sqrt(clamp(lin * 0.25, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 
-// DOFResolveNearFS: tex0 = full-res scene (after far), tex1 = reduced-res blurred near tent.
+// DOFResolveNearFS: tex0 = full-res sqrt-encoded scene (after far), tex1 = reduced-res linear blurred near tent.
 // 9-tap tent at +/- 4 full-res pixels, blend weight = min(max(blurred.a, near_coc) * 1.5, 1.0)^2.
 @fragment
 fn fs_dof_resolve_near(in: PostOut) -> @location(0) vec4<f32> {
     let full_dims = vec2<f32>(textureDimensions(tex0));
     let blur_dims = vec2<f32>(textureDimensions(tex1));
-    let orig = scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, full_dims), 0.0).rgb);
+    let orig = scene_post_exp_linear(scene_clamped_pre_exp(textureSampleLevel(tex0, samp_lin, uv_clamp(in.uv, full_dims), 0.0).rgb));
     let step = vec2<f32>(4.0) / full_dims;
     var blurred = vec4<f32>(0.0);
     for (var y = -1; y <= 1; y++) {
@@ -137,5 +144,6 @@ fn fs_dof_resolve_near(in: PostOut) -> @location(0) vec4<f32> {
     }
     let near_coc = dof_near_coc_uv(in.uv);
     let amount = min(max(blurred.a, near_coc) * 1.5, 1.0);
-    return vec4<f32>(mix(orig, max(blurred.rgb, vec3<f32>(0.0)), amount * amount), 1.0);
+    let lin = mix(orig, max(blurred.rgb, vec3<f32>(0.0)), amount * amount);
+    return vec4<f32>(sqrt(clamp(lin * 0.25, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }

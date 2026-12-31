@@ -1,11 +1,11 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+members = [".", "crates/rustudio-luau-analysis", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-fonts", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-reshade-fx", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.11.2"
+version = "0.11.5"
 
 [package]
 name = "rustudio"
@@ -39,10 +39,10 @@ rbx_xml = "3"
 rbx_reflection_database = "3"
 rbx_reflection = "7"
 rbx_types = "3"
-glam = { version = "0.30", features = ["bytemuck"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif"] }
 flate2 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 glob = "0.3"
 toml = "0.9"
@@ -55,15 +55,21 @@ rustudio-net = { path = "crates/rustudio-net" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libc = "0.2"
+tempfile = "3"
+zstd = "0.13"
+rustudio-luau-analysis = { path = "crates/rustudio-luau-analysis" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 winit = { version = "0.30", default-features = false }
 pollster = "1"
-mlua = { version = "0.12", features = ["luau"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 notify = "8"
+same-file = "1"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
-ureq = "3"
+ureq = { version = "3", features = ["json"] }
 dirs = "6"
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+mlua = { version = "0.12", features = ["luau"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 # HttpService:CreateWebStreamClient (WebSocket type)
@@ -90,6 +96,12 @@ opt-level = 2
 debug = 0
 
 [profile.dev.build-override]
+opt-level = 0
+debug = 0
+
+# Fast unit/integration test compilation: workspace crates compile unoptimized
+# without debuginfo (deps still inherit opt-level = 2 from [profile.dev.package."*"]).
+[profile.test]
 opt-level = 0
 debug = 0
 
@@ -147,9 +159,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [dev-dependencies]
-proc-macro2 = { version = "1", features = ["span-locations"] }
-skrifa = "0.44"
-syn = "2"
+rustudio-fonts = { path = "crates/rustudio-fonts" }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "encoder"] }
 
 [patch.crates-io]
@@ -175,6 +185,7 @@ parry3d = { path = "vendor/parry3d" }
 # IntoLua::push_into_stack overrides. Lua::userdata_type_at /
 # userdata_copy_of: typed property writes (runtime_routes.rs). AppData keeps
 # its 8 most recent entries in front of the map (types/app_data.rs).
+# Compiler::set_memo (chunk.rs): the same source compiles once for every VM.
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
 # triple click select on the press, not the release, like Studio. Its
@@ -182,7 +193,9 @@ mlua = { path = "vendor/mlua" }
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
-# interactive present mode (offscreen.rs wgpu_options).
+# interactive present mode (offscreen.rs wgpu_options). And a present
+# observer (set_present_observer) that sees the root window's acquire,
+# submit and present: src/present_pacing.rs, src/present_trace.rs.
 egui-wgpu = { path = "vendor/egui-wgpu" }
 # epaint 0.36.2 + Fonts::set_measure_only (marked rustudio): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
@@ -191,12 +204,28 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # session, their GUIs walked again every frame (round 3). And
 # TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
 # glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
+# Studio text jobs (TextFormat::studio_text_size, marked rustudio) lay out at
+# Roblox's whole device px size, floor(size x pixels per point)
+# (font.rs studio_pixel_size), and keep their wrap width as given
+# (fonts.rs layout_internal) instead of rounding it to whole points: Roblox
+# wraps at floor(box device px) (gui_walk.rs wrap_width), which at device
+# scale 1.5 is a third of a point, so no width rustudio passes survives the
+# rounding (RUR layout-autotext-linefit, a Roblox 0.747 client at 1.5x).
+# TextFormat::studio_advance (text_layout_types.rs StudioAdvance /
+# StudioGlyph, text_layout.rs ShapingContext::studio_px, font.rs
+# nominal_advance; marked rustudio, and its field in egui widget_text.rs):
+# a hook through which the application works out each glyph advance of a
+# Studio text job, given the glyph's hmtx and shaped advances, the face's
+# scale and its units per em, plus one i64 of state the job threads through
+# every section. rustudio puts Roblox's advance arithmetic there
+# (gui_walk.rs text_advance); without the hook a job keeps epaint's own
+# advances, and egui's UI text never sets it.
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
 egui_dock = { path = "vendor/egui_dock" }
 # rbx_dom_weak 4.2.0 + detach_children / detach_descendants, COW PropMap,
-# and streaming PropTemplate helpers for low-peak-RSS decoding and Play.
+# PropTemplate, COW delta storage, copy_tree_from, and find (PATCHES.md).
 rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
 # rbx_binary 3.0.1 + streaming class-level PropTemplate sharing during
 # deserialization (avoids allocating ~4–5 GiB of duplicate property vectors
@@ -213,7 +242,16 @@ rapier3d = { path = "vendor/rapier3d" }
 # Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
 # from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
 # back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
-# work on Android.
+# work on Android. And WindowExtWayland::set_max_frame_callbacks_in_flight
+# (src/platform_impl/linux/wayland/window/state.rs): a Wayland window may
+# begin a frame with two wl_surface.frame callbacks outstanding
+# (src/present_pacing.rs). And Windows undecorated window framing
+# (src/platform_impl/windows_frame.rs, windows/{window_state,window,event_loop}.rs):
+# strip WS_CAPTION/WS_BORDER/WS_EX_WINDOWEDGE when undecorated (keeping snap and
+# resize styles), handle WM_NCCALCSIZE for both wParam == 0 and != 0 without the
+# top/bottom += 1 client-rect hack, defer initial apply_diff until GWL_USERDATA
+# is installed, and use DwmExtendFrameIntoClientArea / DWMWCP_ROUND for shadows
+# and Win11 rounded corners so no ~32px black top bar or click offset occurs.
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release
@@ -227,5 +265,21 @@ inherits = "release"
 incremental = true
 codegen-units = 256
 
+# Fast rebuilds for focused tests while working: the dev profile (dependencies
+# optimised, debug assertions on), but the workspace's own crates unoptimised
+# and without debug info. A panic still names its file and line.
+# Use: cargo test --profile quick -p rustudio-engine --lib NAME
+[profile.quick]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = true
+
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+mlua = { version = "0.12", features = ["luau", "luau-jit"] }
+if-addrs = "0.14"
+mdns-sd = { version = "0.17.2", default-features = false, features = ["reuseport"] }

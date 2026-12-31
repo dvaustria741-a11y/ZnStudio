@@ -1,5 +1,4 @@
-//! Instance stitching under Server Authority (`InstanceStitchingHandler`,
-//! Studio ).
+//! Instance stitching under Server Authority.
 //!
 //! `Instance.new`, `Clone`, and `Instance.fromExisting` inside a simulation
 //! callback create the instance speculatively on the client right away and
@@ -8,22 +7,22 @@
 //!
 //! Matches Studio 1:1:
 //! - `studio_guid_hash`: Boost `hash_combine` (seed `0xabcdef`,
-//!   `0x9e3779b9`) over `(source_id, class_id, frame, counter)`.
+//!  `0x9e3779b9`) over `(source_id, class_id, frame, counter)`.
 //! - `is_speculative`: O(1) lookup used by `sim_access.rs` so
-//!   unparented client instances are only writable in simulation callbacks if
-//!   they are tracked speculative instances.
+//!  unparented client instances are only writable in simulation callbacks if
+//!  they are tracked speculative instances.
 //! - `rollback_to`: resets per-source counters at
-//!   `frame >= rollback_frame`, marks speculative entries created at
-//!   `entry.frame >= rollback_frame` as `rolled_back = true`, and returns their
-//!   refs so the caller temporarily sets `Parent = nil` while preserving them.
+//!  `frame >= rollback_frame`, marks speculative entries created at
+//!  `entry.frame >= rollback_frame` as `rolled_back = true`, and returns their
+//!  refs so the caller temporarily sets `Parent = nil` while preserving them.
 //! - `try_recycle`: during resimulation, when a simulation
-//!   callback recreates the same `(source, class, frame, counter)`, clears
-//!   `rolled_back = false` and returns the **exact existing `Ref`** so Lua
-//!   references remain identity-equal.
+//!  callback recreates the same `(source, class, frame, counter)`, clears
+//!  `rolled_back = false` and returns the **exact existing `Ref`** so Lua
+//!  references remain identity-equal.
 //! - `confirm_stitched`: removes a speculative entry once the
-//!   authoritative server instance arrives and stitches onto it.
+//!  authoritative server instance arrives and stitches onto it.
 //! - `expire_before`: removes speculative entries older than
-//!   the server's confirmed frame (or still `rolled_back` after resimulation).
+//!  the server's confirmed frame (or still `rolled_back` after resimulation).
 
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::Ustr;

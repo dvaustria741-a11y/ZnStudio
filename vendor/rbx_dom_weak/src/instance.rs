@@ -228,6 +228,10 @@ pub struct Instance {
     pub(crate) referent: Ref,
     pub(crate) children: Vec<Ref>,
     pub(crate) parent: Ref,
+    /// Hint for this instance's position inside `parent.children` so removal
+    /// from large child lists is O(1) without scanning. Always verified before
+    /// use and falls back to linear search if stale.
+    pub(crate) child_index: u32,
 
     /// The instance's name, corresponding to the `Name` property.
     pub name: String,
@@ -244,6 +248,16 @@ impl Instance {
     #[inline]
     pub fn referent(&self) -> Ref {
         self.referent
+    }
+
+    /// Current slot, or None if this instance is not a child of `parent`.
+    pub fn index_in(&self, parent: &Instance) -> Option<usize> {
+        let index = self.child_index as usize;
+        if parent.children.get(index) == Some(&self.referent) {
+            Some(index)
+        } else {
+            parent.children.iter().position(|&child| child == self.referent)
+        }
     }
 
     /// Returns a list of the referents corresponding to the instance's

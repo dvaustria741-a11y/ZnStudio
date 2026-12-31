@@ -1,0 +1,37 @@
+name: Rust
+description: Install the Rust version CI uses and restore the job's build cache
+
+inputs:
+  targets:
+    description: Extra targets to install, separated by commas
+    required: false
+  key:
+    description: Added to the cache key, for matrix jobs that build different things
+    required: false
+  shared-key:
+    description: Read the cache of another job instead of this job's own
+    required: false
+
+runs:
+  using: composite
+  steps:
+    # The Rust version of every workflow. It is fixed because it is part of the
+    # cache key: with @stable, each Rust release dropped every cache at once.
+    # To move to a new version, change the number here in a pull request of its
+    # own. That pull request builds without a cache, and so do all others until
+    # CI has run on main once after the merge.
+    - uses: dtolnay/rust-toolchain@1.101.0
+      with:
+        targets: ${{ inputs.targets }}
+    # rust-cache puts every installed toolchain into its key, so the one that
+    # comes with the runner image would change the key when the image updates.
+    - run: rustup toolchain uninstall stable
+      shell: bash
+    # Only a push to main saves: a pull request can read main's caches, but the
+    # caches it saves are of no use to other pull requests and push main's out
+    # of the 10 GB GitHub keeps. One full set of main's caches is about 6.4 GB.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.key }}
+        shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

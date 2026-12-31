@@ -25,7 +25,7 @@ glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 flate2 = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rustc-hash = "2"
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
@@ -35,7 +35,7 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libc = "0.2"
 # Studio content download (studio_content.rs)
-ureq = "3"
+ureq = { version = "3", features = ["json"] }
 dirs = "6"
 
 [target.'cfg(windows)'.dependencies]

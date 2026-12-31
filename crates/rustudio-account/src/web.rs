@@ -419,6 +419,22 @@ pub mod web_http {
         });
     }
 
+    pub fn clear_refusals() {
+        REFUSAL_CACHE.with(|c| c.borrow_mut().clear());
+    }
+
+    pub fn clear_refusal_ids(ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        REFUSAL_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            let before = map.len();
+            map.retain(|k, _| !ids.contains(&k.0));
+            map.len() != before
+        })
+    }
+
     fn is_batch_cooling_down(cookie_fp: u64) -> bool {
         let now = now_ms();
         BATCH_COOLDOWN_UNTIL.with(|c| {
@@ -1063,6 +1079,16 @@ pub mod web_http {
         content_type: &str,
         bytes: &[u8],
     ) -> (String, Vec<u8>) {
+        multipart_with_params(request, &[], filename, content_type, bytes)
+    }
+
+    pub fn multipart_with_params(
+        request: &serde_json::Value,
+        additional_parameters: &[(&str, &str)],
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> (String, Vec<u8>) {
         let mut boundary = "----rustudio-asset-upload-7c1f".to_owned();
         while bytes
             .windows(boundary.len())
@@ -1071,9 +1097,28 @@ pub mod web_http {
             boundary.push('x');
         }
         let mut body = format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n{request}\r\n"
         )
         .into_bytes();
+        if !additional_parameters.is_empty() {
+            let mut map = serde_json::Map::with_capacity(additional_parameters.len());
+            for &(k, v) in additional_parameters {
+                map.insert(k.to_owned(), serde_json::Value::String(v.to_owned()));
+            }
+            let params_json = serde_json::Value::Object(map);
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"additionalParameters\"\r\n\r\n{params_json}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         (format!("multipart/form-data; boundary={boundary}"), body)
@@ -1146,8 +1191,8 @@ pub mod web_http {
                     }
                     Ok(r) => {
                         let text = r.text();
-                        let detail = roblox_error(&text).unwrap_or(text);
-                        return Err(Error(format!("{action}: HTTP {}: {}", r.status, detail.trim())));
+                        let why = crate::delivery::refusal(r.status, &text, roblox_error(&text));
+                        return Err(Error(format!("{action}: {why}")));
                     }
                     Err(_) if retry < 4 => {
                         sleep_ms(500 * (1u32 << retry)).await;
@@ -1754,7 +1799,7 @@ pub mod api {
             name: &str,
             description: &str,
             group: Option<u64>,
-        ) -> Result<(u64, u64)> {
+        ) -> Result<(u64, u64, Option<String>)> {
             let api = super::cloud::CloudApi::new(
                 self.session.downloader(),
                 super::cloud::Endpoints::default(),
@@ -1763,7 +1808,7 @@ pub mod api {
             api.create_experience_async(name, description, group).await
         }
 
-        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
+        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
             let api = super::cloud::CloudApi::new(
                 self.session.downloader(),
                 super::cloud::Endpoints::default(),
@@ -1841,6 +1886,7 @@ pub mod cloud {
         pub publish: String,
         pub economy: String,
         pub badges: String,
+        pub gameinternationalization: String,
     }
 
     impl Default for Endpoints {
@@ -1858,6 +1904,7 @@ pub mod cloud {
                 publish: "https://publish.roblox.com".into(),
                 economy: "https://economy.roblox.com".into(),
                 badges: "https://badges.roblox.com".into(),
+                gameinternationalization: "https://gameinternationalization.roblox.com".into(),
             }
         }
     }
@@ -2250,12 +2297,8 @@ pub mod cloud {
             if (200..300).contains(&status) {
                 return Ok(text);
             }
-            let detail = web_http::roblox_error(&text).unwrap_or_else(|| text.trim().to_string());
-            if detail.is_empty() {
-                Err(Error(format!("{action} failed (HTTP {status})")))
-            } else {
-                Err(Error(format!("{action} failed (HTTP {status}): {detail}")))
-            }
+            let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+            Err(Error(format!("{action} returned {why}")))
         }
 
         async fn develop_pages_async(&self, base_url: &str, what: &str) -> Result<Vec<Value>> {
@@ -2357,7 +2400,7 @@ pub mod cloud {
             name: &str,
             description: &str,
             group: Option<u64>,
-        ) -> Result<(u64, u64)> {
+        ) -> Result<(u64, u64, Option<String>)> {
             if name.trim().is_empty() {
                 return Err(Error("Enter a name for the experience".into()));
             }
@@ -2385,17 +2428,17 @@ pub mod cloud {
                 .filter(|&id| id != 0)
                 .ok_or_else(|| Error(format!("Create experience {universe} succeeded but Roblox did not return a valid rootPlaceId")))?;
 
-            self.write_json_async(
+            let named = self.write_json_async(
                 "PATCH",
                 &format!("{}/v2/universes/{universe}/configuration", self.ep.develop),
                 &format!("Experience {universe} (start place {place}) was created, but setting its name and description"),
                 serde_json::json!({ "name": name, "description": description }),
             )
-            .await?;
-            Ok((universe, place))
+            .await;
+            Ok((universe, place, named.err().map(|e| e.0)))
         }
 
-        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<u64> {
+        pub async fn create_place_async(&self, universe: u64, name: &str) -> Result<(u64, Option<String>)> {
             let name = name.trim();
             if name.is_empty() {
                 return Err(Error("Enter a name for the place".into()));
@@ -2418,14 +2461,14 @@ pub mod cloud {
                 .filter(|&id| id != 0)
                 .ok_or_else(|| Error("Create place succeeded but Roblox did not return a valid placeId".into()))?;
 
-            self.write_json_async(
+            let named = self.write_json_async(
                 "PATCH",
                 &format!("{}/v2/places/{place}", self.ep.develop),
                 &format!("Place {place} was created in experience {universe}, but setting its name"),
                 serde_json::json!({ "name": name }),
             )
-            .await?;
-            Ok(place)
+            .await;
+            Ok((place, named.err().map(|e| e.0)))
         }
 
         pub async fn rename_place_async(&self, place: u64, name: &str) -> Result<()> {
@@ -2542,6 +2585,11 @@ pub mod cloud {
                     .pointer("/errors/0/message")
                     .and_then(|m| m.as_str())
                     .unwrap_or("no download location");
+                if r.status == 401 || why.contains("Authentication required") {
+                    return Err(Error(format!(
+                        "Roblox no longer accepts this sign-in, so place {place_id} can't be reached. Sign in again, then retry."
+                    )));
+                }
                 return Err(Error(format!(
                     "Roblox won't give this account place {place_id} ({why})"
                 )));
@@ -2605,11 +2653,8 @@ pub mod cloud {
                 .send_csrf_async("PATCH", &url, &content_type, &body)
                 .await?;
             if !(200..300).contains(&status) {
-                let detail = web_http::roblox_error(&text).unwrap_or(text);
-                return Err(Error(format!(
-                    "Place Publishing: HTTP {status}: {}",
-                    detail.trim()
-                )));
+                let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+                return Err(Error(format!("Place Publishing: {why}")));
             }
             let cookie = self.session.cookie_value();
             let op = web_http::wait_for_operation_async(
@@ -2626,6 +2671,11 @@ pub mod cloud {
                 .ok_or_else(|| {
                     Error("Place Publishing: completed operation has no valid revisionId".into())
                 })?;
+            if op.pointer("/response/isPublished").and_then(Value::as_bool) != Some(published) {
+                return Err(Error(format!(
+                    "Place Publishing: revision {version} did not confirm isPublished={published}"
+                )));
+            }
             Ok(version)
         }
 
@@ -2713,14 +2763,27 @@ pub mod cloud {
             &self,
             req: &AssetUploadRequest<'_>,
         ) -> Result<UploadedAsset> {
-            self.upload_asset_with_policy(req, true).await
+            self.upload_asset_with_policy(req, &[], true).await
+        }
+
+        pub async fn upload_asset_ex_with_params_async(
+            &self,
+            req: &AssetUploadRequest<'_>,
+            additional_parameters: &[(&str, &str)],
+        ) -> Result<UploadedAsset> {
+            self.upload_asset_with_policy(req, additional_parameters, true).await
         }
 
         pub async fn upload_asset_ex_once_async(&self, req: &AssetUploadRequest<'_>) -> Result<UploadedAsset> {
-            self.upload_asset_with_policy(req, false).await
+            self.upload_asset_with_policy(req, &[], false).await
         }
 
-        async fn upload_asset_with_policy(&self, req: &AssetUploadRequest<'_>, retry: bool) -> Result<UploadedAsset> {
+        async fn upload_asset_with_policy(
+            &self,
+            req: &AssetUploadRequest<'_>,
+            additional_parameters: &[(&str, &str)],
+            retry: bool,
+        ) -> Result<UploadedAsset> {
             if req.bytes.is_empty() {
                 return Err(Error("Asset upload: file is empty".into()));
             }
@@ -2771,24 +2834,29 @@ pub mod cloud {
                 )
             };
 
-            let (content_type, body) =
-                web_http::multipart(&request, req.filename, req.mime, req.bytes);
+            let (content_type, body) = web_http::multipart_with_params(
+                &request,
+                additional_parameters,
+                req.filename,
+                req.mime,
+                req.bytes,
+            );
             let mut initial = None;
             for attempt in 0..=4u32 {
                 let (status, text) = self
                     .session
                     .send_csrf_async(method, &url, &content_type, &body)
                     .await?;
-                if retry && web_http::is_transient_status(status) && attempt < 4 {
+                // A server error may follow a creation that went through: only a
+                // new version of an existing asset is sent again.
+                let retry = retry && req.asset_id.is_some();
+                if ((retry && web_http::is_transient_status(status)) || status == 429) && attempt < 4 {
                     web_http::sleep_ms(500 * (1u32 << attempt)).await;
                     continue;
                 }
                 if !(200..300).contains(&status) {
-                    let detail = web_http::roblox_error(&text).unwrap_or(text);
-                    return Err(Error(format!(
-                        "Asset upload: HTTP {status}: {}",
-                        detail.trim()
-                    )));
+                    let why = crate::delivery::refusal(status, &text, web_http::roblox_error(&text));
+                    return Err(Error(format!("Asset upload: {why}")));
                 }
                 initial = Some(text);
                 break;
@@ -2813,6 +2881,9 @@ pub mod cloud {
                 .ok_or_else(|| {
                     Error("Asset upload: completed operation has no valid assetId".into())
                 })?;
+            if crate::delivery::moderation_refused(&op) {
+                return Err(Error(format!("Asset upload: {}", crate::delivery::moderation_refusal(asset_id))));
+            }
             let revision_id = parse_u64("/response/revisionId");
             let image_asset_id = if req.resolve_image_id && req.asset_type == "Decal" {
                 self.resolve_decal_image_id_async(asset_id).await

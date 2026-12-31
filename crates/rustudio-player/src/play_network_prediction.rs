@@ -21,7 +21,7 @@ pub(super) struct Targets(HashSet<Ref>);
 impl Targets {
     /// Only send membership changes. Prediction is never permission to
     /// write the server world. Validate visibility on every publication.
-    pub fn update(&mut self, s: &PlaySession, link: &Link) -> Result<(), String> {
+    pub fn update(&mut self, s: &PlaySession, link: &GuestLink) -> Result<(), String> {
         let Some(w) = s.client.as_ref().and_then(|c| c.world.as_ref()) else {
             return Ok(());
         };
@@ -41,7 +41,7 @@ impl Targets {
             if targets.len() > MAX_TARGETS {
                 return Err("Network prediction target budget exceeded".into());
             }
-            link.send(encode(&ToHost::Predict(targets.iter().copied().collect()))?, false)?;
+            link.send(ToHost::Predict(targets.iter().copied().collect()), false)?;
             self.0 = targets;
         }
         Ok(())

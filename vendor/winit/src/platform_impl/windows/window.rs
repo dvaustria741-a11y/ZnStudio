@@ -40,8 +40,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_HINSTANCE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, MENU_ITEM_STATE, MFS_DISABLED, MFS_ENABLED, MF_BYCOMMAND, NID_READY,
     PM_NOREMOVE, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSEXW,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_NCLBUTTONDOWN,
+    WM_SYSCOMMAND, WNDCLASSEXW,
 };
 
 use tracing::warn;
@@ -826,7 +827,7 @@ impl Window {
                             position.1,
                             size.0 as i32,
                             size.1 as i32,
-                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER,
+                            SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_FRAMECHANGED,
                         );
                         InvalidateRgn(window, 0, false.into());
                     }
@@ -837,6 +838,19 @@ impl Window {
                         drop(window_state_lock);
                         unsafe {
                             SetWindowPlacement(window, &placement);
+                            SetWindowPos(
+                                window,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_FRAMECHANGED
+                                    | SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE,
+                            );
                             InvalidateRgn(window, 0, false.into());
                         }
                     }
@@ -1150,8 +1164,11 @@ impl InitData<'_> {
                 self.attributes.preferred_theme,
             );
             let window_state = Arc::new(Mutex::new(window_state));
-            WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
-                *f = self.window_flags
+            // rustudio: populate flags in-place during WM_NCCREATE because GWL_USERDATA
+            // is not stored until on_nccreate() returns; defer apply_diff() (which sends
+            // SWP_FRAMECHANGED / WM_NCCALCSIZE) to on_create().
+            window_state.lock().unwrap().set_window_flags_in_place(|f| {
+                *f = self.window_flags;
             });
             window_state
         };
@@ -1227,6 +1244,10 @@ impl InitData<'_> {
 
     pub unsafe fn on_create(&mut self) {
         let win = self.window.as_mut().expect("failed window creation");
+
+        // rustudio: apply initial window flags now that GWL_USERDATA is installed, so
+        // SWP_FRAMECHANGED / WM_NCCALCSIZE and DWM shadow/corner setup run against live state.
+        WindowFlags::empty().apply_diff(win.hwnd(), self.window_flags);
 
         // making the window transparent
         if self.attributes.transparent && !self.attributes.platform_specific.no_redirection_bitmap {

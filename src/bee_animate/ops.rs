@@ -134,7 +134,7 @@ impl EasingPreset {
                 ..Default::default()
             },
             EasingPreset::EaseOut => KeyframePatch {
-                easing_style: Some(Some(EasingStyle::Cubic)),
+                easing_style: Some(Some(EasingStyle::CubicV2)),
                 easing_direction: Some(Some(EasingDirection::Out)),
                 interpolation_mode: Some(Some(KeyInterpolationMode::Cubic)),
                 ..Default::default()
@@ -159,15 +159,118 @@ impl EasingPreset {
             },
         }
     }
+    fn easing_style_dir(self) -> (EasingStyle, EasingDirection) {
+        match self {
+            EasingPreset::Linear => (EasingStyle::Linear, EasingDirection::InOut),
+            EasingPreset::Smooth => (EasingStyle::CubicV2, EasingDirection::InOut),
+            EasingPreset::Snappy => (EasingStyle::CubicV2, EasingDirection::Out),
+            EasingPreset::EaseIn => (EasingStyle::CubicV2, EasingDirection::In),
+            EasingPreset::EaseOut => (EasingStyle::CubicV2, EasingDirection::Out),
+            EasingPreset::Bounce => (EasingStyle::Bounce, EasingDirection::Out),
+            EasingPreset::Elastic => (EasingStyle::Elastic, EasingDirection::Out),
+            EasingPreset::Constant => (EasingStyle::Constant, EasingDirection::Out),
+        }
+    }
+}
+
+fn apply_curve_preset_on_leaf(track: &mut Track, ticks: &[Tick], preset: EasingPreset) -> usize {
+    if track.data.is_empty() || ticks.is_empty() {
+        return 0;
+    }
+    let (style, dir) = preset.easing_style_dir();
+    let mode = style.to_key_interpolation();
+    // Snapshot (start, next) pairs before mutating so synthesized interior keys
+    // (Bounce / Elastic / Cubic InOut) never shift subsequent segments.
+    let pairs: Vec<(Tick, Option<Tick>)> = ticks
+        .iter()
+        .copied()
+        .filter(|t| track.data.contains_key(t))
+        .map(|t0| {
+            let next = track.data.range((t0 + 1)..).next().map(|(&t1, _)| t1);
+            (t0, next)
+        })
+        .collect();
+    if pairs.is_empty() {
+        return 0;
+    }
+
+    let mut count = 0usize;
+    for (t0, next) in pairs {
+        if matches!(style, EasingStyle::Linear | EasingStyle::Constant) {
+            if let Some(kf) = track.data.get_mut(&t0) {
+                kf.interpolation_mode = Some(mode);
+                kf.easing_style = None;
+                kf.easing_direction = None;
+                kf.right_slope = None;
+                count += 1;
+            }
+            if let Some(t1) = next {
+                if let Some(next_kf) = track.data.get_mut(&t1) {
+                    next_kf.left_slope = None;
+                }
+            }
+        } else if let Some(t1) = next {
+            curves::generate_curve_from_easing(track, t0, t1, style, dir);
+            count += 1;
+        } else if let Some(kf) = track.data.get_mut(&t0) {
+            kf.interpolation_mode = Some(KeyInterpolationMode::Cubic);
+            kf.easing_style = None;
+            kf.easing_direction = None;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn apply_curve_preset_near_tick(track: &mut Track, tick: Tick, preset: EasingPreset) -> usize {
+    let mut count = 0;
+    if !track.data.is_empty() {
+        if let Some((&t, _)) = track.data.range(..=tick).next_back() {
+            count += apply_curve_preset_on_leaf(track, &[t], preset);
+        }
+    }
+    for child in track.components.values_mut() {
+        count += apply_curve_preset_near_tick(child, tick, preset);
+    }
+    count
 }
 
 /// Applies an easing preset to all selected keyframes (or the active keyframes at/before
 /// the playhead across all tracks if no keyframes are explicitly selected).
 pub fn apply_easing_preset(state: &mut EditorState, preset: EasingPreset) -> usize {
-    let patch = preset.to_patch();
+    let is_channel = state.is_channel_animation();
     if !is_selection_empty(&state.selected_keyframes) {
-        ops::set_selected_keyframe_data(state, patch);
-        return 1;
+        if !is_channel {
+            ops::set_selected_keyframe_data(state, preset.to_patch());
+            state.is_dirty = true;
+            return 1;
+        }
+        let leaves = {
+            let Some(anim) = state.animation_data.as_ref() else {
+                return 0;
+            };
+            crate::anim_editor::selection::collect_selected_leaf_ticks(
+                &state.selected_keyframes,
+                anim,
+            )
+        };
+        if leaves.is_empty() {
+            return 0;
+        }
+        history::add_waypoint(state);
+        let mut updated = 0usize;
+        if let Some(anim) = state.animation_data.as_mut() {
+            for (inst_name, path, ticks) in leaves {
+                if let Some(track) = anim.get_track_mut(&inst_name, &path) {
+                    updated += apply_curve_preset_on_leaf(track, &ticks, preset);
+                }
+            }
+            anim.set_end_tick();
+        }
+        if updated > 0 {
+            state.is_dirty = true;
+        }
+        return updated;
     }
     let playhead = state.playback.playhead;
     let Some(data) = state.animation_data.as_ref() else {
@@ -187,11 +290,19 @@ pub fn apply_easing_preset(state: &mut EditorState, preset: EasingPreset) -> usi
     }
     history::add_waypoint(state);
     let mut updated = 0usize;
+    let patch = preset.to_patch();
     if let Some(data) = state.animation_data.as_mut() {
         if let Some(root) = data.instances.get_mut("Root") {
             for tr in root.tracks.values_mut() {
-                updated += apply_patch_near_tick(tr, playhead, &patch);
+                updated += if is_channel {
+                    apply_curve_preset_near_tick(tr, playhead, preset)
+                } else {
+                    apply_patch_near_tick(tr, playhead, &patch)
+                };
             }
+        }
+        if is_channel {
+            data.set_end_tick();
         }
     }
     state.is_dirty = true;
@@ -230,69 +341,15 @@ pub fn evaluate_joint_cframe(state: &EditorState, part: &str, tick: Tick) -> Xfo
 }
 
 pub fn write_joint_cframe(state: &mut EditorState, part: &str, tick: Tick, xf: Xform) {
-    let is_channel = state.is_channel_animation();
-    if !is_channel {
-        ops::value_changed(
-            state,
-            "Root",
-            &[part.to_string()],
-            TrackType::CFrame,
-            tick,
-            KeyframeValue::CFrame(xf),
-            false,
-        );
-        return;
-    }
-    // Curve / Channel mode: write Position.{X,Y,Z} and Rotation (Euler or Quaternion)
-    let rot_type = state
-        .animation_data
-        .as_ref()
-        .and_then(|d| d.get_track("Root", &[part.to_string()]))
-        .and_then(|t| t.get_rotation_type())
-        .unwrap_or(state.settings.default_rotation_type);
-    let euler_order = state
-        .animation_data
-        .as_ref()
-        .and_then(|d| d.get_track("Root", &[part.to_string()]))
-        .and_then(|t| t.get_euler_angles_order())
-        .unwrap_or(state.settings.default_euler_angles_order);
-
-    for (ax, val) in [("X", xf.pos.x), ("Y", xf.pos.y), ("Z", xf.pos.z)] {
-        ops::value_changed(
-            state,
-            "Root",
-            &[part.to_string(), "Position".to_string(), ax.to_string()],
-            TrackType::Number,
-            tick,
-            KeyframeValue::Number(val),
-            false,
-        );
-    }
-    if rot_type == TrackType::Quaternion {
-        let q = Quat::from_mat3(&xf.rot).normalize();
-        ops::value_changed(
-            state,
-            "Root",
-            &[part.to_string(), "Rotation".to_string()],
-            TrackType::Quaternion,
-            tick,
-            KeyframeValue::Quaternion(q),
-            false,
-        );
-    } else {
-        let angles = euler_order.to_euler_angles(xf.rot);
-        for (ax, val) in [("X", angles.x), ("Y", angles.y), ("Z", angles.z)] {
-            ops::value_changed(
-                state,
-                "Root",
-                &[part.to_string(), "Rotation".to_string(), ax.to_string()],
-                TrackType::Angle,
-                tick,
-                KeyframeValue::Angle(val),
-                false,
-            );
-        }
-    }
+    ops::value_changed(
+        state,
+        "Root",
+        &[part.to_string()],
+        TrackType::CFrame,
+        tick,
+        KeyframeValue::CFrame(xf),
+        false,
+    );
 }
 
 // ============================================================================
@@ -467,11 +524,19 @@ fn collect_track_ticks(track: &Track, out: &mut BTreeSet<Tick>) {
 // Retiming (Stretch / Shift / Reverse)
 // ============================================================================
 
-fn remap_track_ticks(track: &mut Track, f: &dyn Fn(Tick) -> Tick) -> usize {
+fn remap_track_ticks(
+    track: &mut Track,
+    f: &dyn Fn(Tick) -> Tick,
+    slope_scale: Option<f32>,
+) -> usize {
     let mut moved = 0;
     if !track.data.is_empty() {
         let mut next = BTreeMap::new();
-        for (t, kf) in std::mem::take(&mut track.data) {
+        for (t, mut kf) in std::mem::take(&mut track.data) {
+            if let Some(scale) = slope_scale {
+                kf.left_slope = kf.left_slope.map(|s| s * scale);
+                kf.right_slope = kf.right_slope.map(|s| s * scale);
+            }
             next.insert(clamp_tick(f(t)), kf);
             moved += 1;
         }
@@ -479,7 +544,45 @@ fn remap_track_ticks(track: &mut Track, f: &dyn Fn(Tick) -> Tick) -> usize {
         track.keyframes = track.data.keys().copied().collect();
     }
     for c in track.components.values_mut() {
-        moved += remap_track_ticks(c, f);
+        moved += remap_track_ticks(c, f, slope_scale);
+    }
+    moved
+}
+
+fn flip_easing_direction(dir: EasingDirection) -> EasingDirection {
+    match dir {
+        EasingDirection::In => EasingDirection::Out,
+        EasingDirection::Out => EasingDirection::In,
+        EasingDirection::InOut => EasingDirection::InOut,
+    }
+}
+
+fn reverse_track_ticks(track: &mut Track, f: &dyn Fn(Tick) -> Tick) -> usize {
+    let mut moved = 0;
+    if !track.data.is_empty() {
+        let orig: Vec<(Tick, Keyframe)> = std::mem::take(&mut track.data).into_iter().collect();
+        let mut next = BTreeMap::new();
+        for (i, (t, orig_kf)) in orig.iter().enumerate() {
+            let mut kf = *orig_kf;
+            let prev_seg = (i > 0).then(|| orig[i - 1].1);
+            if track.is_curve_track {
+                kf.left_slope = orig_kf.right_slope.map(|s| -s);
+                kf.right_slope = orig_kf.left_slope.map(|s| -s);
+                if let Some(prev) = prev_seg {
+                    kf.interpolation_mode = prev.interpolation_mode;
+                }
+            } else if let Some(prev) = prev_seg {
+                kf.easing_style = prev.easing_style;
+                kf.easing_direction = prev.easing_direction.map(flip_easing_direction);
+            }
+            next.insert(clamp_tick(f(*t)), kf);
+            moved += 1;
+        }
+        track.data = next;
+        track.keyframes = track.data.keys().copied().collect();
+    }
+    for c in track.components.values_mut() {
+        moved += reverse_track_ticks(c, f);
     }
     moved
 }
@@ -494,9 +597,10 @@ pub fn retime_scale(state: &mut EditorState, factor: f32) -> usize {
     let mut moved = 0;
     if let Some(data) = state.animation_data.as_mut() {
         let map = |t: Tick| nearest_frame(((t as f32) * factor).round() as Tick, fps);
+        let slope_scale = Some(1.0 / factor);
         for inst in data.instances.values_mut() {
             for tr in inst.tracks.values_mut() {
-                moved += remap_track_ticks(tr, &map);
+                moved += remap_track_ticks(tr, &map, slope_scale);
             }
         }
         data.set_end_tick();
@@ -521,7 +625,7 @@ pub fn retime_shift(state: &mut EditorState, delta_frames: i32) -> usize {
         let map = |t: Tick| nearest_frame((t + delta_t).max(0), fps);
         for inst in data.instances.values_mut() {
             for tr in inst.tracks.values_mut() {
-                moved += remap_track_ticks(tr, &map);
+                moved += remap_track_ticks(tr, &map, None);
             }
         }
         data.set_end_tick();
@@ -548,7 +652,7 @@ pub fn retime_reverse(state: &mut EditorState) -> usize {
         let map = |t: Tick| nearest_frame((end_t - t).max(0), fps);
         for inst in data.instances.values_mut() {
             for tr in inst.tracks.values_mut() {
-                moved += remap_track_ticks(tr, &map);
+                moved += reverse_track_ticks(tr, &map);
             }
         }
         data.set_end_tick();
@@ -710,61 +814,137 @@ pub struct PoseLibrary {
 
 impl PoseLibrary {
     pub fn load_with_builtins() -> Self {
-        let mut poses = builtin_poses();
-        for p in load_user_poses() {
-            if !poses.iter().any(|x| !x.builtin && x.name == p.name) {
-                poses.push(p);
-            }
+        Self {
+            poses: load_user_poses(),
         }
-        Self { poses }
     }
 
     pub fn capture(&mut self, state: &EditorState, name: String) -> usize {
-        let tick = state.playback.playhead;
-        let mut joints = BTreeMap::new();
-        for part in state.rig_cache.joints_by_part.keys() {
-            let xf = evaluate_joint_cframe(state, part, tick);
-            let q = Quat::from_mat3(&xf.rot).normalize();
-            let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
-            joints.insert(
-                part.clone(),
-                (
-                    xf.pos.to_array(),
-                    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
-                ),
-            );
+        self.capture_scoped(state, name, false)
+    }
+
+    pub fn capture_scoped(
+        &mut self,
+        state: &EditorState,
+        name: String,
+        selected_only: bool,
+    ) -> usize {
+        let mut snap = capture_pose_snapshot(state, name, selected_only);
+        if snap.joints.is_empty() {
+            return 0;
         }
-        let clean = if name.trim().is_empty() {
-            format!("Pose {}", self.poses.len() + 1)
-        } else {
-            name.trim().to_string()
-        };
-        let n = joints.len();
-        self.poses.retain(|p| p.builtin || p.name != clean);
-        self.poses.push(SavedPose {
-            name: clean,
-            builtin: false,
-            joints,
-        });
+        if snap.name.trim().is_empty() {
+            snap.name = format!("Pose {}", self.poses.len() + 1);
+        }
+        let n = snap.joints.len();
+        self.poses.retain(|p| p.name != snap.name);
+        self.poses.insert(0, snap);
         save_user_poses(&self.poses);
         n
     }
 
     pub fn delete(&mut self, name: &str) {
-        self.poses.retain(|p| p.builtin || p.name != name);
+        self.poses.retain(|p| p.name != name);
         save_user_poses(&self.poses);
     }
 }
 
+fn target_pose_parts(state: &EditorState, selected_only: bool) -> Vec<String> {
+    if selected_only && !state.selected_tracks.is_empty() {
+        let mut out = BTreeSet::new();
+        for path in &state.selected_tracks {
+            if let Some(first) = path.first() {
+                if state.rig_cache.joints_by_part.contains_key(first) {
+                    out.insert(first.clone());
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out.into_iter().collect();
+        }
+    }
+    state.rig_cache.joints_by_part.keys().cloned().collect()
+}
+
+pub fn capture_pose_snapshot(
+    state: &EditorState,
+    name: String,
+    selected_only: bool,
+) -> SavedPose {
+    let tick = state.playback.playhead;
+    let mut joints = BTreeMap::new();
+    for part in target_pose_parts(state, selected_only) {
+        let xf = evaluate_joint_cframe(state, &part, tick);
+        let q = Quat::from_mat3(&xf.rot).normalize();
+        let (rx, ry, rz) = q.to_euler(EulerRot::XYZ);
+        joints.insert(
+            part,
+            (
+                xf.pos.to_array(),
+                [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
+            ),
+        );
+    }
+    SavedPose {
+        name: name.trim().to_string(),
+        builtin: false,
+        joints,
+    }
+}
+
+pub fn reset_pose_at_playhead(state: &mut EditorState, selected_only: bool) -> usize {
+    if state.animation_data.is_none() {
+        return 0;
+    }
+    let parts = target_pose_parts(state, selected_only);
+    if parts.is_empty() {
+        return 0;
+    }
+    let tick = state.playback.playhead;
+    let rest = Xform {
+        pos: Vec3::ZERO,
+        rot: Mat3::IDENTITY,
+    };
+    history::add_waypoint(state);
+    for part in &parts {
+        write_joint_cframe(state, part, tick, rest);
+    }
+    state.is_dirty = true;
+    parts.len()
+}
+
 pub fn apply_pose_blended(state: &mut EditorState, pose: &SavedPose, blend: f32) -> usize {
+    apply_pose_blended_scoped(state, pose, blend, false)
+}
+
+pub fn apply_pose_blended_scoped(
+    state: &mut EditorState,
+    pose: &SavedPose,
+    blend: f32,
+    selected_only: bool,
+) -> usize {
     if state.animation_data.is_none() {
         return 0;
     }
     let blend = blend.clamp(0.0, 1.0);
     let tick = state.playback.playhead;
+    let filter: Option<BTreeSet<String>> = if selected_only && !state.selected_tracks.is_empty() {
+        Some(
+            state
+                .selected_tracks
+                .iter()
+                .filter_map(|p| p.first().cloned())
+                .collect(),
+        )
+    } else {
+        None
+    };
     let mut updates = Vec::new();
     for (part, &(t_pos, t_rot)) in &pose.joints {
         if !state.rig_cache.joints_by_part.contains_key(part) {
+            continue;
+        }
+        if filter.as_ref().is_some_and(|set| !set.contains(part)) {
             continue;
         }
         let cur = evaluate_joint_cframe(state, part, tick);
@@ -791,98 +971,6 @@ pub fn apply_pose_blended(state: &mut EditorState, pose: &SavedPose, blend: f32)
     }
     state.is_dirty = true;
     updates.len()
-}
-
-fn pose(name: &str, entries: &[(&str, [f32; 3], [f32; 3])]) -> SavedPose {
-    SavedPose {
-        name: name.to_string(),
-        builtin: true,
-        joints: entries.iter().map(|&(k, p, r)| (k.to_string(), (p, r))).collect(),
-    }
-}
-
-fn builtin_poses() -> Vec<SavedPose> {
-    vec![
-        pose(
-            "Reset / Rest",
-            &[
-                ("LowerTorso", [0.0; 3], [0.0; 3]),
-                ("UpperTorso", [0.0; 3], [0.0; 3]),
-                ("Torso", [0.0; 3], [0.0; 3]),
-                ("Head", [0.0; 3], [0.0; 3]),
-                ("LeftUpperArm", [0.0; 3], [0.0; 3]),
-                ("LeftLowerArm", [0.0; 3], [0.0; 3]),
-                ("RightUpperArm", [0.0; 3], [0.0; 3]),
-                ("RightLowerArm", [0.0; 3], [0.0; 3]),
-                ("LeftUpperLeg", [0.0; 3], [0.0; 3]),
-                ("LeftLowerLeg", [0.0; 3], [0.0; 3]),
-                ("RightUpperLeg", [0.0; 3], [0.0; 3]),
-                ("RightLowerLeg", [0.0; 3], [0.0; 3]),
-                ("Left Arm", [0.0; 3], [0.0; 3]),
-                ("Right Arm", [0.0; 3], [0.0; 3]),
-                ("Left Leg", [0.0; 3], [0.0; 3]),
-                ("Right Leg", [0.0; 3], [0.0; 3]),
-            ],
-        ),
-        pose(
-            "A-Pose",
-            &[
-                ("LeftUpperArm", [0.0; 3], [0.0, 0.0, -35.0]),
-                ("RightUpperArm", [0.0; 3], [0.0, 0.0, 35.0]),
-                ("Left Arm", [0.0; 3], [0.0, 0.0, -35.0]),
-                ("Right Arm", [0.0; 3], [0.0, 0.0, 35.0]),
-            ],
-        ),
-        pose(
-            "T-Pose",
-            &[
-                ("LeftUpperArm", [0.0; 3], [0.0, 0.0, -88.0]),
-                ("RightUpperArm", [0.0; 3], [0.0, 0.0, 88.0]),
-                ("Left Arm", [0.0; 3], [0.0, 0.0, -88.0]),
-                ("Right Arm", [0.0; 3], [0.0, 0.0, 88.0]),
-            ],
-        ),
-        pose(
-            "Combat Guard",
-            &[
-                ("LowerTorso", [0.0, -0.25, 0.0], [0.0, 28.0, 0.0]),
-                ("UpperTorso", [0.0; 3], [-10.0, -18.0, 0.0]),
-                ("Torso", [0.0, -0.2, 0.0], [-8.0, 20.0, 0.0]),
-                ("Head", [0.0; 3], [8.0, -12.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [52.0, 18.0, -14.0]),
-                ("LeftLowerArm", [0.0; 3], [72.0, 0.0, 0.0]),
-                ("RightUpperArm", [0.0; 3], [42.0, -24.0, 18.0]),
-                ("RightLowerArm", [0.0; 3], [88.0, 0.0, 0.0]),
-                ("Left Arm", [0.0; 3], [68.0, 15.0, -10.0]),
-                ("Right Arm", [0.0; 3], [58.0, -20.0, 12.0]),
-            ],
-        ),
-        pose(
-            "Run Contact",
-            &[
-                ("LowerTorso", [0.0, -0.15, 0.0], [-10.0, -12.0, 0.0]),
-                ("UpperTorso", [0.0; 3], [-14.0, 18.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [45.0, 0.0, -8.0]),
-                ("RightUpperArm", [0.0; 3], [-42.0, 0.0, 8.0]),
-                ("LeftUpperLeg", [0.0; 3], [-38.0, 0.0, 0.0]),
-                ("RightUpperLeg", [0.0; 3], [46.0, 0.0, 0.0]),
-                ("Left Arm", [0.0; 3], [48.0, 0.0, 0.0]),
-                ("Right Arm", [0.0; 3], [-44.0, 0.0, 0.0]),
-                ("Left Leg", [0.0; 3], [-40.0, 0.0, 0.0]),
-                ("Right Leg", [0.0; 3], [42.0, 0.0, 0.0]),
-            ],
-        ),
-        pose(
-            "Jump Apex",
-            &[
-                ("LowerTorso", [0.0, 0.85, 0.0], [6.0, 0.0, 0.0]),
-                ("LeftUpperArm", [0.0; 3], [115.0, 0.0, -24.0]),
-                ("RightUpperArm", [0.0; 3], [115.0, 0.0, 24.0]),
-                ("LeftUpperLeg", [0.0; 3], [52.0, 0.0, -8.0]),
-                ("LeftLowerLeg", [0.0; 3], [-74.0, 0.0, 0.0]),
-            ],
-        ),
-    ]
 }
 
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]

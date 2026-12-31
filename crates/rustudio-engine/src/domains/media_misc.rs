@@ -1,12 +1,14 @@
 //! Media members without a real backend offline, done the way Studio does
 //! them then (measured in an offline Studio, 2026-11-07), plus video timing.
 //!
-//! - AudioTextToSpeech: LoadAsync prints "Failed to load text to speech" and
-//!   returns AssetFetchStatus.Failure; Play / Pause only flip IsPlaying.
-//! - AudioSpeechToText: never hears a voice (VoiceDetected false, Text "").
+//! - AudioTextToSpeech and AudioSpeechToText: media_speech.rs. Without the
+//!   service LoadAsync prints "Failed to load text to speech" and returns
+//!   AssetFetchStatus.Failure, Play / Pause only flip IsPlaying, and no
+//!   voice is heard (VoiceDetected false, Text "").
 //! - AudioRecorder: Studio's RecordAsync / CanRecordAsync /
 //!   GetUnrecordableInstancesAsync raise "AudioRecorder is not enabled yet".
-//! - Voice: VoiceChatInternal answers as a client with no voice session
+//! - Voice: except for CoreScripts (media_voice_chat.rs) VoiceChatInternal
+//!   answers as a client with no voice session
 //!   (GetVoiceChatAvailable -1, JoinByGroupId true, …); eligibility for
 //!   others raises Studio's error; GetChatGroupsAsync is disabled.
 //! - Video: VideoPlayer / VideoFrame load the WebM (session download),
@@ -27,6 +29,9 @@ use rustudio_core::log::Level;
 use crate::runtime::*;
 
 use std::sync::Arc;
+
+#[path = "media_speech.rs"]
+pub mod speech;
 
 use super::video::{self as vid, Decoder, Stream, Track};
 use super::{one, pb, pd, pstr};
@@ -58,7 +63,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ClearMockInput", "VideoCaptureService"),
     ("SetMockInputAsync", "VideoCaptureService"),
     ("GetAudioProcessingSettings", "VoiceChatInternal"),
+    ("GetChannelId", "VoiceChatInternal"),
+    ("GetGroupId", "VoiceChatInternal"),
+    ("GetSessionId", "VoiceChatInternal"),
     ("GetMicDevices", "VoiceChatInternal"),
+    ("IsContextVoiceEnabled", "VoiceChatInternal"),
     ("GetParticipants", "VoiceChatInternal"),
     ("GetVoiceChatApiVersion", "VoiceChatInternal"),
     ("GetVoiceChatAvailable", "VoiceChatInternal"),
@@ -74,6 +83,17 @@ pub const METHODS: &[(&str, &str)] = &[
     ("IsVoiceEnabledForUserIdAsync", "VoiceChatInternal"),
     ("IsVoiceEnabledForUserIdAsync", "VoiceChatService"),
     ("GetChatGroupsAsync", "VoiceChatService"),
+    ("getInternalChannelId", "VoiceChatService"),
+    ("getInternalGroupId", "VoiceChatService"),
+    ("getInternalPublishPause", "VoiceChatService"),
+    ("getInternalSessionId", "VoiceChatService"),
+    ("getInternalSubscribePause", "VoiceChatService"),
+    ("getInternalSubscribePauseAll", "VoiceChatService"),
+    ("getInternalVoiceChatApiVersion", "VoiceChatService"),
+    ("isInternalPublishPaused", "VoiceChatService"),
+    ("joinVoice", "VoiceChatService"),
+    ("leaveVoice", "VoiceChatService"),
+    ("rejoinVoice", "VoiceChatService"),
 ];
 
 pub const EVENTS: &[(&str, &str)] = &[
@@ -88,6 +108,9 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("Paused", "VideoFrame"),
     ("Played", "VideoFrame"),
     ("StateChanged", "VoiceChatInternal"),
+    ("ParticipantsStateChanged", "VoiceChatInternal"),
+    ("PlayerMicActivitySignalChange", "VoiceChatInternal"),
+    ("TempSetMicMutedToggleMic", "VoiceChatInternal"),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -123,13 +146,14 @@ pub struct MiscState {
     videos: HashMap<Ref, VideoState>,
     samplers: HashMap<Ref, Sampler>,
     sample_seq: u64,
+    speech: speech::State,
 }
 
 fn misc(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, super::Media>> {
     super::media(lua)
 }
 
-fn enum_item(lua: &Lua, e: &str, name: &str) -> mlua::Result<Value> {
+pub(super) fn enum_item(lua: &Lua, e: &str, name: &str) -> mlua::Result<Value> {
     match crate::ltypes::LEnumItem::from_name(e, name) {
         Some(i) => crate::ltypes::enum_value(lua, i),
         None => Ok(Value::Nil),
@@ -154,14 +178,8 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             sound(lua, this, command).and_then(|_| none())
         }
         // ------------------------------------------------ text to speech
-        ("AudioTextToSpeech", "LoadAsync") => (|| {
-            world(lua)?.output.push((Level::Error, "Failed to load text to speech".into()));
-            Ok(one(enum_item(lua, "AssetFetchStatus", "Failure")?))
-        })(),
-        ("AudioTextToSpeech", "Play") => set_bool(lua, this, "IsPlaying", true).and_then(|_| none()),
-        ("AudioTextToSpeech", "Pause") => set_bool(lua, this, "IsPlaying", false).and_then(|_| none()),
-        ("AudioTextToSpeech", "Unload") => none(),
-        ("AudioTextToSpeech", "GetWaveformAsync") => lua.create_table().map(|t| one(Value::Table(t))),
+        // (LoadAsync yields: speech::install)
+        ("AudioTextToSpeech", "Play" | "Pause" | "Unload" | "GetWaveformAsync") => speech::call(lua, name, this, args),
         // ------------------------------------------------------ recorder
         ("AudioRecorder", "Clear" | "Stop") => none(),
         ("AudioRecorder", "GetTemporaryContent") => {
@@ -210,14 +228,16 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             "The current thread cannot call '{name}' (lacking capability InternalTest)"
         ))),
         // --------------------------------------------------------- voice
+        ("VoiceChatInternal" | "VoiceChatService", _) if let Some(r) = super::voice::chat::call(lua, name, args) => r,
         ("VoiceChatInternal", "GetAudioProcessingSettings" | "GetMicDevices" | "Leave" | "SetMicDevice") => none(),
+        ("VoiceChatInternal", "GetChannelId" | "GetGroupId" | "GetSessionId") => lua.create_string("").map(|s| one(Value::String(s))),
         ("VoiceChatInternal", "GetParticipants") => lua.create_table().map(|t| one(Value::Table(t))),
         ("VoiceChatInternal", "GetVoiceChatApiVersion") => Ok(one(Value::Integer(0))),
         ("VoiceChatInternal", "GetVoiceChatAvailable") => Ok(one(Value::Integer(-1))),
         ("VoiceChatInternal", "JoinByGroupId") => Ok(one(Value::Boolean(true))),
         (
             "VoiceChatInternal",
-            "IsPublishPaused" | "IsSubscribePaused" | "JoinByGroupIdToken" | "PublishPause" | "SubscribePause"
+            "IsContextVoiceEnabled" | "IsPublishPaused" | "IsSubscribePaused" | "JoinByGroupIdToken" | "PublishPause" | "SubscribePause"
             | "SubscribePauseAll",
         ) => Ok(one(Value::Boolean(false))),
         ("VoiceChatInternal" | "VoiceChatService", "IsVoiceEnabledForUserIdAsync") => (|| {
@@ -268,6 +288,15 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             voice_enabled(lua, uid).map(|b| one(Value::Boolean(b))).map_err(rt_err)
         })(),
         ("VideoSampler", "GetSamplesAtTimesAsync") => samples(lua, this, args),
+        ("VoiceChatService", "getInternalChannelId" | "getInternalGroupId" | "getInternalSessionId") => lua.create_string("").map(|s| one(Value::String(s))),
+        ("VoiceChatService", "getInternalVoiceChatApiVersion") => Ok(one(Value::Integer(0))),
+        (
+            "VoiceChatService",
+            "getInternalPublishPause" | "getInternalSubscribePause" | "getInternalSubscribePauseAll" | "isInternalPublishPaused",
+        ) => {
+            Ok(one(Value::Boolean(false)))
+        }
+        ("VoiceChatService", "joinVoice" | "leaveVoice" | "rejoinVoice") => none(),
         ("VoiceChatService", "GetChatGroupsAsync") => Err(rt_err("VoiceChatService:GetChatGroupsAsync is disabled.")),
         _ => return None,
     };
@@ -285,12 +314,9 @@ pub fn video_audio(m: &super::Media, r: Ref) -> Option<(Arc<crate::audio::Pcm>, 
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     Ok(match (class, key) {
-        ("AudioTextToSpeech", "IsLoaded") => Some(Value::Boolean(false)),
-        ("AudioTextToSpeech", "TimeLength") => Some(Value::Number(0.0)),
-        ("AudioTextToSpeech", "IsPlaying") => {
-            Some(Value::Boolean(pb(world(lua)?.d(), r, "IsPlaying", false)))
+        ("AudioTextToSpeech", "IsLoaded" | "IsPlaying" | "TimeLength" | "TimePosition") | ("AudioSpeechToText", "VoiceDetected") => {
+            return speech::prop_get(lua, r, key);
         }
-        ("AudioSpeechToText", "VoiceDetected") => Some(Value::Boolean(false)),
         ("AudioRecorder", "TimeLength") | ("VideoCapture", "TimeLength") => Some(Value::Number(0.0)),
         ("VideoDeviceInput", "IsReady") => Some(Value::Boolean(false)),
         ("VideoSampler", "TimeLength" | "VideoContent") => {
@@ -305,7 +331,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 variant_to_lua(lua, &Variant::Content(c), None)?
             })
         }
+        ("VoiceChatService", "UseNewAudioApi") => Some(Value::Boolean(super::voice::is_made_of_instances(world(lua)?.d()))),
         ("VoiceChatInternal", "VoiceChatState") => {
+            if let Some(state) = super::voice::chat::state(lua) {
+                return state.map(Some);
+            }
             return Err(rt_err("VoiceChatInternal API security check failed"))
         }
         ("VideoPlayer" | "VideoFrame", "IsLoaded" | "IsPlaying" | "Playing" | "Resolution" | "TimeLength" | "TimePosition") => {
@@ -346,6 +376,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             video_call(lua, r, class, if on { "Play" } else { "Pause" })?;
             Ok(true)
         }
+        ("AudioTextToSpeech", "TimePosition") => {
+            if let Some(n) = crate::ltypes::num(value) {
+                speech::seek(lua, r, n)?;
+            }
+            Ok(false)
+        }
         ("VideoPlayer" | "VideoFrame", "TimePosition") => {
             if let Some(n) = crate::ltypes::num(value) {
                 let id = content_of(lua, r, class)?;
@@ -364,7 +400,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 }
 
 pub fn write_acts(class: &str, key: &str) -> bool {
-    matches!((class, key), ("VideoFrame", "Playing") | ("VideoPlayer" | "VideoFrame", "TimePosition"))
+    matches!((class, key), ("VideoFrame", "Playing") | ("VideoPlayer" | "VideoFrame" | "AudioTextToSpeech", "TimePosition"))
 }
 
 fn content_of(lua: &Lua, r: Ref, class: &str) -> mlua::Result<String> {
@@ -382,7 +418,7 @@ fn voice_enabled(lua: &Lua, uid: i64) -> Result<bool, String> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (lua, uid);
-        return Err("HTTP 401 (Unauthorized)".into());
+        return Err("Voice chat is not available in the web version".into());
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -599,8 +635,11 @@ pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
         let (want, have, failed) = {
             let w = world(lua)?;
             let d = w.d();
-            let Some(i) = d.dom.get_by_ref(*r) else { continue };
             let mut m = misc(lua)?;
+            if !super::sounds_alone(&w, &m, *r) {
+                continue;
+            }
+            let Some(i) = d.dom.get_by_ref(*r) else { continue };
             // Compare the borrowed URI so an unchanged frame never allocates
             // content strings on the mixer path.
             let uri = |key| match i.properties.get(&key) {
@@ -634,8 +673,29 @@ pub fn prepare_videos(lua: &Lua) -> mlua::Result<bool> {
     let w = world(lua)?;
     Ok((w.side == Side::Client || !w.has_peer) && m.misc.videos.iter().any(|(&r, v)| {
         v.playing && v.track.as_ref().is_some_and(|t| t.audio.is_some())
+            && super::sounds_alone(&w, &m, r)
             && w.d().class_of(r).as_deref() == Some("VideoFrame") && super::in_dm(w.d(), r)
     }))
+}
+
+/// Where sound outside the graph is heard from, and what is right of it: the
+/// camera, or SoundService:SetListener's.
+pub(super) fn listener(w: &World) -> (glam::Vec3, glam::Vec3) {
+    use super::pref;
+    use rustudio_core::doc::xform_of;
+    let d = w.d();
+    let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
+        .and_then(|camera| xform_of(d, camera));
+    let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
+    if let Some((mode, cf, target)) = w.input.sound_listener {
+        if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
+            pos = listener.pos;
+            if mode != 2 {
+                right = listener.rot.x_axis;
+            }
+        }
+    }
+    (pos, right)
 }
 
 /// Studio only spatializes a SurfaceGuiBase whose direct parent is a part
@@ -658,17 +718,7 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
             break;
         }
         let Some(part) = xform_of(d, cur) else { break };
-        let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
-            .and_then(|camera| xform_of(d, camera));
-        let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
-        if let Some((mode, cf, target)) = w.input.sound_listener {
-            if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
-                pos = listener.pos;
-                if mode != 2 {
-                    right = listener.rot.x_axis;
-                }
-            }
-        }
+        let (pos, right) = listener(w);
         let delta = part.pos - pos;
         let distance = delta.length();
         let scale = d.find_child(d.dom.root_ref(), "SoundService").map_or(1.0, |s| pf(d, s, "RolloffScale", 1.0));
@@ -682,18 +732,21 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
     (vol, vol)
 }
 
-/// Add the standalone tracks directly to the device block after graph routing.
+/// Add what plays outside the graph, the default voice and (unless
+/// `voices_only`) the standalone tracks, directly to the device block after graph routing.
 /// Opus and the mixer both run at 48 kHz. No decoder, resampler, or temporary
 /// per-video buffer is needed here, even across an in-block loop boundary.
-pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32]) -> mlua::Result<()> {
+pub fn mix_video_frames(lua: &Lua, drop: usize, stereo: &mut [f32], voices_only: bool) -> mlua::Result<()> {
+    super::voice::mix_default(lua, drop, stereo, voices_only)?;
     let w = world(lua)?;
-    if w.side != Side::Client && w.has_peer {
+    if voices_only || w.side != Side::Client && w.has_peer {
         return Ok(());
     }
     let d = w.d();
     let mut m = misc(lua)?;
+    let edit_ok: Vec<Ref> = m.misc.videos.keys().copied().filter(|&r| super::sounds_alone(&w, &m, r)).collect();
     for (&r, v) in &mut m.misc.videos {
-        if !v.playing || d.class_of(r).as_deref() != Some("VideoFrame") || !super::in_dm(d, r) {
+        if !v.playing || !edit_ok.contains(&r) || d.class_of(r).as_deref() != Some("VideoFrame") || !super::in_dm(d, r) {
             continue;
         }
         let Some(track) = v.track.as_ref() else { continue };
@@ -868,7 +921,7 @@ mod tests {
 
     fn block(lua: &Lua, n: usize) -> Vec<f32> {
         let mut samples = vec![0.0; n * 2];
-        mix_video_frames(lua, 0, &mut samples).unwrap();
+        mix_video_frames(lua, 0, &mut samples, false).unwrap();
         samples
     }
 
@@ -917,7 +970,7 @@ mod tests {
         frame(lua, "v", vec![vec![0.25; 4]]);
         frame(lua, "other", vec![vec![0.5; 4]]);
         let mut mixed = [0.125; 2];
-        mix_video_frames(lua, 0, &mut mixed).unwrap();
+        mix_video_frames(lua, 0, &mut mixed, false).unwrap();
         assert_eq!(mixed, [0.875; 2]);
         lua.load(r#"
             other.Parent = nil
@@ -944,7 +997,7 @@ mod tests {
     fn video_frame_opus_fixture_without_wires() {
         // Same optional local VP9/Opus test clip as media_video.rs.
         let path = rustudio_core::paths::data().join("rustudio/assets/8000000000099010.webm");
-        let Ok(bytes) = std::fs::read(path) else { return };
+        let Ok(bytes) = std::fs::read(path) else { return rustudio_core::test_files::skip("the local test clips") };
         if vid::demux(Arc::new(bytes.clone())).is_none_or(|t| t.audio.is_none()) {
             return;
         }
@@ -967,3 +1020,8 @@ mod tests {
     }
 }
 
+/// Whether anything of these classes still loads or plays (Edit mode steps
+/// the audio only while something does).
+pub fn busy(m: &super::Media) -> bool {
+    speech::busy(m)
+}

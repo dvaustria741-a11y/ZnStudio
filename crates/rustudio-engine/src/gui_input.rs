@@ -63,17 +63,46 @@ pub(super) fn local_player_gui(d: &Document) -> Option<Ref> {
 /// a retained Graphics::GuiCluster per layer collector (an ISuperCluster,
 /// cached state) that is refilled only when marked (the frame stats
 /// time UILayout, FillGuiVertices and Render2d apart, Studio).
+/// Exact key for a cached world GUI's projected output (`BillboardGui` or
+/// curved / `AlwaysOnTop` `SurfaceGui`). Avoids per-frame mesh cloning,
+/// vertex projection, and hit-quad projection when the camera and GUI are stationary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorldProjKey {
+    world: bool,
+    interactive_root: bool,
+    /// 0 = Billboard, 1 = Surface.
+    kind: u8,
+    geom: [u32; 12],
+    view: [u32; 11],
+    vp: [u32; 16],
+}
+
+struct ProjectedWorldCache {
+    key: WorldProjKey,
+    shapes: Vec<Shape>,
+    world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    hits: Arc<[Hit]>,
+    hit_bounds: Rect,
+    ui2d: (u64, u64),
+    n_in: u64,
+    n_out: u64,
+}
+
 pub(super) struct RootCache {
     key: [u32; 13],
     shapes: Vec<Shape>,
-    hits: Vec<Hit>,
+    hits: Arc<[Hit]>,
+    hit_bounds: Rect,
     /// Stats.UI2D: draw calls, triangles.
     ui2d: (u64, u64),
     vfs: Vec<Ref>,
     /// SurfaceGuis / BillboardGuis: the canvas triangles (with their
     /// bounds for the view test) and hit boxes, mapped again each frame.
-    citems: Vec<(Rect, Arc<Mesh>)>,
+    citems: Arc<Vec<(Rect, Arc<Mesh>)>>,
     lhits: Vec<walk::LocalHit>,
+    /// Cached projected output for stationary world GUIs (`BillboardGui` /
+    /// curved or `AlwaysOnTop` `SurfaceGui`).
+    proj_cache: Option<ProjectedWorldCache>,
     /// Conservative visual envelope for BillboardGuis (including children that
     /// overflow an unclipped canvas), used to frustum-cull off-screen billboards.
     visual_bounds: Option<BillboardVisualBounds>,
@@ -205,7 +234,7 @@ fn billboard_scale_score(cached: [u32; 13], target: [u32; 13]) -> f32 {
 /// without revisiting the GUI tree.
 struct BillboardCanvas {
     output: RootCache,
-    boxes: Vec<(Ref, GuiBox)>,
+    boxes: Arc<[(Ref, GuiBox)]>,
     reads: Vec<(Ref, Ref)>,
     children: Vec<Ref>,
 }
@@ -227,6 +256,7 @@ pub(super) struct FocusedText {
     pub(super) selection: i32,
     pub(super) caret_visible: bool,
     pub(super) preedit: String,
+    pub(super) pending_text: Option<String>,
 }
 
 /// The state outside the document that cached GUIs were drawn with.
@@ -244,6 +274,9 @@ pub(super) struct CacheWith {
     /// Font files and families egui knows: a font added rebuilds egui's
     /// atlas from scratch (glyphs move) at the next frame.
     fonts: (usize, usize),
+    /// Last `FONT_RESET_GEN` observed: a `ctx.set_fonts(...)` reset wipes
+    /// dynamic `rbx:*` families even when counts match.
+    fonts_reset_gen: u64,
     ppp: f32,
 }
 
@@ -310,6 +343,98 @@ impl GuiTessellator {
 }
 
 impl Gui {
+    fn clear_pending_text(&mut self) {
+        self.tb_pending = None;
+    }
+
+    fn next_tb_seq(&mut self) -> u64 {
+        self.tb_edit_seq = self.tb_edit_seq.wrapping_add(1).max(1);
+        self.tb_edit_seq
+    }
+
+    /// Resolves the authoritative editing text for `r`, keeping any in-flight
+    /// optimistic `TextBoxUpdate` edits while `doc`'s mirrored `Text` has not yet
+    /// caught up (or diverged due to an external script write).
+    fn resolve_textbox_text(&mut self, doc: &Document, r: Ref) -> String {
+        let doc_text = text_prop(doc, r, "Text");
+        let Some(pending) = &mut self.tb_pending else {
+            return doc_text;
+        };
+        if pending.r != r {
+            self.tb_pending = None;
+            return doc_text;
+        }
+        if doc_text == pending.base_doc_text {
+            return pending
+                .sent
+                .back()
+                .map(|(_, t)| t.clone())
+                .unwrap_or(doc_text);
+        }
+        if let Some(pos) = pending.sent.iter().position(|(_, t)| t == &doc_text) {
+            for _ in 0..=pos {
+                pending.sent.pop_front();
+            }
+            pending.base_doc_text = doc_text.clone();
+            if let Some((_, latest)) = pending.sent.back() {
+                return latest.clone();
+            }
+            self.tb_pending = None;
+            return doc_text;
+        }
+        // A script modified Text to something outside our in-flight chain.
+        self.tb_pending = None;
+        doc_text
+    }
+
+    fn record_pending_text(&mut self, r: Ref, doc: &Document, seq: u64, new_text: String) {
+        match &mut self.tb_pending {
+            Some(p) if p.r == r => {
+                p.sent.push_back((seq, new_text));
+            }
+            slot => {
+                let mut sent = std::collections::VecDeque::with_capacity(4);
+                sent.push_back((seq, new_text));
+                *slot = Some(super::PendingTextBoxEdit {
+                    r,
+                    base_doc_text: text_prop(doc, r, "Text"),
+                    sent,
+                });
+            }
+        }
+    }
+
+    fn pending_textbox_text(&self, r: Ref) -> Option<&str> {
+        let p = self.tb_pending.as_ref()?;
+        if p.r == r {
+            p.sent.back().map(|(_, t)| t.as_str())
+        } else {
+            None
+        }
+    }
+
+    /// Acknowledges that a published `doc` snapshot includes all `TextBoxUpdate`
+    /// events up through `ack_seq`. Clears completed optimistic edits even when a
+    /// Luau `Text` listener rejected/reverted the edit back to its previous text.
+    pub fn ack_textbox_edit(&mut self, ack_seq: u64, doc: &Document) {
+        if ack_seq == 0 {
+            return;
+        }
+        let Some(pending) = &mut self.tb_pending else {
+            return;
+        };
+        let mut popped = false;
+        while pending.sent.front().is_some_and(|(s, _)| *s <= ack_seq) {
+            pending.sent.pop_front();
+            popped = true;
+        }
+        if pending.sent.is_empty() {
+            self.tb_pending = None;
+        } else if popped {
+            pending.base_doc_text = text_prop(doc, pending.r, "Text");
+        }
+    }
+
     /// Drops TextBox keyboard focus without firing FocusLost (the session
     /// it belonged to has ended: Play stopping with the chat bar focused
     /// would otherwise leave the editor's keys going to a box that's gone).
@@ -320,9 +445,20 @@ impl Gui {
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_pending_text();
+        self.hovered.clear();
+        self.pointer_hovered.clear();
+        self.touch_hovered.clear();
+        self.touch_pressed.clear();
+        self.plugin_touch = None;
+        self.touch_scroll.clear();
+        self.touch_dragging.clear();
         self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus = None;
+        sh.hovered.clear();
+        sh.pressed = None;
+        sh.touch_dragging = false;
         sh.focus_req.clear();
         sh.focus_events.clear();
     }
@@ -353,7 +489,7 @@ impl Gui {
         if bg_t >= 0.99 && text_t >= 0.99 {
             return false;
         }
-        let Some(h) = self.hits.iter().rev().find(|h| h.r == r) else {
+        let Some(h) = self.hit_iter_rev().find(|h| h.r == r) else {
             return false;
         };
         let sr = self.hit_screen_rect(h);
@@ -369,8 +505,53 @@ impl Gui {
         }
     }
 
+    fn hit_iter(&self) -> impl Iterator<Item = &Hit> {
+        self.hit_layers
+            .iter()
+            .flat_map(|(_, hs)| hs.iter())
+            .chain(self.hits.iter())
+    }
+
+    fn hit_iter_rev(&self) -> impl Iterator<Item = &Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .chain(self.hit_layers.iter().rev().flat_map(|(_, hs)| hs.iter().rev()))
+    }
+
+    fn hit_iter_at(&self, p: Pos2) -> impl Iterator<Item = &Hit> {
+        self.hit_layers
+            .iter()
+            .filter(move |(b, _)| b.contains(p))
+            .flat_map(|(_, hs)| hs.iter())
+            .chain(self.hits.iter())
+    }
+
+    fn hit_iter_at_rev(&self, p: Pos2) -> impl Iterator<Item = &Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .chain(
+                self.hit_layers
+                    .iter()
+                    .rev()
+                    .filter(move |(b, _)| b.contains(p))
+                    .flat_map(|(_, hs)| hs.iter().rev()),
+            )
+    }
+
+    fn hits_bounds(hits: &[Hit]) -> Rect {
+        let mut b = Rect::NOTHING;
+        for h in hits {
+            for &pt in &h.quad {
+                b.extend_with(pt);
+            }
+        }
+        b
+    }
+
     fn ime_rect_for(&self, ctx: &egui::Context, r: Ref) -> Rect {
-        if let Some(h) = self.hits.iter().rev().find(|h| h.r == r) {
+        if let Some(h) = self.hit_iter_rev().find(|h| h.r == r) {
             let sr = self.hit_screen_rect(h);
             if sr.is_positive() {
                 return sr;
@@ -422,17 +603,23 @@ impl Gui {
     }
 
     /// Cleanly releases keyboard focus on the active `TextBox` (e.g. when the
-    /// user dismisses the mobile OS soft keyboard with iOS "Done"), firing
-    /// `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
+    /// user dismisses the mobile OS soft keyboard with iOS "Done" or Android back),
+    /// firing `FocusLost(false, nil)` and `UserInputService.TextBoxFocusReleased`.
     pub fn blur_focus(&mut self, ctx: &egui::Context) {
+        ctx.output_mut(|o| {
+            o.ime = None;
+            o.mutable_text_under_cursor = false;
+        });
         let Some(f) = self.focus.take() else {
             self.clear_ime_focus();
             return;
         };
+        self.tb_script_focus = false;
         self.tb_cursor = -1;
         self.tb_sel = -1;
         self.tb_selecting = None;
         self.tb_held_key = None;
+        self.clear_pending_text();
         self.clear_ime_focus();
         let mut sh = super::share();
         sh.focus_events.push((f, false, false, None));
@@ -475,7 +662,7 @@ impl Gui {
         };
         let mut single = Vec::new();
         let mut double = Vec::new();
-        for (idx, h) in self.hits.iter().enumerate() {
+        for (idx, h) in self.hit_iter().enumerate() {
             let is_inline = inline_target == Some(h.r);
             let is_editable_tb = h.textbox && (!playing || boolp(doc, h.r, "TextEditable", true));
             let is_edit_label = !playing
@@ -495,7 +682,7 @@ impl Gui {
             // drawn over the TextBox pill (e.g. ExperienceChat's SendButton) so
             // tapping the button does not trigger synchronous keyboard focus.
             if playing && is_editable_tb {
-                for above in &self.hits[idx + 1..] {
+                for above in self.hit_iter().skip(idx + 1) {
                     if !above.button {
                         continue;
                     }
@@ -535,21 +722,14 @@ impl Gui {
     /// document's journal: scanning Place B's 116k instances for them was
     /// 8 ms a frame. Call before `draw`.
     pub fn sync_roots(&mut self, d: &mut Document) {
+        if d.id == self.roots_doc && !d.has_marks_for(doc::Reader::Gui) {
+            return;
+        }
         let _p = rustudio_core::bench::scope("gui_roots");
         let marks = d.marks_for(doc::Reader::Gui);
         self.cache_marks(d, &marks);
         let ws = d.workspace();
         let cg = d.find_child(d.dom.root_ref(), "CoreGui");
-        let layer = |d: &Document, r: Ref| {
-            d.dom
-                .get_by_ref(r)
-                .is_some_and(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
-                && ws.is_some_and(|w| d.is_ancestor(w, r))
-        };
-        let is_humanoid = |d: &Document, r: Ref| {
-            d.dom.get_by_ref(r).is_some_and(|i| i.class == "Humanoid")
-                && ws.is_some_and(|w| d.is_ancestor(w, r))
-        };
         // Adornments under the LocalPlayer's PlayerGui come from the same
         // journal (scanning that subtree every frame was 4 ms in Place E); a new
         // PlayerGui (LocalPlayer set, respawn) is scanned once.
@@ -570,59 +750,138 @@ impl Gui {
         }
         match marks {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
+                let mut world_removed = false;
+                let mut hum_removed = false;
+                let mut any_destroyed = false;
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
+                    let inst_t = d.dom.get_by_ref(t);
                     // (the CoreGui plan changes only if a container or layered
                     // GUI it went through moved, or one came into one of them:
                     // not for the Frames React makes and drops under CoreGui)
                     if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
                         p.stale = p.seen.contains(&t)
-                            || d.dom.get_by_ref(t).is_some_and(|i| {
+                            || inst_t.is_some_and(|i| {
                                 p.seen.contains(&i.parent())
                                     && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
                             });
                     }
-                    for r in d.subtree(t) {
-                        let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
-                        if adorn
-                            && (ws.is_some_and(|w| d.is_ancestor(w, r))
-                                || cg.is_some_and(|c| d.is_ancestor(c, r)))
+                    let Some(inst_t) = inst_t else {
+                        // Destroyed instance: remove directly and prune vecs once after the loop.
+                        any_destroyed = true;
+                        self.adorn_roots.remove(&t);
+                        if self.adorn_pg.remove(&t) {
+                            self.adorn_pg_order = None;
+                        }
+                        self.surface_specs.remove(&t);
+                        self.root_props.remove(&t);
+                        if self.world_roots_set.remove(&t) {
+                            world_removed = true;
+                            self.root_boxes.remove(&t);
+                        }
+                        if self.humanoid_roots_set.remove(&t) {
+                            hum_removed = true;
+                        }
+                        continue;
+                    };
+                    // Fast path for leaf instances (the vast majority of streamed
+                    // BaseParts): skip subtree allocation and ancestor walks when
+                    // the leaf is neither a GUI/Humanoid/adornment nor tracked.
+                    if inst_t.children().is_empty() {
+                        let cls = inst_t.class.as_str();
+                        let relevant = cls == "SurfaceGui"
+                            || cls == "BillboardGui"
+                            || cls == "Humanoid"
+                            || super::adorn::is_adornment(cls);
+                        if !relevant
+                            && !self.surface_specs.contains_key(&t)
+                            && !self.root_props.contains_key(&t)
+                            && !self.adorn_roots.contains(&t)
+                            && !self.adorn_pg.contains(&t)
+                            && !self.world_roots_set.contains(&t)
+                            && !self.humanoid_roots_set.contains(&t)
                         {
+                            continue;
+                        }
+                    }
+                    // Hoist ancestor checks once for the subtree root `t` (every
+                    // descendant shares `t`'s Workspace / CoreGui / PlayerGui ancestry).
+                    let in_ws = ws.is_some_and(|w| t == w || d.is_ancestor(w, t));
+                    let in_cg = cg.is_some_and(|c| t == c || d.is_ancestor(c, t));
+                    let in_pg_tree = pg.is_some_and(|p| t == p || d.is_ancestor(p, t));
+                    let mut visit = |r: Ref, cls: &str| {
+                        let adorn = super::adorn::is_adornment(cls);
+                        if adorn && (in_ws || in_cg) {
                             self.adorn_roots.insert(r);
                         } else {
                             self.adorn_roots.remove(&r);
                         }
-                        let in_pg = adorn && pg.is_some_and(|p| d.is_ancestor(p, r));
+                        let in_pg = adorn && in_pg_tree;
                         let changed = if in_pg { self.adorn_pg.insert(r) } else { self.adorn_pg.remove(&r) };
                         if changed {
                             self.adorn_pg_order = None;
                         }
                         self.surface_specs.remove(&r);
                         self.root_props.remove(&r);
-                        let keep = layer(d, r);
+                        let keep = in_ws && (cls == "SurfaceGui" || cls == "BillboardGui");
                         let has = self.world_roots_set.contains(&r);
                         if keep && !has {
                             self.world_roots_set.insert(r);
                             self.world_roots.push(r);
                         } else if !keep && has {
                             self.world_roots_set.remove(&r);
-                            self.world_roots.retain(|x| *x != r);
+                            world_removed = true;
                             self.root_boxes.remove(&r);
                         }
-                        let keep_hum = is_humanoid(d, r);
+                        let keep_hum = in_ws && cls == "Humanoid";
                         let has_hum = self.humanoid_roots_set.contains(&r);
                         if keep_hum && !has_hum {
                             self.humanoid_roots_set.insert(r);
                             self.humanoid_roots.push(r);
                         } else if !keep_hum && has_hum {
                             self.humanoid_roots_set.remove(&r);
-                            self.humanoid_roots.retain(|x| *x != r);
+                            hum_removed = true;
+                        }
+                    };
+                    if inst_t.children().is_empty() {
+                        visit(t, inst_t.class.as_str());
+                    } else {
+                        for inst in d.dom.descendants_of(t) {
+                            visit(inst.referent(), inst.class.as_str());
                         }
                     }
-                    if !d.exists(t) {
-                        self.humanoid_roots.retain(|r| d.exists(*r));
-                        self.humanoid_roots_set.retain(|r| d.exists(*r));
+                }
+                if any_destroyed {
+                    if !self.world_roots_set.is_empty() {
+                        let prev_world = self.world_roots_set.len();
+                        self.world_roots_set.retain(|r| d.exists(*r));
+                        if self.world_roots_set.len() != prev_world {
+                            world_removed = true;
+                        }
                     }
+                    if !self.adorn_roots.is_empty() {
+                        self.adorn_roots.retain(|r| d.exists(*r));
+                    }
+                    if !self.adorn_pg.is_empty() {
+                        let prev_pg = self.adorn_pg.len();
+                        self.adorn_pg.retain(|r| d.exists(*r));
+                        if self.adorn_pg.len() != prev_pg {
+                            self.adorn_pg_order = None;
+                        }
+                    }
+                    if !self.humanoid_roots_set.is_empty() {
+                        let prev_hum = self.humanoid_roots_set.len();
+                        self.humanoid_roots_set.retain(|r| d.exists(*r));
+                        if self.humanoid_roots_set.len() != prev_hum {
+                            hum_removed = true;
+                        }
+                    }
+                }
+                if world_removed {
+                    self.world_roots.retain(|r| self.world_roots_set.contains(r));
+                }
+                if hum_removed {
+                    self.humanoid_roots.retain(|r| self.humanoid_roots_set.contains(r));
                 }
                 // (every tree change up to now was looked at for it)
                 if let Some(p) = self.core_plan.as_mut().filter(|p| !p.stale && p.key.0 == d.id) {
@@ -663,6 +922,7 @@ impl Gui {
                 self.layout.clear();
                 self.layout_from.clear();
                 self.layout_changed = true;
+                self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
             }
         }
     }
@@ -683,6 +943,7 @@ impl Gui {
             self.layout.clear();
             self.layout_from.clear();
             self.layout_changed = true;
+            self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
         }
     }
 
@@ -753,6 +1014,7 @@ impl Gui {
                 self.layout.clear();
                 self.layout_from.clear();
                 self.layout_changed = true;
+                self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
             }
         }
     }
@@ -761,83 +1023,150 @@ impl Gui {
     /// something its walk read, or an instance added, moved or removed where
     /// that walk listed the children (or that it read itself).
     fn cache_marks(&mut self, d: &Document, marks: &doc::Marks) {
-        // A SurfaceGui's own placement properties (`SurfaceSpec`): any of
-        // its properties written drops its entry; reparenting drops it in
-        // `sync_roots` / `sync_plugin` (Tree marks).
-        // (and a root's own RootProps the same way)
-        if !self.surface_specs.is_empty() || !self.root_props.is_empty() {
-            match marks {
-                doc::Marks::Some(marks) if d.id == self.roots_doc => {
-                    for mark in marks {
-                        if let doc::Mark::Prop(r, key) = mark {
-                            // SurfaceGui/BillboardGui never own CFrame or Transform.
-                            let k = key.as_str();
-                            if k == "Transform" || k == "CFrame" {
-                                continue;
-                            }
-                            self.surface_specs.remove(r);
-                            self.root_props.remove(r);
-                        }
-                    }
-                }
-                _ => {
-                    self.surface_specs.clear();
-                    self.root_props.clear();
-                    self.surface_geo.clear();
-                }
-            }
-        }
-        if !self.billboard_model_centers.is_empty() {
-            match marks {
-                doc::Marks::Some(marks) if d.id == self.roots_doc => {
-                    for mark in marks {
-                        if self.billboard_model_centers.is_empty() {
-                            break;
-                        }
-                        match *mark {
-                            doc::Mark::Tree(_) => {
-                                self.billboard_model_centers.clear();
-                                break;
-                            }
-                            doc::Mark::Prop(r, name) if matches!(name.as_str(), "CFrame" | "Position" | "Orientation" | "Rotation") => {
-                                let mut part = r;
-                                while let Some(inst) = d.dom.get_by_ref(part) {
-                                    self.billboard_model_centers.remove(&part);
-                                    part = inst.parent();
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => self.billboard_model_centers.clear(),
-            }
-        }
         let marks = match marks {
             doc::Marks::Some(m) if d.id == self.roots_doc => m,
             _ => {
+                self.surface_specs.clear();
+                self.root_props.clear();
+                self.surface_geo.clear();
+                self.billboard_model_boxes.clear();
                 self.clear_billboard_canvases();
                 self.cache.clear();
+                self.paint_only_roots.clear();
+                self.layout_dirty_roots.clear();
                 self.memo.clear();
+                self.scroll_cache.clear();
+                self.node_cache.clear();
+                self.node_mod_parent.clear();
                 return;
             }
         };
-        if self.cache_owner.is_empty() && self.billboard_archive_owner.is_empty() {
+        if marks.is_empty() {
+            return;
+        }
+        let has_specs = !self.surface_specs.is_empty() || !self.root_props.is_empty();
+        let has_gui_caches = !self.cache_owner.is_empty()
+            || !self.billboard_archive_owner.is_empty()
+            || !self.node_cache.is_empty();
+        if !has_specs && !has_gui_caches && self.billboard_model_boxes.is_empty() {
             return;
         }
         let why_on = debug_env(DebugEnv::Why);
+        // Deduplicate ancestor climbs across sibling property marks in one batch:
+        // bit 1 = memo evicted, bit 2 = scroll_cache evicted.
+        let mut visited_up: rustc_hash::FxHashMap<Ref, u8> = Default::default();
         for m in marks {
-            let r = match *m {
-                doc::Mark::Prop(_, key) if key.as_str() == "Transform" => continue,
-                doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
-            };
-            self.invalidate_billboard_archive(r);
-            let (read, listed) = match *m {
-                doc::Mark::Prop(r, _) => (self.cache_owner.get(&r).map(|o| (o.0, o.1)), None),
+            match *m {
+                doc::Mark::Prop(r, key) => {
+                    let k = key.as_str();
+                    if k == "Transform" {
+                        continue;
+                    }
+                    if k == "CFrame" {
+                        if !self.billboard_model_boxes.is_empty() {
+                            let mut part = r;
+                            while let Some(inst) = d.dom.get_by_ref(part) {
+                                self.billboard_model_boxes.remove(&part);
+                                part = inst.parent();
+                            }
+                        }
+                        continue;
+                    }
+                    if !self.billboard_model_boxes.is_empty()
+                        && matches!(
+                            k,
+                            "Position" | "Orientation" | "Rotation" | "Size" | "PivotOffset" | "PrimaryPart"
+                                | "WorldPivot" | "WorldPivotData"
+                        )
+                    {
+                        let mut part = r;
+                        while let Some(inst) = d.dom.get_by_ref(part) {
+                            self.billboard_model_boxes.remove(&part);
+                            part = inst.parent();
+                        }
+                    }
+                    if has_specs {
+                        self.surface_specs.remove(&r);
+                        self.root_props.remove(&r);
+                    }
+                    if !has_gui_caches {
+                        continue;
+                    }
+                    self.node_cache.remove(&r);
+                    if let Some(host) = self.node_mod_parent.get(&r).copied() {
+                        self.node_cache.remove(&host);
+                    }
+                    if !self.billboard_archive_owner.is_empty() {
+                        self.invalidate_billboard_archive(r);
+                    }
+                    let Some((g, by, _)) = self.cache_owner.get(&r).copied() else {
+                        continue;
+                    };
+                    let is_canvas_pos = k == "CanvasPosition";
+                    let is_paint_only = match k {
+                        "BackgroundColor3"
+                        | "BackgroundTransparency"
+                        | "BorderColor3"
+                        | "ImageColor3"
+                        | "ImageTransparency"
+                        | "SliceScale"
+                        | "ImageRectOffset"
+                        | "ImageRectSize"
+                        | "TextColor3"
+                        | "TextStrokeColor3"
+                        | "TextStrokeTransparency"
+                        | "PlaceholderColor3"
+                        | "ScrollBarImageColor3"
+                        | "ScrollBarImageTransparency" => true,
+                        "Color" | "Transparency" => matches!(
+                            d.class_of(r).as_deref(),
+                            Some("UIGradient" | "UIStroke" | "UIShadow")
+                        ),
+                        "Offset" | "Rotation" => d.class_of(r).as_deref() == Some("UIGradient"),
+                        _ => false,
+                    };
+                    let drop_scroll = !is_canvas_pos && !is_paint_only;
+                    self.memo_up_dedup(d, r, g, drop_scroll, &mut visited_up);
+                    if by != r {
+                        self.memo_up_dedup(d, by, g, drop_scroll, &mut visited_up);
+                    }
+                    let evicted = self.cache.remove(&g).is_some();
+                    if is_paint_only {
+                        if evicted && !self.layout_dirty_roots.contains(&g) {
+                            self.paint_only_roots.insert(g);
+                        }
+                    } else {
+                        self.paint_only_roots.remove(&g);
+                        self.layout_dirty_roots.insert(g);
+                    }
+                    if evicted && why_on {
+                        let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+                        self.cache_why.insert(g, format!("mark {class} {} {k}", name_of(d, r)));
+                    }
+                }
                 doc::Mark::Tree(r) => {
+                    if !self.billboard_model_boxes.is_empty() {
+                        self.billboard_model_boxes.clear();
+                    }
+                    if !has_gui_caches {
+                        continue;
+                    }
+                    // Surgically evict `node_cache` for `r` and its old/new parent or modifier host.
+                    if let Some(old_node) = self.node_cache.remove(&r) {
+                        self.node_cache.remove(&old_node.parent);
+                    }
+                    if let Some(host) = self.node_mod_parent.remove(&r) {
+                        self.node_cache.remove(&host);
+                    }
                     let parent = d.dom.get_by_ref(r).map(|i| i.parent());
-                    if let Some(parent) = parent {
-                        self.invalidate_billboard_archive(parent);
+                    if let Some(p) = parent {
+                        self.node_cache.remove(&p);
+                        if !self.billboard_archive_owner.is_empty() {
+                            self.invalidate_billboard_archive(p);
+                        }
+                    }
+                    if !self.billboard_archive_owner.is_empty() {
+                        self.invalidate_billboard_archive(r);
                     }
                     // Direct parent hit, or an enclosing skipped Folder whose
                     // subtree previously had no GuiObjects (gui_walk.rs `gui_children`).
@@ -858,28 +1187,27 @@ impl Gui {
                         }
                         cur = d.dom.get_by_ref(p).map(|i| i.parent());
                     }
-                    (self.cache_owner.get(&r).map(|o| (o.0, o.1)), listed)
-                }
-            };
-            // The objects whose memos it touches: itself and up, the one that
-            // read it and up (it may be gone, or read from elsewhere: a
-            // ViewportFrame's camera), the parent that listed it and up.
-            if let Some((g, by)) = read {
-                self.memo_up(d, r, g);
-                self.memo_up(d, by, g);
-            }
-            if let Some((g, p)) = listed {
-                self.memo_up(d, p, g);
-            }
-            let hit = read.map(|x| x.0).or(listed.map(|x| x.0));
-            if let Some(g) = hit {
-                if self.cache.remove(&g).is_some() && why_on {
-                    let what = match *m {
-                        doc::Mark::Prop(_, n) => n.to_string(),
-                        doc::Mark::Tree(_) => "<tree>".to_string(),
-                    };
-                    let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
-                    self.cache_why.insert(g, format!("mark {class} {} {what}", name_of(d, r)));
+                    let read = self.cache_owner.get(&r).map(|o| (o.0, o.1));
+                    if let Some((g, by)) = read {
+                        self.memo_up_dedup(d, r, g, true, &mut visited_up);
+                        if by != r {
+                            self.memo_up_dedup(d, by, g, true, &mut visited_up);
+                        }
+                    }
+                    if let Some((g, p)) = listed {
+                        self.memo_up_dedup(d, p, g, true, &mut visited_up);
+                    }
+                    let g_read = read.map(|x| x.0);
+                    let g_listed = listed.map(|x| x.0).filter(|g| Some(*g) != g_read);
+                    for g in [g_read, g_listed].into_iter().flatten() {
+                        let evicted = self.cache.remove(&g).is_some();
+                        self.paint_only_roots.remove(&g);
+                        self.layout_dirty_roots.insert(g);
+                        if evicted && why_on {
+                            let class = d.class_of(r).map(|c| c.to_string()).unwrap_or_default();
+                            self.cache_why.insert(g, format!("mark {class} {} <tree>", name_of(d, r)));
+                        }
+                    }
                 }
             }
         }
@@ -903,7 +1231,13 @@ impl Gui {
             a.texture_id == b.texture_id
                 && a.indices == b.indices
                 && a.vertices.len() == b.vertices.len()
-                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| x.pos == y.pos && x.uv == y.uv && x.color == y.color)
+                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+                    (x.pos.x - y.pos.x).abs() <= 1e-3
+                        && (x.pos.y - y.pos.y).abs() <= 1e-3
+                        && (x.uv.x - y.uv.x).abs() <= 1e-4
+                        && (x.uv.y - y.uv.y).abs() <= 1e-4
+                        && x.color == y.color
+                })
         };
         let same_shape = |a: &Shape, b: &Shape| match (a, b) {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
@@ -979,6 +1313,8 @@ impl Gui {
                     self.cache_owner.remove(x);
                     self.memo.remove(x);
                     self.memo.remove(by);
+                    self.scroll_cache.remove(x);
+                    self.scroll_cache.remove(by);
                 }
             }
             for x in old_kids {
@@ -995,7 +1331,7 @@ impl Gui {
 
     /// Scales the V of every kept font-atlas triangle by `s` (a power of
     /// two: exact). Memos whose triangles are shared elsewhere are dropped.
-    fn rescale_font_uvs(&mut self, s: f32) {
+    fn rescale_font_uvs(&mut self, s: f32, cur_atlas_h: usize) {
         fn mesh(m: &mut Arc<Mesh>, s: f32) {
             if m.texture_id == egui::TextureId::default() {
                 for v in &mut Arc::make_mut(m).vertices {
@@ -1009,9 +1345,10 @@ impl Gui {
                     mesh(m, s);
                 }
             }
-            for (_, m) in &mut c.citems {
+            for (_, m) in Arc::make_mut(&mut c.citems) {
                 mesh(m, s);
             }
+            c.proj_cache = None;
         }
         for c in self.cache.values_mut() {
             root(c, s);
@@ -1022,15 +1359,23 @@ impl Gui {
             }
         }
         for t in self.gpu_canvas_groups.values_mut() {
-            t.rescale_font_uvs(s);
+            t.rescale_font_uvs_to(cur_atlas_h);
         }
-        self.memo.retain(|_, memo| {
+        // CPU CanvasGroup rasterized images bake font pixels; invalidate key on atlas grow.
+        self.canvas_group_cpu_key.clear();
+        self.memo.retain(|_, memo_arc| {
+            let Some(memo) = Arc::get_mut(memo_arc) else {
+                return false;
+            };
             memo.segs.iter_mut().all(|seg| {
                 let walk::Seg::Own { items, .. } = seg else { return true };
                 items.iter_mut().all(|it| match Arc::get_mut(&mut it.tess) {
                     Some(lock) => {
-                        if let Some(Some((_, m))) = lock.get_mut() {
-                            mesh(m, s);
+                        if let Some(Some(ct)) = lock.get_mut() {
+                            mesh(&mut ct.base_mesh, s);
+                            if let Some((_, Some(cm))) = &mut ct.clipped_at_zero {
+                                mesh(cm, s);
+                            }
                         }
                         true
                     }
@@ -1078,9 +1423,6 @@ impl Gui {
                     }
                 }
             }
-            for t in self.gpu_canvas_groups.values_mut() {
-                t.rescale_font_uvs(s);
-            }
             for part in world_parts.iter_mut() {
                 if let WorldPart::Batches(batches) = part {
                     for b in batches.iter_mut() {
@@ -1093,7 +1435,7 @@ impl Gui {
                 }
             }
             for job in surface_jobs.iter_mut() {
-                for (_, m) in &mut job.items {
+                for (_, m) in Arc::make_mut(&mut job.items) {
                     if m.texture_id == egui::TextureId::default() {
                         for v in &mut Arc::make_mut(m).vertices {
                             v.uv.y *= s;
@@ -1106,19 +1448,49 @@ impl Gui {
             // drops the memo entry without rescaling them. Clone & rescale any already
             // tessellated font-atlas mesh on `items` so it matches `cur_atlas[1]`.
             for it in items.iter_mut() {
-                if let Some(Some((b, m))) = it.tess.get() {
-                    if m.texture_id == egui::TextureId::default() {
-                        let mut rescaled = (**m).clone();
-                        for v in &mut rescaled.vertices {
-                            v.uv.y *= s;
-                        }
+                if let Some(Some(ct)) = it.tess.get() {
+                    let base_font = ct.base_mesh.texture_id == egui::TextureId::default();
+                    let clip_font = ct
+                        .clipped_at_zero
+                        .as_ref()
+                        .and_then(|(_, m)| m.as_ref())
+                        .is_some_and(|m| m.texture_id == egui::TextureId::default());
+                    if base_font || clip_font {
+                        let new_base = if base_font {
+                            let mut rescaled = (*ct.base_mesh).clone();
+                            for v in &mut rescaled.vertices {
+                                v.uv.y *= s;
+                            }
+                            Arc::new(rescaled)
+                        } else {
+                            ct.base_mesh.clone()
+                        };
+                        let new_clipped = ct.clipped_at_zero.as_ref().map(|(clip, cm)| {
+                            let new_cm = cm.as_ref().map(|m| {
+                                if m.texture_id == egui::TextureId::default() {
+                                    let mut rescaled = (**m).clone();
+                                    for v in &mut rescaled.vertices {
+                                        v.uv.y *= s;
+                                    }
+                                    Arc::new(rescaled)
+                                } else {
+                                    m.clone()
+                                }
+                            });
+                            (*clip, new_cm)
+                        });
                         let cell = std::sync::OnceLock::new();
-                        let _ = cell.set(Some((*b, Arc::new(rescaled))));
+                        let _ = cell.set(Some(walk::CachedTess {
+                            raw_b: ct.raw_b,
+                            cull_b: ct.cull_b,
+                            base_mesh: new_base,
+                            clipped_at_zero: new_clipped,
+                        }));
                         it.tess = Arc::new(cell);
                     }
                 }
             }
-            self.rescale_font_uvs(s);
+            self.rescale_font_uvs(s, cur_atlas[1]);
             self.cache_with.atlas = cur_atlas;
             self.cache_with.fill = cur_fill;
         } else if cur_gen != *atlas_gen {
@@ -1127,9 +1499,16 @@ impl Gui {
                     it.tess = Arc::new(std::sync::OnceLock::new());
                 }
             }
+            for t in self.gpu_canvas_groups.values_mut() {
+                t.invalidate_font_atlas();
+            }
             self.memo.clear();
+            self.scroll_cache.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
+            self.canvas_group_cpu_key.clear();
             self.text_fit.clear_galleys();
             self.no_cache = Some("atlas reset");
             self.cache_with.atlas = cur_atlas;
@@ -1249,6 +1628,12 @@ impl Gui {
             }
             self.layout.extend(previous.boxes.iter().copied());
             self.layout_from.insert(g, previous.boxes.iter().map(|(r, _)| *r).collect());
+            let rb = self.layout.get(&g).copied();
+            self.layout_delta.merge(GuiLayoutDelta {
+                reset: false,
+                updated: vec![(g, rb, Arc::clone(&previous.boxes))],
+                removed: Vec::new(),
+            });
             self.root_boxes.insert(g, previous.boxes);
             self.layout_changed = true;
             self.walk_reads = previous.reads;
@@ -1259,11 +1644,47 @@ impl Gui {
         }
     }
 
-    /// Drops the memos of `from` and every object above it, up to GUI `g`.
+    /// Drops the memos (and scroll layout caches) of `from` and every object above it, up to GUI `g`.
     fn memo_up(&mut self, d: &Document, from: Ref, g: Ref) {
+        self.memo_up_ex(d, from, g, true);
+    }
+
+    fn memo_up_ex(&mut self, d: &Document, from: Ref, g: Ref, drop_scroll_cache: bool) {
         let mut c = from;
         while c.is_some() && c != g {
             self.memo.remove(&c);
+            if drop_scroll_cache {
+                self.scroll_cache.remove(&c);
+            }
+            match d.dom.get_by_ref(c) {
+                Some(i) => c = i.parent(),
+                None => break,
+            }
+        }
+    }
+
+    fn memo_up_dedup(
+        &mut self,
+        d: &Document,
+        from: Ref,
+        g: Ref,
+        drop_scroll_cache: bool,
+        visited: &mut rustc_hash::FxHashMap<Ref, u8>,
+    ) {
+        let want: u8 = if drop_scroll_cache { 3 } else { 1 };
+        let mut c = from;
+        while c.is_some() && c != g {
+            let entry = visited.entry(c).or_insert(0);
+            if (*entry & want) == want {
+                break;
+            }
+            if (*entry & 1) == 0 {
+                self.memo.remove(&c);
+            }
+            if drop_scroll_cache && (*entry & 2) == 0 {
+                self.scroll_cache.remove(&c);
+            }
+            *entry |= want;
             match d.dom.get_by_ref(c) {
                 Some(i) => c = i.parent(),
                 None => break,
@@ -1287,14 +1708,19 @@ impl Gui {
                 if self.images.contains_key(id.as_str()) {
                     return true;
                 }
-                !self.images_decoding.contains(id.as_str()) && room && !matches!(store.content(id, doc_dir), Fetch::Pending)
+                !self.images_decoding.contains(id.as_str())
+                    && room
+                    && !matches!(store.texture_content(id, doc_dir), Fetch::Pending)
             })
             .cloned()
             .collect();
         for id in landed {
+            self.images_pending.remove(&id);
             for (g, r) in self.image_waiters.remove(&id).unwrap_or_default() {
                 self.invalidate_billboard_archive(r);
                 self.cache.remove(&g);
+                self.paint_only_roots.remove(&g);
+                self.layout_dirty_roots.insert(g);
                 self.memo_up(d, r, g);
             }
         }
@@ -1322,6 +1748,9 @@ impl Gui {
             Some(Variant::Ref(r)) if d.exists(r) => Some(r),
             _ => None,
         });
+        if let Some(r) = self.focus {
+            let _ = self.resolve_textbox_text(d, r);
+        }
         let (selection_visible, focus) = {
             let timed_focus = self.focus.map(|r| (r, (ui_time(ctx) - self.tb_blink).max(0.0)));
             let sh = super::share();
@@ -1332,9 +1761,11 @@ impl Gui {
                 // The caret stays solid for the first half-cycle after input.
                 caret_visible: ((elapsed / 0.53) as u64) % 2 == 0,
                 preedit: self.ime_preedit.clone(),
+                pending_text: self.pending_textbox_text(r).map(str::to_owned),
             });
             (sh.selection_visible, focus)
         };
+        let fonts_reset_gen = super::FONT_RESET_GEN.load(std::sync::atomic::Ordering::Acquire);
         let now = CacheWith {
             hovered: self.hovered.clone(),
             pressed: self.pressed.map(|p| p.0),
@@ -1346,41 +1777,64 @@ impl Gui {
             fill,
             atlas_gen,
             fonts,
+            fonts_reset_gen,
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        // Skip speculative font-atlas prewarming on mobile (wasm32/iOS): pre-allocating
-        // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
-        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-            && rustudio_core::rustudio_settings::mobile_ui();
+        // Skip speculative font-atlas prewarming on mobile (wasm32/iOS) or once
+        // GPU memory is tight: pre-allocating doubled atlas + mip textures
+        // burns tens of MB of speculative VRAM.
+        let oom_tight = rustudio_render::gpu_health::oom_seen();
+        if oom_tight {
+            egui_wgpu::prewarm::disable_after_oom();
+        }
+        let skip_prewarm = oom_tight
+            || (cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                && rustudio_core::rustudio_settings::mobile_ui());
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
-            // Prepare the starting atlas and its first doubling. Larger
-            // allocations are made by the existing upload path if needed.
-            const MAX_PREWARM_TEXELS: usize = 16 * 1024 * 1024;
+            // Cap speculative prewarming at 2M texels (~8-11 MiB) so large
+            // 4096x2048/4096x4096 atlases never park ~193 MiB of unused
+            // speculative textures in VRAM; drop obsolete entries when the
+            // atlas dimensions change.
+            const MAX_PREWARM_TEXELS: usize = 2 * 1024 * 1024;
             let [width, height] = atlas;
             let texels = width * height;
+            let mut keep = Vec::with_capacity(3);
             if texels > 0 && texels <= MAX_PREWARM_TEXELS {
                 let key = rustudio_render::world_gui::mip_copy_key(width as u32, height as u32);
+                keep.push(key);
                 egui_wgpu::prewarm::prewarm_once(&rs.device, &rs.queue, key);
             }
             if height > 0 && height < width && texels <= MAX_PREWARM_TEXELS / 2 {
                 let (w, h) = (width as u32, height as u32 * 2);
-                let keys = [rustudio_render::world_gui::font_atlas_key(w, h), rustudio_render::world_gui::mip_copy_key(w, h)];
+                let keys = [
+                    rustudio_render::world_gui::font_atlas_key(w, h),
+                    rustudio_render::world_gui::mip_copy_key(w, h),
+                ];
                 for key in keys {
+                    keep.push(key);
                     egui_wgpu::prewarm::prewarm(&rs.device, &rs.queue, key);
                 }
+            }
+            if was.atlas != atlas {
+                egui_wgpu::prewarm::drop_except(&keep);
             }
         }
         // Memos of objects that are gone (now and then).
         self.memo_frames += 1;
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
+            self.scroll_cache.retain(|r, _| d.exists(*r));
+            self.node_cache.retain(|r, _| d.exists(*r));
+            self.node_mod_parent.retain(|r, host| d.exists(*r) && d.exists(*host));
+            self.hover_visual.retain(|r| d.exists(*r));
             self.canvas_groups.retain(|r, h| {
                 let keep = d.exists(*r);
                 if !keep {
                     self.canvas_group_cpu.remove(&h.id());
+                    self.canvas_group_cpu_key.remove(r);
                 }
                 keep
             });
@@ -1405,13 +1859,14 @@ impl Gui {
             && atlas[1] % was.atlas[1].max(1) == 0
             && fill >= was.fill
             && fonts == was.fonts
+            && fonts_reset_gen == was.fonts_reset_gen
             && ppp == was.ppp;
         if grew {
             rustudio_core::bench::add("gui_atlas_grow", 0.0, 1);
             if std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
                 eprintln!("[atlas] grew {:?} -> {:?}: kept GUIs rescaled", was.atlas, atlas);
             }
-            self.rescale_font_uvs(was.atlas[1] as f32 / atlas[1] as f32);
+            self.rescale_font_uvs(was.atlas[1] as f32 / atlas[1] as f32, atlas[1]);
         }
         if atlas != was.atlas {
             // (textures made ahead for sizes the atlas has passed go; the
@@ -1421,12 +1876,19 @@ impl Gui {
             egui_wgpu::prewarm::drop_except(&[font_atlas_key(w, h), mip_copy_key(w, h), font_atlas_key(w, h * 2), mip_copy_key(w, h * 2)]);
         }
         // (egui's atlas grew wider, or started over: glyph UVs moved)
-        if !grew && (atlas_gen != was.atlas_gen || atlas != was.atlas || fill < was.fill || fonts != was.fonts || ppp != was.ppp) {
+        if !grew
+            && (atlas_gen != was.atlas_gen
+                || atlas != was.atlas
+                || fill < was.fill
+                || fonts != was.fonts
+                || fonts_reset_gen != was.fonts_reset_gen
+                || ppp != was.ppp)
+        {
             rustudio_core::bench::add("gui_atlas_reset", 0.0, 1);
             if std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
                 eprintln!("[atlas] {:?} -> {:?} fill {} -> {} gen {} -> {} fonts {:?} -> {:?}", was.atlas, atlas, was.fill, fill, was.atlas_gen, atlas_gen, was.fonts, fonts);
             }
-            if fonts != was.fonts || ppp != was.ppp {
+            if fonts != was.fonts || fonts_reset_gen != was.fonts_reset_gen || ppp != was.ppp {
                 self.text_fit = Default::default();
             } else if atlas_gen != was.atlas_gen || atlas[0] != was.atlas[0] || fill < was.fill {
                 // Height growth changes normalized mesh UVs below, but not
@@ -1434,8 +1896,15 @@ impl Gui {
                 self.text_fit.clear_galleys();
             }
             self.memo.clear();
+            self.scroll_cache.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
+            for t in self.gpu_canvas_groups.values_mut() {
+                t.invalidate_font_atlas();
+            }
             self.clear_billboard_canvases();
+            self.canvas_group_cpu_key.clear();
             return;
         }
         let now = &self.cache_with;
@@ -1445,11 +1914,22 @@ impl Gui {
         let focus_changed = now.focus != was.focus;
         let old_focus = was.focus.as_ref().map(|f| f.r);
         let new_focus = now.focus.as_ref().map(|f| f.r);
+        // Only invalidate cached roots/memos on hover/press transitions for
+        // buttons whose rendered appearance directly reacts to hover/press
+        // (`hover_visual`: AutoButtonColor, HoverImage, PressedImage). StyleSheet
+        // `:hover` / `:press` rules invalidate their exact targets via `styled_dirty_log`.
+        let hover_pressed_reactive = |r: &Ref| self.hover_visual.contains(r);
         let touched: Vec<Ref> = now
             .hovered
             .symmetric_difference(&was.hovered)
             .copied()
-            .chain([now.pressed, was.pressed].into_iter().flatten().filter(|_| now.pressed != was.pressed))
+            .filter(hover_pressed_reactive)
+            .chain(
+                [now.pressed, was.pressed]
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| now.pressed != was.pressed && hover_pressed_reactive(r)),
+            )
             .chain(old_focus.filter(|_| old_focus != new_focus))
             .chain(new_focus.filter(|_| focus_changed))
             .chain([now.selected, was.selected].into_iter().flatten().filter(|_| vis_changed || now.selected != was.selected))
@@ -1459,6 +1939,8 @@ impl Gui {
             self.invalidate_billboard_archive(r);
             if let Some((g, _, _)) = self.cache_owner.get(&r).copied() {
                 self.cache.remove(&g);
+                self.paint_only_roots.remove(&g);
+                self.layout_dirty_roots.insert(g);
                 self.memo_up(d, r, g);
             }
         }
@@ -1483,23 +1965,104 @@ impl Gui {
                 if let Some(t) = target {
                     if let Some((g, _, _)) = self.cache_owner.get(&t).copied() {
                         self.cache.remove(&g);
+                        self.paint_only_roots.remove(&g);
+                        self.layout_dirty_roots.insert(g);
                         self.memo_up(d, t, g);
                     }
                 }
             }
         }
         // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
-        let (p2d_rev, cs_rev, st_rev) = {
+        // Drain bounded per-Ref dirty logs so single-node style updates (e.g., `:hover`) invalidate only that
+        // node's ancestor path instead of clearing every ScreenGui's cache and memo table.
+        let (mut full_clear, mut surgical_refs): (bool, Vec<Ref>) = (false, Vec::new());
+        {
             let sh = super::share();
-            (sh.path2d_rev, sh.custom_sorts_rev, sh.styled_rev)
-        };
-        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev || st_rev != self.styled_rev {
-            self.path2d_rev = p2d_rev;
-            self.custom_sorts_rev = cs_rev;
-            self.styled_rev = st_rev;
+            if sh.path2d_rev != self.path2d_rev {
+                if self.path2d_rev < sh.path2d_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, r) in &sh.path2d_dirty_log {
+                        if rev > self.path2d_rev {
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.path2d_rev = sh.path2d_rev;
+            }
+            if sh.custom_sorts_rev != self.custom_sorts_rev {
+                if self.custom_sorts_rev < sh.custom_sorts_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, r) in &sh.custom_sorts_dirty_log {
+                        if rev > self.custom_sorts_rev {
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.custom_sorts_rev = sh.custom_sorts_rev;
+            }
+            if sh.styled_rev != self.styled_rev {
+                let effective_doc = sh.styled_doc_alias.get(&d.id).copied().unwrap_or(d.id);
+                if self.styled_rev < sh.styled_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, doc_id, r) in &sh.styled_dirty_log {
+                        if rev > self.styled_rev && (doc_id == effective_doc || doc_id == d.id) {
+                            if r.is_none() {
+                                full_clear = true;
+                                break;
+                            }
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.styled_rev = sh.styled_rev;
+            }
+        }
+        if full_clear {
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.memo.clear();
+            self.scroll_cache.clear();
+            self.node_cache.clear();
+            self.node_mod_parent.clear();
             self.clear_billboard_canvases();
+        } else if !surgical_refs.is_empty() {
+            for r in surgical_refs {
+                self.node_cache.remove(&r);
+                if let Some(host) = self
+                    .node_mod_parent
+                    .get(&r)
+                    .copied()
+                    .or_else(|| d.dom.get_by_ref(r).map(|i| i.parent()))
+                {
+                    self.node_cache.remove(&host);
+                }
+                self.invalidate_billboard_archive(r);
+                let owner = self.cache_owner.get(&r).copied().or_else(|| {
+                    d.dom
+                        .get_by_ref(r)
+                        .map(|i| i.parent())
+                        .filter(|p| p.is_some())
+                        .and_then(|p| self.cache_owner.get(&p).copied())
+                });
+                if let Some((g, by, _)) = owner {
+                    self.cache.remove(&g);
+                    self.paint_only_roots.remove(&g);
+                    self.layout_dirty_roots.insert(g);
+                    self.memo_up(d, r, g);
+                    if by != r {
+                        self.memo_up(d, by, g);
+                    }
+                } else if let Some(&g) = self.cache_kids.get(&r) {
+                    self.cache.remove(&g);
+                    self.paint_only_roots.remove(&g);
+                    self.layout_dirty_roots.insert(g);
+                    self.memo_up(d, r, g);
+                }
+            }
         }
     }
 
@@ -1513,7 +2076,11 @@ impl Gui {
     /// Draws every GUI in view and remembers what can be clicked.
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         let _styled = super::enter_styled(inp.doc.id);
+        if self.gpu_canvas_missing.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            ctx.request_repaint();
+        }
         self.vf_live.clear();
+        self.hit_layers.clear();
         self.hits.clear();
         for b in self.world_batches.drain(..) {
             rustudio_render::world_gui::recycle_batch(&mut self.world_batch_pool, b);
@@ -1522,13 +2089,39 @@ impl Gui {
         let retry_epoch = inp.store.retry_epoch();
         if retry_epoch != self.last_retry_epoch {
             self.last_retry_epoch = retry_epoch;
+            self.images_pending.clear();
             let prev_img = self.images.len();
+            let prev_failed_fonts = self.fonts_failed.len();
+            let prev_faces = self.faces.len();
             self.images.retain(|_, v| !matches!(v, Img::Failed));
             self.fx_images.retain(|_, v| !matches!(v, FxImg::Failed));
-            if self.images.len() != prev_img {
+            self.fonts_failed.clear();
+            self.faces.retain(|_, (lookup, _)| matches!(lookup, super::FaceLookup::Ready(_)));
+            if self.images.len() != prev_img || prev_failed_fonts != 0 || self.faces.len() != prev_faces {
+                self.memo.clear();
+                self.cache.clear();
+                self.paint_only_roots.clear();
+                self.layout_dirty_roots.clear();
+                self.clear_billboard_canvases();
+                ctx.request_repaint();
+            }
+        }
+        let content_sig = (
+            rustudio_core::studio_vfs::generation(),
+            rustudio_core::studio_content::generation(),
+            rustudio_core::default_scripts::studio_dir().is_some(),
+        );
+        if self.last_studio_content_sig != Some(content_sig) {
+            let changed = self.last_studio_content_sig.is_some();
+            self.last_studio_content_sig = Some(content_sig);
+            if changed {
+                self.fonts_failed.clear();
+                self.faces.retain(|_, (lookup, _)| matches!(lookup, super::FaceLookup::Ready(_)));
+                self.faces_preloaded = None;
                 self.memo.clear();
                 self.cache.clear();
                 self.clear_billboard_canvases();
+                ctx.request_repaint();
             }
         }
         self.poll_images(ctx);
@@ -1539,14 +2132,22 @@ impl Gui {
         if self.retry_missing_faces(inp.store) {
             self.memo.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
+            ctx.request_repaint();
+        } else if self.has_pending_faces() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if inp.roots == Roots::View {
             self.preload_faces(ctx, inp.store, inp.doc);
         }
         self.fx_frame(inp.doc);
-        if (inp.playing && inp.roots == Roots::View) || inp.roots == Roots::CoreGui {
+        if inp.roots == Roots::View || inp.roots == Roots::CoreGui {
             let _a = rustudio_core::bench::scope("gui_adorn");
+            if inp.render_state.is_some() {
+                self.depth_tested_adorn_gpu = true;
+            }
             let view = match self.device {
                 Some(f) if inp.roots == Roots::View => f.screen,
                 _ => inp.rect,
@@ -1844,7 +2445,7 @@ impl Gui {
                     let geo = self.surface_geo.entry(g).or_default();
                     spec.place_kept(d, inp.cam, geo).map(|p| (p, spec.on_top, spec.light_props, spec.z_offset))
                 }
-                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_centers).map(|p| {
+                None => place_3d(d, inp.cam, &view_proj, rect, g, &mut self.billboard_model_boxes).map(|p| {
                     let on_top = boolp(d, g, "AlwaysOnTop", false);
                     let light_props = if on_top { [0.0; 2] } else { light_props(d, g) };
                     (p, on_top, light_props, num(d, g, "ZOffset", 0.0) as i64)
@@ -2014,8 +2615,15 @@ impl Gui {
                 rot: 0.0,
                 ..Default::default()
             };
-            if self.layout.insert(g, root_box) != Some(root_box) {
+            let root_box_changed = self.layout.insert(g, root_box) != Some(root_box);
+            if root_box_changed {
                 self.layout_changed = true;
+                let boxes = self.root_boxes.get(&g).cloned().unwrap_or_else(|| Arc::from([]));
+                self.layout_delta.merge(GuiLayoutDelta {
+                    reset: false,
+                    updated: vec![(g, Some(root_box), boxes)],
+                    removed: Vec::new(),
+                });
             }
             drawn_roots.push(g);
             // A clipped SurfaceGui that can't colour a pixel of the view
@@ -2095,6 +2703,11 @@ impl Gui {
                             self.layout.extend(boxes.iter().copied());
                             entry.insert(boxes.iter().map(|(r, _)| *r).collect());
                             self.layout_changed = true;
+                            self.layout_delta.merge(GuiLayoutDelta {
+                                reset: false,
+                                updated: vec![(g, Some(root_box), Arc::clone(boxes))],
+                                removed: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -2103,7 +2716,9 @@ impl Gui {
                 } else if vfs_ok && screen_root {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
-                    self.hits.extend(c.hits.iter().cloned());
+                    if !c.hits.is_empty() {
+                        self.hit_layers.push((c.hit_bounds, Arc::clone(&c.hits)));
+                    }
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -2224,27 +2839,6 @@ impl Gui {
             };
             let perspective = matches!(target, Target::Surface { .. });
             let ppp = ppp_out;
-            // Whether an item can colour any pixel of the view, in two
-            // halves: its bounds (turned, clipped) in the canvas, kept with
-            // its triangles (None: nothing to draw)...
-            let canvas_bounds = |it: &walk::Item| -> Option<Rect> {
-                // (+ the tessellator's feathering, 1 / ppp canvas units)
-                let b = it.shape.visual_bounding_rect();
-                if !b.is_positive() {
-                    return None;
-                }
-                let b = b.expand(1.0 / ppp);
-                let c = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()]
-                    .map(|p| it.aff.apply(p));
-                let mut b = Rect::from_points(&c);
-                if it.clip != Rect::EVERYTHING {
-                    b = b.intersect(it.clip);
-                    if !b.is_positive() {
-                        return None;
-                    }
-                }
-                Some(b)
-            };
             // ... and, each frame, those bounds on screen must overlap the
             // view and hold a pixel centre (the GUI pass has no MSAA, so a
             // triangle with none draws nothing). Unknown (behind the
@@ -2262,13 +2856,104 @@ impl Gui {
                 s.is_positive() && contains_pixel_center(s.min.x, s.max.x, ppp)
                     && contains_pixel_center(s.min.y, s.max.y, ppp)
             };
-            let (out_from, hits_from) = (out.len(), self.hits.len());
+            let out_from = out.len();
+            let mut root_hits: Vec<Hit> = Vec::new();
+            // World-GUI projection cache hit: skip both `gui_project_mesh` and `gui_project_hits`
+            // when a cached BillboardGui or curved/AlwaysOnTop SurfaceGui hasn't moved.
+            let curved_surface = matches!(target, Target::Surface { curvature_deg, .. } if curvature_deg.abs() > 0.1);
+            let is_flat_world_surface = perspective && world && !curved_surface;
+            let interactive_root = match target {
+                Target::Screen(_) => true,
+                // While playing, a BillboardGui in the Workspace gets no mouse
+                // input, even when it's Active. The same one under PlayerGui
+                // does (measured in Studio 0.751).
+                Target::Billboard(..) if inp.playing && inp.roots == Roots::View && self.world_roots_set.contains(&g) => false,
+                Target::Billboard(..) => {
+                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
+                        || boolp(d, g, "Active", false)
+                }
+                Target::Surface { .. } => {
+                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
+                        || boolp(d, g, "Active", true)
+                }
+            };
+            let world_proj_key: Option<WorldProjKey> = (!screen_root && !is_flat_world_surface).then(|| {
+                let view = [
+                    rect.min.x, rect.min.y, rect.max.x, rect.max.y,
+                    screen.min.x, screen.min.y, screen.max.x, screen.max.y,
+                    ppp, light_look[0], light_look[1],
+                ]
+                .map(f32::to_bits);
+                match target {
+                    Target::Billboard(_, at) => {
+                        let (depth, dist) = if world { depth_at(at) } else { (0.0, 0.0) };
+                        let n = if world { billboard_normal } else { Vec3::ZERO };
+                        WorldProjKey {
+                            world,
+                            interactive_root,
+                            kind: 0,
+                            geom: [
+                                billboard_origin.x, billboard_origin.y, bb_scale.x, bb_scale.y,
+                                at.x, at.y, at.z, n.x, n.y, n.z, depth, dist,
+                            ]
+                            .map(f32::to_bits),
+                            view,
+                            vp: [0; 16],
+                        }
+                    }
+                    Target::Surface { tl, tr, bl, curvature_deg } => WorldProjKey {
+                        world,
+                        interactive_root,
+                        kind: 1,
+                        geom: [
+                            tl.x, tl.y, tl.z, tr.x, tr.y, tr.z, bl.x, bl.y, bl.z,
+                            curvature_deg, 0.0, 0.0,
+                        ]
+                        .map(f32::to_bits),
+                        view,
+                        vp: view_proj.to_cols_array().map(f32::to_bits),
+                    },
+                    Target::Screen(_) => unreachable!(),
+                }
+            });
+            if let (Some(c), Some(pk)) = (reuse.as_ref(), world_proj_key) {
+                if let Some(pc) = c.proj_cache.as_ref().filter(|pc| pc.key == pk) {
+                    if !world {
+                        out.extend(pc.shapes.iter().cloned());
+                        if pc.ui2d.0 > 0 {
+                            crate::runtime::domains::services::perf::draw(
+                                crate::runtime::domains::services::perf::UI2D,
+                                pc.ui2d.0,
+                                pc.ui2d.1,
+                            );
+                        }
+                    } else if !pc.world_batches.is_empty() {
+                        world_parts.push(WorldPart::Batches(pc.world_batches.clone()));
+                    }
+                    triangle_counts[perspective as usize] += pc.n_in;
+                    triangle_counts[2] += pc.n_out;
+                    if !pc.hits.is_empty() {
+                        self.hit_layers.push((pc.hit_bounds, Arc::clone(&pc.hits)));
+                    }
+                    self.cache.insert(g, reuse.unwrap());
+                    continue;
+                }
+            }
             // The walk and the canvas triangles (or the kept ones).
             self.text_fit.set_screen(screen_root);
+            let mut screen_citems: Vec<(Rect, Arc<Mesh>, egui::Vec2)> = Vec::new();
             let (citems, lhits) = match reuse.as_mut() {
-                Some(c) => (std::mem::take(&mut c.citems), std::mem::take(&mut c.lhits)),
+                Some(c) => (Arc::clone(&c.citems), std::mem::take(&mut c.lhits)),
                 None => {
                     self.cache.remove(&g);
+                    let paint_only = !verify
+                        && self.paint_only_roots.remove(&g)
+                        && !self.layout_dirty_roots.contains(&g)
+                        && self.layout_from.contains_key(&g)
+                        && self.root_boxes.contains_key(&g)
+                        && self.cache_owned.contains_key(&g);
+                    self.layout_dirty_roots.remove(&g);
+                    self.walk_paint_only = paint_only;
                     self.no_cache = None;
                     self.walk_waits.clear();
                     self.walk_cur = Some(g);
@@ -2276,12 +2961,16 @@ impl Gui {
                     self.walk_vf_meta.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
-                    // Its old entries make way for what this walk writes.
-                    for r in self.layout_from.remove(&g).unwrap_or_default() {
-                        if r != g {
-                            self.layout.remove(&r);
-                        }
-                    }
+                    self.auto_bases.clear();
+                    self.laid_sizes.clear();
+                    self.carries.clear();
+                    // Keep old `layout_from` entries in place and prune only removed
+                    // refs after the walk (avoids N HashMap removals + N re-inserts on scroll).
+                    let old_layout_from = if paint_only {
+                        None
+                    } else {
+                        self.layout_from.remove(&g)
+                    };
                     if root.core {
                         rustudio_core::bench::add("count: gui_core_walks", 1.0, 1);
                     }
@@ -2316,6 +3005,7 @@ impl Gui {
                         cur: Ref::none(),
                         rec: Vec::new(),
                         replaying: 0,
+                        clip_stack: Vec::new(),
                         table_cells: HashMap::new(),
                     };
                     // A UIScale under the GUI itself scales offsets and text, not
@@ -2366,6 +3056,7 @@ impl Gui {
                             cur: Ref::none(),
                             rec: Vec::new(),
                             replaying: 0,
+                            clip_stack: Vec::new(),
                             table_cells: HashMap::new(),
                         };
                         w.children(g, padded(d, g, canvas_rect, root_ui_scale(d, g)), Down { aff: Aff::ID, clip, alpha: 1.0, tint: [1.0, 1.0, 1.0], scale: root_ui_scale(d, g), z: 0, turn: 0.0 });
@@ -2379,14 +3070,53 @@ impl Gui {
                         let tess_of = |tess: &mut GuiTessellator, it: &walk::Item| {
                             let mut m = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut m);
-                            (m.vertices.iter().map(|v| (v.pos, v.uv, v.color)).collect::<Vec<_>>(), m.indices, m.texture_id)
+                            if !it.aff.is_id() {
+                                for v in &mut m.vertices {
+                                    v.pos = it.aff.apply(v.pos);
+                                }
+                            }
+                            if it.offset != egui::Vec2::ZERO {
+                                for v in &mut m.vertices {
+                                    v.pos += it.offset;
+                                }
+                            }
+                            if it.clip != Rect::EVERYTHING {
+                                m = clip_mesh(m, it.clip);
+                            }
+                            m
                         };
+                        let same_mesh_eps = |a: &Mesh, b: &Mesh| {
+                            a.texture_id == b.texture_id
+                                && a.indices == b.indices
+                                && a.vertices.len() == b.vertices.len()
+                                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+                                    (x.pos.x - y.pos.x).abs() <= 1e-3
+                                        && (x.pos.y - y.pos.y).abs() <= 1e-3
+                                        && (x.uv.x - y.uv.x).abs() <= 1e-4
+                                        && (x.uv.y - y.uv.y).abs() <= 1e-4
+                                        && x.color == y.color
+                                })
+                        };
+                        let vis_items: Vec<(&walk::Item, Mesh)> = items
+                            .iter()
+                            .filter_map(|it| {
+                                let m = tess_of(&mut tess, it);
+                                (!m.is_empty()).then_some((it, m))
+                            })
+                            .collect();
+                        let vis_items2: Vec<(&walk::Item, Mesh)> = items2
+                            .iter()
+                            .filter_map(|it| {
+                                let m = tess_of(&mut tess, it);
+                                (!m.is_empty()).then_some((it, m))
+                            })
+                            .collect();
                         let mut bad: Option<String> = None;
-                        if items.len() != items2.len() {
-                            bad = Some(format!("{} / {} items", items.len(), items2.len()));
+                        if vis_items.len() != vis_items2.len() {
+                            bad = Some(format!("{} / {} items", vis_items.len(), vis_items2.len()));
                         } else {
-                            for (i, (a, b)) in items.iter().zip(&items2).enumerate() {
-                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(&mut tess, a) != tess_of(&mut tess, b) {
+                            for (i, ((a, ta), (b, tb))) in vis_items.iter().zip(&vis_items2).enumerate() {
+                                if a.z != b.z || a.clip != b.clip || !same_mesh_eps(ta, tb) {
                                     let path = |r: Ref| {
                                         let mut n = Vec::new();
                                         let mut c = r;
@@ -2400,11 +3130,10 @@ impl Gui {
                                         n.reverse();
                                         n.join(".")
                                     };
-                                    let (ta, tb) = (tess_of(&mut tess, a), tess_of(&mut tess, b));
                                     bad = Some(format!(
                                         "item {i} by {} / {}: z {} {} seq {} {} clip {:?} {:?} verts {:?} / {:?}",
                                         path(a.by), path(b.by), a.z, b.z, a.seq, b.seq, a.clip, b.clip,
-                                        &ta.0[..ta.0.len().min(4)], &tb.0[..tb.0.len().min(4)]
+                                        &ta.vertices[..ta.vertices.len().min(4)], &tb.vertices[..tb.vertices.len().min(4)]
                                     ));
                                     break;
                                 }
@@ -2412,23 +3141,86 @@ impl Gui {
                         }
                         let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.z == b.z && a.aff.same(&b.aff);
                         if bad.is_none() && (hits.len() != hits2.len() || !hits.iter().zip(&hits2).all(|(a, b)| same_hit(a, b))) {
-                            bad = Some(format!("hits {} / {}", hits.len(), hits2.len()));
+                            let first = hits.iter().zip(&hits2).enumerate().find(|(_, (a, b))| !same_hit(a, b));
+                            let detail = if let Some((idx, (a, b))) = first {
+                                format!(" first@{idx}: {:?}({:?} p={} c={:?}) vs {:?}({:?} p={} c={:?})", name_of(d, a.r), a.rect, a.painted, a.clip, name_of(d, b.r), b.rect, b.painted, b.clip)
+                            } else {
+                                String::new()
+                            };
+                            bad = Some(format!("hits {} / {}{detail}", hits.len(), hits2.len()));
                         }
-                        if bad.is_none() && boxes != boxes2 {
-                            bad = Some(format!("boxes {} / {}", boxes.len(), boxes2.len()));
+                        // Restore warm walk's layout map entries (the cold verify walk
+                        // skips text shaping on newly culled labels, leaving `text: None`).
+                        for (r, b) in &boxes {
+                            self.layout.insert(*r, *b);
+                        }
+                        let same_box = |(ra, a): &(Ref, GuiBox), (rb, b): &(Ref, GuiBox)| {
+                            ra == rb
+                                && (a.pos[0] - b.pos[0]).abs() <= 1e-3
+                                && (a.pos[1] - b.pos[1]).abs() <= 1e-3
+                                && a.size == b.size
+                                && a.rot == b.rot
+                                && a.canvas == b.canvas
+                                && a.window == b.window
+                                && a.canvas_fit == b.canvas_fit
+                                && match (a.text, b.text) {
+                                    (Some(ta), Some(tb)) => ta == tb && a.text_fits == b.text_fits,
+                                    _ => true,
+                                }
+                        };
+                        if bad.is_none() && (boxes.len() != boxes2.len() || !boxes.iter().zip(&boxes2).all(|(a, b)| same_box(a, b))) {
+                            let first = boxes.iter().zip(&boxes2).enumerate().find(|(_, (a, b))| !same_box(a, b));
+                            let detail = if let Some((idx, ((ra, a), (rb, b)))) = first {
+                                format!(" first@{idx}: {}({:?}) vs {}({:?})", name_of(d, *ra), a.pos, name_of(d, *rb), b.pos)
+                            } else {
+                                String::new()
+                            };
+                            bad = Some(format!("boxes {} / {}{detail}", boxes.len(), boxes2.len()));
                         }
                         rustudio_core::bench::add(if bad.is_none() { "gui_verify_memo_same" } else { "gui_verify_memo_differ" }, 0.0, 1);
                         if let Some(b) = bad {
                             eprintln!("[guiverify] {}: memo walk differs from a full walk: {b}", name_of(d, g));
                         }
                     }
-                    self.layout_from.insert(g, boxes.iter().map(|b| b.0).collect());
-                    if self.root_boxes.get(&g) != Some(&boxes) {
-                        self.layout_changed = true;
+                    self.walk_paint_only = false;
+                    if paint_only {
+                        self.walk_reads.clear();
+                        self.walk_kids.clear();
+                    } else {
+                        if let Some(mut old_refs) = old_layout_from {
+                            let same_refs = old_refs.len() == boxes.len()
+                                && old_refs.iter().zip(&boxes).all(|(a, (b, _))| a == b);
+                            if same_refs {
+                                self.layout_from.insert(g, old_refs);
+                            } else {
+                                let new_set: rustc_hash::FxHashSet<Ref> =
+                                    boxes.iter().map(|(r, _)| *r).collect();
+                                for r in &old_refs {
+                                    if *r != g && !new_set.contains(r) {
+                                        self.layout.remove(r);
+                                    }
+                                }
+                                old_refs.clear();
+                                old_refs.extend(boxes.iter().map(|(r, _)| *r));
+                                self.layout_from.insert(g, old_refs);
+                            }
+                        } else {
+                            self.layout_from.insert(g, boxes.iter().map(|b| b.0).collect());
+                        }
+                        let boxes_changed = self.root_boxes.get(&g).map(|b| b.as_ref()) != Some(boxes.as_slice());
+                        let arc_boxes: Arc<[(Ref, GuiBox)]> = Arc::from(boxes);
+                        if boxes_changed {
+                            self.layout_changed = true;
+                            self.layout_delta.merge(GuiLayoutDelta {
+                                reset: false,
+                                updated: vec![(g, Some(root_box), Arc::clone(&arc_boxes))],
+                                removed: Vec::new(),
+                            });
+                        }
+                        self.root_boxes.insert(g, arc_boxes);
+                        // (what it read: for the marks that drop kept output)
+                        self.cache_own(g);
                     }
-                    self.root_boxes.insert(g, boxes);
-                    // (what it read: for the marks that drop kept output)
-                    self.cache_own(g);
                     if global_z {
                         items.sort_by_key(|i| (i.z, i.seq));
                         // The pointer hits what's drawn on top: a Global
@@ -2456,39 +3248,212 @@ impl Gui {
                         &mut items,
                     );
                     let _tess = rustudio_core::bench::scope("gui_tessellate");
-                    let mut citems = Vec::with_capacity(items.len());
+                    let mut world_citems = if screen_root {
+                        screen_citems.reserve(items.len());
+                        Vec::new()
+                    } else {
+                        Vec::with_capacity(items.len())
+                    };
                     for it in &items {
-                        let kept = it.tess.get_or_init(|| {
-                            let b = canvas_bounds(it)?;
-                            let mut mesh = Mesh::default();
-                            tess.tessellate_shape(it.shape.clone(), &mut mesh);
-                            if mesh.is_empty() {
-                                return None;
+                        // Unmemoized `rot_clips` items are never replayed: transform and clip
+                        // directly without caching an unclipped `base_mesh` plus a second clone.
+                        if let Some(planes) = &it.rot_clips {
+                            let b = it.local_bounds;
+                            if !b.is_positive() {
+                                continue;
                             }
+                            let eb = b.expand(1.0 / ppp);
+                            let mut cull_b = if it.aff.is_id() {
+                                eb
+                            } else {
+                                let c = [eb.left_top(), eb.right_top(), eb.right_bottom(), eb.left_bottom()]
+                                    .map(|p| it.aff.apply(p));
+                                Rect::from_points(&c)
+                            };
+                            if it.offset != egui::Vec2::ZERO {
+                                cull_b = cull_b.translate(it.offset);
+                            }
+                            if it.clip != Rect::EVERYTHING {
+                                cull_b = cull_b.intersect(it.clip);
+                                if !cull_b.is_positive() {
+                                    continue;
+                                }
+                            }
+                            if screen_root && !on_screen(cull_b) {
+                                continue;
+                            }
+                            let mut m = match &it.shape {
+                                Shape::Mesh(src) => {
+                                    if src.is_empty() {
+                                        continue;
+                                    }
+                                    (**src).clone()
+                                }
+                                _ => {
+                                    let mut mesh = Mesh::default();
+                                    tess.tessellate_shape(it.shape.clone(), &mut mesh);
+                                    if mesh.is_empty() {
+                                        continue;
+                                    }
+                                    mesh
+                                }
+                            };
                             if !it.aff.is_id() {
-                                for v in &mut mesh.vertices {
+                                for v in &mut m.vertices {
                                     v.pos = it.aff.apply(v.pos);
                                 }
                             }
+                            if it.offset != egui::Vec2::ZERO {
+                                for v in &mut m.vertices {
+                                    v.pos += it.offset;
+                                }
+                            }
                             if it.clip != Rect::EVERYTHING {
-                                mesh = clip_mesh(mesh, it.clip);
+                                m = clip_mesh(m, it.clip);
+                                if m.is_empty() {
+                                    continue;
+                                }
                             }
-                            if let Some(planes) = &it.rot_clips {
-                                mesh = clip_mesh_planes(mesh, planes);
+                            m = clip_mesh_planes(m, planes);
+                            if m.is_empty() {
+                                continue;
                             }
-                            Some((b, Arc::new(mesh)))
-                        });
-                        let Some((b, mesh)) = kept else { continue };
-                        // (a ScreenGui's view test needs no camera: done now)
-                        if screen_root && !on_screen(*b) {
+                            let arc_m = Arc::new(m);
+                            if screen_root {
+                                screen_citems.push((cull_b, arc_m, egui::Vec2::ZERO));
+                            } else {
+                                world_citems.push((cull_b, arc_m));
+                            }
                             continue;
                         }
-                        citems.push((*b, mesh.clone()));
+                        // Cache unclipped turned triangles + exact/expanded bounds on `it.tess`
+                        // so memo replays skip Shape tessellation, avoid false-positive clip
+                        // triggers from `1/ppp` cull padding, and reuse pre-clipped stationary meshes.
+                        let kept = it.tess.get_or_init(|| {
+                            let b = it.local_bounds;
+                            if !b.is_positive() {
+                                return None;
+                            }
+                            let eb = b.expand(1.0 / ppp);
+                            let cull_b = if it.aff.is_id() {
+                                eb
+                            } else {
+                                let c = [eb.left_top(), eb.right_top(), eb.right_bottom(), eb.left_bottom()]
+                                    .map(|p| it.aff.apply(p));
+                                Rect::from_points(&c)
+                            };
+                            if !cull_b.is_positive() {
+                                return None;
+                            }
+                            let base_mesh = match &it.shape {
+                                Shape::Mesh(src) => {
+                                    if src.is_empty() {
+                                        return None;
+                                    }
+                                    if it.aff.is_id() {
+                                        Arc::clone(src)
+                                    } else {
+                                        let mut mesh = (**src).clone();
+                                        for v in &mut mesh.vertices {
+                                            v.pos = it.aff.apply(v.pos);
+                                        }
+                                        Arc::new(mesh)
+                                    }
+                                }
+                                _ => {
+                                    let mut mesh = Mesh::default();
+                                    tess.tessellate_shape(it.shape.clone(), &mut mesh);
+                                    if mesh.is_empty() {
+                                        return None;
+                                    }
+                                    if !it.aff.is_id() {
+                                        for v in &mut mesh.vertices {
+                                            v.pos = it.aff.apply(v.pos);
+                                        }
+                                    }
+                                    Arc::new(mesh)
+                                }
+                            };
+                            let raw_b = base_mesh.calc_bounds();
+                            let init_needs_clip = it.clip != Rect::EVERYTHING && !it.clip.contains_rect(raw_b);
+                            let clipped_at_zero = if it.offset == egui::Vec2::ZERO && init_needs_clip {
+                                let m = clip_mesh((*base_mesh).clone(), it.clip);
+                                Some((it.clip, (!m.is_empty()).then(|| Arc::new(m))))
+                            } else {
+                                None
+                            };
+                            Some(walk::CachedTess { raw_b, cull_b, base_mesh, clipped_at_zero })
+                        });
+                        let Some(ct) = kept else { continue };
+                        let shifted_raw_b = if it.offset == egui::Vec2::ZERO {
+                            ct.raw_b
+                        } else {
+                            ct.raw_b.translate(it.offset)
+                        };
+                        let mut b = if it.offset == egui::Vec2::ZERO {
+                            ct.cull_b
+                        } else {
+                            ct.cull_b.translate(it.offset)
+                        };
+                        let needs_clip = it.clip != Rect::EVERYTHING && !it.clip.contains_rect(shifted_raw_b);
+                        if it.clip != Rect::EVERYTHING {
+                            b = b.intersect(it.clip);
+                            if !b.is_positive() {
+                                continue;
+                            }
+                        }
+                        // (a ScreenGui's view test needs no camera: done now)
+                        if screen_root && !on_screen(b) {
+                            continue;
+                        }
+                        if it.offset == egui::Vec2::ZERO && !needs_clip && it.rot_clips.is_none() {
+                            if screen_root {
+                                screen_citems.push((b, ct.base_mesh.clone(), egui::Vec2::ZERO));
+                            } else {
+                                world_citems.push((b, ct.base_mesh.clone()));
+                            }
+                        } else if it.offset == egui::Vec2::ZERO
+                            && ct.clipped_at_zero.as_ref().is_some_and(|(clip, _)| *clip == it.clip)
+                        {
+                            let Some((_, Some(cm))) = &ct.clipped_at_zero else { continue };
+                            if screen_root {
+                                screen_citems.push((b, cm.clone(), egui::Vec2::ZERO));
+                            } else {
+                                world_citems.push((b, cm.clone()));
+                            }
+                        } else if screen_root && !needs_clip && it.rot_clips.is_none() {
+                            // Scrolled interior ScreenGui item: translate directly during
+                            // `gui_project_mesh` vertex merging instead of cloning `Mesh` twice.
+                            screen_citems.push((b, ct.base_mesh.clone(), it.offset));
+                        } else {
+                            let mut m = (*ct.base_mesh).clone();
+                            if it.offset != egui::Vec2::ZERO {
+                                for v in &mut m.vertices {
+                                    v.pos += it.offset;
+                                }
+                            }
+                            if needs_clip {
+                                m = clip_mesh(m, it.clip);
+                            }
+                            if let Some(planes) = &it.rot_clips {
+                                m = clip_mesh_planes(m, planes);
+                            }
+                            if m.is_empty() {
+                                continue;
+                            }
+                            let arc_m = Arc::new(m);
+                            if screen_root {
+                                screen_citems.push((b, arc_m, egui::Vec2::ZERO));
+                            } else {
+                                world_citems.push((b, arc_m));
+                            }
+                        }
                     }
-                    (citems, hits)
+                    (Arc::new(world_citems), hits)
                 }
             };
-            let project_scope = (!citems.is_empty()).then(|| rustudio_core::bench::scope("gui_project_mesh"));
+            let has_items = if screen_root { !screen_citems.is_empty() } else { !citems.is_empty() };
+            let project_scope = has_items.then(|| rustudio_core::bench::scope("gui_project_mesh"));
             let mut ui2d = (0u64, 0u64);
             let mut last_texture = None;
             let mut n_in = 0;
@@ -2498,19 +3463,55 @@ impl Gui {
                 _ => None,
             };
             let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
-            let curved_surface = matches!(target, Target::Surface { curvature_deg, .. } if curvature_deg.abs() > 0.1);
+            if screen_root {
+                let Target::Screen(origin) = target else { unreachable!() };
+                for (_bounds, retained, item_off) in &screen_citems {
+                    let mesh = retained.as_ref();
+                    if mesh.is_empty() {
+                        continue;
+                    }
+                    let tris = mesh.indices.len() as u64 / 3;
+                    n_in += tris;
+                    n_out += tris;
+                    let total_off = origin.to_vec2() + *item_off;
+                    if out.len() > out_from {
+                        if let Some(Shape::Mesh(last)) = out.last_mut() {
+                            if last.texture_id == mesh.texture_id {
+                                let last = Arc::make_mut(last);
+                                let offset = last.vertices.len() as u32;
+                                last.indices.extend(mesh.indices.iter().map(|i| offset + i));
+                                last.vertices.extend(mesh.vertices.iter().map(|vertex| Vertex {
+                                    pos: vertex.pos + total_off,
+                                    ..*vertex
+                                }));
+                                ui2d.1 += tris;
+                                continue;
+                            }
+                        }
+                    }
+                    let mut m = mesh.clone();
+                    for v in &mut m.vertices {
+                        v.pos += total_off;
+                    }
+                    ui2d.1 += tris;
+                    ui2d.0 += (last_texture.replace(m.texture_id) != Some(m.texture_id)) as u64;
+                    out.push(Shape::Mesh(m.into()));
+                }
+            }
             // (flat world SurfaceGuis: their kept meshes are placed on the GPU,
             // `SurfaceView::push` after the loop; curved ones tessellate via CPU)
-            let surface_items: &[(Rect, Arc<Mesh>)] = if let (true, true, Target::Surface { tl, tr, bl, curvature_deg }) = (perspective, world, target) {
+            let surface_items: &[(Rect, Arc<Mesh>)] = if screen_root {
+                &[]
+            } else if let (true, true, Target::Surface { tl, tr, bl, curvature_deg }) = (perspective, world, target) {
                 if curvature_deg.abs() <= 0.1 {
                     world_parts.push(WorldPart::Job(surface_jobs.len()));
-                    surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light_look, items: citems.clone() });
+                    surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light_look, items: Arc::clone(&citems) });
                     &[]
                 } else {
-                    &citems
+                    citems.as_slice()
                 }
             } else {
-                &citems
+                citems.as_slice()
             };
             for (bounds, retained) in surface_items {
                 if !screen_root && !curved_surface && !on_screen(*bounds) {
@@ -2592,9 +3593,9 @@ impl Gui {
                         }
                     }
                 } else {
-                    // Screen roots are already clipped to the canvas. Retain one
-                    // mesh per consecutive texture run, preserving alpha order.
-                    if let Target::Screen(origin) = target {
+                    // Merge consecutive same-texture AlwaysOnTop BillboardGui meshes
+                    // in place, avoiding per-item Mesh allocations and draw calls.
+                    if matches!(target, Target::Billboard(..)) {
                         if out.len() > out_from {
                             if let Some(Shape::Mesh(last)) = out.last_mut() {
                                 if last.texture_id == mesh.texture_id {
@@ -2602,7 +3603,10 @@ impl Gui {
                                     let offset = last.vertices.len() as u32;
                                     last.indices.extend(mesh.indices.iter().map(|i| offset + i));
                                     last.vertices.extend(mesh.vertices.iter().map(|vertex| Vertex {
-                                        pos: origin + vertex.pos.to_vec2(),
+                                        pos: Pos2::new(
+                                            billboard_origin.x + vertex.pos.x * bb_scale.x,
+                                            billboard_origin.y + vertex.pos.y * bb_scale.y,
+                                        ),
                                         ..*vertex
                                     }));
                                     ui2d.1 += (mesh.indices.len() / 3) as u64;
@@ -2630,6 +3634,11 @@ impl Gui {
             if ui2d.0 > 0 {
                 crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, ui2d.0, ui2d.1);
             }
+            let cached_world_batches = if world && world_proj_key.is_some() {
+                world_part.clone()
+            } else {
+                Vec::new()
+            };
             if !world_part.is_empty() {
                 world_parts.push(WorldPart::Batches(world_part));
             }
@@ -2641,17 +3650,6 @@ impl Gui {
                 Target::Screen(o) => Some(o),
                 Target::Billboard(..) => Some(billboard_origin),
                 Target::Surface { .. } => None,
-            };
-            let interactive_root = match target {
-                Target::Screen(_) => true,
-                Target::Billboard(..) => {
-                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
-                        || boolp(d, g, "Active", false)
-                }
-                Target::Surface { .. } => {
-                    (!inp.playing && !matches!(inp.roots, Roots::CoreGui))
-                        || boolp(d, g, "Active", true)
-                }
             };
             if interactive_root {
                 for h in &lhits {
@@ -2676,7 +3674,7 @@ impl Gui {
                         };
                         h.aff.inverse().map(|inv| to_canvas.then(&inv))
                     });
-                    self.hits.push(Hit {
+                    root_hits.push(Hit {
                         r: h.r,
                         quad,
                         clip,
@@ -2692,19 +3690,37 @@ impl Gui {
                         page_layout: h.page_layout,
                         drag: h.drag,
                         painted: h.painted,
+                        core: root.core,
+                        surface: matches!(target, Target::Surface { .. }),
                     });
                 }
             }
             drop(hit_scope);
+            let hit_bounds = Self::hits_bounds(&root_hits);
+            let arc_hits: Arc<[Hit]> = Arc::from(root_hits);
+            if !arc_hits.is_empty() {
+                self.hit_layers.push((hit_bounds, Arc::clone(&arc_hits)));
+            }
+            let new_proj_cache = world_proj_key.map(|pk| ProjectedWorldCache {
+                key: pk,
+                shapes: if !world { out[out_from..].to_vec() } else { Vec::new() },
+                world_batches: cached_world_batches,
+                hits: Arc::clone(&arc_hits),
+                hit_bounds,
+                ui2d,
+                n_in,
+                n_out,
+            });
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
                 c.citems = citems;
                 c.lhits = lhits;
+                c.proj_cache = new_proj_cache;
                 self.cache.insert(g, c);
                 continue;
             }
             if let Some(k) = kept.take() {
-                self.cache_verify(d, g, &k, screen_root, &out[out_from..], &self.hits[hits_from..], &citems, &lhits);
+                self.cache_verify(d, g, &k, screen_root, &out[out_from..], &arc_hits, &citems, &lhits);
             }
             for (id, r) in std::mem::take(&mut self.walk_waits) {
                 let at = self.image_waiters.entry(id).or_default();
@@ -2713,24 +3729,30 @@ impl Gui {
                 }
             }
             if self.no_cache.is_none() {
-                let (shapes, hits) = if screen_root {
-                    (out[out_from..].to_vec(), self.hits[hits_from..].to_vec())
+                let (shapes, hits, hb) = if screen_root {
+                    (out[out_from..].to_vec(), arc_hits, hit_bounds)
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Arc::from([]), Rect::NOTHING)
                 };
                 let visual_bounds = matches!(target, Target::Billboard(..))
                     .then(|| BillboardVisualBounds::from_items(&citems, canvas));
-                let (citems, lhits) = if screen_root { (Vec::new(), Vec::new()) } else { (citems, lhits) };
+                let (citems, lhits) = if screen_root {
+                    (Arc::new(Vec::new()), Vec::new())
+                } else {
+                    (citems, lhits)
+                };
                 self.cache.insert(
                     g,
                     RootCache {
                         key,
                         shapes,
                         hits,
+                        hit_bounds: hb,
                         ui2d,
                         vfs: std::mem::take(&mut self.walk_vfs),
                         citems,
                         lhits,
+                        proj_cache: new_proj_cache,
                         visual_bounds,
                     },
                 );
@@ -2752,8 +3774,9 @@ impl Gui {
         // Native Humanoid overhead nameplates and health bars anchored above
         // each character's Head: rendered in the 2D overlay layer over 3D parts
         // and hats (never Z-buffer clipped by accessories/geometry) and underneath
-        // ScreenGuis (HUD, menus, chat).
-        if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
+        // ScreenGuis (HUD, menus, chat). Match Roblox Studio: only shown while
+        // playing/running, never in Edit mode.
+        if inp.playing && inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
             let humanoids_start = world_parts.len();
             let overlay_shapes = self.append_humanoid_billboards(
                 ctx,
@@ -2860,13 +3883,20 @@ impl Gui {
             }
             self.layout.remove(g);
             self.layout_changed = true;
+            self.layout_delta.merge(GuiLayoutDelta {
+                reset: false,
+                updated: Vec::new(),
+                removed: vec![*g],
+            });
         }
         if debug_env(DebugEnv::Verify) || debug_env(DebugEnv::LayoutVerify) {
             // The layout as a fresh frame would write it.
-            let mut fresh: HashMap<Ref, GuiBox> = HashMap::new();
+            let mut fresh: GuiLayoutMap = GuiLayoutMap::default();
             for g in &drawn_roots {
-                for (r, b) in self.root_boxes.get(g).into_iter().flatten() {
-                    fresh.insert(*r, *b);
+                if let Some(boxes) = self.root_boxes.get(g) {
+                    for &(r, b) in boxes.iter() {
+                        fresh.insert(r, b);
+                    }
                 }
             }
             for g in &drawn_roots {
@@ -2899,6 +3929,8 @@ impl Gui {
         if !self.gpu_canvas_groups.is_empty() {
             let mut visited: HashSet<egui::TextureId> = HashSet::new();
             let mut passes: Vec<Arc<super::canvas_gpu::GpuCanvasJob>> = Vec::new();
+            let mut world_visited: HashSet<egui::TextureId> = HashSet::new();
+            let mut world_passes: Vec<Arc<super::canvas_gpu::GpuCanvasJob>> = Vec::new();
             fn visit_gpu_canvas(
                 tex_id: egui::TextureId,
                 by_tex: &HashMap<egui::TextureId, Ref>,
@@ -2922,6 +3954,35 @@ impl Gui {
                 }
                 passes.push(target.job.clone());
             }
+            for b in &self.world_batches {
+                if let Some(tex_id) = b.texture {
+                    visit_gpu_canvas(
+                        tex_id,
+                        &self.gpu_canvas_by_tex,
+                        &self.gpu_canvas_groups,
+                        &mut world_visited,
+                        &mut world_passes,
+                    );
+                }
+                if let Some(s) = &b.surface {
+                    for m in &s.meshes {
+                        visit_gpu_canvas(
+                            m.texture_id,
+                            &self.gpu_canvas_by_tex,
+                            &self.gpu_canvas_groups,
+                            &mut world_visited,
+                            &mut world_passes,
+                        );
+                    }
+                }
+            }
+            if !world_passes.is_empty() {
+                if let Some(rs) = inp.render_state {
+                    if super::canvas_gpu::render_world_passes(rs, &world_passes) {
+                        ctx.request_repaint();
+                    }
+                }
+            }
             for shape in &out {
                 if let Shape::Mesh(m) = shape {
                     visit_gpu_canvas(
@@ -2936,7 +3997,10 @@ impl Gui {
             if !passes.is_empty() {
                 clipped.add(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(
                     screen,
-                    super::canvas_gpu::GpuCanvasBatch { passes },
+                    super::canvas_gpu::GpuCanvasBatch {
+                        passes,
+                        missing_flag: Some(self.gpu_canvas_missing.clone()),
+                    },
                 )));
             }
         }
@@ -2994,6 +4058,12 @@ impl Gui {
         self.last_over_sink
     }
 
+    /// Whether the GUI under the pointer also takes mouse movement. A SurfaceGui
+    /// doesn't, even when it's Active (measured in Studio 0.751).
+    pub fn sinks_mouse_move(&self) -> bool {
+        self.last_over_sink && !self.last_sink_on_surface
+    }
+
     /// The last frame's mouse wheel was consumed by a GUI object.
     pub fn wheel_sunk(&self) -> bool {
         self.last_wheel_sunk
@@ -3003,23 +4073,25 @@ impl Gui {
     /// consumes scroll / pointer input (an Active/sink object, ScrollingFrame, or UIPageLayout).
     pub fn sinks_wheel_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
-            .any(|h| {
-                (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
-                    && point_in_hit(h, p)
-            })
+        self.hit_iter_at_rev(p).any(|h| {
+            (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
+                && point_in_hit(h, p)
+        })
     }
 
     /// Whether screen point `p` lands on a GUI object that sinks pointer clicks
     /// (`Active`, GuiButton, or TextBox).
     pub fn sinks_pointer_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
+    }
+
+    /// `sinks_mouse_move` for screen point `p`.
+    pub fn sinks_mouse_move_at(&self, p: Pos2) -> bool {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hit_iter_at_rev(p)
+            .any(|h| !h.surface && (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
@@ -3029,9 +4101,7 @@ impl Gui {
     /// checks/plugins/ref/captures/xdrag.txt S1, S4).
     pub fn drop_release(&mut self, p: Pos2, rect: Rect) {
         let Some(t) = self
-            .hits
-            .iter()
-            .rev()
+            .hit_iter_at_rev(p)
             .find(|h| h.sink && point_in_hit(h, p))
             .cloned()
         else {
@@ -3043,6 +4113,14 @@ impl Gui {
             self.events.push(GuiEvent::Fire(t.r, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
         }
         self.events.push(GuiEvent::Fire(t.r, "InputEnded", vec![GuiArg::Input { button: 1, began: false, x, y }]));
+    }
+
+    /// Notes that finger `id` is `by`'s from now on (GuiShare::touch_taken).
+    fn take_touch(by: Ref, id: u32) {
+        let mut sh = super::share();
+        if !sh.touch_taken.contains(&(by, id)) {
+            sh.touch_taken.push((by, id));
+        }
     }
 
     /// Real multi-touch input (simultaneous fingers on phones / tablets):
@@ -3058,28 +4136,30 @@ impl Gui {
         let bounds = self.device.map_or(rect, |f| f.screen);
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
+        let plugin = self.input_inset.is_some();
+        let core_menu_open = !plugin && super::share().core_menu_open;
         let mut results = Vec::with_capacity(touches.len());
         let mut any_sink = false;
         for &(id, phase, raw_pos) in touches {
             let p = map.map_or(raw_pos, |m| m * raw_pos);
             let in_bounds = bounds.contains(p);
-            let under: Vec<Hit> = if in_bounds {
-                self.hits
-                    .iter()
+            let mut under: Vec<Hit> = if in_bounds {
+                self.hit_iter_at(p)
                     .filter(|h| point_in_hit(h, p))
                     .cloned()
                     .collect()
             } else {
                 Vec::new()
             };
+            if !plugin
+                && (core_menu_open
+                    || under
+                        .iter()
+                        .any(|h| h.core && (h.sink || h.button || h.textbox || h.scrolling)))
+            {
+                under.retain(|h| h.core);
+            }
             let top_sink = under.iter().rev().find(|h| h.sink).cloned();
-            let top_interactive_idx = under.iter().rposition(|h| h.button || h.textbox);
-            // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
-            // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
-            // world input without blocking GuiButton or TextBox clicks underneath it.
-            let top = top_interactive_idx
-                .map(|idx| under[idx].clone())
-                .or(top_sink);
             let top_scroll = under
                 .iter()
                 .rev()
@@ -3092,6 +4172,24 @@ impl Gui {
                 })
                 .or_else(|| under.iter().rev().find(|h| h.scrolling))
                 .cloned();
+            // Prefer sinking buttons/TextBoxes (`Active = true`) over non-sinking
+            // `Active = false` buttons (such as Roblox's IAS `DynamicThumbstickUIModifier`
+            // in `TouchGui`, which spans the lower/left viewport at DisplayOrder 0) so
+            // they never steal touches from user `ScrollingFrame`s or buttons underneath.
+            let top_interactive_idx = under
+                .iter()
+                .rposition(|h| (h.button || h.textbox) && h.sink)
+                .or_else(|| {
+                    (top_sink.is_none() && top_scroll.is_none())
+                        .then(|| under.iter().rposition(|h| h.button || h.textbox))
+                        .flatten()
+                });
+            // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
+            // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
+            // world input without blocking GuiButton or TextBox clicks underneath it.
+            let top = top_interactive_idx
+                .map(|idx| under[idx].clone())
+                .or(top_sink);
             // Stop GUI input dispatch at the topmost sinking/scrolling element so overlays
             // (e.g., Roblox SettingsHub, modal frames, ScrollingFrames) never leak touches
             // through to TouchGui / DynamicThumbstick underneath — while keeping the
@@ -3129,6 +4227,31 @@ impl Gui {
             match phase {
                 0 => {
                     // Began
+                    let mut now_hover: HashSet<Ref> = HashSet::with_capacity(under.len());
+                    for h in &under {
+                        if now_hover.insert(h.r) && !self.hovered.contains(&h.r) {
+                            self.events.push(GuiEvent::Fire(
+                                h.r,
+                                "MouseEnter",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            self.events.push(GuiEvent::GuiStateChanged(h.r));
+                        }
+                    }
+                    let prev_finger = self.touch_hovered.insert(id, now_hover);
+                    self.sync_hovered_union();
+                    if let Some(prev) = prev_finger {
+                        for r in prev {
+                            if !self.hovered.contains(&r) {
+                                self.events.push(GuiEvent::Fire(
+                                    r,
+                                    "MouseLeave",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                                self.events.push(GuiEvent::GuiStateChanged(r));
+                            }
+                        }
+                    }
                     let top_i = under.iter().rposition(|h| h.sink);
                     let drag_target = under
                         .iter()
@@ -3138,18 +4261,26 @@ impl Gui {
                         .map(|(_, h)| h.r);
                     let mut thumb_grab = false;
                     if let Some(sf) = &top_scroll {
+                        self.scroll_inertia.remove(&sf.r);
                         let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                        let min_y = sf.quad.iter().map(|q| q.y).fold(f32::INFINITY, f32::min);
                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
-                        let hit_th = sf.scroll_thickness.max(24.0);
-                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                        let frame_w = (max_x - min_x).max(0.0);
+                        let frame_h = (max_y - min_y).max(0.0);
+                        let has_bar = sf.scroll_thickness > 0.0;
+                        let hit_th = sf.scroll_thickness.clamp(12.0, 20.0);
+                        let in_vbar = has_bar
+                            && frame_w >= hit_th * 3.0
+                            && if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                        let in_hbar = has_bar && frame_h >= hit_th * 3.0 && p.y >= max_y - hit_th;
                         let mode = if let Some(b) = self.layout.get(&sf.r) {
                             let win = b.window.unwrap_or(b.size);
                             let canvas = b.canvas.unwrap_or(win);
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
+                            } else if canvas[0] > win[0] + 1.0 && in_hbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                             } else {
@@ -3172,6 +4303,9 @@ impl Gui {
                                     mode,
                                 },
                             );
+                            if thumb_grab {
+                                Self::take_touch(sf.r, id);
+                            }
                         }
                     } else if drag_target.is_none() {
                         if let Some((host, pl, vertical)) = under.iter().rev().find_map(|h| {
@@ -3191,7 +4325,8 @@ impl Gui {
                             );
                         }
                     }
-                    let hit_sink = top.is_some() || top_scroll.is_some() || drag_target.is_some();
+                    let hit_sink =
+                        top.as_ref().is_some_and(|t| t.sink) || top_scroll.is_some() || drag_target.is_some();
                     any_sink |= hit_sink;
                     if let Some(f) = self
                         .focus
@@ -3207,6 +4342,7 @@ impl Gui {
                         self.tb_sel = -1;
                         self.tb_selecting = None;
                         self.tb_held_key = None;
+                        self.clear_pending_text();
                         self.clear_ime_focus();
                     }
                     for h in visible_under {
@@ -3248,8 +4384,9 @@ impl Gui {
                                     self.tb_cursor = pos as i32;
                                     self.tb_sel = -1;
                                     self.tb_held_key = None;
+                                    self.clear_pending_text();
                                     let mut sh = super::share();
-                                    sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                                    sh.tb_focus_click = Some((t.r, pos));
                                     sh.focus_events.push((t.r, true, false, Some((1, x, y))));
                                     sh.focus = Some(t.r);
                                     sh.tb_cursor.insert(t.r, self.tb_cursor);
@@ -3262,19 +4399,57 @@ impl Gui {
                 }
                 1 => {
                     // Moved
+                    let prev_finger = self.touch_hovered.remove(&id).unwrap_or_default();
+                    let mut now_hover: HashSet<Ref> = HashSet::with_capacity(under.len());
+                    for h in &under {
+                        if !now_hover.insert(h.r) {
+                            continue;
+                        }
+                        if !prev_finger.contains(&h.r) {
+                            if !self.hovered.contains(&h.r) {
+                                self.events.push(GuiEvent::Fire(
+                                    h.r,
+                                    "MouseEnter",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                                self.events.push(GuiEvent::GuiStateChanged(h.r));
+                            }
+                        } else {
+                            self.events.push(GuiEvent::Fire(
+                                h.r,
+                                "MouseMoved",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                        }
+                    }
+                    self.touch_hovered.insert(id, now_hover);
+                    self.sync_hovered_union();
+                    for r in prev_finger {
+                        if !self.hovered.contains(&r) {
+                            self.events.push(GuiEvent::Fire(
+                                r,
+                                "MouseLeave",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            self.events.push(GuiEvent::GuiStateChanged(r));
+                        }
+                    }
                     let mut dragging_now = false;
                     if let Some(&mut (d, start, ref mut moved)) = self.touch_dragging.get_mut(&id) {
                         dragging_now = true;
-                        if (p - start).length() > 8.0 {
+                        if (p - start).length() > 8.0 && !*moved {
                             *moved = true;
+                            Self::take_touch(d, id);
                         }
                         super::share().drags.push((d, 1, x, y));
                     }
                     let mut scroll_delta: Option<(Ref, [f32; 2])> = None;
+                    let mut scroll_track_inertia = false;
                     let mut cancel_press = false;
                     let mut scrolling_now = false;
                     if let Some(ts) = self.touch_scroll.get_mut(&id) {
                         scrolling_now = true;
+                        let was_dragging = ts.dragging;
                         let step = p - ts.last;
                         match ts.mode {
                             TouchScrollMode::ThumbY(ratio) => {
@@ -3290,15 +4465,34 @@ impl Gui {
                                 ts.dragging = true;
                             }
                             TouchScrollMode::Content => {
+                                let (can_x, can_y) = self
+                                    .layout
+                                    .get(&ts.sf)
+                                    .map(|b| {
+                                        let w = b.window.unwrap_or(b.size);
+                                        let c = b.canvas.unwrap_or(w);
+                                        (c[0] > w[0] + 1.0, c[1] > w[1] + 1.0)
+                                    })
+                                    .unwrap_or((true, true));
                                 if !ts.dragging {
                                     let total = p - ts.start;
                                     if total.length() >= 6.0 {
                                         ts.dragging = true;
                                         cancel_press = true;
-                                        scroll_delta = Some((ts.sf, [-total.x, -total.y]));
+                                        let dx = if can_x { -total.x } else { 0.0 };
+                                        let dy = if can_y { -total.y } else { 0.0 };
+                                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                            scroll_delta = Some((ts.sf, [dx, dy]));
+                                            scroll_track_inertia = true;
+                                        }
                                     }
                                 } else if step.x.abs() > 0.01 || step.y.abs() > 0.01 {
-                                    scroll_delta = Some((ts.sf, [-step.x, -step.y]));
+                                    let dx = if can_x { -step.x } else { 0.0 };
+                                    let dy = if can_y { -step.y } else { 0.0 };
+                                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                        scroll_delta = Some((ts.sf, [dx, dy]));
+                                        scroll_track_inertia = true;
+                                    }
                                 }
                             }
                             TouchScrollMode::PageSwipe { .. } => {
@@ -3308,6 +4502,9 @@ impl Gui {
                                 }
                             }
                         }
+                        if ts.dragging && !was_dragging {
+                            Self::take_touch(ts.sf, id);
+                        }
                         ts.last = p;
                     }
                     if cancel_press {
@@ -3315,19 +4512,41 @@ impl Gui {
                             if self.touch_pressed.is_empty() {
                                 super::share().pressed = None;
                             }
+                            if self.focus == Some(pr) {
+                                self.blur_focus(ctx);
+                            }
                             self.events.push(GuiEvent::GuiStateChanged(pr));
                             self.events.push(GuiEvent::Fire(
                                 pr,
                                 "InputEnded",
-                                vec![GuiArg::Touch { id, state: 2, x, y }],
+                                vec![GuiArg::Touch { id, state: 3, x, y }],
                             ));
                         }
                     }
                     if let Some((sf, d)) = scroll_delta {
                         self.events.push(GuiEvent::TouchScroll(sf, d));
+                        if scroll_track_inertia {
+                            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
+                            let now_s = ctx.input(|i| i.time);
+                            let inst_v = [
+                                (d[0] / dt_s).clamp(-4000.0, 4000.0),
+                                (d[1] / dt_s).clamp(-4000.0, 4000.0),
+                            ];
+                            self.scroll_inertia
+                                .entry(sf)
+                                .and_modify(|(v, t)| {
+                                    v[0] = v[0] * 0.4 + inst_v[0] * 0.6;
+                                    v[1] = v[1] * 0.4 + inst_v[1] * 0.6;
+                                    *t = now_s;
+                                })
+                                .or_insert((inst_v, now_s));
+                        }
                     }
                     let pressed_r = self.touch_pressed.get(&id).map(|&(r, _)| r);
-                    let hit_sink = pressed_r.is_some() || top.is_some() || scrolling_now || dragging_now;
+                    let hit_sink = pressed_r.is_some()
+                        || top.as_ref().is_some_and(|t| t.sink)
+                        || scrolling_now
+                        || dragging_now;
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3368,11 +4587,25 @@ impl Gui {
                         }
                     }
                     let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
+                    if let Some(se) = &scroll_entry {
+                        let stale_stop = self
+                            .scroll_inertia
+                            .get(&se.sf)
+                            .is_some_and(|(_, last_t)| ctx.input(|i| i.time) - *last_t > 0.12);
+                        if !se.dragging
+                            || !matches!(se.mode, TouchScrollMode::Content)
+                            || stale_stop
+                        {
+                            self.scroll_inertia.remove(&se.sf);
+                        }
+                    }
                     let pressed_entry = self.touch_pressed.remove(&id);
                     let pressed_r = pressed_entry.map(|(r, _)| r);
                     let pressed_is_button = pressed_entry.is_some_and(|(_, b)| b);
-                    let hit_sink =
-                        pressed_r.is_some() || top.is_some() || scroll_entry.is_some() || drag_entry.is_some();
+                    let hit_sink = pressed_r.is_some()
+                        || top.as_ref().is_some_and(|t| t.sink)
+                        || scroll_entry.is_some()
+                        || drag_entry.is_some();
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3393,13 +4626,13 @@ impl Gui {
                         self.events.push(GuiEvent::GuiStateChanged(pr));
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                && self.hits.iter().any(|h| {
+                                && self.hit_iter().any(|h| {
                                     h.r == pr
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
                         if !was_scrolling && !was_dragging {
-                            if pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button) {
+                            if pressed_is_button || self.hit_iter().any(|h| h.r == pr && h.button) {
                                 self.events.push(GuiEvent::Fire(
                                     pr,
                                     "MouseButton1Up",
@@ -3415,12 +4648,18 @@ impl Gui {
                                     self.last_click = Some(pr);
                                 }
                             }
-                            if release_on_pressed {
+                        }
+                    }
+                    if let Some(prev_finger) = self.touch_hovered.remove(&id) {
+                        self.sync_hovered_union();
+                        for r in prev_finger {
+                            if !self.hovered.contains(&r) {
                                 self.events.push(GuiEvent::Fire(
-                                    pr,
-                                    "TouchTap",
-                                    vec![GuiArg::TouchPositions(vec![[x, y]])],
+                                    r,
+                                    "MouseLeave",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
                                 ));
+                                self.events.push(GuiEvent::GuiStateChanged(r));
                             }
                         }
                     }
@@ -3429,15 +4668,42 @@ impl Gui {
             }
         }
         if touches.is_empty() && !ctx.input(|i| i.any_touches()) {
-            // Reconcile orphaned touch maps after dropped browser touchend/touchcancel
-            // so `last_over_sink` never latches `true` permanently.
-            if !self.touch_pressed.is_empty() {
-                self.touch_pressed.clear();
-                super::share().pressed = None;
-            }
-            self.touch_scroll.clear();
-            self.touch_dragging.clear();
+            // Reconcile orphaned touch maps after dropped browser/OS touchend/touchcancel
+            // so `last_over_sink`, touch hover, and pressed buttons (e.g. JumpButton)
+            // never latch permanently.
+            self.cancel_active_touches();
         }
+        // Step inertial coasting for released ScrollingFrames during multi-touch Play.
+        if !self.scroll_inertia.is_empty() {
+            let now_s = ctx.input(|i| i.time);
+            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+            let decay = (-6.5 * dt_s).exp();
+            let mut coast_events = Vec::new();
+            let active_sfs: HashSet<Ref> = self.touch_scroll.values().map(|ts| ts.sf).collect();
+            self.scroll_inertia.retain(|&sf, (v, last_t)| {
+                if active_sfs.contains(&sf) {
+                    return true;
+                }
+                if now_s - *last_t > 0.2 && v[0].hypot(v[1]) < 15.0 {
+                    return false;
+                }
+                v[0] *= decay;
+                v[1] *= decay;
+                if v[0].hypot(v[1]) < 12.0 {
+                    return false;
+                }
+                coast_events.push((sf, [v[0] * dt_s, v[1] * dt_s]));
+                *last_t = now_s;
+                true
+            });
+            if !coast_events.is_empty() {
+                ctx.request_repaint();
+                for (sf, delta) in coast_events {
+                    self.events.push(GuiEvent::TouchScroll(sf, delta));
+                }
+            }
+        }
+        self.last_sink_on_surface = false;
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
             || !self.touch_scroll.is_empty()
@@ -3445,12 +4711,120 @@ impl Gui {
         results
     }
 
-    /// Clears all lingering mouse hover state (firing `MouseLeave`, `InputEnded`,
-    /// and `GuiStateChanged` for each previously hovered object). Called when the
-    /// virtual mouse is minimized/disabled or the game menu opens so touch-only
-    /// frames don't leave leaderboard rows or buttons stuck in a hovered state.
+    /// Releases any active touch presses, drags, scrolls, and touch-hover entries,
+    /// firing `InputEnded` (and `MouseButton1Up` for buttons) so held touch buttons
+    /// such as `JumpButton` never remain latched when focus shifts, menus open, or
+    /// the platform drops a `TouchPhase::End`.
+    pub fn cancel_active_touches(&mut self) {
+        if !self.touch_pressed.is_empty() {
+            let pressed: Vec<(u32, (Ref, bool))> = self.touch_pressed.drain().collect();
+            super::share().pressed = None;
+            for (id, (pr, is_button)) in pressed {
+                self.events.push(GuiEvent::Fire(
+                    pr,
+                    "InputEnded",
+                    vec![GuiArg::Touch {
+                        id,
+                        state: 2,
+                        x: 0.0,
+                        y: 0.0,
+                    }],
+                ));
+                if is_button {
+                    self.events.push(GuiEvent::Fire(
+                        pr,
+                        "MouseButton1Up",
+                        vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                    ));
+                }
+                self.events.push(GuiEvent::GuiStateChanged(pr));
+            }
+        }
+        if !self.touch_hovered.is_empty() {
+            let mut orphaned = HashSet::new();
+            for (_, set) in self.touch_hovered.drain() {
+                orphaned.extend(set);
+            }
+            self.sync_hovered_union();
+            for r in orphaned {
+                if !self.hovered.contains(&r) {
+                    self.events.push(GuiEvent::Fire(
+                        r,
+                        "MouseLeave",
+                        vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                    ));
+                    self.events.push(GuiEvent::GuiStateChanged(r));
+                }
+            }
+        }
+        if !self.touch_dragging.is_empty() {
+            let drags: Vec<(Ref, Pos2, bool)> =
+                self.touch_dragging.drain().map(|(_, v)| v).collect();
+            let mut sh = super::share();
+            sh.touch_dragging = false;
+            for (d, _, _) in drags {
+                sh.drags.push((d, 2, 0.0, 0.0));
+            }
+        }
+        self.touch_scroll.clear();
+        self.last_over_sink = false;
+    }
+
+    /// Recomputes `self.hovered` as `pointer_hovered ∪ touch_hovered` and mirrors
+    /// it to `share().hovered`.
+    fn sync_hovered_union(&mut self) {
+        self.hovered.clear();
+        self.hovered.extend(self.pointer_hovered.iter().copied());
+        for set in self.touch_hovered.values() {
+            self.hovered.extend(set.iter().copied());
+        }
+        super::share().hovered = self.hovered.clone();
+    }
+
+    /// Clears only lingering desktop / Virtual Mouse pointer hover state without
+    /// disturbing active finger touches tracked in `touch_hovered`. Called on
+    /// touch-only frames when Virtual Mouse is minimized or disabled so pointer
+    /// hover never leaks onto leaderboard rows or HUD buttons.
+    pub fn clear_pointer_hover(&mut self) {
+        if self.pointer_hovered.is_empty() {
+            return;
+        }
+        let prev: Vec<Ref> = self.pointer_hovered.drain().collect();
+        self.sync_hovered_union();
+        for r in prev {
+            let still_hovered = self.hovered.contains(&r);
+            if !still_hovered {
+                self.events.push(GuiEvent::Fire(
+                    r,
+                    "MouseLeave",
+                    vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
+                ));
+            }
+            self.events.push(GuiEvent::Fire(
+                r,
+                "InputEnded",
+                vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
+            ));
+            if !still_hovered {
+                self.events.push(GuiEvent::GuiStateChanged(r));
+            }
+        }
+        if self.touch_pressed.is_empty()
+            && self.touch_scroll.is_empty()
+            && self.touch_dragging.is_empty()
+        {
+            self.last_over_sink = false;
+        }
+    }
+
+    /// Clears all lingering hover state — both pointer and touch (firing
+    /// `MouseLeave`, `InputEnded`, and `GuiStateChanged` for each previously
+    /// hovered object). Called when the game menu opens or Play resets.
     pub fn clear_hover(&mut self) {
         self.last_over_sink = false;
+        let had_pointer: HashSet<Ref> = self.pointer_hovered.drain().collect();
+        let had_touch = !self.touch_hovered.is_empty();
+        self.touch_hovered.clear();
         if self.hovered.is_empty() {
             return;
         }
@@ -3461,11 +4835,13 @@ impl Gui {
                 "MouseLeave",
                 vec![GuiArg::Num(0.0), GuiArg::Num(0.0)],
             ));
-            self.events.push(GuiEvent::Fire(
-                r,
-                "InputEnded",
-                vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
-            ));
+            if had_pointer.contains(&r) || !had_touch {
+                self.events.push(GuiEvent::Fire(
+                    r,
+                    "InputEnded",
+                    vec![GuiArg::Input { button: 0, began: false, x: 0.0, y: 0.0 }],
+                ));
+            }
             self.events.push(GuiEvent::GuiStateChanged(r));
         }
         super::share().hovered.clear();
@@ -3542,8 +4918,35 @@ impl Gui {
                 .collect();
             (bp, ts)
         });
+        // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
+        // edit-mode order: the pointer coming
+        // in is an InputBegan (MouseMovement), MouseButton1Down comes before
+        // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
+        // click count is 0.
+        let plugin = self.input_inset.is_some();
         let resp_layer = resp.layer_id;
-        let touch_event_pos = raw_touches.last().map(|&(_, _, pos)| pos);
+        let touch_event_pos = if plugin && !raw_touches.is_empty() {
+            self.plugin_touch
+                .and_then(|tracked| {
+                    raw_touches
+                        .iter()
+                        .rev()
+                        .find(|&&(id, _, _)| id == tracked)
+                        .map(|&(_, _, pos)| pos)
+                })
+                .or_else(|| {
+                    raw_touches
+                        .iter()
+                        .rev()
+                        .find(|&&(_, phase, pos)| {
+                            phase == egui::TouchPhase::Start && rect.contains(pos)
+                        })
+                        .map(|&(_, _, pos)| pos)
+                })
+                .or_else(|| raw_touches.last().map(|&(_, _, pos)| pos))
+        } else {
+            raw_touches.last().map(|&(_, _, pos)| pos)
+        };
         let raw_event_pos = btn_event_pos.or(touch_event_pos);
         let pointer = self
             .pointer_override
@@ -3561,53 +4964,111 @@ impl Gui {
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
-        let under: Vec<Hit> = match pointer {
+        let plugin = self.input_inset.is_some();
+        let core_menu_open = !plugin && super::share().core_menu_open;
+        let mut under: Vec<Hit> = match pointer {
             Some(p) => self
-                .hits
-                .iter()
+                .hit_iter_at(p)
                 .filter(|h| point_in_hit(h, p))
                 .cloned()
                 .collect(),
             None => Vec::new(),
         };
+        // CoreGui overlays (and especially the CoreGui pause menu / SettingsShield)
+        // sit above PlayerGui and must block hover, clicks, drags, and scroll wheel
+        // from leaking into game UI behind them.
+        if !plugin
+            && (core_menu_open
+                || under
+                    .iter()
+                    .any(|h| h.core && (h.sink || h.button || h.textbox || h.scrolling)))
+        {
+            under.retain(|h| h.core);
+        }
+        if core_menu_open {
+            let drop_drag = self
+                .dragging
+                .is_some_and(|(d, _, _)| !self.hit_iter().any(|h| h.r == d && h.core));
+            let drop_scroll = self
+                .mouse_scroll_drag
+                .is_some_and(|(sf, _, _, _)| !self.hit_iter().any(|h| h.r == sf && h.core));
+            let drop_pressed = self
+                .pressed
+                .is_some_and(|(pr, _)| !self.hit_iter().any(|h| h.r == pr && h.core));
+            if drop_drag {
+                if let Some((d, _, _)) = self.dragging.take() {
+                    let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+                    let (dx, dy) = pointer
+                        .map(|p| (p.x - rect.left(), p.y - rect.top() - inset))
+                        .unwrap_or((0.0, 0.0));
+                    super::share().drags.push((d, 2, dx, dy));
+                }
+            }
+            if drop_scroll {
+                self.mouse_scroll_drag = None;
+            }
+            if drop_pressed {
+                if let Some((pr, _)) = self.pressed.take() {
+                    super::share().pressed = None;
+                    self.events.push(GuiEvent::GuiStateChanged(pr));
+                }
+            }
+        }
         let top_sink = under.iter().rev().find(|h| h.sink).cloned();
+        let has_scroll = under.iter().any(|h| h.scrolling);
         // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
         // inside an ImageButton) sinks world input without blocking GuiButton
-        // or TextBox clicks underneath it.
+        // or TextBox clicks underneath it; prefer sinking interactive objects
+        // over `Active = false` buttons like `DynamicThumbstickUIModifier`.
         let top = under
             .iter()
             .rev()
-            .find(|h| h.button || h.textbox)
+            .find(|h| (h.button || h.textbox) && h.sink)
             .cloned()
-            .or_else(|| top_sink.clone());
-        self.last_over_sink = top_sink.is_some();
+            .or_else(|| top_sink.clone())
+            .or_else(|| {
+                (!has_scroll)
+                    .then(|| under.iter().rev().find(|h| h.button || h.textbox).cloned())
+                    .flatten()
+            });
+        self.last_over_sink = top_sink.is_some() || has_scroll || self.pointer_touch_scroll.is_some();
+        self.last_sink_on_surface = self.pointer_touch_scroll.is_none()
+            && !under.iter().any(|h| !h.surface && (h.sink || h.scrolling));
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         // Plugin GUIs (dock widgets, CoreGui in the edit view) follow Studio's
-        // edit-mode order (checks/plugins/widgets/captures): the pointer coming
+        // edit-mode order: the pointer coming
         // in is an InputBegan (MouseMovement), MouseButton1Down comes before
         // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
         // click count is 0.
-        let plugin = self.input_inset.is_some();
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         if let Some(p) = pointer {
             let (x, y) = gui_xy(p);
+            let mut seen = HashSet::with_capacity(under.len());
             for h in &under {
-                if !self.hovered.contains(&h.r) {
-                    self.events.push(GuiEvent::Fire(
-                        h.r,
-                        "MouseEnter",
-                        vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
-                    ));
+                if !seen.insert(h.r) {
+                    continue;
+                }
+                if !self.pointer_hovered.contains(&h.r) {
+                    let newly_hovered = !self.hovered.contains(&h.r);
+                    if newly_hovered {
+                        self.events.push(GuiEvent::Fire(
+                            h.r,
+                            "MouseEnter",
+                            vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                        ));
+                    }
                     self.events.push(GuiEvent::Fire(
                         h.r,
                         "InputBegan",
                         vec![GuiArg::Input { button: 0, began: true, x, y }],
                     ));
-                    self.events.push(GuiEvent::GuiStateChanged(h.r));
+                    if newly_hovered {
+                        self.events.push(GuiEvent::GuiStateChanged(h.r));
+                    }
                 } else if moved {
                     self.events.push(GuiEvent::Fire(
                         h.r,
@@ -3637,8 +5098,11 @@ impl Gui {
                 }
             }
             if let (Some((d, start, drag_moved)), Some(p)) = (self.dragging.as_mut(), pointer) {
-                if (p - *start).length() > 6.0 {
+                if (p - *start).length() > 6.0 && !*drag_moved {
                     *drag_moved = true;
+                    if let Some(id) = self.touch_id {
+                        Self::take_touch(*d, id);
+                    }
                 }
                 let (x, y) = gui_xy(p);
                 super::share().drags.push((*d, 1, x, y));
@@ -3670,6 +5134,7 @@ impl Gui {
                                     text: None,
                                     cursor: out.changed_cursor.then_some(st.cursor),
                                     selection: out.changed_selection.then_some(st.selection_start),
+                                    seq: 0,
                                 });
                             }
                         }
@@ -3677,20 +5142,30 @@ impl Gui {
                 }
             }
         }
-        for r in self.hovered.difference(&now) {
-            self.events.push(GuiEvent::Fire(
-                *r,
-                "MouseLeave",
-                vec![GuiArg::Num(lx as f64), GuiArg::Num(ly as f64)],
-            ));
+        for r in self.pointer_hovered.difference(&now) {
+            let still_touch = self.touch_hovered.values().any(|s| s.contains(r));
+            if !still_touch {
+                self.events.push(GuiEvent::Fire(
+                    *r,
+                    "MouseLeave",
+                    vec![GuiArg::Num(lx as f64), GuiArg::Num(ly as f64)],
+                ));
+            }
             self.events.push(GuiEvent::Fire(
                 *r,
                 "InputEnded",
                 vec![GuiArg::Input { button: 0, began: false, x: lx, y: ly }],
             ));
-            self.events.push(GuiEvent::GuiStateChanged(*r));
+            if !still_touch {
+                self.events.push(GuiEvent::GuiStateChanged(*r));
+            }
         }
-        self.hovered = now;
+        self.pointer_hovered = now;
+        self.hovered.clear();
+        self.hovered.extend(self.pointer_hovered.iter().copied());
+        for set in self.touch_hovered.values() {
+            self.hovered.extend(set.iter().copied());
+        }
         {
             let mut sh = super::share();
             sh.hovered = self.hovered.clone();
@@ -3704,7 +5179,7 @@ impl Gui {
         }
 
         let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
-        let presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
+        let mut presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
@@ -3715,6 +5190,36 @@ impl Gui {
                 })
                 .collect()
         });
+        // egui-winit only promotes one finger to a mouse. A tap on a plugin
+        // while another finger holds the touchpad can arrive as Touch alone.
+        // Keep a single owner and never duplicate a promoted button event.
+        let mut cancelled = false;
+        if plugin && !raw_touches.is_empty() {
+            let primary = egui::PointerButton::Primary;
+            let promoted = presses.iter().any(|&(b, _)| b == primary);
+            for &(id, phase, pos) in &raw_touches {
+                match phase {
+                    egui::TouchPhase::Start if !promoted && self.plugin_touch.is_none()
+                        && self.pressed.is_none() && top.is_some() && raw_event_pos == Some(pos) =>
+                    {
+                        self.plugin_touch = Some(id);
+                        presses.push((primary, true));
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel if self.plugin_touch == Some(id) => {
+                        self.plugin_touch = None;
+                        cancelled = phase == egui::TouchPhase::Cancel || raw_event_pos != Some(pos);
+                        if !presses.contains(&(primary, false)) {
+                            presses.push((primary, false));
+                        }
+                        if pointer.is_none() {
+                            self.pressed = None;
+                            super::share().pressed = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let had_press = !presses.is_empty();
         for (button, pressed) in presses {
             let b = match button {
@@ -3754,6 +5259,7 @@ impl Gui {
                     self.tb_sel = -1;
                     self.tb_selecting = None;
                     self.tb_held_key = None;
+                    self.clear_pending_text();
                     self.clear_ime_focus();
                 }
                 let began_at = self.events.len();
@@ -3776,11 +5282,17 @@ impl Gui {
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 let ratio = (canvas[1] / win[1].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, false, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
                                 let ratio = (canvas[0] / win[0].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, true, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             }
@@ -3846,8 +5358,9 @@ impl Gui {
                             self.tb_sel = -1;
                             self.tb_selecting = Some(t.r);
                             self.tb_held_key = None;
+                            self.clear_pending_text();
                             let mut sh = super::share();
-                            sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                            sh.tb_focus_click = Some((t.r, pos));
                             sh.focus_events.push((t.r, true, false, Some((b, x, y))));
                             sh.focus = Some(t.r);
                             sh.tb_cursor.insert(t.r, self.tb_cursor);
@@ -3882,6 +5395,7 @@ impl Gui {
                                     text: None,
                                     cursor: out.changed_cursor.then_some(st.cursor),
                                     selection: out.changed_selection.then_some(st.selection_start),
+                                    seq: 0,
                                 });
                             }
                         }
@@ -3908,7 +5422,7 @@ impl Gui {
                         continue;
                     }
                     took = true;
-                    if self.hits.iter().any(|h| h.r == pr && h.button) {
+                    if self.hit_iter().any(|h| h.r == pr && h.button) {
                         let up_at = self.events.len();
                         self.events.push(GuiEvent::Fire(
                             pr,
@@ -3922,12 +5436,12 @@ impl Gui {
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (!raw_touches.is_empty()
                                 && top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                && self.hits.iter().any(|h| {
+                                && self.hit_iter().any(|h| {
                                     h.r == pr
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
-                        let block_click = b == 1 && was_mouse_dragging;
+                        let block_click = b == 1 && (was_mouse_dragging || cancelled);
                         if plugin && release_on_pressed && !block_click {
                             // Click, Up, Activated (count 0)
                             let up = self.events.remove(up_at);
@@ -3972,11 +5486,42 @@ impl Gui {
             }
         }
         // Single-finger touch-drag scrolling for `ScrollingFrame`s in Edit-mode
-        // CoreGui and DockWidgetPluginGui (real touchscreens where no wheel
-        // events are generated inside the viewport or plugin widget).
+        // CoreGui, DockWidgetPluginGui, and TouchEmu / Device Simulator Play
+        // (where single-pointer mouse drag simulates a touch finger).
         let mut touch_scroll_consumed_release = false;
-        if self.touch_id.is_none() && !raw_touches.is_empty() {
-            for &(tid, phase, raw_pos) in &raw_touches {
+        let mut synthetic_touch_scroll: Vec<(u64, egui::TouchPhase, Pos2)> = Vec::new();
+        let scroll_touches: &[(u64, egui::TouchPhase, Pos2)] =
+            if self.touch_id.is_none() && !raw_touches.is_empty() {
+                &raw_touches
+            } else if let Some(emu_id) = self.touch_id {
+                if raw_touches.is_empty() && self.mouse_scroll_drag.is_none() {
+                    let (pressed, down, released, latest_pos) = ctx.input(|i| {
+                        (
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
+                            i.pointer.primary_released(),
+                            i.pointer.latest_pos().or(i.pointer.interact_pos()),
+                        )
+                    });
+                    if let Some(raw_pos) = btn_event_pos.or(latest_pos) {
+                        if pressed {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Start, raw_pos));
+                        } else if down && self.pointer_touch_scroll.is_some() {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Move, raw_pos));
+                        }
+                        if released {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::End, raw_pos));
+                        }
+                    } else if released && self.pointer_touch_scroll.is_some() {
+                        synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Cancel, Pos2::ZERO));
+                    }
+                }
+                &synthetic_touch_scroll
+            } else {
+                &[]
+            };
+        if !scroll_touches.is_empty() {
+            for &(tid, phase, raw_pos) in scroll_touches {
                 let p = map.map_or(raw_pos, |m| m * raw_pos);
                 match phase {
                     egui::TouchPhase::Start => {
@@ -3986,6 +5531,7 @@ impl Gui {
                             && self.pointer_layer_ok(ctx, resp_layer, raw_pos)
                         {
                             if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
+                                self.scroll_inertia.remove(&sf.r);
                                 if let Some(b) = self.layout.get(&sf.r) {
                                     let win = b.window.unwrap_or(b.size);
                                     let canvas = b.canvas.unwrap_or(win);
@@ -3994,18 +5540,28 @@ impl Gui {
                                     if can_y || can_x {
                                         let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                                        let min_y = sf.quad.iter().map(|q| q.y).fold(f32::INFINITY, f32::min);
                                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
-                                        let hit_th = sf.scroll_thickness.max(24.0);
-                                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                                        let frame_w = (max_x - min_x).max(0.0);
+                                        let frame_h = (max_y - min_y).max(0.0);
+                                        let has_bar = sf.scroll_thickness > 0.0;
+                                        let hit_th = sf.scroll_thickness.clamp(12.0, 20.0);
+                                        let in_vbar = has_bar
+                                            && frame_w >= hit_th * 3.0
+                                            && if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                                        let in_hbar = has_bar && frame_h >= hit_th * 3.0 && p.y >= max_y - hit_th;
                                         let mode = if can_y && in_vbar {
                                             TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                                        } else if can_x && p.y >= max_y - hit_th {
+                                        } else if can_x && in_hbar {
                                             TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                                         } else {
                                             TouchScrollMode::Content
                                         };
                                         let is_thumb = matches!(mode, TouchScrollMode::ThumbY(_) | TouchScrollMode::ThumbX(_));
                                         if is_thumb {
+                                            if let Some(id) = self.touch_id {
+                                                Self::take_touch(sf.r, id);
+                                            }
                                             if let Some((pr, _)) = self.pressed.take() {
                                                 super::share().pressed = None;
                                                 self.events.push(GuiEvent::GuiStateChanged(pr));
@@ -4067,6 +5623,9 @@ impl Gui {
                                                 let vert = total.y.abs() >= total.x.abs();
                                                 if (vert && can_y) || (!vert && can_x) {
                                                     ts.dragging = true;
+                                                    if let Some(id) = self.touch_id {
+                                                        Self::take_touch(ts.sf, id);
+                                                    }
                                                     let dx = if can_x { -total.x } else { 0.0 };
                                                     let dy = if can_y { -total.y } else { 0.0 };
                                                     self.events.push(GuiEvent::TouchScroll(ts.sf, [dx, dy]));
@@ -4158,8 +5717,11 @@ impl Gui {
                 *last_t = now_s;
                 true
             });
-            for (sf, delta) in coast_events {
-                self.events.push(GuiEvent::TouchScroll(sf, delta));
+            if !coast_events.is_empty() {
+                ctx.request_repaint();
+                for (sf, delta) in coast_events {
+                    self.events.push(GuiEvent::TouchScroll(sf, delta));
+                }
             }
         }
         if touch_scroll_consumed_release {
@@ -4371,6 +5933,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
         }
         for req in focus_reqs {
@@ -4382,6 +5945,7 @@ impl Gui {
                 self.tb_blink = now_s;
                 self.tb_focus_at = now_s;
                 self.tb_held_key = None;
+                self.clear_pending_text();
                 ctx.memory_mut(|m| {
                     if let Some(fid) = m.focused() {
                         m.surrender_focus(fid);
@@ -4398,6 +5962,7 @@ impl Gui {
                 self.tb_sel = -1;
                 self.tb_selecting = None;
                 self.tb_held_key = None;
+                self.clear_pending_text();
                 self.clear_ime_focus();
             }
             self.focus = req;
@@ -4421,21 +5986,38 @@ impl Gui {
             self.clear_ime_focus();
             return false;
         };
-        if !doc.exists(f) || in_hidden_core(f) {
+        let doc_exists = doc.exists(f);
+        let hidden_now = !doc_exists
+            || in_hidden_core(f)
+            || !crate::runtime::domains::gui_input::gui_is_effectively_visible(doc, f, false);
+        if hidden_now {
             self.focus = None;
+            self.tb_script_focus = false;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
+            ctx.output_mut(|o| {
+                o.ime = None;
+                o.mutable_text_under_cursor = false;
+            });
             let mut sh = super::share();
+            if doc_exists {
+                let ev = (f, false, false, None);
+                sh.focus_events.push(ev);
+                #[cfg(test)]
+                self.test_focus_events.push(ev);
+            }
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
             return false;
         }
-        // Keep live cursor valid against the document's current Text.
-        let cur_text = text_prop(doc, f, "Text");
+        // Keep live cursor valid against the authoritative editing Text
+        // (preferring any in-flight optimistic edit over a lagging mirror).
+        let cur_text = self.resolve_textbox_text(doc, f);
         let editable = boolp(doc, f, "TextEditable", true);
         let multi_line = boolp(doc, f, "MultiLine", false);
         let clear_on_focus = boolp(doc, f, "ClearTextOnFocus", true);
@@ -4571,6 +6153,129 @@ impl Gui {
         }
 
         let mut lost_focus: Option<bool> = None;
+        let tb_widget_id = egui::Id::new(("rustudio_roblox_textbox", f));
+
+        // Apply incoming native platform text-selection / replacement commands (e.g. iOS
+        // UIKit `UITextInteraction` grabber drags, double-tap word select, loupe moves,
+        // and `replace(_:withText:)`).
+        {
+            let my_raw_id = tb_widget_id.value();
+            let cmds: Vec<egui::widgets::text_edit::RustudioNativeTextCommand> =
+                ctx.data_mut(|d| {
+                    let key = egui::Id::new(egui::widgets::text_edit::RUSTUDIO_NATIVE_TEXT_CMDS_KEY);
+                    let Some(mut all) = d
+                        .get_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(key)
+                    else {
+                        return Vec::new();
+                    };
+                    let mut mine = Vec::new();
+                    let mut rest = Vec::new();
+                    for cmd in all.drain(..) {
+                        let target = match &cmd {
+                            egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                                widget_id_raw,
+                                ..
+                            }
+                            | egui::widgets::text_edit::RustudioNativeTextCommand::ReplaceRange {
+                                widget_id_raw,
+                                ..
+                            } => *widget_id_raw,
+                        };
+                        if target == my_raw_id {
+                            mine.push(cmd);
+                        } else {
+                            rest.push(cmd);
+                        }
+                    }
+                    if rest.is_empty() {
+                        d.remove_temp::<Vec<egui::widgets::text_edit::RustudioNativeTextCommand>>(
+                            key,
+                        );
+                    } else {
+                        d.insert_temp(key, rest);
+                    }
+                    mine
+                });
+            for cmd in cmds {
+                let mut changed_text = false;
+                let mut changed_cursor = false;
+                let mut changed_selection = false;
+                match cmd {
+                    egui::widgets::text_edit::RustudioNativeTextCommand::SetSelection {
+                        start_char,
+                        end_char,
+                        ..
+                    } => {
+                        let lo_b = char_idx_to_byte_offset(&state.text, start_char.min(end_char))
+                            as i32
+                            + 1;
+                        let hi_b = char_idx_to_byte_offset(&state.text, start_char.max(end_char))
+                            as i32
+                            + 1;
+                        let (next_cur, next_sel) = if lo_b == hi_b {
+                            (lo_b, -1)
+                        } else {
+                            (hi_b, lo_b)
+                        };
+                        if next_cur != state.cursor {
+                            state.cursor = next_cur;
+                            changed_cursor = true;
+                        }
+                        if next_sel != state.selection_start {
+                            state.selection_start = next_sel;
+                            changed_selection = true;
+                        }
+                    }
+                    egui::widgets::text_edit::RustudioNativeTextCommand::ReplaceRange {
+                        start_char,
+                        end_char,
+                        text: replacement,
+                        ..
+                    } => {
+                        if state.editable {
+                            let lo = char_idx_to_byte_offset(&state.text, start_char.min(end_char));
+                            let hi = char_idx_to_byte_offset(&state.text, start_char.max(end_char));
+                            let ins = if multi_line {
+                                replacement
+                            } else {
+                                replacement.replace(['\r', '\n'], " ")
+                            };
+                            state.text.replace_range(lo..hi, &ins);
+                            state.cursor = (lo + ins.len()) as i32 + 1;
+                            state.selection_start = -1;
+                            changed_text = true;
+                            changed_cursor = true;
+                            changed_selection = true;
+                        }
+                    }
+                }
+                if changed_cursor || changed_selection || changed_text {
+                    self.tb_cursor = state.cursor;
+                    self.tb_sel = state.selection_start;
+                    self.tb_blink = now_s;
+                    let seq = if changed_text {
+                        let seq = self.next_tb_seq();
+                        self.record_pending_text(f, doc, seq, state.text.clone());
+                        seq
+                    } else {
+                        0
+                    };
+                    {
+                        let mut sh = super::share();
+                        sh.tb_cursor.insert(f, state.cursor);
+                        sh.tb_sel.insert(f, state.selection_start);
+                    }
+                    self.events.push(GuiEvent::TextBoxUpdate {
+                        r: f,
+                        text: changed_text.then(|| state.text.clone()),
+                        cursor: changed_cursor.then_some(state.cursor),
+                        selection: changed_selection.then_some(state.selection_start),
+                        seq,
+                    });
+                }
+            }
+        }
+
         for act in actions {
             let out = state.apply(act);
             if let Some(copied) = out.copied {
@@ -4585,6 +6290,13 @@ impl Gui {
                 self.tb_cursor = state.cursor;
                 self.tb_sel = state.selection_start;
                 self.tb_blink = now_s;
+                let seq = if out.changed_text {
+                    let seq = self.next_tb_seq();
+                    self.record_pending_text(f, doc, seq, state.text.clone());
+                    seq
+                } else {
+                    0
+                };
                 {
                     let mut sh = super::share();
                     sh.tb_cursor.insert(f, state.cursor);
@@ -4595,6 +6307,7 @@ impl Gui {
                     text: out.changed_text.then(|| state.text.clone()),
                     cursor: out.changed_cursor.then_some(state.cursor),
                     selection: out.changed_selection.then_some(state.selection_start),
+                    seq,
                 });
             }
         }
@@ -4615,6 +6328,7 @@ impl Gui {
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
+            self.clear_pending_text();
             self.clear_ime_focus();
         } else if editable {
             let touch_device = cfg!(any(target_os = "android", target_os = "ios"))
@@ -4632,12 +6346,147 @@ impl Gui {
                 self.clear_ime_focus();
             } else {
                 self.emit_ime_output(ctx, f);
+                self.publish_textbox_native_snapshot(
+                    ctx,
+                    f,
+                    tb_widget_id,
+                    &state.text,
+                    state.cursor,
+                    state.selection_start,
+                    true,
+                    multi_line,
+                );
             }
         } else {
             self.clear_ime_focus();
+            if self.textbox_is_visible_on_screen(doc, ctx, f) {
+                self.publish_textbox_native_snapshot(
+                    ctx,
+                    f,
+                    tb_widget_id,
+                    &state.text,
+                    state.cursor,
+                    state.selection_start,
+                    false,
+                    multi_line,
+                );
+            }
         }
         true
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_textbox_native_snapshot(
+        &self,
+        ctx: &egui::Context,
+        tb: Ref,
+        widget_id: egui::Id,
+        text: &str,
+        cursor_pos: i32,
+        sel_start: i32,
+        editable: bool,
+        multiline: bool,
+    ) {
+        let Some(layout) = self.tb_layouts.get(&tb) else {
+            return;
+        };
+        let Some(origin) = layout.screen_origin else {
+            return;
+        };
+        if !layout.aff.is_id() {
+            return;
+        }
+        let vis_clip = self.ime_rect_for(ctx, tb);
+        let galley_pos = Pos2::new(
+            origin.x + layout.text_origin.x,
+            origin.y + layout.text_origin.y,
+        );
+        let cur_char = roblox_pos_to_char_idx(text, cursor_pos);
+        let (sel_lo, sel_hi) = if sel_start >= 1 {
+            let s_char = roblox_pos_to_char_idx(text, sel_start);
+            (cur_char.min(s_char), cur_char.max(s_char))
+        } else {
+            (cur_char, cur_char)
+        };
+        let row_h = layout
+            .galley
+            .rows
+            .first()
+            .map_or(16.0, |r| r.row.size.y.max(12.0));
+        let mut snap = if layout.is_placeholder || text.is_empty() {
+            egui::widgets::text_edit::RustudioFocusedTextSnapshot {
+                frame: ctx.cumulative_frame_nr(),
+                widget_id,
+                layer_id: egui::LayerId::background(),
+                editable,
+                multiline,
+                password: false,
+                field_rect: vis_clip,
+                window_base_char: 0,
+                total_chars: 0,
+                text: String::new(),
+                sel_start_utf16: 0,
+                sel_end_utf16: 0,
+                sel_start_char: 0,
+                sel_end_char: 0,
+                rows: vec![egui::widgets::text_edit::RustudioFocusedTextRow {
+                    rect: Rect::from_min_size(galley_pos, egui::vec2(0.0, row_h)),
+                    start_utf16: 0,
+                    end_utf16: 0,
+                    ends_with_newline: false,
+                    x_offsets: vec![galley_pos.x],
+                }],
+                keep_selection_responder: !editable,
+                requires_egui_focus: false,
+            }
+        } else {
+            let mut s = egui::widgets::text_edit::build_rustudio_text_snapshot_from_galley(
+                ctx.cumulative_frame_nr(),
+                widget_id,
+                egui::LayerId::background(),
+                editable,
+                multiline,
+                false,
+                vis_clip,
+                egui::emath::TSTransform::IDENTITY,
+                &layout.galley,
+                galley_pos,
+                row_h,
+                sel_lo,
+                sel_hi,
+            );
+            s.keep_selection_responder = !editable;
+            s.requires_egui_focus = false;
+            s
+        };
+        snap.requires_egui_focus = false;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(egui::widgets::text_edit::RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY),
+                snap,
+            );
+        });
+    }
+}
+
+fn char_idx_to_byte_offset(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(b, _)| b)
+}
+
+fn roblox_pos_to_char_idx(text: &str, pos: i32) -> usize {
+    if pos <= 1 {
+        return 0;
+    }
+    let mut byte_off = ((pos - 1) as usize).min(text.len());
+    while byte_off > 0 && !text.is_char_boundary(byte_off) {
+        byte_off -= 1;
+    }
+    text[..byte_off].chars().count()
+}
+
+impl Gui {
 
     /// Keyboard navigation of GuiService.SelectedCoreObject / SelectedObject:
     /// `\` toggles UI navigation mode (when `UiNavigationKeyBindEnabled` is on),
@@ -4647,20 +6496,40 @@ impl Gui {
         if self.focus.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Read `i.raw.events` as well as `i.events`: during Play, `game_keys()`
+        // strips unmodified `Event::Key` entries from `i.events` so Studio
+        // shortcuts don't see them, leaving them in `i.raw.events` (just like
+        // `Gui::keyboard`).
         let (dir, enter, toggle_nav) = ctx.input(|i| {
             use egui::Key::*;
-            let d = if i.key_pressed(ArrowUp) {
+            let pressed = |k: egui::Key, allow_repeat: bool| {
+                i.raw.events.iter().chain(i.events.iter()).any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } if *key == k
+                            && (allow_repeat || !*repeat)
+                            && modifiers.is_none()
+                    )
+                })
+            };
+            let d = if pressed(ArrowUp, true) {
                 Some((0.0, -1.0, "NextSelectionUp"))
-            } else if i.key_pressed(ArrowDown) {
+            } else if pressed(ArrowDown, true) {
                 Some((0.0, 1.0, "NextSelectionDown"))
-            } else if i.key_pressed(ArrowLeft) {
+            } else if pressed(ArrowLeft, true) {
                 Some((-1.0, 0.0, "NextSelectionLeft"))
-            } else if i.key_pressed(ArrowRight) {
+            } else if pressed(ArrowRight, true) {
                 Some((1.0, 0.0, "NextSelectionRight"))
             } else {
                 None
             };
-            (d, i.key_pressed(Enter), i.key_pressed(Backslash))
+            (d, pressed(Enter, false), pressed(Backslash, false))
         });
         if dir.is_none() && !enter && !toggle_nav {
             return;
@@ -4717,6 +6586,13 @@ impl Gui {
                 _ => h.button || h.textbox,
             }
         };
+        // GuiService.GuiNavigationEnabled off: no default navigation of the
+        // game's GUI (Roblox's docs). What a script selected can still be
+        // activated or left (estimate); the core menu is not the game's.
+        let game_nav = boolp(doc, gs, "GuiNavigationEnabled", true);
+        // AutoSelectGuiEnabled off: Select and `\` start no navigation, a
+        // script sets SelectedObject for that (Roblox's docs).
+        let auto_select = game_nav && boolp(doc, gs, "AutoSelectGuiEnabled", true);
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
@@ -4726,18 +6602,29 @@ impl Gui {
                     sh.selection_visible = next;
                     drop(sh);
                     if next && selected_core.is_none() {
-                        if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
-                            self.events.push(GuiEvent::SelectCore(Some(h.r)));
+                        let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                        if let Some(hr) = found {
+                            self.events.push(GuiEvent::SelectCore(Some(hr)));
                         }
                     }
                 } else if selected_game.is_some() {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
-                    sh.selection_visible = true;
-                    drop(sh);
-                    self.events.push(GuiEvent::Select(Some(h.r)));
+                } else if auto_select {
+                    // The lowest SelectionOrder starts (Roblox's docs), the
+                    // first drawn of equal ones.
+                    let order = |h: &&Hit| match doc.prop(h.r, "SelectionOrder") {
+                        Some(Variant::Int32(n)) => i64::from(n),
+                        Some(Variant::Int64(n)) => n,
+                        _ => 0,
+                    };
+                    let found = self.hit_iter().filter(|h| is_selectable(h)).min_by_key(order).map(|h| h.r);
+                    if let Some(hr) = found {
+                        sh.selection_visible = true;
+                        drop(sh);
+                        self.events.push(GuiEvent::Select(Some(hr)));
+                    }
                 }
             }
             return;
@@ -4761,7 +6648,7 @@ impl Gui {
             }
             return;
         }
-        if activate && (!is_core || super::share().selection_visible) {
+        if activate && (!is_core || core_menu || super::share().selection_visible) {
             if doc.class_of(sel).is_some_and(|c| doc::is_a(&c, "GuiButton")) {
                 self.events
                     .push(GuiEvent::Fire(sel, "MouseButton1Click", vec![]));
@@ -4781,6 +6668,9 @@ impl Gui {
             }
         }
         let Some((dx, dy, prop)) = dir else { return };
+        if !is_core && !game_nav {
+            return;
+        }
         super::share().selection_visible = true;
         let emit_select = |events: &mut Vec<GuiEvent>, target: Ref| {
             if is_core {
@@ -4837,7 +6727,7 @@ impl Gui {
         );
         let mut best: Option<(f32, Ref)> = None;
         let mut wrap_best: Option<(f32, Ref)> = None;
-        for h in &self.hits {
+        for h in self.hit_iter() {
             if h.r == sel {
                 continue;
             }
@@ -4892,9 +6782,7 @@ impl Gui {
     pub fn object_at(&self, p: Pos2) -> Option<Ref> {
         // (window points; a simulated device's GUI was laid out in its own)
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .find(|h| h.painted && point_in_hit(h, p))
             .map(|h| h.r)
     }
@@ -4918,9 +6806,7 @@ impl Gui {
     /// 3D viewport, matching Roblox Studio.
     pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .find(|h| (h.button || h.textbox || h.sink || h.scrolling || h.drag) && point_in_hit(h, p))
             .map(|h| h.r)
     }
@@ -4930,7 +6816,7 @@ impl Gui {
     pub fn objects_at(&self, p: Pos2) -> Vec<Ref> {
         let p = self.pointer_map.map_or(p, |m| m * p);
         let mut out = Vec::new();
-        for h in self.hits.iter().rev() {
+        for h in self.hit_iter_at_rev(p) {
             if h.painted && point_in_hit(h, p) && !out.contains(&h.r) {
                 out.push(h.r);
             }
@@ -4963,7 +6849,7 @@ impl Gui {
             Some(Variant::Bool(b)) => b,
             _ => d,
         };
-        for h in self.hits.iter().rev() {
+        for h in self.hit_iter_at_rev(p) {
             if (!include_unpainted && !h.painted)
                 || !point_in_quad(&h.quad, p)
                 || !h.clip.is_none_or(|c| point_in_quad(&c, p))
@@ -5056,6 +6942,21 @@ impl Gui {
             });
         }
         out
+    }
+
+    pub fn inline_selecting(&self, r: Ref) -> bool {
+        self.tb_selecting == Some(r)
+    }
+
+    /// Dragging on the words selects text. Blank space still moves the GUI.
+    pub fn textbox_text_at(&self, r: Ref, canvas_p: Pos2) -> bool {
+        let Some(layout) = self.tb_layouts.get(&r) else { return false };
+        if layout.is_placeholder || layout.text.is_empty() {
+            return false;
+        }
+        let local = layout.aff.inverse().map_or(canvas_p, |inv| inv.apply(canvas_p));
+        let point = (local - layout.text_origin).to_pos2();
+        layout.galley.rows.iter().any(|row| row.rect().contains(point))
     }
 
     /// Maps a canvas-space position `canvas_p` into a 1-based UTF-8 byte offset inside `tb`'s text.
@@ -5373,7 +7274,7 @@ impl Gui {
 
     /// Screen centre of a drawn GuiObject (the self-test clicks there).
     pub fn screen_center(&self, r: Ref) -> Option<Pos2> {
-        let h = self.hits.iter().find(|h| h.r == r)?;
+        let h = self.hit_iter().find(|h| h.r == r)?;
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
 
@@ -5444,6 +7345,16 @@ impl Gui {
                 };
                 char_players.push((ch, team_rgb, display_name));
             }
+        }
+        // The viewer's Humanoid decides for every name; without one, each
+        // name's own does (Roblox's Humanoid.NameOcclusion page).
+        let team_of = |ch: Ref| char_players.iter().find(|(c, ..)| *c == ch).and_then(|(_, team, _)| *team);
+        let my_team = local_char.and_then(team_of);
+        let viewer_occlusion = local_char
+            .and_then(|ch| d.find_child(ch, "Humanoid"))
+            .map(|h| super::names::occlusion(d, h));
+        if let Some(sight) = &mut self.name_sight {
+            sight.wanted.clear();
         }
         let fade_alpha = |dist: f32, max_d: f32| -> f32 {
             if max_d <= 0.0 || !max_d.is_finite() || dist >= max_d {
@@ -5549,6 +7460,12 @@ impl Gui {
                 || center.y > rect.max.y + 120.0
             {
                 continue;
+            }
+            let mode = viewer_occlusion.unwrap_or_else(|| super::names::occlusion(d, hum));
+            if let Some(sight) = &mut self.name_sight {
+                if super::names::occludes(mode, my_team, team_of(model)) && !sight.sees(hum, head) {
+                    continue;
+                }
             }
             let font_size = if cam_dist < 20.0 {
                 24.0
@@ -5799,13 +7716,35 @@ fn screen_root(rect: Rect, screen: Rect, insets: Option<u32>, inset: f32, bar: c
     )
 }
 
+/// A Model adornee's box: its centre and axes, and half its size along them.
+/// The axes are the model pivot's, as `Model:GetBoundingBox()`'s.
+fn billboard_model_box(d: &Document, model: Ref) -> Option<(Xform, Vec3)> {
+    let pivot = rustudio_core::attachment::model_pivot(d, model);
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for inst in d.dom.descendants_of(model) {
+        if !doc::is_a(&inst.class, "BasePart") {
+            continue;
+        }
+        if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+            let xf = pivot.to_local(&Xform::from_cframe(&cf));
+            let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+            let ext = xf.rot.abs() * h;
+            lo = lo.min(xf.pos - ext);
+            hi = hi.max(xf.pos + ext);
+        }
+    }
+    (lo.is_finite() && hi.is_finite())
+        .then(|| (Xform { pos: pivot.apply((lo + hi) * 0.5), rot: pivot.rot }, (hi - lo) * 0.5))
+}
+
 fn place_3d(
     d: &Document,
     cam: &Camera,
     view_proj: &glam::Mat4,
     rect: Rect,
     g: Ref,
-    model_centers: &mut HashMap<Ref, Option<Vec3>>,
+    model_boxes: &mut HashMap<Ref, Option<(Xform, Vec3)>>,
 ) -> Option<(Target, [f32; 2], f32)> {
     let class = d.class_of(g)?;
     let adornee = match d.prop(g, "Adornee") {
@@ -5822,70 +7761,48 @@ fn place_3d(
         return spec.place(d, cam);
     }
     // BillboardGui: over a part, attachment or model.
-    let part_position = |r| match d.prop(r, "CFrame") {
-        Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
-        _ => None,
-    };
-    let base = if doc::is_a(&host_class, "BasePart") {
-        part_position(host)?
+    let local_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_local = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    // The adornee's centre and axes, and half its size along those axes.
+    let (frame, half) = if doc::is_a(&host_class, "BasePart") {
+        let Some(Variant::CFrame(cf)) = d.prop(host, "CFrame") else { return None };
+        let size = if ext_cam != Vec3::ZERO || ext_local != Vec3::ZERO {
+            vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0))
+        } else {
+            Vec3::ZERO
+        };
+        (Xform::from_cframe(&cf), size * 0.5)
     } else if doc::is_a(&host_class, "Attachment") {
-        rustudio_core::attachment::world(d, host, true)?.pos
+        (rustudio_core::attachment::world(d, host, true)?, Vec3::ZERO)
     } else if doc::is_a(&host_class, "Model") {
-        (*model_centers.entry(host).or_insert_with(|| {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for inst in d.dom.descendants_of(host) {
-                if !doc::is_a(&inst.class, "BasePart") {
-                    continue;
-                }
-                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
-                    let xf = Xform::from_cframe(&cf);
-                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    lo = lo.min(xf.pos - ext);
-                    hi = hi.max(xf.pos + ext);
-                }
-            }
-            (lo.is_finite() && hi.is_finite()).then(|| (lo + hi) * 0.5)
-        }))?
+        (*model_boxes.entry(host).or_insert_with(|| billboard_model_box(d, host)))?
     } else {
         return None;
     };
-    let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
-    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
-    let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
+    // Matches Studio: despite their names, StudsOffsetWorldSpace and
+    // ExtentsOffsetWorldSpace go along the adornee's own axes, the latter in
+    // half sizes along them. Measured on parts turned 180° about X and Y, 90°
+    // and 45° about Z; on Attachments, whose world rotation applies and which
+    // have no extents; and on Models, which go by the box along their pivot's
+    // axes, as GetBoundingBox gives it. Two Models are an estimate: one whose
+    // PrimaryPart has a PivotOffset, and one of turned parts with neither a
+    // PrimaryPart nor a WorldPivot set.
+    let anchor = frame.apply(local_off + ext_local * half);
+    let extents_off = if ext_cam != Vec3::ZERO {
         let obb_half_along = |rot: Mat3, h: Vec3, axis: Vec3| -> f32 {
             rot.x_axis.dot(axis).abs() * h.x
                 + rot.y_axis.dot(axis).abs() * h.y
                 + rot.z_axis.dot(axis).abs() * h.z
         };
-        let (half_world, half_cam) = if doc::is_a(&host_class, "BasePart") {
-            let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
-            let rot = match d.prop(host, "CFrame") {
-                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
-                _ => Mat3::IDENTITY,
-            };
-            let h = sz * 0.5;
-            let hw = Vec3::new(
-                rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
-                rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
-                rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
-            );
-            let hc = Vec3::new(
-                obb_half_along(rot, h, cam.right()),
-                obb_half_along(rot, h, cam.up()),
-                obb_half_along(rot, h, -cam.forward()),
-            );
-            (hw, hc)
+        let half_cam = if doc::is_a(&host_class, "BasePart") {
+            Vec3::new(
+                obb_half_along(frame.rot, half, cam.right()),
+                obb_half_along(frame.rot, half, cam.up()),
+                obb_half_along(frame.rot, half, -cam.forward()),
+            )
         } else if doc::is_a(&host_class, "Model") {
-            let mut w_lo = Vec3::splat(f32::INFINITY);
-            let mut w_hi = Vec3::splat(f32::NEG_INFINITY);
             let mut c_lo = Vec3::splat(f32::INFINITY);
             let mut c_hi = Vec3::splat(f32::NEG_INFINITY);
             let cr = cam.right();
@@ -5898,14 +7815,7 @@ fn place_3d(
                 if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
                     let xf = Xform::from_cframe(&cf);
                     let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
-                    let w_ext = Vec3::new(
-                        xf.rot.x_axis.x.abs() * h.x + xf.rot.y_axis.x.abs() * h.y + xf.rot.z_axis.x.abs() * h.z,
-                        xf.rot.x_axis.y.abs() * h.x + xf.rot.y_axis.y.abs() * h.y + xf.rot.z_axis.y.abs() * h.z,
-                        xf.rot.x_axis.z.abs() * h.x + xf.rot.y_axis.z.abs() * h.y + xf.rot.z_axis.z.abs() * h.z,
-                    );
-                    w_lo = w_lo.min(xf.pos - w_ext);
-                    w_hi = w_hi.max(xf.pos + w_ext);
-                    let rel = xf.pos - base;
+                    let rel = xf.pos - frame.pos;
                     let c_pos = Vec3::new(rel.dot(cr), rel.dot(cu), rel.dot(cb));
                     let c_ext = Vec3::new(
                         obb_half_along(xf.rot, h, cr),
@@ -5916,20 +7826,17 @@ fn place_3d(
                     c_hi = c_hi.max(c_pos + c_ext);
                 }
             }
-            let hw = if w_lo.is_finite() && w_hi.is_finite() { (w_hi - w_lo) * 0.5 } else { Vec3::ZERO };
-            let hc = if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO };
-            (hw, hc)
+            if c_lo.is_finite() && c_hi.is_finite() { (c_hi - c_lo) * 0.5 } else { Vec3::ZERO }
         } else {
-            (Vec3::ZERO, Vec3::ZERO)
+            Vec3::ZERO
         };
-        ext_world * half_world
-            + cam.right() * (ext_cam.x * half_cam.x)
+        cam.right() * (ext_cam.x * half_cam.x)
             + cam.up() * (ext_cam.y * half_cam.y)
             - cam.forward() * (ext_cam.z * half_cam.z)
     } else {
         Vec3::ZERO
     };
-    let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
+    let p = anchor + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
     let depth = (p - cam.pos).dot(cam.forward());
@@ -6157,7 +8064,7 @@ struct SurfaceJob {
     bl: Vec3,
     canvas: [f32; 2],
     light_look: [f32; 2],
-    items: Vec<(Rect, Arc<Mesh>)>,
+    items: Arc<Vec<(Rect, Arc<Mesh>)>>,
 }
 
 /// What placing a world SurfaceGui reads from the frame (the same
@@ -6232,7 +8139,7 @@ impl SurfaceView {
     fn push(&self, j: &SurfaceJob, out: &mut Vec<rustudio_render::world_gui::GuiBatch>) -> u64 {
         let place = self.place(j);
         let mut tris = 0;
-        for (bounds, mesh) in &j.items {
+        for (bounds, mesh) in j.items.iter() {
             if mesh.indices.is_empty() || !self.on_screen(j, *bounds) {
                 continue;
             }
@@ -6298,6 +8205,17 @@ impl SurfaceGeo {
             canvas,
         })
     }
+}
+
+/// The canvas a SurfaceGui draws on, read without a camera: with SizingMode
+/// PixelsPerStud its face's studs times PixelsPerStud, as `SurfaceGeo::new`
+/// works it out; None when that is its CanvasSize, or it is on no part.
+pub(crate) fn surface_studs_canvas(d: &Document, g: Ref) -> Option<[f32; 2]> {
+    let spec = SurfaceSpec::read(d, g)?;
+    let pps = spec.pixels_per_stud?;
+    let h = vec3_of(d.prop(spec.host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
+    let (_, right, up) = surface_face_axes(spec.face);
+    Some([(right * h).length() * 2.0 * pps, (up * h).length() * 2.0 * pps])
 }
 
 /// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
@@ -6560,7 +8478,7 @@ mod surface_job_tests {
                 bl: o - cam.up() * 6.0 + cam.forward() * (30.0 * rnd() - 15.0),
                 canvas: [800.0, 600.0],
                 light_look: [rnd().sqrt(), 0.5 + rnd()],
-                items: Vec::new(),
+                items: Arc::new(Vec::new()),
             };
             let place = view.place(&j);
             assert_eq!(place.rel[0][3], j.light_look[0]);
@@ -6607,7 +8525,7 @@ mod surface_job_tests {
         let (r1, r2) = (roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")), roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")));
         // A canvas 10 studs ahead, 40 wide: its right end is out of view.
         let o = cam.pos + cam.forward() * 10.0 - cam.right() * 2.0;
-        let job = |root, items| SurfaceJob { root, tl: o, tr: o + cam.right() * 40.0, bl: o - cam.up() * 2.0, canvas: [4000.0, 200.0], light_look: [1.0, 1.0], items };
+        let job = |root, items: Vec<(Rect, Arc<Mesh>)>| SurfaceJob { root, tl: o, tr: o + cam.right() * 40.0, bl: o - cam.up() * 2.0, canvas: [4000.0, 200.0], light_look: [1.0, 1.0], items: Arc::new(items) };
         let jobs = [
             job(r1, vec![quad(10.0, 10.0, 50.0, a), quad(70.0, 10.0, 50.0, a), quad(3900.0, 10.0, 50.0, a), quad(130.0, 10.0, 50.0, b), quad(190.0, 10.0, 50.0, a)]),
             job(r2, vec![quad(10.0, 100.0, 50.0, a)]),
@@ -6649,19 +8567,21 @@ mod billboard_canvas_tests {
         let output = || RootCache {
             key: [24; 13],
             shapes: Vec::new(),
-            hits: Vec::new(),
+            hits: Arc::from([]),
+            hit_bounds: Rect::NOTHING,
             ui2d: (0, 0),
             vfs: Vec::new(),
-            citems: Vec::new(),
+            citems: Arc::new(Vec::new()),
             lhits: Vec::new(),
+            proj_cache: None,
             visual_bounds: None,
         };
         gui.cache.insert(root, output());
-        gui.root_boxes.insert(root, Vec::new());
+        gui.root_boxes.insert(root, Arc::from([]));
         gui.cache_owned.insert(root, (vec![(label, label)], vec![root]));
         gui.reuse_billboard_canvas(root, [36; 13]);
         gui.cache.insert(other_root, output());
-        gui.root_boxes.insert(other_root, Vec::new());
+        gui.root_boxes.insert(other_root, Arc::from([]));
         gui.cache_owned.insert(other_root, (vec![(other_root, other_root)], vec![other_root]));
         gui.reuse_billboard_canvas(other_root, [36; 13]);
 
@@ -6683,9 +8603,9 @@ mod billboard_canvas_tests {
         let root = Ref::new();
         let child = Ref::new();
         let make_output = |key| RootCache {
-            key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
-            vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
-            visual_bounds: None,
+            key, shapes: Vec::new(), hits: Arc::from([]), hit_bounds: Rect::NOTHING, ui2d: (0, 0),
+            vfs: Vec::new(), citems: Arc::new(Vec::new()), lhits: Vec::new(),
+            proj_cache: None, visual_bounds: None,
         };
         let mut gui = Gui::default();
         let small_key = [24; 13];
@@ -6693,14 +8613,14 @@ mod billboard_canvas_tests {
         let small = GuiBox { size: [24.0, 24.0], ..GuiBox::default() };
         let large = GuiBox { size: [36.0, 36.0], ..GuiBox::default() };
         gui.cache.insert(root, make_output(small_key));
-        gui.root_boxes.insert(root, vec![(child, small)]);
+        gui.root_boxes.insert(root, Arc::from([(child, small)]));
         gui.cache_owned.insert(root, (vec![(child, child)], vec![root]));
         gui.reuse_billboard_canvas(root, large_key);
 
         gui.cache.insert(root, make_output(large_key));
         gui.layout.insert(child, large);
         gui.layout_from.insert(root, vec![child]);
-        gui.root_boxes.insert(root, vec![(child, large)]);
+        gui.root_boxes.insert(root, Arc::from([(child, large)]));
         gui.reuse_billboard_canvas(root, small_key);
 
         assert_eq!(gui.cache[&root].key, small_key);
@@ -6735,9 +8655,9 @@ mod billboard_canvas_tests {
     fn billboard_archive_evicts_lru_above_capacity() {
         let mut gui = Gui::default();
         let make_output = |key| RootCache {
-            key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
-            vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
-            visual_bounds: None,
+            key, shapes: Vec::new(), hits: Arc::from([]), hit_bounds: Rect::NOTHING, ui2d: (0, 0),
+            vfs: Vec::new(), citems: Arc::new(Vec::new()), lhits: Vec::new(),
+            proj_cache: None, visual_bounds: None,
         };
         let first = Ref::new();
         let second = Ref::new();
@@ -6749,7 +8669,7 @@ mod billboard_canvas_tests {
         let k2 = bb_key(200.0, 40.0, false);
         for &r in &roots[..512] {
             gui.cache.insert(r, make_output(k1));
-            gui.root_boxes.insert(r, Vec::new());
+            gui.root_boxes.insert(r, Arc::from([]));
             gui.cache_owned.insert(r, (vec![(r, r)], vec![r]));
             gui.reuse_billboard_canvas(r, k2);
         }
@@ -6761,7 +8681,7 @@ mod billboard_canvas_tests {
         // Archiving root #513 must evict `second`, keeping `first`.
         let extra = roots[512];
         gui.cache.insert(extra, make_output(k1));
-        gui.root_boxes.insert(extra, Vec::new());
+        gui.root_boxes.insert(extra, Arc::from([]));
         gui.cache_owned.insert(extra, (vec![(extra, extra)], vec![extra]));
         gui.reuse_billboard_canvas(extra, k2);
 
@@ -6939,6 +8859,22 @@ mod edit_screen_gui_tests {
         gui.focus = None;
         draw(&mut gui, &d, 1.25);
         assert!(mesh(&gui).vertices.len() < caret.vertices.len(), "blur must clear selection and caret");
+
+        // Centered text starts left of the box. Home and End must each expose
+        // the caret while the unfocused label can still use TextTruncate.
+        let long = "first ".repeat(32);
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(long.clone()));
+        d.set_prop_live(tb, rbx_dom_weak::ustr("TextTruncate"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+        gui.sync_widget(&d, &doc::Marks::All);
+        gui.focus = Some(tb);
+        for (time, cursor) in [(1.3, 0), (1.4, long.len()), (1.5, 0)] {
+            gui.tb_cursor = cursor as i32 + 1;
+            draw(&mut gui, &d, time);
+            let layout = &gui.tb_layouts[&tb];
+            let x = layout.text_origin.x + layout.galley.pos_from_cursor(egui::text::CCursor::new(cursor)).left();
+            assert!((0.0..=rect.width()).contains(&x), "caret {cursor} clipped at {x}");
+            assert_eq!(layout.galley.text(), long);
+        }
     }
 
     /// Editing, a StarterGui ScreenGui (IgnoreGuiInset false, ScreenInsets
@@ -7329,6 +9265,31 @@ mod device_screen_tests {
         d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
         d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
         assert_eq!(draw_once(&mut gui, &d), (0, 0), "LocalPlayer's own Humanoid nameplate must be hidden");
+
+        // Edit mode (playing = false): Studio hides Humanoid overhead nameplates
+        // even when DisplayDistanceType is Viewer (0) and the NPC is not LocalPlayer.
+        d.set_prop_live(lp, "Character".into(), Variant::Ref(Ref::none()));
+        let mut edit_out = ctx.run_ui(Default::default(), |ui| {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: false,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        edit_out.textures_delta.clear();
+        assert_eq!((gui.drawn, gui.world_batches.len()), (0, 0), "Edit mode must hide Humanoid overhead nameplates");
     }
 
     #[test]
@@ -7648,6 +9609,10 @@ mod device_screen_tests {
         });
         out0.textures_delta.clear();
         assert!(out0.platform_output.ime.is_none(), "unfocused TextBox should not emit IME");
+        let layout = &gui.tb_layouts[&tb];
+        let center = layout.text_origin + layout.galley.rect.center().to_vec2();
+        assert!(gui.textbox_text_at(tb, center), "drag on glyphs should select");
+        assert!(!gui.textbox_text_at(tb, center + egui::vec2(72.0, 0.0)), "blank space still moves the box");
 
         // 2. Tap the left padding of the chat InputGroup pill via multi-touch:
         //    chat_pill_hit should focus `tb` and keyboard() should emit PlatformOutput::ime.
@@ -7867,7 +9832,35 @@ mod device_screen_tests {
             .collect();
         assert!(fired.contains(&"MouseButton1Down"), "expected MouseButton1Down, got {fired:?}");
         assert!(fired.contains(&"MouseButton1Click"), "expected MouseButton1Click, got {fired:?}");
-        assert!(fired.contains(&"Activated"), "expected Activated, got {fired:?}");
+        assert_eq!(fired.iter().filter(|&&name| name == "Activated").count(), 1, "{fired:?}");
+
+        // When the primary finger is on a touchpad, an additional tap has
+        // no synthetic pointer events. Repeat to check ownership is released.
+        for phase in [egui::TouchPhase::End, egui::TouchPhase::Cancel, egui::TouchPhase::End] {
+            gui.events.clear();
+            for phase in [egui::TouchPhase::Start, phase] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    events: vec![egui::Event::Touch {
+                        device_id: touch_dev,
+                        id: egui::TouchId(8),
+                        phase,
+                        pos: tap_pos,
+                        force: None,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    gui.input(ui.ctx(), &resp, rect);
+                });
+            }
+            let activated = gui.events.iter().filter(|e| {
+                matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == btn)
+            }).count();
+            assert_eq!(activated, usize::from(phase == egui::TouchPhase::End), "{:?}", gui.events);
+            assert!(gui.pressed.is_none() && gui.plugin_touch.is_none());
+        }
     }
 
     #[test]
@@ -8272,6 +10265,7 @@ mod image_waiter_tests {
 
     #[test]
     fn touch_drags_draggable_slot_inside_scrolling_frame() {
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         gui.input_inset = Some(0.0);
         let sf = Ref::new();
@@ -8296,6 +10290,8 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: false,
                 painted: true,
+                core: false,
+                surface: false,
             },
             Hit {
                 r: slot,
@@ -8313,6 +10309,8 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: true,
                 painted: true,
+                core: false,
+                surface: false,
             },
         ];
 
@@ -8340,6 +10338,7 @@ mod image_waiter_tests {
         assert!(!super::share().touch_dragging);
 
         let drags = std::mem::take(&mut super::share().drags);
+        assert!(super::share().touch_taken.contains(&(slot, 7)), "the dragged object took the finger's gestures");
         assert_eq!(
             drags,
             vec![
@@ -8370,6 +10369,9 @@ mod image_waiter_tests {
         let _ = gui.input_touches(&ctx, view, &[(8, 2, Pos2::new(150.0, 150.0))]);
         let tap_drags = std::mem::take(&mut super::share().drags);
         assert_eq!(tap_drags, vec![(slot, 0, 150.0, 150.0), (slot, 2, 150.0, 150.0)]);
+        // (so the recogniser's Tap reaches it as GuiObject.TouchTap: runtime_ext.rs
+        // `gestures_reach_the_gui_object_under_the_finger`)
+        assert!(!super::share().touch_taken.contains(&(slot, 8)), "a still finger's gestures stay the object's");
         assert!(
             gui.events
                 .iter()
@@ -8382,14 +10384,11 @@ mod image_waiter_tests {
                 .any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == slot)),
             "stationary tap on a Draggable GuiButton must fire Activated"
         );
-        assert!(
-            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "TouchTap", _) if *r == slot)),
-            "stationary touch tap must still fire GuiObject.TouchTap"
-        );
     }
 
     #[test]
     fn global_zindex_preserves_dom_order_for_equal_zindex_descendants() {
+        let _own = crate::gui::own_share();
         use rbx_dom_weak::{InstanceBuilder, types::{Enum, UDim, UDim2, Variant}};
         use rustudio_render::camera::Camera;
         let mut d = Document::new_place();
@@ -8606,8 +10605,128 @@ mod image_waiter_tests {
         assert!(canvas_clamped[0] > canvas_unclamped[0] * 1.8, "clamped={canvas_clamped:?} unclamped={canvas_unclamped:?}");
     }
 
+    /// Where Studio draws the tag, measured on a 2 x 3 x 1 part, on
+    /// Attachments and on Models.
+    #[test]
+    fn billboard_world_space_offsets_follow_the_adornee_axes() {
+        use rbx_dom_weak::{InstanceBuilder, types::{UDim, UDim2, Variant, Vector3}};
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        let at = Vec3::new(4.0, 10.0, -3.0);
+        let mut cam = Camera::default();
+        cam.pos = at + Vec3::new(0.0, 0.0, 40.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let vp = cam.view_proj(rect);
+        let tag_on = |d: &mut Document, host: Ref, offset: Option<(&str, Vector3)>| -> Vec3 {
+            let mut tag = InstanceBuilder::new("BillboardGui")
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.6, 0), UDim::new(0.8, 0))));
+            if let Some((prop, value)) = offset {
+                tag = tag.with_property(prop, value);
+            }
+            let tag = d.insert(host, tag);
+            let (Target::Billboard(_, p), _, _) = place_3d(d, &cam, &vp, rect, tag, &mut HashMap::new()).unwrap() else {
+                panic!("expected Billboard");
+            };
+            p
+        };
+        // (rotation, StudsOffsetWorldSpace (2, 3, 0), ExtentsOffsetWorldSpace (0, 1.5, 0))
+        for (rot, studs, extents) in [
+            (Mat3::from_rotation_x(PI), [2.0, -3.0], [0.0, -2.25]),
+            (Mat3::from_rotation_z(FRAC_PI_2), [-3.0, 2.0], [-2.25, 0.0]),
+            (Mat3::from_rotation_z(FRAC_PI_4), [-0.707, 3.536], [-1.591, 1.591]),
+            (Mat3::from_rotation_y(PI), [-2.0, 3.0], [0.0, 2.25]),
+        ] {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let model = d.insert(ws, InstanceBuilder::new("Model"));
+            let part = d.insert(
+                model,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(2.0, 3.0, 1.0))
+                    .with_property("CFrame", Xform { pos: at, rot }.to_cframe()),
+            );
+            d.dom.get_by_ref_mut(model).unwrap().properties.insert(rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(part));
+            for (prop, value, want) in [
+                ("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0), studs),
+                ("ExtentsOffsetWorldSpace", Vector3::new(0.0, 1.5, 0.0), extents),
+            ] {
+                for host in [part, model] {
+                    let p = tag_on(&mut d, host, Some((prop, value)));
+                    let want = at + Vec3::new(want[0], want[1], 0.0);
+                    assert!((p - want).length() < 2e-3, "{prop} at {rot:?}: {p}, want {want}");
+                }
+            }
+        }
+
+        // The same part with an Attachment in it, or in a Model with a 1-stud
+        // part 3 studs along its X axis. The numbers were read off a Studio
+        // screenshot at 11.75 pixels per stud, so they are good to 0.1 stud.
+        const READ_TO: f32 = 0.1;
+        enum Host {
+            Attachment(Mat3),
+            Model { has_primary: bool, pivot: Option<Mat3> },
+        }
+        let (straight, turned) = (Mat3::IDENTITY, Mat3::from_rotation_z(FRAC_PI_2));
+        // (the parts' rotation, host, a tag with no offset from the part's centre
+        // where it was read, then from that tag: StudsOffsetWorldSpace (2, 3, 0),
+        // ExtentsOffsetWorldSpace (0, 2, 0))
+        for (i, (rot, on, base, studs, extents)) in [
+            (straight, Host::Attachment(turned), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Attachment(straight), None, [-3.0, 2.0], [0.0, 0.0]),
+            (turned, Host::Model { has_primary: true, pivot: None }, Some([0.0, 1.25]), [-3.0, 2.0], [-3.0, 0.0]),
+            (turned, Host::Model { has_primary: false, pivot: Some(straight) }, Some([0.0, 1.25]), [2.0, 3.0], [0.0, 4.5]),
+            (straight, Host::Model { has_primary: false, pivot: Some(turned) }, Some([1.25, 0.0]), [-3.0, 2.0], [-4.5, 0.0]),
+            (straight, Host::Model { has_primary: false, pivot: None }, Some([1.25, 0.0]), [2.0, 3.0], [0.0, 3.0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = Document::empty();
+            let root = d.dom.root_ref();
+            let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+            let part = |size: Vector3, x: f32| {
+                let cframe = Xform { pos: at + rot * Vec3::new(x, 0.0, 0.0), rot }.to_cframe();
+                InstanceBuilder::new("Part").with_property("Size", size).with_property("CFrame", cframe)
+            };
+            let main = part(Vector3::new(2.0, 3.0, 1.0), 0.0);
+            let host = match on {
+                Host::Attachment(rot) => {
+                    let main = d.insert(ws, main);
+                    let cframe = Xform { pos: Vec3::ZERO, rot }.to_cframe();
+                    d.insert(main, InstanceBuilder::new("Attachment").with_property("CFrame", cframe))
+                }
+                Host::Model { has_primary, pivot } => {
+                    let mut model = InstanceBuilder::new("Model");
+                    if has_primary {
+                        model = model.with_property("PrimaryPart", Variant::Ref(main.referent()));
+                    }
+                    if let Some(rot) = pivot {
+                        let pivot = Some(Xform { pos: at, rot }.to_cframe());
+                        model = model.with_property("WorldPivotData", Variant::OptionalCFrame(pivot));
+                    }
+                    d.insert(ws, model.with_child(main).with_child(part(Vector3::new(1.0, 1.0, 1.0), 3.0)))
+                }
+            };
+            let bare = tag_on(&mut d, host, None);
+            let studs_tag = tag_on(&mut d, host, Some(("StudsOffsetWorldSpace", Vector3::new(2.0, 3.0, 0.0))));
+            let extents_tag = tag_on(&mut d, host, Some(("ExtentsOffsetWorldSpace", Vector3::new(0.0, 2.0, 0.0))));
+            for (what, got, want) in [
+                ("no offset", bare - at, base),
+                ("StudsOffsetWorldSpace", studs_tag - bare, Some(studs)),
+                ("ExtentsOffsetWorldSpace", extents_tag - bare, Some(extents)),
+            ] {
+                let Some(want) = want else { continue };
+                let off = (got.truncate() - glam::Vec2::from(want)).abs().max_element();
+                assert!(off <= READ_TO, "case {}, {what}: {got}, Studio has {want:?}", i + 1);
+            }
+        }
+    }
+
     #[test]
     fn input_touches_does_not_let_active_frame_above_button_steal_touch() {
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let quad = [
@@ -8634,6 +10753,8 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            core: false,
+            surface: false,
         });
         gui.hits.push(Hit {
             r: thumb_frame,
@@ -8651,6 +10772,8 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            core: false,
+            surface: false,
         });
         let ctx = egui::Context::default();
         let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
@@ -8672,6 +10795,7 @@ mod image_waiter_tests {
 
     #[test]
     fn clear_hover_fires_mouse_leave_and_input_ended() {
+        let _own = crate::gui::own_share();
         let mut gui = Gui::default();
         let row = Ref::new();
         gui.hovered.insert(row);
@@ -8686,6 +10810,284 @@ mod image_waiter_tests {
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputEnded", _) if *r == row)));
         assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::GuiStateChanged(r) if *r == row)));
+    }
+
+    fn make_button_hit(r: Ref, min: Pos2, max: Pos2) -> Hit {
+        Hit {
+            r,
+            quad: [
+                Pos2::new(min.x, min.y),
+                Pos2::new(max.x, min.y),
+                Pos2::new(max.x, max.y),
+                Pos2::new(min.x, max.y),
+            ],
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            button: true,
+            textbox: false,
+            sink: true,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            page_layout: None,
+            drag: false,
+            painted: true,
+            core: false,
+            surface: false,
+        }
+    }
+
+    /// What one navigation step selects in a game with two buttons, `a` above
+    /// `b`: `Some(name)`, or None when it changes nothing. `selected`: `a` is
+    /// the SelectedObject. `off`: this GuiService property is false.
+    fn navigated(off: Option<&str>, selected: bool, dir: bool, toggle: bool) -> Option<&'static str> {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let a = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("a"));
+        let b = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("b"));
+        doc.set_prop_live(a, rbx_dom_weak::ustr("NextSelectionDown"), Variant::Ref(b));
+        if selected {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedObject"), Variant::Ref(a));
+        }
+        if let Some(name) = off {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr(name), Variant::Bool(false));
+        }
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let mut gui = Gui::default();
+        gui.hits.push(make_button_hit(a, Pos2::new(0.0, 0.0), Pos2::new(50.0, 20.0)));
+        gui.hits.push(make_button_hit(b, Pos2::new(0.0, 30.0), Pos2::new(50.0, 50.0)));
+        gui.navigate_gamepad(&doc, dir.then_some((0.0, 1.0, "NextSelectionDown")), false, false, toggle);
+        gui.events.iter().find_map(|e| match e {
+            GuiEvent::Select(Some(r)) => Some(if *r == a { "a" } else { "b" }),
+            GuiEvent::Select(None) => Some("nothing"),
+            _ => None,
+        })
+    }
+
+    /// GuiService.GuiNavigationEnabled off: neither the D-pad nor the Select
+    /// button moves the selection into or through the game's GUI.
+    #[test]
+    fn gui_navigation_enabled_stops_the_default_navigation() {
+        let off = Some("GuiNavigationEnabled");
+        assert_eq!(navigated(None, true, true, false), Some("b"), "the D-pad moves on");
+        assert_eq!(navigated(None, false, false, true), Some("a"), "Select starts it");
+        assert_eq!(navigated(off, true, true, false), None);
+        assert_eq!(navigated(off, false, false, true), None);
+        // What a script selected can still be left.
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// The Select button starts at the lowest SelectionOrder, and at the
+    /// first object of equal ones.
+    #[test]
+    fn selection_order_decides_where_navigation_starts() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let [a, b, c] = ["a", "b", "c"].map(|n| doc.insert(pg, InstanceBuilder::new("TextButton").with_name(n)));
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let start = |doc: &Document| {
+            let mut gui = Gui::default();
+            for (i, r) in [a, b, c].into_iter().enumerate() {
+                let y = i as f32 * 30.0;
+                gui.hits.push(make_button_hit(r, Pos2::new(0.0, y), Pos2::new(50.0, y + 20.0)));
+            }
+            gui.navigate_gamepad(doc, None, false, false, true);
+            gui.events.iter().find_map(|e| match e {
+                GuiEvent::Select(r) => *r,
+                _ => None,
+            })
+        };
+        assert_eq!(start(&doc), Some(a), "all 0: the first");
+        for r in [b, c] {
+            doc.set_prop_live(r, rbx_dom_weak::ustr("SelectionOrder"), Variant::Int32(-1));
+        }
+        assert_eq!(start(&doc), Some(b), "the lowest, the first of two");
+    }
+
+    /// GuiService:Select picks the lowest SelectionOrder below its argument,
+    /// and the top-left object of equal ones.
+    #[test]
+    fn gui_service_select_follows_selection_order() {
+        use crate::runtime::{RunMode, Runtime, World};
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap();
+        let me = d.insert(players, InstanceBuilder::new("Player").with_name("Me"));
+        let pg = d.insert(me, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let screen = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Screen"));
+        for (n, y) in [("Low", 60), ("Top", 0), ("Middle", 30)] {
+            let at = |x: i32, y: i32| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+            let button = InstanceBuilder::new("TextButton").with_name(n);
+            d.insert(screen, button.with_property("Position", at(0, y)).with_property("Size", at(50, 20)));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client; // (a server's GUIs have no size)
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let picked = |code: &str| -> String {
+            let select = r#"
+                local gui, screen = game:GetService("GuiService"), game:GetService("Players").Me.PlayerGui.Screen
+                gui.SelectedObject = nil
+                gui:Select(screen)
+                return gui.SelectedObject.Name
+            "#;
+            rt.lua.load(format!("do local screen = game:GetService('Players').Me.PlayerGui.Screen {code} end {select}")).eval().unwrap()
+        };
+        assert_eq!(picked(""), "Top");
+        assert_eq!(picked("screen.Low.SelectionOrder = -1"), "Low");
+        assert_eq!(picked("screen.Middle.SelectionOrder = -1"), "Middle", "the upper of two equal ones");
+    }
+
+    /// GuiService.AutoSelectGuiEnabled off: the Select button selects nothing
+    /// by itself, but navigation goes on from what a script selected.
+    #[test]
+    fn auto_select_gui_enabled_stops_only_the_first_selection() {
+        let off = Some("AutoSelectGuiEnabled");
+        assert_eq!(navigated(off, false, false, true), None);
+        assert_eq!(navigated(off, true, true, false), Some("b"));
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "AutoSelectGuiEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// A button on a SurfaceGui takes a click but not mouse movement; one on a
+    /// ScreenGui in front of it takes both.
+    #[test]
+    fn a_surface_gui_hit_takes_clicks_but_not_mouse_movement() {
+        let (min, max) = (Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0));
+        let at = Pos2::new(50.0, 50.0);
+        let mut gui = Gui::default();
+        gui.hits.push(Hit { surface: true, ..make_button_hit(Ref::new(), min, max) });
+        assert!(gui.sinks_pointer_at(at));
+        assert!(!gui.sinks_mouse_move_at(at));
+        gui.hits.push(make_button_hit(Ref::new(), min, max));
+        assert!(gui.sinks_mouse_move_at(at));
+    }
+
+    #[test]
+    fn input_touches_fires_mouse_enter_moved_leave_and_click_order() {
+        let _own = crate::gui::own_share();
+        let mut gui = Gui::default();
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
+        let btn_a = Ref::new();
+        let btn_b = Ref::new();
+        gui.hits.push(make_button_hit(btn_a, Pos2::new(20.0, 20.0), Pos2::new(120.0, 120.0)));
+        gui.hits.push(make_button_hit(btn_b, Pos2::new(160.0, 20.0), Pos2::new(260.0, 120.0)));
+        let ctx = egui::Context::default();
+
+        // 1. Touch down on btn_a -> MouseEnter before MouseButton1Down, hovered contains btn_a.
+        let _ = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(50.0, 50.0))]);
+        assert!(gui.hovered.contains(&btn_a));
+        assert!(super::share().hovered.contains(&btn_a));
+        let evs: Vec<(Ref, &str)> = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Fire(r, name, _) => Some((*r, *name)),
+                _ => None,
+            })
+            .collect();
+        let enter_idx = evs.iter().position(|e| *e == (btn_a, "MouseEnter")).expect("MouseEnter on touch began");
+        let down_idx = evs.iter().position(|e| *e == (btn_a, "MouseButton1Down")).expect("MouseButton1Down on touch began");
+        assert!(enter_idx < down_idx, "MouseEnter must precede MouseButton1Down: {evs:?}");
+
+        // 2. Move within btn_a -> MouseMoved fires, no duplicate MouseEnter.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 1, Pos2::new(70.0, 60.0))]);
+        assert!(gui.hovered.contains(&btn_a));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseMoved", _) if *r == btn_a)));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn_a)));
+
+        // 3. Slide from btn_a onto btn_b -> MouseLeave(btn_a) and MouseEnter(btn_b).
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 1, Pos2::new(200.0, 60.0))]);
+        assert!(!gui.hovered.contains(&btn_a));
+        assert!(gui.hovered.contains(&btn_b));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn_a)));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn_b)));
+
+        // 4. Release on btn_b -> MouseLeave(btn_b), hovered cleared.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(1, 2, Pos2::new(200.0, 60.0))]);
+        assert!(!gui.hovered.contains(&btn_b));
+        assert!(!super::share().hovered.contains(&btn_b));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn_b)));
+
+        // 5. Quick tap on btn_a -> MouseButton1Click precedes MouseLeave.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(2, 0, Pos2::new(50.0, 50.0)), (2, 2, Pos2::new(50.0, 50.0))]);
+        let evs: Vec<(Ref, &str)> = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::Fire(r, name, _) => Some((*r, *name)),
+                _ => None,
+            })
+            .collect();
+        let enter_idx = evs.iter().position(|e| *e == (btn_a, "MouseEnter")).expect("MouseEnter on tap");
+        let click_idx = evs.iter().position(|e| *e == (btn_a, "MouseButton1Click")).expect("MouseButton1Click on tap");
+        let leave_idx = evs.iter().position(|e| *e == (btn_a, "MouseLeave")).expect("MouseLeave on tap");
+        assert!(enter_idx < click_idx && click_idx < leave_idx, "expected Enter < Click < Leave: {evs:?}");
+        assert!(!gui.hovered.contains(&btn_a));
+    }
+
+    #[test]
+    fn input_touches_multitouch_and_clear_pointer_hover_isolation() {
+        let _own = crate::gui::own_share();
+        let mut gui = Gui::default();
+        let rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(400.0, 400.0));
+        let btn = Ref::new();
+        let vm_row = Ref::new();
+        gui.hits.push(make_button_hit(btn, Pos2::new(20.0, 20.0), Pos2::new(120.0, 120.0)));
+        let ctx = egui::Context::default();
+
+        // Simulate lingering Virtual Mouse pointer hover on vm_row while touch holds btn.
+        gui.pointer_hovered.insert(vm_row);
+        gui.sync_hovered_union();
+
+        let _ = gui.input_touches(&ctx, rect, &[(10, 0, Pos2::new(60.0, 60.0))]);
+        gui.events.clear();
+
+        // clear_pointer_hover() (called on touch-only frames when Virtual Mouse is minimized)
+        // must clear vm_row without disturbing active touch hover on btn.
+        gui.clear_pointer_hover();
+        assert!(!gui.hovered.contains(&vm_row));
+        assert!(gui.hovered.contains(&btn), "active touch hover must survive clear_pointer_hover");
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == vm_row)));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
+
+        // Second finger touches btn -> no duplicate MouseEnter; lifting first finger keeps hover.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[(11, 0, Pos2::new(70.0, 70.0))]);
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseEnter", _) if *r == btn)));
+        let _ = gui.input_touches(&ctx, rect, &[(10, 2, Pos2::new(60.0, 60.0))]);
+        assert!(gui.hovered.contains(&btn));
+        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
+
+        // Orphaned touch reconciliation (dropped touchend + no active egui touches) clears btn hover.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, rect, &[]);
+        assert!(!gui.hovered.contains(&btn));
+        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseLeave", _) if *r == btn)));
     }
 
     #[test]
@@ -8765,6 +11167,884 @@ mod image_waiter_tests {
         assert!(
             gui.core_hit_at(rect.center()).is_some(),
             "Active=true CoreGui BillboardGui should capture input hits"
+        );
+    }
+
+    #[test]
+    fn play_textbox_native_selection_snapshot_and_commands_roundtrip() {
+        use egui::widgets::text_edit::{
+            RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY, RUSTUDIO_NATIVE_TEXT_CMDS_KEY,
+            RustudioFocusedTextSnapshot, RustudioNativeTextCommand,
+        };
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let plr = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        d.dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(plr));
+        let pg = d.insert(plr, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("G"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Cmd")
+                .with_property("Text", Variant::String("hi 😀 world".into()))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 40))))
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+        let cam = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 300.0));
+        let tb_widget_id = egui::Id::new(("rustudio_roblox_textbox", tb));
+
+        // Focus the TextBox and draw one frame to populate `tb_layouts`.
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let mut run_frame = |d: &mut Document, gui: &mut Gui| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                gui.draw(
+                    &ctx,
+                    ui.painter(),
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: false,
+                        roots: Roots::View,
+                    },
+                );
+                let _ = gui.keyboard(&ctx, d);
+            });
+            out.textures_delta.clear();
+            for ev in gui.events.drain(..) {
+                if let GuiEvent::TextBoxUpdate { r, text: Some(t), .. } = ev {
+                    if let Some(inst) = d.dom.get_by_ref_mut(r) {
+                        inst.properties.insert(rbx_dom_weak::ustr("Text"), Variant::String(t));
+                        d.revision += 1;
+                    }
+                }
+            }
+        };
+
+        run_frame(&mut d, &mut gui);
+        let snap0 = ctx
+            .data(|dt| {
+                dt.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("focused Play-mode TextBox must publish native snapshot");
+        assert_eq!(snap0.widget_id, tb_widget_id);
+        assert!(snap0.editable);
+        assert!(!snap0.requires_egui_focus);
+        assert_eq!(snap0.text, "hi 😀 world");
+
+        // Select "😀 world" (chars 3..10) via native UIKit command.
+        ctx.data_mut(|dt| {
+            dt.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::SetSelection {
+                    widget_id_raw: tb_widget_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                }],
+            );
+        });
+        run_frame(&mut d, &mut gui);
+        // Roblox 1-based byte positions: "hi " = 3 bytes -> start=4, end=14.
+        assert_eq!(gui.tb_sel, 4);
+        assert_eq!(gui.tb_cursor, 14);
+
+        let snap1 = ctx
+            .data(|dt| {
+                dt.get_temp::<RustudioFocusedTextSnapshot>(egui::Id::new(
+                    RUSTUDIO_FOCUSED_TEXT_SNAPSHOT_KEY,
+                ))
+            })
+            .expect("snapshot updated after selection");
+        assert_eq!(snap1.sel_start_utf16, 3);
+        assert_eq!(snap1.sel_end_utf16, 11);
+
+        // Replace "😀 world" with "luau" via native UIKit command.
+        ctx.data_mut(|dt| {
+            dt.insert_temp(
+                egui::Id::new(RUSTUDIO_NATIVE_TEXT_CMDS_KEY),
+                vec![RustudioNativeTextCommand::ReplaceRange {
+                    widget_id_raw: tb_widget_id.value(),
+                    start_char: 3,
+                    end_char: 10,
+                    text: "luau".into(),
+                }],
+            );
+        });
+        run_frame(&mut d, &mut gui);
+        assert_eq!(text_prop(&d, tb, "Text"), "hi luau");
+        assert_eq!(gui.tb_cursor, 8);
+        assert_eq!(gui.tb_sel, -1);
+    }
+
+    #[test]
+    fn stale_mirror_does_not_clamp_cursor_before_first_typed_char() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Note")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 32)))
+                .with_property("Text", "")
+                .with_property("ClearTextOnFocus", false),
+        );
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let step = |gui: &mut Gui, d: &Document, ch: Option<&str>| -> Vec<(String, u64)> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            if let Some(s) = ch {
+                raw.events.push(egui::Event::Text(s.to_string()));
+            }
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(gui.keyboard(ui.ctx(), d));
+            });
+            out.textures_delta.clear();
+            gui.events
+                .drain(..)
+                .filter_map(|ev| match ev {
+                    GuiEvent::TextBoxUpdate { r, text: Some(t), seq, .. } if r == tb => Some((t, seq)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Frame 1: type 'c' into empty box.
+        let mut emitted = step(&mut gui, &d, Some("c"));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].0, "c");
+        assert_eq!(gui.tb_cursor, 2);
+
+        // Frame 2: idle UI frame while mirror STILL has Text == "" (parallel client lag).
+        // Must NOT clamp tb_cursor back to 1 behind 'c'.
+        assert!(step(&mut gui, &d, None).is_empty());
+        assert_eq!(gui.tb_cursor, 2, "stale empty mirror must not clamp cursor behind first char");
+
+        // Frame 3: worker publishes "c".
+        let (txt, seq) = emitted.pop().unwrap();
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(txt));
+        gui.ack_textbox_edit(seq, &d);
+
+        // Type the rest of "camera recentering" with a lagging idle frame after each char.
+        for ch in "amera recentering".chars() {
+            let s = ch.to_string();
+            let mut evs = step(&mut gui, &d, Some(&s));
+            assert_eq!(evs.len(), 1);
+            assert!(step(&mut gui, &d, None).is_empty());
+            let (t, q) = evs.pop().unwrap();
+            d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t));
+            gui.ack_textbox_edit(q, &d);
+        }
+
+        assert_eq!(text_prop(&d, tb, "Text"), "camera recentering");
+        assert_eq!(gui.tb_cursor, ("camera recentering".len() + 1) as i32);
+    }
+
+    #[test]
+    fn fast_typing_and_script_rejection_keep_cursor_consistent() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let tb = d.insert(
+            sg,
+            InstanceBuilder::new("TextBox")
+                .with_name("Note")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 240), UDim::new(0.0, 32)))
+                .with_property("Text", "")
+                .with_property("ClearTextOnFocus", false),
+        );
+
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 1;
+        gui.tb_sel = -1;
+
+        let type_char = |gui: &mut Gui, d: &Document, ch: &str| -> (String, u64) {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(rect);
+            raw.events.push(egui::Event::Text(ch.to_string()));
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(gui.keyboard(ui.ctx(), d));
+            });
+            out.textures_delta.clear();
+            gui.events
+                .drain(..)
+                .find_map(|ev| match ev {
+                    GuiEvent::TextBoxUpdate { r, text: Some(t), seq, .. } if r == tb => Some((t, seq)),
+                    _ => None,
+                })
+                .expect("expected TextBoxUpdate")
+        };
+
+        // 1. Three rapid keystrokes while mirror stays at "".
+        let (t1, s1) = type_char(&mut gui, &d, "a");
+        let (t2, s2) = type_char(&mut gui, &d, "b");
+        let (t3, s3) = type_char(&mut gui, &d, "c");
+        assert_eq!((t1.as_str(), t2.as_str(), t3.as_str()), ("a", "ab", "abc"));
+        assert_eq!(gui.tb_cursor, 4);
+
+        // Partial publication of edit 1 ("a") while edits 2 & 3 are still in flight.
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t1));
+        gui.ack_textbox_edit(s1, &d);
+        let (t4, s4) = type_char(&mut gui, &d, "d");
+        assert_eq!(t4, "abcd");
+        assert_eq!(gui.tb_cursor, 5);
+
+        // Coalesced publication through edit 4.
+        assert!(s2 < s3 && s3 < s4);
+        d.set_prop_live(tb, rbx_dom_weak::ustr("Text"), Variant::String(t4));
+        gui.ack_textbox_edit(s4, &d);
+
+        // 2. Script rejects an edit (reverts Text back to "abcd"): ack must clear
+        // the optimistic pending edit so the next keystroke edits "abcd", not "abcdx".
+        let (t5, s5) = type_char(&mut gui, &d, "x");
+        assert_eq!(t5, "abcdx");
+        assert_eq!(gui.tb_cursor, 6);
+        // Mirror stays "abcd", but worker acknowledged s5.
+        gui.ack_textbox_edit(s5, &d);
+        let (t6, _) = type_char(&mut gui, &d, "!");
+        assert_eq!(t6, "abcd!");
+        assert_eq!(gui.tb_cursor, 6);
+    }
+
+    #[test]
+    fn blur_focus_and_hiding_chat_parent_clear_ime_output() {
+        let mut d = Document::new_place();
+        let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
+        let chat_frame = d.insert(
+            sg,
+            InstanceBuilder::new("Frame").with_property("Visible", true),
+        );
+        let tb = d.insert(
+            chat_frame,
+            InstanceBuilder::new("TextBox")
+                .with_property("Text", "hi")
+                .with_property("Visible", true)
+                .with_property("TextEditable", true),
+        );
+        let mut gui = Gui::default();
+        gui.focus = Some(tb);
+        gui.tb_cursor = 3;
+
+        let ctx = egui::Context::default();
+        // Frame 1: focused visible TextBox emits PlatformOutput::ime, and calling
+        // blur_focus later in the same frame must clear o.ime so Android/iOS IME
+        // sync cannot immediately re-open the soft keyboard.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            assert!(gui.keyboard(&ctx, &d));
+            assert!(ctx.output(|o| o.ime.is_some()));
+            gui.blur_focus(&ctx);
+            assert!(gui.focus.is_none());
+            assert!(ctx.output(|o| o.ime.is_none()));
+        });
+        out.textures_delta.clear();
+        assert!(out.platform_output.ime.is_none());
+
+        // Frame 2: closing/hiding the chat container while TextBox is focused must
+        // blur focus, queue FocusLost, and keep PlatformOutput::ime cleared.
+        gui.focus = Some(tb);
+        gui.tb_cursor = 3;
+        gui.test_focus_events.clear();
+        d.set_prop_live(chat_frame, rbx_dom_weak::ustr("Visible"), Variant::Bool(false));
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            assert!(!gui.keyboard(&ctx, &d));
+        });
+        out2.textures_delta.clear();
+        assert!(gui.focus.is_none());
+        assert!(out2.platform_output.ime.is_none());
+        assert!(
+            gui.test_focus_events
+                .iter()
+                .any(|&(r, gained, enter, _)| r == tb && !gained && !enter),
+            "hiding focused TextBox parent must queue FocusLost, got {:?}",
+            gui.test_focus_events
+        );
+    }
+
+    #[test]
+    fn orphaned_touch_press_emits_input_ended_and_mouse_up() {
+        let _own = crate::gui::own_share();
+        let mut d = Document::new_place();
+        let sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui"));
+        let btn = d.insert(
+            sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("JumpButton")
+                .with_property("Visible", true),
+        );
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let btn_rect = Rect::from_min_size(Pos2::new(300.0, 680.0), egui::vec2(72.0, 72.0));
+        let mut gui = Gui::default();
+        gui.hits.push(Hit {
+            r: btn,
+            quad: [
+                btn_rect.left_top(),
+                btn_rect.right_top(),
+                btn_rect.right_bottom(),
+                btn_rect.left_bottom(),
+            ],
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+            core: false,
+            surface: false,
+        });
+
+        let ctx = egui::Context::default();
+        let tap_pos = btn_rect.center();
+        let mut raw_start = egui::RawInput::default();
+        raw_start.screen_rect = Some(rect);
+        raw_start.events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Start,
+            pos: tap_pos,
+            force: None,
+        });
+        let mut out1 = ctx.run_ui(raw_start, |ui| {
+            let hits = gui.input_touches(ui.ctx(), rect, &[(10_000, 0, tap_pos)]);
+            assert_eq!(hits, vec![(10_000, true)]);
+        });
+        out1.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputBegan", _) if *r == btn)),
+            "expected InputBegan on JumpButton, got {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // Simulate a TouchPhase::Cancel/End that egui observed (so `any_touches()` is
+        // now false) but did not reach `gui.input_touches` (e.g. swallowed by an
+        // overlay/focus transition). Reconciliation must emit InputEnded +
+        // MouseButton1Up so JumpButton never stays stuck.
+        let mut raw_idle = egui::RawInput::default();
+        raw_idle.screen_rect = Some(rect);
+        raw_idle.events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Cancel,
+            pos: tap_pos,
+            force: None,
+        });
+        let mut out2 = ctx.run_ui(raw_idle, |ui| {
+            let _ = gui.input_touches(ui.ctx(), rect, &[]);
+        });
+        out2.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, "InputEnded", args)
+                    if *r == btn && args.iter().any(|a| matches!(a, GuiArg::Touch { id: 10_000, state: 2, .. }))
+            )),
+            "expected InputEnded on orphaned JumpButton touch, got {:?}",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Up", _) if *r == btn)),
+            "expected MouseButton1Up on orphaned JumpButton touch, got {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn scrolling_frame_touch_drag_over_child_button_scrolls_cancels_click_and_coasts() {
+        let _own = crate::gui::own_share();
+        let mut d = Document::new_place();
+        let sg = d.insert(
+            d.dom.root_ref(),
+            InstanceBuilder::new("ScreenGui").with_name("ShopGui"),
+        );
+        let sf = d.insert(
+            sg,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_name("List")
+                .with_property("ScrollBarThickness", 0i32),
+        );
+        let child_btn = d.insert(
+            sf,
+            InstanceBuilder::new("TextButton").with_name("ItemButton"),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let sf_rect = Rect::from_min_size(Pos2::new(40.0, 120.0), egui::vec2(300.0, 400.0));
+        let btn_rect = Rect::from_min_size(Pos2::new(50.0, 140.0), egui::vec2(280.0, 80.0));
+        let quad = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+
+        let mut gui = Gui::default();
+        gui.layout.insert(
+            sf,
+            GuiBox {
+                pos: [sf_rect.left(), sf_rect.top()],
+                size: [sf_rect.width(), sf_rect.height()],
+                window: Some([sf_rect.width(), sf_rect.height()]),
+                canvas: Some([sf_rect.width(), 1200.0]),
+                ..Default::default()
+            },
+        );
+        gui.hits.push(Hit {
+            r: sf,
+            quad: quad(sf_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: false,
+            textbox: false,
+            scrolling: true,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+            core: false,
+            surface: false,
+        });
+        gui.hits.push(Hit {
+            r: child_btn,
+            quad: quad(btn_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+            core: false,
+            surface: false,
+        });
+
+        let ctx = egui::Context::default();
+        // Start near right edge of the child button (even within 24px of sf right edge):
+        // ScrollBarThickness == 0 must stay in Content mode, not inverted ThumbY!
+        let p0 = Pos2::new(328.0, 200.0);
+        let p1 = Pos2::new(328.0, 160.0);
+        let p2 = Pos2::new(328.0, 120.0);
+        let run = |gui: &mut Gui, time: f64, touches: &[(u32, u8, Pos2)], keep_down: bool| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            if keep_down {
+                raw.events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: p0,
+                    force: None,
+                });
+            }
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                hits = gui.input_touches(ui.ctx(), rect, touches);
+            });
+            out.textures_delta.clear();
+            hits
+        };
+
+        // Frame 1: Start on child button inside ScrollingFrame.
+        assert_eq!(run(&mut gui, 0.0, &[(10_000, 0, p0)], true), vec![(10_000, true)]);
+        gui.events.clear();
+
+        // Frame 2: Drag up 40px past tap slop -> scrolls +Y and cancels child button press.
+        assert_eq!(run(&mut gui, 0.016, &[(10_000, 1, p1)], true), vec![(10_000, true)]);
+        let scrolled_y: f32 = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::TouchScroll(r, d) if *r == sf => Some(d[1]),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            scrolled_y > 35.0,
+            "dragging up over child button must scroll +Y in Content mode, got {scrolled_y} (events: {:?})",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, "InputEnded", args)
+                    if *r == child_btn && args.iter().any(|a| matches!(a, GuiArg::Touch { id: 10_000, state: 3, .. }))
+            )),
+            "cancelling child button press must emit Cancel InputEnded without corrupting touch to End: {:?}",
+            gui.events
+        );
+        assert!(super::share().touch_taken.contains(&(sf, 10_000)), "the scroller took the finger's gestures");
+        gui.events.clear();
+
+        // Frame 3: Continue dragging up 40px then release.
+        assert_eq!(run(&mut gui, 0.032, &[(10_000, 1, p2)], true), vec![(10_000, true)]);
+        gui.events.clear();
+        assert_eq!(run(&mut gui, 0.048, &[(10_000, 2, p2)], false), vec![(10_000, true)]);
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click" | "Activated", _) if *r == child_btn)),
+            "dragging to scroll must never fire child button click/Activated: {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // Frame 4: After finger lift, inertia should continue coasting +Y.
+        let _ = run(&mut gui, 0.064, &[], false);
+        let coast_y: f32 = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::TouchScroll(r, d) if *r == sf => Some(d[1]),
+                _ => None,
+            })
+            .sum();
+        assert!(coast_y > 1.0, "released flick should coast with inertia, got {coast_y}");
+    }
+
+    #[test]
+    fn active_false_overlay_button_does_not_steal_scrolling_frame_touch() {
+        let _own = crate::gui::own_share();
+        let mut d = Document::new_place();
+        let user_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("UserGui"));
+        let sf = d.insert(user_sg, InstanceBuilder::new("ScrollingFrame").with_name("List"));
+        let touch_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("TouchGui"));
+        let dt_mod = d.insert(
+            touch_sg,
+            InstanceBuilder::new("ImageButton")
+                .with_name("DynamicThumbstickUIModifier")
+                .with_property("Active", false),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let sf_rect = Rect::from_min_size(Pos2::new(20.0, 480.0), egui::vec2(200.0, 260.0));
+        let dt_rect = Rect::from_min_size(Pos2::new(0.0, 460.0), egui::vec2(400.0, 340.0));
+        let quad = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+
+        let mut gui = Gui::default();
+        gui.layout.insert(
+            sf,
+            GuiBox {
+                pos: [sf_rect.left(), sf_rect.top()],
+                size: [sf_rect.width(), sf_rect.height()],
+                window: Some([sf_rect.width(), sf_rect.height()]),
+                canvas: Some([sf_rect.width(), 1000.0]),
+                ..Default::default()
+            },
+        );
+        gui.hits.push(Hit {
+            r: sf,
+            quad: quad(sf_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: false,
+            textbox: false,
+            scrolling: true,
+            scroll_left: false,
+            scroll_thickness: 12.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+            core: false,
+            surface: false,
+        });
+        // Non-sinking `Active = false` button sitting above ScrollingFrame (like IAS DynamicThumbstickUIModifier).
+        gui.hits.push(Hit {
+            r: dt_mod,
+            quad: quad(dt_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: false,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+            core: false,
+            surface: false,
+        });
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+
+        // 1. Touch inside ScrollingFrame (under DynamicThumbstickUIModifier): must sink (gpe=true) and scroll!
+        let p0 = Pos2::new(100.0, 600.0);
+        let p1 = Pos2::new(100.0, 560.0);
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let h0 = gui.input_touches(ui.ctx(), rect, &[(10_000, 0, p0)]);
+            assert_eq!(h0, vec![(10_000, true)], "ScrollingFrame under Active=false overlay must sink touch");
+            let h1 = gui.input_touches(ui.ctx(), rect, &[(10_000, 1, p1)]);
+            assert_eq!(h1, vec![(10_000, true)]);
+        });
+        out.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::TouchScroll(r, d) if *r == sf && d[1] > 30.0)),
+            "ScrollingFrame must scroll even under Active=false DynamicThumbstickUIModifier: {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // 2. Touch on empty world under DynamicThumbstickUIModifier: must report gpe=false while still firing InputBegan.
+        let world_p = Pos2::new(320.0, 600.0);
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            let hw = gui.input_touches(ui.ctx(), rect, &[(10_001, 0, world_p)]);
+            assert_eq!(hw, vec![(10_001, false)], "Active=false UIModifier over empty world must not sink gpe");
+        });
+        out2.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputBegan", _) if *r == dt_mod)),
+            "DynamicThumbstickUIModifier must still receive InputBegan over empty world: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn core_menu_and_core_overlay_block_playergui_hover_clicks_and_scroll() {
+        let _own = crate::gui::own_share();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let game_slider = Ref::new();
+        let core_shield = Ref::new();
+        let mut gui = Gui::default();
+        let mut slider_hit = make_button_hit(game_slider, Pos2::new(50.0, 50.0), Pos2::new(300.0, 120.0));
+        slider_hit.scrolling = true;
+        let mut shield_hit = make_button_hit(core_shield, Pos2::new(0.0, 0.0), Pos2::new(640.0, 480.0));
+        shield_hit.core = true;
+        gui.hits.push(slider_hit);
+        gui.hits.push(shield_hit);
+
+        let ctx = egui::Context::default();
+        let p = Pos2::new(150.0, 80.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+            ..Default::default()
+        };
+        super::share().core_menu_open = true;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            gui.input(ui.ctx(), &resp, rect);
+        });
+        out.textures_delta.clear();
+        super::share().core_menu_open = false;
+
+        assert!(
+            !gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, _, _) | GuiEvent::Scroll(r, _) | GuiEvent::GuiStateChanged(r) if *r == game_slider
+            )),
+            "PlayerGui behind CoreGui pause menu must not receive hover/click/scroll events: {:?}",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == core_shield)),
+            "CoreGui pause menu button/shield must still receive clicks: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn core_menu_enter_activates_selected_core_object_without_selection_visible() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let cg = doc.insert(root, InstanceBuilder::new("CoreGui"));
+        let respawn_btn = doc.insert(cg, InstanceBuilder::new("TextButton").with_name("ResetCharacterButton"));
+        doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let mut gui = Gui::default();
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+        }
+        gui.navigate_step(&doc, None, true, false, false);
+        super::share().core_menu_open = false;
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Enter must activate SelectedCoreObject while core_menu_open is true: {:?}",
+            gui.events
+        );
+    }
+
+
+    #[test]
+    fn enter_activates_selected_core_button_while_core_menu_open_without_selection_cursor() {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate_step(&doc, None, true, false, false);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Enter must activate SelectedCoreObject (e.g. Esc -> R -> Enter Respawn) while core menu is open: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn navigate_reads_enter_from_raw_events_after_game_keys_strips_events() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        // Simulate `game_keys()` stripping unmodified Event::Key from `i.events`.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { modifiers, .. } if modifiers.is_none()));
+        });
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate(&ctx, &doc);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Gui::navigate must still see Enter from raw.events after game_keys strips i.events: {:?}",
+            gui.events
         );
     }
 }

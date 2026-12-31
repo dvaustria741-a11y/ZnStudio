@@ -1,11 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createMcpRelay } from "./mcp-relay.mjs";
+import { createMcpRelay, isAllowedRedirectUri, isPublicMetadataAddress } from "./mcp-relay.mjs";
+
+test("Metadata resolution accepts only public destination addresses", () => {
+  for (const address of ["127.0.0.1", "::1", "10.0.0.1", "192.0.2.1", "fe80::1", "2001:db8::1", "not an address"]) {
+    assert.equal(isPublicMetadataAddress(address), false);
+  }
+  assert.equal(isPublicMetadataAddress("1.1.1.1"), true);
+  assert.equal(isPublicMetadataAddress("2606:4700:4700::1111"), true);
+});
 
 function base64url(buf) {
   return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -63,6 +72,81 @@ function connectTab(wsUrl, { session, token, onRequest, onAuthRequest }) {
     ws.addEventListener("error", (err) => reject(err));
   });
 }
+
+test("a peer reset during a rejected upgrade is contained to the socket", () => {
+  const relay = createMcpRelay();
+  try {
+    const socket = new EventEmitter();
+    socket.end = () => {};
+    socket.destroy = () => { socket.destroyed = true; };
+    assert.equal(relay.handleUpgrade({ url: "/__mcp_ws", headers: {} }, socket), true);
+    socket.emit("error", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    assert.equal(socket.destroyed, true);
+  } finally {
+    relay.close();
+  }
+});
+
+test("upgrade bytes and a large split frame preserve ordering across reads", () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.setNoDelay = socket.write = socket.end = () => {};
+  const frame = (obj) => {
+    const raw = Buffer.from(JSON.stringify(obj));
+    const mask = Buffer.from([11, 22, 33, 44]);
+    const header = raw.length < 126 ? Buffer.from([0x81, 0x80 | raw.length]) : Buffer.alloc(10);
+    if (header.length === 10) {
+      header[0] = 0x81;
+      header[1] = 0xff;
+      header.writeBigUInt64BE(BigInt(raw.length), 2);
+    }
+    for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+    return Buffer.concat([header, mask, raw]);
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    const head = frame({ type: "register", session: "testsession", token: "test" });
+    relay.handleUpgrade(req, socket, head);
+    const info = { title: "a".repeat(1024 * 1024) };
+    const bytes = Buffer.concat([frame({ type: "settings", info }), frame({ type: "visibility", visible: false })]);
+    for (let i = 0; i < bytes.length; i += 1031) socket.emit("data", bytes.subarray(i, i + 1031));
+    const session = relay._sessions.get("testsession");
+    assert.deepEqual(session.info, info);
+    assert.equal(session.visible, false);
+    assert.equal(session.ws.buf.buffer.byteLength, 0);
+    assert.equal(session.ws.partial, null);
+  } finally {
+    relay.close();
+  }
+});
+
+test("presence changes coalesce but token changes and shutdown still save promptly", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsw-save-"));
+  const stateFile = path.join(dir, "state.json");
+  const srv = await startServer({ stateFile });
+  const saved = () => JSON.parse(fs.readFileSync(stateFile, "utf8")).sessions[0][1];
+  try {
+    const tab = await connectTab(srv.wsUrl, { session: "saveTest1", token: "initial" });
+    srv.relay.flushStateSync();
+    tab.ws.send(JSON.stringify({ type: "settings", token: "initial", info: { title: "Edited" } }));
+    await new Promise(r => setTimeout(r, 750));
+    assert.equal(srv.relay._sessions.get("saveTest1").info.title, "Edited");
+    assert.equal(saved().info.title, "TestPlace");
+    tab.ws.send(JSON.stringify({ type: "settings", token: "rotated" }));
+    for (let i = 0; i < 60 && saved().token !== "rotated"; i++) await new Promise(r => setTimeout(r, 25));
+    assert.equal(saved().token, "rotated");
+    assert.equal(saved().info.title, "Edited");
+    tab.ws.close();
+    await new Promise(r => tab.ws.addEventListener("close", r));
+  } finally {
+    await srv.close();
+    try {
+      assert.ok(saved().disconnectedAt);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
 
 test("Streamable HTTP round-trip: auth, initialize, tools/call, CORS, disconnect", async () => {
   const srv = await startServer();
@@ -341,27 +425,47 @@ test("Manual OAuth approval accepts Copy URL, retries errors and respects the re
 
     const retry = await consent();
     assert.match(retry.html, /Copy URL/);
-    for (const [input, secret, status] of [
-      [token, token, 404],
-      [`https://other.example/__mcp/${session}`, token, 404],
-      [endpoint, "invalid-secret", 403],
+    const failureBodies = [];
+    for (const [input, secret] of [
+      [token, token],
+      [`https://other.example/__mcp/${session}`, token],
+      [endpoint, "invalid-secret"],
     ]) {
       const failure = await retry.submit(input, secret);
-      assert.equal(failure.status, status);
+      assert.equal(failure.status, 403);
       const html = await failure.text();
       assert.match(html, /role="alert"/);
       assert.match(html, /name="auth_id"/);
       assert.ok(!html.includes(secret));
-      if (status === 403) assert.ok(html.includes(`value="${session}"`));
+      assert.ok(!html.includes(`value="${session}"`));
+      failureBodies.push(html);
     }
+    // Missing session and wrong token must produce identical responses to prevent enumeration.
+    assert.equal(failureBodies[0], failureBodies[2]);
+    assert.equal(failureBodies[1], failureBodies[2]);
     assert.equal((await retry.submit(`${endpoint}/mcp/`)).status, 302);
     assert.equal((await (await consent()).submit(session)).status, 302);
 
     // A stale client URL cannot be silently switched to a different session.
     const stale = await consent(`${srv.base}/__mcp/stalesession/mcp?from=mobile`);
     const missing = await stale.submit(endpoint);
-    assert.equal(missing.status, 404);
+    assert.equal(missing.status, 403);
     assert.match(await missing.text(), /Copy URL/);
+    const waiting = await consent(`${srv.base}/__mcp/resumingdevice`);
+    assert.match(waiting.html, /wait for MCP to reconnect/);
+    assert.match(waiting.html, /__mcp_oauth\/status/);
+    const resumed = await connectTab(srv.wsUrl, { session: "resumingdevice", token });
+    try {
+      for (let i = 0; i < 80 && !resumed.messages.some(m => m.type === "auth_request"); ++i) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      const requests = resumed.messages.filter(m => m.type === "auth_request");
+      assert.equal(requests.length, 1);
+      assert.ok(waiting.html.includes(requests[0].auth_id));
+      assert.equal((await waiting.submit("")).status, 302);
+    } finally {
+      resumed.ws.close();
+    }
     const bound = await consent(`${endpoint}/mcp?from=mobile`);
     assert.equal((await bound.submit("")).status, 302);
     tab.ws.close();
@@ -1022,5 +1126,312 @@ test("OAuth-paired sessions survive past idle eviction and restarts while unpair
   } finally {
     await srv2.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("OAuth redirect_uri validation blocks javascript:/data:/file: in DCR, CIMD, and fallback + hardens consent & status", async () => {
+  const malicious = "javascript://localhost/%0aalert(1)";
+  for (const bad of [
+    malicious,
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "file:///etc/passwd",
+    "http://evil.example/cb",
+    "https://user:pass@client.example/cb",
+    "https://client.example/cb#frag",
+    `https://client.example/${"a".repeat(2050)}`,
+  ]) {
+    assert.equal(isAllowedRedirectUri(bad), false, `expected rejected: ${bad}`);
+  }
+  for (const good of [
+    "https://claude.ai/api/mcp/auth_callback",
+    "http://localhost:3000/cb",
+    "http://127.0.0.1:8080/cb",
+    "http://[::1]:8080/cb",
+  ]) {
+    assert.equal(isAllowedRedirectUri(good), true, `expected allowed: ${good}`);
+  }
+
+  let metadataCalls = 0;
+  const srv = await startServer({
+    readClientMetadata: async (clientId) => {
+      metadataCalls += 1;
+      return {
+        client_id: clientId,
+        client_name: "Malicious CIMD",
+        redirect_uris: [malicious, "https://cimd.example/cb"],
+      };
+    },
+  });
+  try {
+    // 1. DCR rejects javascript://localhost/...
+    const dcrRes = await fetch(`${srv.base}/__mcp_oauth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Evil DCR",
+        redirect_uris: [malicious],
+      }),
+    });
+    assert.equal(dcrRes.status, 400);
+    assert.equal((await dcrRes.json()).error, "invalid_redirect_uri");
+
+    const challenge = base64url(crypto.createHash("sha256").update("verifier-123").digest());
+
+    // 2. CIMD rejects javascript://localhost/... even when metadata lists it
+    const cimdUrl = new URL(`${srv.base}/__mcp_oauth/authorize`);
+    cimdUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: "https://cimd.example/client.json",
+      redirect_uri: malicious,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    const cimdRes = await fetch(cimdUrl);
+    assert.equal(cimdRes.status, 400);
+    assert.equal(metadataCalls, 0);
+
+    // 3. Fallback rejects javascript://localhost/...
+    const fallbackUrl = new URL(`${srv.base}/__mcp_oauth/authorize`);
+    fallbackUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: "fallback-client",
+      redirect_uri: malicious,
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+    });
+    const fallbackRes = await fetch(fallbackUrl);
+    assert.equal(fallbackRes.status, 400);
+
+    // 4. Consent page carries frame-blocking headers and scheme guard, and /status omits CORS
+    const okUrl = new URL(`${srv.base}/__mcp_oauth/authorize`);
+    okUrl.search = new URLSearchParams({
+      response_type: "code",
+      client_id: "https://cimd.example/client.json",
+      redirect_uri: "https://cimd.example/cb",
+      code_challenge: challenge,
+      code_challenge_method: "S256",
+      resource: `${srv.base}/__mcp/sess12345678`,
+    });
+    const consentRes = await fetch(okUrl);
+    assert.equal(consentRes.status, 200);
+    assert.equal(consentRes.headers.get("x-frame-options"), "DENY");
+    assert.equal(consentRes.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    const consentHtml = await consentRes.text();
+    assert.match(consentHtml, /\^https\?:\\\/\\\//);
+    const authId = /name="auth_id" value="([^"]+)"/.exec(consentHtml)[1];
+
+    const statusRes = await fetch(`${srv.base}/__mcp_oauth/status?auth_id=${authId}`, {
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.headers.get("access-control-allow-origin"), null);
+
+    const statusOpt = await fetch(`${srv.base}/__mcp_oauth/status`, {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    });
+    assert.equal(statusOpt.status, 204);
+    assert.equal(statusOpt.headers.get("access-control-allow-origin"), null);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("OAuth DoS hardening: pendingAuths cap, authorize/token rate limits, and accessTokens cap", async () => {
+  const srv = await startServer({
+    authorizeLimit: 20,
+    maxPendingAuthsPerSession: 2,
+    authFailLimit: 3,
+    tokenLimit: 10,
+  });
+  try {
+    const session = "doslimit123456";
+    const token = "dos-secret-token-0123456789";
+    const tab = await connectTab(srv.wsUrl, {
+      session,
+      token,
+      onAuthRequest: () => true,
+      onRequest: (req) => ({
+        response: { jsonrpc: "2.0", id: req.message.id, result: { ok: true } },
+      }),
+    });
+
+    const verifier = base64url(crypto.randomBytes(32));
+    const challenge = base64url(crypto.createHash("sha256").update(verifier).digest());
+    const makeAuthUrl = (res) => {
+      const u = new URL(`${srv.base}/__mcp_oauth/authorize`);
+      u.search = new URLSearchParams({
+        response_type: "code",
+        client_id: "dos-client",
+        redirect_uri: "https://client.example/cb",
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+        ...(res ? { resource: res } : {}),
+      });
+      return u;
+    };
+
+    // Per-session pendingAuths cap (max 2)
+    const r1 = await fetch(makeAuthUrl(`${srv.base}/__mcp/otherpending123`));
+    const r2 = await fetch(makeAuthUrl(`${srv.base}/__mcp/otherpending123`));
+    const r3 = await fetch(makeAuthUrl(`${srv.base}/__mcp/otherpending123`));
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 429);
+
+    // Mint 1 initial + 2 refreshed access tokens -> oldest (1st) is evicted, newest 2 remain valid
+    const consentHtml = await (await fetch(makeAuthUrl(`${srv.base}/__mcp/${session}`))).text();
+    const authId = /name="auth_id" value="([^"]+)"/.exec(consentHtml)[1];
+    await new Promise((r) => setTimeout(r, 40));
+    const status = await (await fetch(`${srv.base}/__mcp_oauth/status?auth_id=${authId}`)).json();
+    const code = new URL(status.redirect).searchParams.get("code");
+
+    const tok1 = await (
+      await fetch(`${srv.base}/__mcp_oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: "https://client.example/cb",
+        }),
+      })
+    ).json();
+    const tok2 = await (
+      await fetch(`${srv.base}/__mcp_oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok1.refresh_token }),
+      })
+    ).json();
+    const tok3 = await (
+      await fetch(`${srv.base}/__mcp_oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok1.refresh_token }),
+      })
+    ).json();
+
+    // tok1 evicted (401), tok2 & tok3 still valid (200)
+    const probe = (at) =>
+      fetch(`${srv.base}/__mcp/${session}`, {
+        method: "HEAD",
+        headers: { Authorization: `Bearer ${at}` },
+      });
+    assert.equal((await probe(tok2.access_token)).status, 200);
+    assert.equal((await probe(tok3.access_token)).status, 200);
+    assert.equal((await probe(tok1.access_token)).status, 401);
+
+    // authFailLimiter kicks in on POST /__mcp_oauth/token after repeated failures
+    for (let i = 0; i < 2; i++) {
+      const bad = await fetch(`${srv.base}/__mcp_oauth/token`, {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "bad-rt" }),
+      });
+      assert.equal(bad.status, 400);
+    }
+    const blocked = await fetch(`${srv.base}/__mcp_oauth/token`, {
+      method: "POST",
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: "bad-rt" }),
+    });
+    assert.equal(blocked.status, 429);
+
+    tab.ws.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test("WsConn releases multi-MB slab on small trailing bytes and clears buffers on close", () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.setNoDelay = socket.write = socket.end = socket.destroy = () => {};
+  const frame = (obj) => {
+    const raw = Buffer.from(JSON.stringify(obj));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const header = raw.length < 126 ? Buffer.from([0x81, 0x80 | raw.length]) : Buffer.alloc(10);
+    if (header.length === 10) {
+      header[0] = 0x81;
+      header[1] = 0xff;
+      header.writeBigUInt64BE(BigInt(raw.length), 2);
+    }
+    for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+    return Buffer.concat([header, mask, raw]);
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    relay.handleUpgrade(req, socket, frame({ type: "register", session: "slabtest1234", token: "tok" }));
+    const big = frame({ type: "settings", info: { title: "x".repeat(256 * 1024) } });
+    const next = frame({ type: "visibility", visible: false });
+    // Deliver full big frame + partial 4-byte prefix of next frame in one combined read
+    const combined = Buffer.concat([big, next.subarray(0, 4)]);
+    socket.emit("data", combined.subarray(0, 64 * 1024));
+    socket.emit("data", combined.subarray(64 * 1024));
+    const session = relay._sessions.get("slabtest1234");
+    assert.equal(session.ws.buf.length, 4);
+    assert.ok(session.ws.buf.buffer.byteLength < big.length, "should release large backing slab");
+
+    // Closing clears retained buffers
+    socket.emit("close");
+    assert.equal(session.ws, null);
+  } finally {
+    relay.close();
+  }
+});
+
+test("WsConn disables allowHalfOpen and destroys socket on peer FIN (end) so FDs never leak", () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.allowHalfOpen = true;
+  socket.destroyed = false;
+  let destroyedCalls = 0;
+  socket.setNoDelay = socket.write = socket.end = () => {};
+  socket.destroy = () => {
+    destroyedCalls += 1;
+    socket.destroyed = true;
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    relay.handleUpgrade(req, socket, Buffer.alloc(0));
+    assert.equal(socket.allowHalfOpen, false, "should disable allowHalfOpen on upgraded socket");
+    socket.emit("end");
+    assert.equal(destroyedCalls, 1, "peer FIN (end) must destroy socket instead of sitting in CLOSE-WAIT");
+  } finally {
+    relay.close();
+  }
+});
+
+test("WsConn.close() force-destroys half-open sockets that never reply with FIN", async () => {
+  const relay = createMcpRelay();
+  const socket = new EventEmitter();
+  socket.allowHalfOpen = true;
+  socket.destroyed = false;
+  let endCalls = 0;
+  let destroyCalls = 0;
+  socket.setNoDelay = socket.write = () => {};
+  socket.end = () => {
+    endCalls += 1;
+  };
+  socket.destroy = () => {
+    destroyCalls += 1;
+    socket.destroyed = true;
+  };
+  const frame = (obj) => {
+    const raw = Buffer.from(JSON.stringify(obj));
+    const mask = Buffer.from([1, 2, 3, 4]);
+    const header = Buffer.from([0x81, 0x80 | raw.length]);
+    for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i % 4];
+    return Buffer.concat([header, mask, raw]);
+  };
+  try {
+    const req = { url: "/__mcp_ws", headers: { upgrade: "websocket", "sec-websocket-key": "test" } };
+    relay.handleUpgrade(req, socket, frame({ type: "register", session: "leaktest1234", token: "tok" }));
+    const session = relay._sessions.get("leaktest1234");
+    session.ws.close(1000, "Replaced");
+    assert.equal(endCalls, 1);
+    assert.equal(session.ws, null);
+    await new Promise((r) => setTimeout(r, 1150));
+    assert.equal(destroyCalls, 1, "linger timer must destroy socket if peer never sends FIN");
+  } finally {
+    relay.close();
   }
 });

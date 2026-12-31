@@ -124,6 +124,61 @@ impl VirtualMouseState {
 
 static VIRTUAL_MOUSE: Mutex<VirtualMouseState> = Mutex::new(VirtualMouseState::new());
 static QUEUE: Mutex<Vec<VirtualMouseOp>> = Mutex::new(Vec::new());
+#[cfg(target_os = "android")]
+static INPUT_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+// Android receives mouse events through either NativeActivity or the Java
+// view. Publish native detection separately from grab intent so the activity
+// can also watch for unplug when no grab is requested.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct AndroidCapture {
+    grab: bool,
+    sent: (bool, bool),
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidCapture {
+    fn update(&mut self, physical: bool, keep: bool) -> Option<(bool, bool)> {
+        let next = (physical, physical && (self.grab || keep));
+        if self.sent == next {
+            return None;
+        }
+        self.sent = next;
+        Some(next)
+    }
+
+    fn on_capture_lost(&mut self) {
+        self.sent.1 = false;
+    }
+}
+
+#[cfg(target_os = "android")]
+thread_local! {
+    static CAPTURE: std::cell::RefCell<AndroidCapture> = Default::default();
+}
+
+#[cfg(target_os = "android")]
+fn sync_android_capture(grab: Option<bool>) {
+    // Both the engine callback and before_frame run on the event-loop thread.
+    // Never send a JNI call per frame or activate capture for the touchpad.
+    let physical = is_physical_mouse_active();
+    let change = CAPTURE.with_borrow_mut(|state| {
+        if let Some(want) = grab {
+            state.grab = want;
+        }
+        state.update(physical, physical && rs::keep_mouse_in_app())
+    });
+    if let Some((active, capture)) = change {
+        winit::platform::android::set_pointer_capture_active(capture);
+        rustudio_core::android_ffi::set_pointer_capture(active, capture);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn set_android_grab(want: bool) {
+    sync_android_capture(Some(want));
+}
 
 struct VirtualCursorPlugin;
 
@@ -282,6 +337,17 @@ fn push_op(op: VirtualMouseOp) {
         };
         if !coalesced {
             q.push(op);
+            // Captured input arrives on Android's UI thread without a winit
+            // window event. Wake an idle editor once for the whole batch.
+            #[cfg(target_os = "android")]
+            if q.len() == 1 && !matches!(op, VirtualMouseOp::SoftVirtualMouse(_)
+                | VirtualMouseOp::MouseCapture { is_soft: true, .. })
+            {
+                drop(q);
+                if let Some(ctx) = INPUT_CTX.get() {
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 }
@@ -415,6 +481,8 @@ pub fn is_cursor_hidden() -> bool {
 /// Installs [`VirtualCursorPlugin`] once per `egui::Context` and drains all
 /// queued virtual mouse operations into `raw.events` on the **same frame**.
 pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    #[cfg(target_os = "android")]
+    INPUT_CTX.get_or_init(|| ctx.clone());
     rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| set_cursor_hidden(!visible));
 
@@ -548,7 +616,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         return;
     }
 
-    let current_modifiers = ctx.input(|i| i.modifiers);
+    // before_frame runs before egui has applied this frame's keyboard events.
+    let current_modifiers = raw.events.iter().rev().find_map(|event| match event {
+        Event::ModifiersChanged(modifiers) => Some(*modifiers),
+        _ => None,
+    }).unwrap_or_else(|| ctx.input(|i| i.modifiers));
     for op in ops {
         match op {
             VirtualMouseOp::HardwareMouseDetected(active) => {
@@ -574,8 +646,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 let was_captured = vm.is_captured;
                 vm.is_captured = has_capture;
                 #[cfg(target_os = "android")]
-                if !has_capture {
-                    winit::platform::android::set_pointer_capture_active(false);
+                {
+                    winit::platform::android::set_pointer_capture_active(has_capture);
+                    if !has_capture {
+                        CAPTURE.with_borrow_mut(|state| state.on_capture_lost());
+                    }
                 }
                 if !has_capture && was_captured {
                     let prev_buttons = vm.buttons;
@@ -785,6 +860,8 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
 }
 
 fn sync_mouse_lock_active() {
+    #[cfg(target_os = "android")]
+    sync_android_capture(None);
     rustudio_engine::mouse_lock::set_virtual_mouse_active(
         is_virtual_mouse_active() || is_physical_mouse_active(),
     );
@@ -3002,6 +3079,56 @@ mod tests {
         assert!(!vm.is_visible(false));
         rs::set_virtual_mouse_auto_hide(false);
         assert!(vm.is_visible(false));
+    }
+
+    #[test]
+    fn android_capture_tracks_physical_mouse_grabs_and_keep_setting() {
+        let mut state = AndroidCapture::default();
+        state.grab = true;
+        assert_eq!(state.update(false, true), None, "touchpad cannot request capture");
+        assert_eq!(state.update(true, false), Some((true, true)));
+        state.grab = false;
+        assert_eq!(state.update(true, false), Some((true, false)));
+        assert_eq!(state.update(true, true), Some((true, true)));
+        state.grab = true;
+        assert_eq!(state.update(true, true), None);
+        state.grab = false;
+        assert_eq!(state.update(true, true), None, "RMB up keeps the editor cursor");
+        assert_eq!(state.update(false, true), Some((false, false)), "touch or unplug");
+        assert_eq!(state.update(true, true), Some((true, true)), "mouse resumed");
+        state.on_capture_lost();
+        assert_eq!(state.update(true, true), Some((true, true)), "re-request after OS drops capture");
+    }
+
+    #[test]
+    fn android_captured_click_and_scroll_use_this_frames_keyboard_modifiers() {
+        let _g = begin_test();
+        let ctx = test_ctx();
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        on_hardware_mouse_detected(true);
+        on_pointer_capture_changed(true);
+        on_mouse_capture(ACTION_BUTTON_PRESS, 0., 0., BUTTON_PRIMARY, BUTTON_PRIMARY, 0., 0., -1., -1., true);
+        on_mouse_capture(ACTION_SCROLL, 0., 0., BUTTON_PRIMARY, 0, 0., 1., -1., -1., true);
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 400.))),
+            events: vec![Event::ModifiersChanged(ctrl)],
+            ..Default::default()
+        };
+        before_frame(&ctx, &mut raw);
+        assert!(raw.events.iter().any(|e| matches!(e,
+            Event::PointerButton { pressed: true, modifiers, .. } if *modifiers == ctrl
+        )));
+        assert!(raw.events.iter().any(|e| matches!(e,
+            Event::MouseWheel { modifiers, .. } if *modifiers == ctrl
+        )));
+        raw.events.clear();
+        on_hardware_mouse_detected(false);
+        on_pointer_capture_changed(false);
+        before_frame(&ctx, &mut raw);
+        assert_eq!(cursor_pos(), None);
+        assert_eq!(raw.events.iter().filter(|e| matches!(e,
+            Event::PointerButton { pressed: false, .. }
+        )).count(), 1);
     }
 
     #[test]

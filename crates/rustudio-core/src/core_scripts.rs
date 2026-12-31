@@ -137,8 +137,9 @@ pub struct Patch {
 /// What [`install`] put in a DataModel.
 #[derive(Default, Clone)]
 pub struct Installed {
-    /// The compiled Source of every ModuleScript placed in the DataModel.
-    pub modules: HashMap<Ref, Bytecode>,
+    /// The compiled Source of every ModuleScript placed in the DataModel,
+    /// shared by the DataModels the cached patch is in ([`install_cached`]).
+    pub modules: Arc<HashMap<Ref, Bytecode>>,
     /// `PatchRoot.CoreScripts` by name: the scripts the engine starts
     /// (`StarterScript`) and `ScriptContext:AddCoreScriptLocal` runs.
     pub scripts: HashMap<String, Bytecode>,
@@ -150,7 +151,8 @@ struct CachedPatch {
     path: PathBuf,
     mtime: Option<SystemTime>,
     len: u64,
-    patch: Patch,
+    dom: WeakDom,
+    installed: Installed,
 }
 
 static PATCH_CACHE: Mutex<Option<CachedPatch>> = Mutex::new(None);
@@ -220,19 +222,17 @@ pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, boo
             let taken = {
                 let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
                 let matches = guard.as_ref().is_some_and(|c| c.path == path);
-                if matches { guard.take().map(|c| c.patch) } else { None }
+                if matches { guard.take() } else { None }
             };
-            let (patch, hit) = match taken {
-                Some(p) => (p, true),
-                None => (read(path)?, false),
+            return match taken {
+                Some(cached) => Ok((install_copy(doc, &cached)?, true)),
+                None => Ok((install(doc, read(path)?)?, false)),
             };
-            let installed = install(doc, patch)?;
-            return Ok((installed, hit));
         }
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let hit = fill_cache(&mut guard, path)?;
         let cached = guard.as_ref().expect("just populated");
-        let installed = install_cloned(doc, &cached.patch)?;
+        let installed = install_copy(doc, cached)?;
         Ok((installed, hit))
     }
 }
@@ -246,11 +246,34 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
     let len = meta.len();
     let hit = cache.as_ref().is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
     if !hit {
-        let mut patch = read(path)?;
-        patch.dom.share_properties();
-        *cache = Some(CachedPatch { path: path.to_path_buf(), mtime, len, patch });
+        let Patch { mut dom, bytecode } = read(path)?;
+        dom.share_properties();
+        let (instances, scripts) = parts(&dom)?;
+        let named_scripts: Vec<(Ref, String)> = scripts
+            .and_then(|r| dom.get_by_ref(r))
+            .map(|i| i.children().iter().filter_map(|c| Some((*c, dom.get_by_ref(*c)?.name.clone()))).collect())
+            .unwrap_or_default();
+        let mut bytecode = bytecode;
+        let scripts = named_scripts.into_iter().filter_map(|(r, name)| Some((name, bytecode.remove(&r)?))).collect();
+        bytecode.retain(|r, _| dom.ancestors_of(*r).any(|i| i.referent() == instances));
+        let installed = Installed { modules: Arc::new(bytecode), scripts };
+        *cache = Some(CachedPatch { path: path.to_path_buf(), mtime, len, dom, installed });
     }
     Ok(hit)
+}
+
+/// True when the device should skip background `DataModelPatch.rbxm`
+/// prefetching (~95 MB decoded WeakDom) to stay within mobile Jetsam/OOM limits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn skip_prefetch_for_low_ram() -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        mobile_low_ram()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        false
+    }
 }
 
 /// Decodes `path` into the process-wide cache on a thread of its own, so
@@ -261,6 +284,9 @@ fn fill_cache(cache: &mut Option<CachedPatch>, path: &Path) -> Result<bool, Stri
 /// it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn prefetch(path: PathBuf) {
+    if skip_prefetch_for_low_ram() {
+        return;
+    }
     let _ = std::thread::Builder::new().name("corescripts-decode".into()).spawn(move || {
         let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let _ = fill_cache(&mut guard, &path);
@@ -431,15 +457,27 @@ fn named(dom: &WeakDom, parent: Ref, name: &str) -> Option<Ref> {
 }
 
 fn ensure_roblox_gui(doc: &mut Document, core_gui: Ref) {
-    let rg = named(&doc.dom, core_gui, "RobloxGui").unwrap_or_else(|| {
-        doc.dom.insert(
+    let rg = match named(&doc.dom, core_gui, "RobloxGui") {
+        Some(rg) => {
+            if let Some(inst) = doc.dom.get_by_ref_mut(rg) {
+                inst.properties
+                    .insert(rbx_dom_weak::ustr("ResetOnSpawn"), Variant::Bool(false));
+                inst.properties.insert(
+                    rbx_dom_weak::ustr("ZIndexBehavior"),
+                    Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+                );
+            }
+            rg
+        }
+        None => doc.dom.insert(
             core_gui,
             InstanceBuilder::new("ScreenGui")
                 .with_name("RobloxGui")
                 .with_property("ResetOnSpawn", false)
                 .with_property("ZIndexBehavior", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
-        )
-    });
+        ),
+    };
+
     // Roblox's C++ engine creates RobloxGui.ControlFrame.BottomLeftControl;
     // StarterScript.lua waits on them for touch devices before starting
     // ExperienceChatMain, InspectAndBuy, SystemScrim, etc.
@@ -463,15 +501,19 @@ fn ensure_roblox_gui(doc: &mut Document, core_gui: Ref) {
     }
 }
 
+/// The patch's `DataModelInstances` (a patch without it: its root, whose
+/// children stand for the services) and its `CoreScripts`.
+fn parts(patch: &WeakDom) -> Result<(Ref, Option<Ref>), String> {
+    let root = named(patch, patch.root_ref(), "PatchRoot").ok_or("the patch has no PatchRoot")?;
+    Ok((named(patch, root, "DataModelInstances").unwrap_or(root), named(patch, root, "CoreScripts")))
+}
+
 /// Puts the patch in a client DataModel: `DataModelInstances` into the
 /// services they name (CoreGui gets its `RobloxGui` ScreenGui first, as the
 /// engine makes it), the `CoreScriptLocalization` tables under CoreGui, and
 /// `PatchRoot.CoreScripts` aside by name.
 pub fn install(doc: &mut Document, mut patch: Patch) -> Result<Installed, String> {
-    let patch_root = named(&patch.dom, patch.dom.root_ref(), "PatchRoot").ok_or("the patch has no PatchRoot")?;
-    // (A patch without DataModelInstances: its root's children stand for
-    // the services.)
-    let instances = named(&patch.dom, patch_root, "DataModelInstances").unwrap_or(patch_root);
+    let (instances, scripts) = parts(&patch.dom)?;
     let root = doc.dom.root_ref();
     let service = |doc: &mut Document, class: &str| {
         doc.find_child(root, class)
@@ -494,7 +536,7 @@ pub fn install(doc: &mut Document, mut patch: Patch) -> Result<Installed, String
         }
     }
     let mut installed = Installed::default();
-    if let Some(scripts) = named(&patch.dom, patch_root, "CoreScripts") {
+    if let Some(scripts) = scripts {
         let kids = patch.dom.get_by_ref(scripts).map(|i| i.children().to_vec()).unwrap_or_default();
         for k in kids {
             let Some(i) = patch.dom.get_by_ref(k) else { continue };
@@ -505,17 +547,19 @@ pub fn install(doc: &mut Document, mut patch: Patch) -> Result<Installed, String
             }
         }
     }
-    installed.modules = patch.bytecode.into_iter().filter(|(r, _)| doc.dom.get_by_ref(*r).is_some()).collect();
+    installed.modules = Arc::new(patch.bytecode.into_iter().filter(|(r, _)| doc.dom.get_by_ref(*r).is_some()).collect());
     for r in touched {
         doc.mark_tree(r);
     }
     Ok(installed)
 }
 
-/// Clones a cached [`Patch`] into `doc` without mutating the cached tree.
-fn install_cloned(doc: &mut Document, patch: &Patch) -> Result<Installed, String> {
-    let patch_root = named(&patch.dom, patch.dom.root_ref(), "PatchRoot").ok_or("the patch has no PatchRoot")?;
-    let instances = named(&patch.dom, patch_root, "DataModelInstances").unwrap_or(patch_root);
+/// [`install`] from the cached patch, which stays as it is. Every DataModel
+/// gets the patch's instances under the same refs, so they are copied without
+/// making new ones and all share one table of modules.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_copy(doc: &mut Document, cached: &CachedPatch) -> Result<Installed, String> {
+    let (instances, scripts) = parts(&cached.dom)?;
     let root = doc.dom.root_ref();
     let service = |doc: &mut Document, class: &str| {
         doc.find_child(root, class)
@@ -523,78 +567,40 @@ fn install_cloned(doc: &mut Document, patch: &Patch) -> Result<Installed, String
     };
     let core_gui = service(doc, "CoreGui");
     ensure_roblox_gui(doc, core_gui);
-    let mut installed = Installed {
-        modules: HashMap::with_capacity(patch.bytecode.len()),
-        scripts: HashMap::new(),
-    };
-    doc.dom.reserve(patch.dom.len());
+    doc.dom.reserve(cached.dom.len());
     let mut touched = vec![core_gui];
-    if let Some(inst_node) = patch.dom.get_by_ref(instances) {
-        for &top in inst_node.children() {
-            let Some(ti) = patch.dom.get_by_ref(top) else { continue };
-            if !crate::doc::is_service(&ti.name) {
-                return Err(format!("DataModelInstances.{} is not a service", ti.name));
-            }
-            let target = service(doc, &ti.name);
-            merge_cloned(&patch.dom, &patch.bytecode, top, doc, target, &mut installed.modules);
-            if ti.name != "CorePackages" {
-                touched.push(target);
-            }
+    let children = |r: Ref| cached.dom.get_by_ref(r).map(|i| i.children()).unwrap_or_default();
+    for &top in children(instances) {
+        let Some(ti) = cached.dom.get_by_ref(top) else { continue };
+        if !crate::doc::is_service(&ti.name) {
+            return Err(format!("DataModelInstances.{} is not a service", ti.name));
+        }
+        let target = service(doc, &ti.name);
+        merge_copy(&cached.dom, top, doc, target);
+        if ti.name != "CorePackages" {
+            touched.push(target);
         }
     }
-    if let Some(scripts) = named(&patch.dom, patch_root, "CoreScripts") {
-        if let Some(sn) = patch.dom.get_by_ref(scripts) {
-            for &k in sn.children() {
-                let Some(i) = patch.dom.get_by_ref(k) else { continue };
-                if i.class == "LocalizationTable" {
-                    clone_subtree(&patch.dom, &patch.bytecode, k, doc, core_gui, &mut installed.modules);
-                } else if let Some(b) = patch.bytecode.get(&k) {
-                    installed.scripts.insert(i.name.clone(), b.clone());
-                }
-            }
+    for &k in scripts.map(children).unwrap_or_default() {
+        if cached.dom.get_by_ref(k).is_some_and(|i| i.class == "LocalizationTable") {
+            doc.dom.copy_tree_from(&cached.dom, k, core_gui);
         }
     }
     for r in touched {
         doc.mark_tree(r);
     }
-    Ok(installed)
+    Ok(cached.installed.clone())
 }
 
-fn clone_subtree(
-    src_dom: &WeakDom,
-    src_bc: &HashMap<Ref, Bytecode>,
-    src: Ref,
-    doc: &mut Document,
-    dst_parent: Ref,
-    out_modules: &mut HashMap<Ref, Bytecode>,
-) {
-    let Some(i) = src_dom.get_by_ref(src) else { return };
-    let b = InstanceBuilder::new(i.class)
-        .with_name(i.name.as_str())
-        .with_prop_map(i.properties.clone());
-    let new_r = doc.dom.insert(dst_parent, b);
-    if let Some(bc) = src_bc.get(&src) {
-        out_modules.insert(new_r, bc.clone());
-    }
-    for &c in i.children() {
-        clone_subtree(src_dom, src_bc, c, doc, new_r, out_modules);
-    }
-}
-
-fn merge_cloned(
-    src_dom: &WeakDom,
-    src_bc: &HashMap<Ref, Bytecode>,
-    src: Ref,
-    doc: &mut Document,
-    dst: Ref,
-    out_modules: &mut HashMap<Ref, Bytecode>,
-) {
-    let Some(sn) = src_dom.get_by_ref(src) else { return };
+/// [`merge`] with copies of `src`'s children.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_copy(patch: &WeakDom, src: Ref, doc: &mut Document, dst: Ref) {
+    let Some(sn) = patch.get_by_ref(src) else { return };
     for &k in sn.children() {
-        let Some(i) = src_dom.get_by_ref(k) else { continue };
+        let Some(i) = patch.get_by_ref(k) else { continue };
         match (i.class.as_str(), named(&doc.dom, dst, &i.name)) {
-            ("Folder", Some(existing)) => merge_cloned(src_dom, src_bc, k, doc, existing, out_modules),
-            _ => clone_subtree(src_dom, src_bc, k, doc, dst, out_modules),
+            ("Folder", Some(existing)) => merge_copy(patch, k, doc, existing),
+            _ => doc.dom.copy_tree_from(patch, k, dst),
         }
     }
 }
@@ -719,9 +725,43 @@ mod tests {
         assert_eq!(scripts, vec![("CoreScripts/ExperienceChatMain", 4), ("StarterScript", 3)]);
     }
 
+    /// Installing copies the patch in memory, as decoding it anew would put
+    /// it, and what a client does to its own reaches no other's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_kept_patch_installs_like_a_new_one() {
+        let listed = |d: &Document| {
+            let mut all: Vec<String> = d.dom.descendants().map(|i| format!("{} {}", path_of(d, i.referent()), i.class)).collect();
+            all.sort();
+            all
+        };
+        let modules = |d: &Document, installed: &Installed| {
+            let mut all: Vec<(String, u8)> = installed.modules.iter().map(|(r, b)| (path_of(d, *r), b[2])).collect();
+            all.sort();
+            all
+        };
+        let mut new = Document::empty();
+        let from_new = install(&mut new, decode(&tiny_patch()).unwrap()).unwrap();
+        let path = std::env::temp_dir().join(format!("rustudio-kept-patch-{}.rbxm", std::process::id()));
+        std::fs::write(&path, tiny_patch()).unwrap();
+        let mut cache = None;
+        assert_eq!([(); 2].map(|_| fill_cache(&mut cache, &path).unwrap()), [false, true]);
+        let cached = cache.unwrap();
+        for _ in 0..2 {
+            let mut d = Document::empty();
+            let installed = install_copy(&mut d, &cached).unwrap();
+            assert_eq!(listed(&d), listed(&new));
+            assert_eq!(modules(&d, &installed), modules(&new, &from_new));
+            assert_eq!(installed.scripts.len(), from_new.scripts.len());
+            let cg = d.find_child(d.dom.root_ref(), "CoreGui").unwrap();
+            d.dom.destroy(cg);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn studio_patch_has_the_core_scripts() {
-        let Some(path) = patch_path() else { return }; // no Studio install on this machine
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         let patch = read(&path).unwrap();
         let mut d = Document::empty();
         let installed = install(&mut d, patch).unwrap();
@@ -785,7 +825,7 @@ mod tests {
 
     #[test]
     fn cached_install_reuses_decoded_patch() {
-        let Some(path) = patch_path() else { return };
+        let Some(path) = patch_path() else { return crate::test_files::skip("a Roblox Studio install") };
         let t0 = crate::time::Instant::now();
         let mut d1 = Document::empty();
         let (i1, hit1) = install_cached(&mut d1, &path).unwrap();

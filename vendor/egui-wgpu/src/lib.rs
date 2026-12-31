@@ -22,6 +22,8 @@ pub use wgpu;
 mod renderer;
 /// rustudio: textures made ahead of need (see the module).
 pub mod prewarm;
+/// rustudio: shared GPU mipmap generator (render-pass polyphase box filter).
+pub mod mipgen;
 
 mod setup;
 
@@ -230,6 +232,7 @@ impl RenderState {
                 power_preference,
                 native_adapter_selector: _native_adapter_selector,
                 device_descriptor,
+                android_device_probe: _,
             }) => {
                 let adapter = {
                     #[cfg(target_arch = "wasm32")]

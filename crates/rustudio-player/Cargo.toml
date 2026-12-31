@@ -15,9 +15,9 @@ egui = "0.36"
 rustudio-profiler-ui = { path = "../rustudio-profiler-ui" }
 egui-wgpu = "0.36"
 rbx_dom_weak = "4"
-glam = { version = "0.30", features = ["bytemuck"] }
+glam = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck = { version = "1", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 rustc-hash = "2"
@@ -27,18 +27,26 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 pollster = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 rmp-serde = "1"
+# play_wire: large frames (a join snapshot of a big place) go compressed.
+zstd = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }
 rcgen = "0.13"
 rand = "0.8"
-mlua = { version = "0.12", features = ["luau"] }
 libc = "0.2"
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 gilrs = "0.11"
+# Effect folders (src/reshade.rs).
+notify = "8"
+log = "0.4"
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+mlua = { version = "0.12", features = ["luau"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }

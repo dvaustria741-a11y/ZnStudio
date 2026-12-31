@@ -66,6 +66,9 @@ pub struct MenuConfig {
     /// Is this a menu bar?
     bar: bool,
 
+    /// Identifier of the enclosing [`MenuBar`] for sibling hover-switching.
+    bar_id: Option<Id>,
+
     /// If the user clicks, should we close the menu?
     pub close_behavior: PopupCloseBehavior,
 
@@ -80,6 +83,7 @@ impl Default for MenuConfig {
         Self {
             close_behavior: PopupCloseBehavior::default(),
             bar: false,
+            bar_id: None,
             style: menu_style.into(),
         }
     }
@@ -256,7 +260,17 @@ impl MenuBar {
     #[inline]
     pub fn ui<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         let Self { mut config, style } = self;
+        let bar_id = ui.id().with("menu_bar");
+        let open_key = bar_id.with("open_popup");
+        // Drop stale open-menu tracking if the previously active menu closed.
+        let prev_open = ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten());
+        if let Some(prev_id) = prev_open
+            && !Popup::is_id_open(ui.ctx(), prev_id)
+        {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, None));
+        }
         config.bar = true;
+        config.bar_id = Some(bar_id);
         // TODO(lucasmerlin): It'd be nice if we had a ui.horizontal_builder or something
         // So we don't need the nested scope here
         ui.horizontal(|ui| {
@@ -321,7 +335,32 @@ impl<'a> MenuButton<'a> {
     ) -> (Response, Option<InnerResponse<R>>) {
         let response = self.button.ui(ui);
         let mut config = self.config.unwrap_or_else(|| MenuConfig::find(ui));
+        let in_menu_bar = config.bar;
+        let bar_id = config.bar_id;
         config.bar = false;
+        config.bar_id = None;
+
+        // rustudio: Standard desktop menu bar behavior — while any dropdown in
+        // this MenuBar is open, hovering another MenuButton in the same bar
+        // immediately switches to open it (disabled for touch input).
+        let popup_id = Popup::default_response_id(&response);
+        if in_menu_bar
+            && !response.clicked()
+            && response.hovered()
+            && !ui.input(|i| i.any_touches())
+            && let Some(bar_id) = bar_id
+        {
+            let open_key = bar_id.with("open_popup");
+            if let Some(active_id) = ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten())
+                && active_id != popup_id
+                && Popup::is_id_open(ui.ctx(), active_id)
+            {
+                Popup::open_id(ui.ctx(), popup_id);
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, Some(popup_id)));
+                ui.ctx().request_repaint();
+            }
+        }
+
         let inner = Popup::menu(&response)
             .close_behavior(config.close_behavior)
             .style(config.style.clone())
@@ -329,6 +368,17 @@ impl<'a> MenuButton<'a> {
                 UiStackInfo::new(UiKind::Menu).with_tag_value(MenuConfig::MENU_CONFIG_TAG, config),
             )
             .show(content);
+
+        if in_menu_bar
+            && let Some(bar_id) = bar_id
+        {
+            let open_key = bar_id.with("open_popup");
+            if Popup::is_id_open(ui.ctx(), popup_id) {
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, Some(popup_id)));
+            } else if ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten()) == Some(popup_id) {
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, None));
+            }
+        }
         (response, inner)
     }
 }

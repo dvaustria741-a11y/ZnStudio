@@ -38,6 +38,7 @@ pub enum SavedTab {
     Output,
     Drafts,
     Bytecode,
+    ReShade,
     AvatarSettings,
     TerrainEditor,
     AnimationEditor,
@@ -45,6 +46,7 @@ pub enum SavedTab {
     AssetManager,
     FileSync,
     Assistant,
+    Generator,
     Profiler,
     /// A dockable programmable addon panel keyed by `"{addon_id}:{panel_id}"`.
     Addon(String),
@@ -59,12 +61,14 @@ impl SavedTab {
             Tab::Output => SavedTab::Output,
             Tab::Drafts => SavedTab::Drafts,
             Tab::Bytecode => SavedTab::Bytecode,
+            Tab::ReShade => SavedTab::ReShade,
             Tab::AvatarSettings => SavedTab::AvatarSettings,
             Tab::TerrainEditor => SavedTab::TerrainEditor,
             Tab::Toolbox => SavedTab::Toolbox,
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
             Tab::Assistant => SavedTab::Assistant,
+            Tab::Generator => SavedTab::Generator,
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
             // (the Controller Emulator starts closed: the controller is off;
@@ -83,6 +87,7 @@ impl SavedTab {
             SavedTab::Output => Tab::Output,
             SavedTab::Drafts => Tab::Drafts,
             SavedTab::Bytecode => Tab::Bytecode,
+            SavedTab::ReShade => Tab::ReShade,
             SavedTab::AvatarSettings => Tab::AvatarSettings,
             SavedTab::TerrainEditor => Tab::TerrainEditor,
             SavedTab::AnimationEditor => return None,
@@ -90,6 +95,7 @@ impl SavedTab {
             SavedTab::AssetManager => Tab::AssetManager,
             SavedTab::FileSync => Tab::FileSync,
             SavedTab::Assistant => Tab::Assistant,
+            SavedTab::Generator => Tab::Generator,
             SavedTab::Profiler => Tab::Profiler,
             SavedTab::Addon(id) => Tab::Addon(crate::addons::intern_panel_id(id)),
         })
@@ -131,6 +137,9 @@ pub struct Layout {
     pub popped: Vec<SavedPopped>,
     /// Where each panel sat last in the main window.
     pub homes: HashMap<String, Home>,
+    /// Shared dock edge fractions; older layouts may contain individual panel keys.
+    #[serde(default)]
+    pub panel_sizes: HashMap<String, crate::panels::PanelSize>,
     pub zoom: Option<f32>,
     #[serde(default)]
     pub mobile_zoom: Option<f32>,
@@ -173,6 +182,9 @@ pub struct Layout {
     /// The dragger settings menu (Geometric ▾) and Align Dragged Objects.
     #[serde(default)]
     pub dragger: Option<DraggerSettings>,
+    /// Imported Roblox Studio custom ribbon tool tabs.
+    #[serde(default)]
+    pub custom_ribbon_tabs: Vec<crate::studio_import::CustomRibbonTab>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -224,6 +236,18 @@ impl Harness {
             && self.run.shots.is_empty()
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
     }
+
+    /// `--playtest-only` with a person playing (no scripted input, shots or
+    /// timed end): Play starts and is set up as in a plain run, with the
+    /// user's settings. It is not `plain`: layout, recent files, autosave,
+    /// plugins and addons stay off.
+    pub fn person_playtest(&self) -> bool {
+        self.run.playtest_only
+            && self.keeps_game_settings()
+            && self.run.result.is_none()
+            && !self.run.fail_on_error
+            && self.run.end_after.is_none()
+    }
 }
 
 /// Whether this run keeps its layout (see the module doc).
@@ -258,7 +282,7 @@ fn finite(v: f32) -> Option<f32> {
 }
 
 impl Layout {
-    /// The saved dock, if it still has the 3D view (else the default is used).
+    /// The saved dock, if it still has the 3D view (else the default is ).
     pub fn dock(&self) -> Option<DockState<Tab>> {
         let d = self.dock.as_ref()?;
         let dock = d.filter_map_tabs(|t| t.to_tab());
@@ -268,7 +292,11 @@ impl Layout {
     /// The saved panel windows and homes. Tabs also in `main` (or in an
     /// earlier window) are dropped, and windows left empty.
     pub fn panels(&self, main: &DockState<Tab>) -> Panels {
-        let mut out = Panels { popped: Vec::new(), homes: self.homes.clone() };
+        let mut out = Panels {
+            popped: Vec::new(),
+            homes: self.homes.clone(),
+            sizes: self.panel_sizes.clone(),
+        };
         for w in &self.popped {
             let mut dock = w.dock.filter_map_tabs(|t| t.to_tab());
             dock.retain_tabs(|t| *t != Tab::Viewport && main.find_tab(t).is_none() && out.locate(main, t).is_none());
@@ -353,6 +381,9 @@ impl Layout {
             ed.use_bounding_boxes = d.use_bounding_boxes;
             ed.part_snap = d.part_snap;
             ed.align_dragged = d.align_dragged;
+        }
+        if !self.custom_ribbon_tabs.is_empty() {
+            ed.ui.custom_tabs = self.custom_ribbon_tabs.clone();
         }
     }
 
@@ -497,6 +528,7 @@ impl Saver {
             dock: Some(saved_dock(dock)),
             popped: saved_popped(panels),
             homes: panels.homes.clone(),
+            panel_sizes: panels.sizes.clone(),
             zoom: Some(ed.ui.desktop_zoom),
             mobile_zoom: Some(ed.ui.mobile_zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
@@ -532,6 +564,7 @@ impl Saver {
                 part_snap: ed.part_snap,
                 align_dragged: ed.align_dragged,
             }),
+            custom_ribbon_tabs: ed.ui.custom_tabs.clone(),
         };
         serde_json::to_string_pretty(&layout).unwrap_or_default()
     }
@@ -604,6 +637,7 @@ mod tests {
             dock: Some(saved_dock(&dock)),
             popped: saved_popped(&panels),
             homes: panels.homes.clone(),
+            panel_sizes: panels.sizes.clone(),
             ..Default::default()
         };
         let text = serde_json::to_string_pretty(&layout).unwrap();
@@ -788,5 +822,38 @@ mod tests {
         let restored_layout: Layout = serde_json::from_str(&layout_json).unwrap();
         let restored_dock = restored_layout.dock().expect("restored dock");
         assert!(restored_dock.find_tab(&addon_tab).is_some());
+    }
+
+    #[test]
+    fn panel_sizes_round_trip_and_old_layouts_default_empty() {
+        let old: Layout = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        assert!(old.panel_sizes.is_empty());
+
+        let dock = default_dock();
+        let mut panels = Panels::default();
+        panels.set_size(crate::panels::Spot::Right, 0.48);
+        panels.set_size(crate::panels::Spot::Bottom, 0.32);
+
+        let layout = Layout {
+            version: VERSION,
+            dock: Some(saved_dock(&dock)),
+            panel_sizes: panels.sizes.clone(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string_pretty(&layout).unwrap();
+        let back: Layout = serde_json::from_str(&json).unwrap();
+        let restored = back.panels(&dock);
+        assert_eq!(
+            restored.saved_size(Tab::AssetManager, crate::panels::Spot::Right),
+            Some(0.48)
+        );
+        assert_eq!(
+            restored.saved_size(Tab::Properties, crate::panels::Spot::Right),
+            Some(0.48)
+        );
+        assert_eq!(
+            restored.saved_size(Tab::Output, crate::panels::Spot::Bottom),
+            Some(0.32)
+        );
     }
 }

@@ -138,7 +138,7 @@ impl Gui {
     /// Once a frame, before walking: the frame time and the scripts'
     /// Emit / Clear calls.
     pub(super) fn fx_frame(&mut self, doc: &Document) {
-        let now = rustudio_core::time::Instant::now();
+        let now = rustudio_core::sim_clock::now();
         let dt = self
             .p2d_clock
             .map(|t| now.duration_since(t).as_secs_f32().min(0.1))
@@ -176,6 +176,147 @@ fn rounded_n_radii(rect: Rect, radii: [f32; 4], n: usize) -> Vec<Pos2> {
         }
     }
     pts
+}
+
+const SHADOW_LUT_SIZE: usize = 256;
+const SHADOW_CORNER_SEGS: usize = 12;
+
+/// Rational approximation of `erf(x)` (Abramowitz & Stegun 7.1.26, max error < 1.5e-7).
+pub(super) fn erff(x: f32) -> f32 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Standard normal CDF `Phi(z) = 0.5 * (1 + erf(z / sqrt(2)))`.
+fn gaussian_cdf(z: f32) -> f32 {
+    0.5 * (1.0 + erff(z * std::f32::consts::FRAC_1_SQRT_2))
+}
+
+/// Builds the 256×1 premultiplied RGBA8 1D Gaussian CDF lookup image over
+/// `[-3σ, +3σ]`, normalized so texel `0` is `0` and texel `255` is `255`.
+pub(super) fn build_shadow_lut_image() -> egui::ColorImage {
+    let phi_min = gaussian_cdf(-3.0);
+    let phi_max = gaussian_cdf(3.0);
+    let inv_span = 1.0 / (phi_max - phi_min);
+    let mut pixels = Vec::with_capacity(SHADOW_LUT_SIZE);
+    for i in 0..SHADOW_LUT_SIZE {
+        let u = i as f32 / (SHADOW_LUT_SIZE - 1) as f32;
+        let p = ((gaussian_cdf(6.0 * (u - 0.5)) - phi_min) * inv_span).clamp(0.0, 1.0);
+        let v = (p * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixels.push(Color32::from_rgba_premultiplied(v, v, v, v));
+    }
+    egui::ColorImage::new([SHADOW_LUT_SIZE, 1], pixels)
+}
+
+/// Maps logical shadow fade `u ∈ [0, 1]` to exact texel-center UV in the 256×1 LUT.
+pub(super) fn shadow_lut_uv(u: f32) -> Pos2 {
+    let u = u.clamp(0.0, 1.0);
+    Pos2::new(
+        (0.5 + u * (SHADOW_LUT_SIZE - 1) as f32) / SHADOW_LUT_SIZE as f32,
+        0.5,
+    )
+}
+
+/// The Gaussian blur (standard deviation, points) of a Mode Text `UIShadow`
+/// whose BlurRadius is `blur` points; 0 when it is too small to show. In steps
+/// (a quarter px, then an eighth of its power of two) so that an animated
+/// BlurRadius reuses blurred glyphs.
+pub(super) fn text_shadow_sigma(blur: f32, ppp: f32) -> f32 {
+    use rustudio_core::mech;
+    let px = (blur * mech::GUI_TEXT_SHADOW_SIGMA * ppp).min(mech::GUI_TEXT_SHADOW_MAX_SIGMA);
+    if !(px >= 0.25) {
+        return 0.0;
+    }
+    let step = (px.log2().floor().exp2() / 8.0).max(0.25);
+    (px / step).round() * step / ppp
+}
+
+/// Finite-box 2D Gaussian peak attenuation when `BlurRadius` is large relative
+/// to the caster dimensions (`σ = 0.5 * blur`). Returns `1.0` for small blurs
+/// and smoothly decays toward `0` as `blur` grows past the frame size.
+pub(super) fn shadow_attenuation(w: f32, h: f32, blur: f32) -> f32 {
+    if blur <= 0.0 || !blur.is_finite() {
+        return 1.0;
+    }
+    let s2 = std::f32::consts::SQRT_2;
+    let wx = erff(w * s2 / blur) * erff(w / (blur * s2));
+    let wy = erff(h * s2 / blur) * erff(h / (blur * s2));
+    (wx * wy).max(0.0).sqrt().clamp(0.0, 1.0)
+}
+
+/// Appends the tessellated blur band connecting `inner_pts` (`uv_inner`) to
+/// `outer_pts` (`uv_outer`), skipping degenerate zero-area triangles when the
+/// inner outline collapses onto a center point or medial segment.
+fn append_shadow_band(
+    mesh: &mut Mesh,
+    inner_pts: &[Pos2],
+    outer_pts: &[Pos2],
+    uv_inner: Pos2,
+    uv_outer: Pos2,
+    col: Color32,
+) {
+    let n = inner_pts.len().min(outer_pts.len());
+    if n < 3 {
+        return;
+    }
+    let v_in = mesh.vertices.len() as u32;
+    for &p in &inner_pts[..n] {
+        mesh.vertices.push(Vertex { pos: p, uv: uv_inner, color: col });
+    }
+    let v_out = mesh.vertices.len() as u32;
+    for &p in &outer_pts[..n] {
+        mesh.vertices.push(Vertex { pos: p, uv: uv_outer, color: col });
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let iu = i as u32;
+        let ju = j as u32;
+        if (outer_pts[j] - outer_pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[v_in + iu, v_out + iu, v_out + ju]);
+        }
+        if (inner_pts[j] - inner_pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[v_in + iu, v_out + ju, v_in + ju]);
+        }
+    }
+}
+
+/// Appends a convex fan fill of `pts` around `center` at uniform `uv` and `col`.
+fn append_uniform_fan(mesh: &mut Mesh, center: Pos2, pts: &[Pos2], uv: Pos2, col: Color32) {
+    let n = pts.len();
+    if n < 3 {
+        return;
+    }
+    let vc = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex { pos: center, uv, color: col });
+    let v0 = vc + 1;
+    for &p in pts {
+        mesh.vertices.push(Vertex { pos: p, uv, color: col });
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if (pts[j] - pts[i]).length_sq() > 1e-10 {
+            mesh.indices.extend_from_slice(&[vc, v0 + i as u32, v0 + j as u32]);
+        }
+    }
+}
+
+/// Builds a solid axis-aligned quad covering `rect` with explicit `tex`, `uv`, and `col`.
+fn uniform_rect_mesh(rect: Rect, tex: egui::TextureId, uv: Pos2, col: Color32) -> Mesh {
+    let mut m = Mesh::with_texture(tex);
+    m.vertices.extend_from_slice(&[
+        Vertex { pos: rect.left_top(), uv, color: col },
+        Vertex { pos: rect.right_top(), uv, color: col },
+        Vertex { pos: rect.right_bottom(), uv, color: col },
+        Vertex { pos: rect.left_bottom(), uv, color: col },
+    ]);
+    m.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    m
 }
 
 /// CSS/Roblox cubic corner smoothing when growing/shrinking a shadow corner by `spread`.
@@ -302,12 +443,17 @@ impl Walk<'_, '_> {
     /// children).
     pub(super) fn particles(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let emitters: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "ParticleEmitter2D"))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut emitters: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "ParticleEmitter2D") {
+                emitters.push(c);
+            }
+        }
         // (particles move every frame)
-        if !emitters.is_empty() { self.gui.no_cache = Some("particles2d"); }
+        if !emitters.is_empty() {
+            self.gui.no_cache = Some("particles2d");
+        }
         for em in emitters {
             self.emitter(em, rect, me);
         }
@@ -469,30 +615,56 @@ impl Walk<'_, '_> {
         }
     }
 
+    /// Lazily creates and returns the shared 256×1 Gaussian CDF LUT texture for `UIShadow`.
+    fn shadow_lut_tex(&mut self) -> egui::TextureId {
+        if let Some((handle, _)) = &self.gui.shadow_lut {
+            return handle.id();
+        }
+        let img = build_shadow_lut_image();
+        let cpu_img = Arc::new(img.clone());
+        let handle = self.ctx.load_texture(
+            "ui-shadow-gaussian-lut",
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.gui.shadow_lut = Some((handle, cpu_img));
+        id
+    }
+
     /// Outer drop shadows (`UIShadow`, Enabled, Mode Shape, Inset false), drawn
-    /// behind the host's background in ZIndex order. Supports per-corner radii,
-    /// `Offset`, `Spread`, `BlurRadius` (clamped 0..=1000), `ShowBehindParent`
-    /// knockout (with Offset), and child `UIGradient`.
+    /// behind the host's background in ZIndex order. Uses two concentric
+    /// rounded-rectangle outlines at `±1.5 * BlurRadius` (`±3σ`, `σ = 0.5 * BlurRadius`)
+    /// sampling a 1D Gaussian CDF lookup texture, with per-corner radii, `Offset`,
+    /// `Spread`, `ShowBehindParent` knockout, and child `UIGradient`.
     pub(super) fn shadow(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && !boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && !boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
-        let parent_hole = rounded_n_radii(rect, corner, 6);
+        let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
+        let mut parent_hole: Option<Vec<Pos2>> = None;
         for sh in shadows {
-            let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-            if a <= 0.0 {
+            let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+            if a_prop <= 0.0 {
                 continue;
             }
             let c = color(d, sh, "Color", [0.0, 0.0, 0.0]);
@@ -503,103 +675,107 @@ impl Walk<'_, '_> {
             let offset = egui::vec2(o[0] * rect.width() + o[1] * me.scale, o[2] * rect.height() + o[3] * me.scale);
             let sp = udim2(d, sh, "Spread");
             let spread = egui::vec2(sp[0] * rect.width() + sp[1] * me.scale, sp[2] * rect.height() + sp[3] * me.scale);
-            let base = rect.translate(offset).expand2(spread);
+            // Spread is total width/height growth, so each side expands by 0.5 * spread.
+            let half_spread = spread * 0.5;
+            let base = rect.translate(offset).expand2(half_spread);
             if base.width() <= 0.0 || base.height() <= 0.0 {
                 continue;
             }
+            let outset = 1.5 * blur;
+            let outer_rect = base.expand(outset);
+            if me.aff.is_id() && !outer_rect.intersects(me.clip) {
+                self.note_cull(outer_rect);
+                continue;
+            }
+            let a_eff = a_prop * shadow_attenuation(base.width(), base.height(), blur);
+            if a_eff <= 0.0 {
+                continue;
+            }
             let show_behind = boolp(d, sh, "ShowBehindParent", true);
-            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, base));
-            let spread_min = spread.x.min(spread.y);
-            let base_radii = corner.map(|r| shadow_corner_radius(r, spread_min));
-            let half = blur * 0.5;
-            let fade = |e: f32| -> f32 {
-                if half <= 0.0 {
-                    return if e <= 0.0 { 1.0 } else { 0.0 };
+            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, outer_rect));
+            let half_spread_min = half_spread.x.min(half_spread.y);
+            let base_max_r = 0.5 * base.width().min(base.height());
+            let base_radii = host_corner.map(|r| shadow_corner_radius(r, half_spread_min).clamp(0.0, base_max_r));
+            let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
+
+            let mut mesh = if blur <= 0.0 {
+                let pts = rounded_n_radii(base, base_radii, SHADOW_CORNER_SEGS);
+                let mut m = Mesh::default();
+                append_uniform_fan(&mut m, base.center(), &pts, egui::epaint::WHITE_UV, base_col);
+                m
+            } else {
+                let lut_tex = self.shadow_lut_tex();
+                let mut m = Mesh::with_texture(lut_tex);
+                let min_half = 0.5 * base.width().min(base.height());
+                let inset_actual = outset.min(min_half);
+                let outer_radii = base_radii.map(|rad| (rad + outset).max(0.0));
+                let inner_rect = collapse_inverted(base.shrink(inset_actual));
+                let inner_radii = base_radii.map(|rad| (rad - inset_actual).max(0.0));
+                let outer_pts = rounded_n_radii(outer_rect, outer_radii, SHADOW_CORNER_SEGS);
+                let inner_pts = rounded_n_radii(inner_rect, inner_radii, SHADOW_CORNER_SEGS);
+                let u_inner = (0.5 + inset_actual / (3.0 * blur)).clamp(0.0, 1.0);
+                let uv_inner = shadow_lut_uv(u_inner);
+                let uv_outer = shadow_lut_uv(0.0);
+                if inner_rect.width() > 1e-4 && inner_rect.height() > 1e-4 {
+                    append_uniform_fan(&mut m, inner_rect.center(), &inner_pts, uv_inner, base_col);
                 }
-                let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
+                append_shadow_band(&mut m, &inner_pts, &outer_pts, uv_inner, uv_outer, base_col);
+                m
             };
-            let start = -half;
-            let end = half;
-            let ring = |e: f32| {
-                let r = base.expand(e);
-                let rr = base_radii.map(|rad| (rad + e).max(0.0));
-                rounded_n_radii(r, rr, 6)
-            };
-            let paint_ring = |_p: Pos2, e: f32| -> Color32 {
-                let fa = fade(e);
-                if grad.is_some() {
-                    let av = (fa * 255.0).round().clamp(0.0, 255.0) as u8;
-                    Color32::from_rgba_premultiplied(av, av, av, av)
-                } else {
-                    rgba(ct, a * fa)
-                }
-            };
-            let mut mesh = Mesh::default();
-            let inner_rect = base.expand(start);
-            if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-                mesh.append(fill_mesh(&ring(start), &|p| paint_ring(p, start)));
-            }
-            if end > start {
-                let steps = 8;
-                let polys: Vec<(Vec<Pos2>, f32)> = (0..=steps)
-                    .map(|k| {
-                        let e = start + (end - start) * k as f32 / steps as f32;
-                        (ring(e), e)
-                    })
-                    .collect();
-                let n = polys[0].0.len() as u32;
-                let v0 = mesh.vertices.len() as u32;
-                for (pts, e) in &polys {
-                    for p in pts {
-                        mesh.vertices.push(Vertex { pos: *p, uv: egui::epaint::WHITE_UV, color: paint_ring(*p, *e) });
-                    }
-                }
-                for k in 0..steps as u32 {
-                    let (ia, ib) = (v0 + k * n, v0 + (k + 1) * n);
-                    for i in 0..n {
-                        let j = (i + 1) % n;
-                        mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
-                    }
-                }
-            }
+
             if !show_behind {
-                mesh = subtract_convex_from_mesh(mesh, &parent_hole);
+                let hole = parent_hole.get_or_insert_with(|| rounded_n_radii(rect, host_corner, SHADOW_CORNER_SEGS));
+                mesh = subtract_convex_from_mesh(mesh, hole);
             }
             if let Some(gr) = &grad {
                 let col_fn = |p: Pos2| {
                     let (gc, gt) = gr.at(p);
-                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
+                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a_eff * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
             }
-            if !mesh.vertices.is_empty() {
+            if !mesh.indices.is_empty() {
                 self.push_item(Shape::Mesh(mesh.into()), me);
             }
         }
     }
 
     /// Inner shadows (`UIShadow`, Enabled, Mode Shape, Inset true), drawn inside
-    /// the host's rounded rectangle over its background/content.
+    /// the host's rounded rectangle over its background/content. Mirrors the outer
+    /// `±1.5 * BlurRadius` Gaussian CDF band (`u_inset = 1 - u_outer`) and clips to
+    /// the host rounded rectangle so large blurs stay circular at the center with
+    /// no diagonal creases.
     pub(super) fn shadow_inset(&mut self, host: Ref, rect: Rect, corner: [f32; 4], me: &Down) {
         let d = self.input.doc;
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        if me.aff.is_id() && !rect.intersects(me.clip) {
+            self.note_cull(rect);
+            return;
+        }
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
+        let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         for sh in shadows {
-            let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
-            if a <= 0.0 {
+            let a_prop = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
+            if a_prop <= 0.0 {
                 continue;
             }
             let c = color(d, sh, "Color", [0.0, 0.0, 0.0]);
@@ -611,81 +787,75 @@ impl Walk<'_, '_> {
             let sp = udim2(d, sh, "Spread");
             let spread = egui::vec2(sp[0] * rect.width() + sp[1] * me.scale, sp[2] * rect.height() + sp[3] * me.scale);
             let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, rect));
-            let hole_rect = rect.translate(offset).shrink2(spread);
-            let spread_max = spread.x.max(spread.y);
-            let hole_radii = corner.map(|r| shadow_corner_radius(r, -spread_max));
-            let half = blur * 0.5;
-            let solid_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a) };
-            let mut mesh = Mesh::default();
-            if hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0 {
-                mesh.append(fill_rounded_aa_mesh_radii(rect, corner, 0.0, None, egui::TextureId::default(), &|_| solid_col, false));
+            // Spread is total width/height shrinkage on inset shadows (0.5 * spread per side).
+            let half_spread = spread * 0.5;
+            let hole_rect = rect.translate(offset).shrink2(half_spread);
+            let half_spread_max = half_spread.x.max(half_spread.y);
+            let hole_max_r = 0.5 * hole_rect.width().min(hole_rect.height()).max(0.0);
+            let hole_radii = host_corner.map(|r| shadow_corner_radius(r, -half_spread_max).clamp(0.0, hole_max_r));
+            let collapsed_hole = hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0;
+            let a_eff = if collapsed_hole {
+                a_prop
             } else {
-                // Full shadow outside `hole_rect.expand(half)`, clipped to `rect`.
-                let outer_hole_r = hole_rect.expand(half);
-                let outer_hole_rad = hole_radii.map(|rad| (rad + half).max(0.0));
-                let outer_hole_pts = rounded_n_radii(outer_hole_r, outer_hole_rad, 6);
-                let base_quad = fill_mesh(
-                    &[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()],
-                    &|_| solid_col,
-                );
-                mesh.append(subtract_convex_from_mesh(base_quad, &outer_hole_pts));
-                // Smooth transition rings from `e = +half` (full shadow) inward to `e = -half` (0).
-                if half > 0.0 {
-                    let steps = 8;
-                    let fade_in = |e: f32| -> f32 {
-                        let t = ((e + half) / (2.0 * half)).clamp(0.0, 1.0);
-                        t * t * (3.0 - 2.0 * t)
-                    };
-                    let ring = |e: f32| {
-                        let r = collapse_inverted(hole_rect.expand(e));
-                        let rr = hole_radii.map(|rad| (rad + e).max(0.0));
-                        rounded_n_radii(r, rr, 6)
-                    };
-                    let polys: Vec<(Vec<Pos2>, Color32)> = (0..=steps)
-                        .map(|k| {
-                            let e = -half + (2.0 * half) * k as f32 / steps as f32;
-                            let fa = fade_in(e);
-                            let col = if grad.is_some() {
-                                let av = (fa * 255.0).round().clamp(0.0, 255.0) as u8;
-                                Color32::from_rgba_premultiplied(av, av, av, av)
-                            } else {
-                                rgba(ct, a * fa)
-                            };
-                            (ring(e), col)
-                        })
-                        .collect();
-                    let n = polys[0].0.len() as u32;
-                    let v0 = mesh.vertices.len() as u32;
-                    for (pts, col) in &polys {
-                        for p in pts {
-                            mesh.vertices.push(Vertex { pos: *p, uv: egui::epaint::WHITE_UV, color: *col });
-                        }
-                    }
-                    for k in 0..steps as u32 {
-                        let (ia, ib) = (v0 + k * n, v0 + (k + 1) * n);
-                        for i in 0..n {
-                            let j = (i + 1) % n;
-                            mesh.indices.extend_from_slice(&[ia + i, ib + i, ib + j, ia + i, ib + j, ia + j]);
-                        }
-                    }
-                }
-                mesh = clip_mesh_rounded(mesh, rect, corner);
+                a_prop * shadow_attenuation(hole_rect.width(), hole_rect.height(), blur)
+            };
+            if a_eff <= 0.0 {
+                continue;
             }
+            let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a_eff) };
+
+            let mut mesh = if collapsed_hole {
+                fill_rounded_aa_mesh_radii(rect, host_corner, 0.0, None, egui::TextureId::default(), &|_| base_col, false)
+            } else if blur <= 0.0 {
+                let hole_pts = rounded_n_radii(hole_rect, hole_radii, SHADOW_CORNER_SEGS);
+                let base_quad = uniform_rect_mesh(rect, egui::TextureId::default(), egui::epaint::WHITE_UV, base_col);
+                let m = subtract_convex_from_mesh(base_quad, &hole_pts);
+                clip_mesh_rounded(m, rect, host_corner)
+            } else {
+                let lut_tex = self.shadow_lut_tex();
+                let mut m = Mesh::with_texture(lut_tex);
+                let outset = 1.5 * blur;
+                let min_half = 0.5 * hole_rect.width().min(hole_rect.height());
+                let inset_actual = outset.min(min_half);
+                let outer_rect = hole_rect.expand(outset);
+                let outer_radii = hole_radii.map(|rad| (rad + outset).max(0.0));
+                let inner_rect = collapse_inverted(hole_rect.shrink(inset_actual));
+                let inner_radii = hole_radii.map(|rad| (rad - inset_actual).max(0.0));
+                let outer_pts = rounded_n_radii(outer_rect, outer_radii, SHADOW_CORNER_SEGS);
+                let inner_pts = rounded_n_radii(inner_rect, inner_radii, SHADOW_CORNER_SEGS);
+                let u_inner = (0.5 - inset_actual / (3.0 * blur)).clamp(0.0, 1.0);
+                let uv_inner = shadow_lut_uv(u_inner);
+                let uv_outer = shadow_lut_uv(1.0);
+
+                // Solid shadow outside `outer_pts` (visible when `Offset`/`Spread` shifts `hole_rect`).
+                let base_quad = uniform_rect_mesh(rect, lut_tex, uv_outer, base_col);
+                let ext = subtract_convex_from_mesh(base_quad, &outer_pts);
+                if !ext.indices.is_empty() {
+                    m.append(ext);
+                }
+                append_shadow_band(&mut m, &inner_pts, &outer_pts, uv_inner, uv_outer, base_col);
+                clip_mesh_rounded(m, rect, host_corner)
+            };
+
             if let Some(gr) = &grad {
                 let col_fn = |p: Pos2| {
                     let (gc, gt) = gr.at(p);
-                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
+                    rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a_eff * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
             }
-            if !mesh.vertices.is_empty() {
+            if !mesh.indices.is_empty() {
                 self.push_item(Shape::Mesh(mesh.into()), me);
             }
         }
     }
 
     /// Text drop shadows (`UIShadow`, Enabled, Mode Text == 1), drawn under the
-    /// text fill in ZIndex order.
+    /// text fill in ZIndex order: the text laid out again with blurred glyphs
+    /// (epaint `TextFormat::blur`), kept in the glyph atlas, so a shadow costs
+    /// one more quad per glyph. Each glyph is blurred on its own: where the
+    /// blurs of neighbours overlap they cover each other instead of adding
+    /// up, a little lighter than the whole text blurred at once.
     pub(super) fn text_shadows(
         &mut self,
         host: Ref,
@@ -693,18 +863,25 @@ impl Walk<'_, '_> {
         pos: Pos2,
         galley: &Arc<egui::Galley>,
         me: &Down,
+        text_alpha: f32,
     ) {
         let d = self.input.doc;
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true))
-            .filter(|c| enum_u32(d.prop(*c, "Mode")).unwrap_or(0) == 1)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 1
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", 0.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = box_rect.width().min(box_rect.height());
         for sh in shadows {
             let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
@@ -720,43 +897,37 @@ impl Walk<'_, '_> {
                 o[0] * box_rect.width() + o[1] * me.scale,
                 o[2] * box_rect.height() + o[3] * me.scale,
             );
-            let grad = child_of_class(d, sh, "UIGradient").map(|g| GradLut::new(d, g, box_rect));
+            let grad = child_of_class(d, sh, "UIGradient").map(|g| Grad::new(d, g, box_rect));
             let base_pos = pos + offset;
-            if blur <= 0.5 {
-                let sc = rgba(ct, a);
-                let g = match &grad {
-                    Some(gl) => recolor_galley(galley, base_pos, None, |p, orig| {
-                        let oa = orig.a() as f32 / 255.0;
-                        gl.tint(p, rgba(ct, a * oa))
-                    }),
-                    None => recolor_galley(galley, base_pos, None, |_, orig| {
-                        rgba(ct, a * (orig.a() as f32 / 255.0))
-                    }),
-                };
-                self.push_item(Shape::Text(egui::epaint::TextShape::new(base_pos, g, sc)), me);
-            } else {
-                // Soft multi-tap blur disc matching Gaussian spread of BlurRadius.
-                let r = (blur * 0.45).min(24.0);
-                let taps = if r > 4.0 { 12usize } else { 6usize };
-                let tap_a = (a / (taps as f32 * 0.45).max(1.0)).min(a);
-                for k in 0..taps {
-                    let frac = (k as f32 + 0.5) / taps as f32;
-                    let ang = k as f32 * 2.399_963;
-                    let dp = egui::vec2(ang.cos(), ang.sin()) * r * frac.sqrt();
-                    let at = base_pos + dp;
-                    let sc = rgba(ct, tap_a);
-                    let g = match &grad {
-                        Some(gl) => recolor_galley(galley, at, None, |p, orig| {
-                            let oa = orig.a() as f32 / 255.0;
-                            gl.tint(p, rgba(ct, tap_a * oa))
-                        }),
-                        None => recolor_galley(galley, at, None, |_, orig| {
-                            rgba(ct, tap_a * (orig.a() as f32 / 255.0))
-                        }),
-                    };
-                    self.push_item(Shape::Text(egui::epaint::TextShape::new(at, g, sc)), me);
+            let sigma = text_shadow_sigma(blur, self.ctx.pixels_per_point());
+            let shade = rgba(ct, a * text_alpha);
+            // (rich text: what each run's own transparency leaves)
+            let run_shade = |orig: Color32| rgba(ct, a * (orig.a() as f32 / 255.0) * text_alpha);
+            let (glyphs, whole) = if sigma > 0.0 {
+                let mut job = (*galley.job).clone();
+                for sec in &mut job.sections {
+                    let f = &mut sec.format;
+                    f.color = Color32::from_white_alpha(f.color.a());
+                    f.background = Color32::TRANSPARENT;
+                    f.outline = None;
+                    f.blur = sigma;
                 }
-            }
+                let whole = job.sections.iter().all(|s| s.format.color == Color32::WHITE && s.format.underline.is_empty() && s.format.strikethrough.is_empty());
+                (self.gui.text_fit.layout_now(self.ctx, job), whole)
+            } else {
+                (galley.clone(), false)
+            };
+            let shape = if let Some(gr) = &grad {
+                let tinted = recolor_galley(&glyphs, base_pos, None, |_, orig| run_shade(orig));
+                egui::epaint::TextShape::new(base_pos, recolor_galley_grad(&tinted, base_pos, gr, None), shade)
+            } else if whole {
+                let mut ts = egui::epaint::TextShape::new(base_pos, glyphs, shade);
+                ts.override_text_color = Some(shade);
+                ts
+            } else {
+                egui::epaint::TextShape::new(base_pos, recolor_galley(&glyphs, base_pos, None, |_, orig| run_shade(orig)), shade)
+            };
+            self.push_item(Shape::Text(shape), me);
         }
     }
 
@@ -996,15 +1167,21 @@ impl Walk<'_, '_> {
     /// anti-aliased thick ribbon with round joins/caps, and optional child `UIGradient`).
     pub(super) fn paths2d(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let mut paths: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "Path2D"))
-            .filter(|c| boolp(d, *c, "Visible", true))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut paths: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Path2D")
+                && boolp(d, c, "Visible", true)
+            {
+                paths.push(c);
+            }
+        }
         if paths.is_empty() {
             return;
         }
-        paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        if paths.len() > 1 {
+            paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        }
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         for p2d in paths {
             let pts_data = {
@@ -1114,36 +1291,94 @@ impl Walk<'_, '_> {
         }
 
         let font_tex_size = self.ctx.fonts(|f| f.font_image_size());
-        let mut tess = egui::epaint::Tessellator::new(
-            ppp,
-            egui::epaint::TessellationOptions::default(),
-            font_tex_size,
-            vec![],
-        );
+        let mut tess: Option<egui::epaint::Tessellator> = None;
         let mut meshes: Vec<Mesh> = Vec::with_capacity(sub_items.len());
         for it in &sub_items {
             let clip_r = it.clip.intersect(rect);
             if clip_r.width() <= 0.0 || clip_r.height() <= 0.0 {
                 continue;
             }
-            let prims = tess.tessellate_shapes(vec![egui::epaint::ClippedShape {
-                clip_rect: Rect::EVERYTHING,
-                shape: it.shape.clone(),
-            }]);
-            for cp in prims {
-                let egui::epaint::Primitive::Mesh(mut m) = cp.primitive else { continue };
-                if !it.aff.is_id() {
-                    for v in &mut m.vertices {
-                        v.pos = it.aff.apply(v.pos);
+            // Reuse pre-tessellated unclipped mesh when available (populated by
+            // Scroll-relative `Memo`s or prior walks) instead of re-tessellating.
+            let base_opt = it.tess.get_or_init(|| {
+                let base_mesh = match &it.shape {
+                    Shape::Mesh(src) => {
+                        if src.is_empty() {
+                            return None;
+                        }
+                        if it.aff.is_id() {
+                            Arc::clone(src)
+                        } else {
+                            let mut m = (**src).clone();
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                            Arc::new(m)
+                        }
                     }
+                    _ => {
+                        let t = tess.get_or_insert_with(|| {
+                            egui::epaint::Tessellator::new(
+                                ppp,
+                                egui::epaint::TessellationOptions::default(),
+                                font_tex_size,
+                                vec![],
+                            )
+                        });
+                        let mut m = Mesh::default();
+                        t.tessellate_shape(it.shape.clone(), &mut m);
+                        if m.is_empty() {
+                            return None;
+                        }
+                        if !it.aff.is_id() {
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                        }
+                        Arc::new(m)
+                    }
+                };
+                let b = base_mesh.calc_bounds();
+                if !b.is_positive() {
+                    return None;
                 }
-                let mut m = clip_mesh(m, clip_r);
-                if let Some(planes) = &it.rot_clips {
-                    m = clip_mesh_planes(m, planes);
+                Some(walk::CachedTess {
+                    raw_b: b,
+                    cull_b: b.expand(1.0 / ppp),
+                    base_mesh,
+                    clipped_at_zero: None,
+                })
+            });
+            let Some(ct) = base_opt else {
+                continue;
+            };
+            let shifted_cull = if it.offset == egui::Vec2::ZERO {
+                ct.cull_b
+            } else {
+                ct.cull_b.translate(it.offset)
+            };
+            if !shifted_cull.intersects(clip_r) {
+                continue;
+            }
+            let shifted_raw = if it.offset == egui::Vec2::ZERO {
+                ct.raw_b
+            } else {
+                ct.raw_b.translate(it.offset)
+            };
+            let mut m = (*ct.base_mesh).clone();
+            if it.offset != egui::Vec2::ZERO {
+                for v in &mut m.vertices {
+                    v.pos += it.offset;
                 }
-                if !m.indices.is_empty() {
-                    meshes.push(m);
-                }
+            }
+            if !clip_r.contains_rect(shifted_raw) {
+                m = clip_mesh(m, clip_r);
+            }
+            if let Some(planes) = &it.rot_clips {
+                m = clip_mesh_planes(m, planes);
+            }
+            if !m.indices.is_empty() {
+                meshes.push(m);
             }
         }
 
@@ -1154,67 +1389,139 @@ impl Walk<'_, '_> {
             group_color[2] * me.tint[2],
         ];
 
-        // True GPU offscreen compositing for ScreenGui CanvasGroups whenever a
-        // wgpu RenderState is available: handles ViewportFrame, VideoFrame,
-        // nested CanvasGroups, UICorner SDF masking, and up to 4096 px targets
-        // with atomic group-alpha blending and zero CPU rasterization.
-        if self.screen.is_some() {
-            if let Some(rs) = self.input.render_state {
-                if let Some(old) = self.gui.canvas_groups.remove(&r) {
-                    self.gui.canvas_group_cpu.remove(&old.id());
-                }
-                let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
-                let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
-                let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
-                let clamped = clamp_corner_radii(rect, corner);
-                let dynamic = meshes.iter().any(|m| match m.texture_id {
-                    egui::TextureId::User(_) => self
-                        .gui
-                        .gpu_canvas_by_tex
-                        .get(&m.texture_id)
-                        .and_then(|c| self.gui.gpu_canvas_groups.get(c))
-                        .map_or(true, |t| t.job.dynamic),
-                    _ => false,
-                });
-                let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
-                let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
-                    Some(t) if t.size == [gw, gh] => {
-                        t.update_job(rect, clamped, arc_meshes, dynamic);
-                        t.tex_id
-                    }
-                    _ => {
-                        if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
-                            self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
-                        }
-                        let target = super::canvas_gpu::GpuCanvasTarget::new(
-                            rs,
-                            [gw, gh],
-                            rect,
-                            clamped,
-                            arc_meshes,
-                            dynamic,
-                        );
-                        let id = target.tex_id;
-                        self.gui.gpu_canvas_groups.insert(r, target);
-                        self.gui.gpu_canvas_by_tex.insert(id, r);
-                        id
-                    }
-                };
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                let mesh = match gradient {
-                    Some(g) => {
-                        let gr = Grad::new(d, g, rect);
-                        let col_fn = |p: Pos2| {
-                            let (gc, gt) = gr.at(p);
-                            rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
-                        };
-                        gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
-                    }
-                    None => quad_mesh(rect, uv, tex_id, &|_| rgba(tint, a), 1),
-                };
-                self.push_item(Shape::Mesh(mesh.into()), me);
-                return;
+        // Fast path: an opaque, untinted, non-gradient CanvasGroup (with no
+        // outer ancestor alpha/tint) only uses CanvasGroup for rounded corner
+        // clipping. Since SrcOver with outer alpha=1 and tint=1 is associative,
+        // clipping child meshes directly to the rounded rect is visually
+        // identical to offscreen compositing while avoiding both VRAM targets
+        // and multi-ms CPU software rasterization (e.g. animated SurfaceGuis).
+        let direct_opaque_clip = group_t <= 1e-3
+            && (group_color[0] - 1.0).abs() <= 1e-3
+            && (group_color[1] - 1.0).abs() <= 1e-3
+            && (group_color[2] - 1.0).abs() <= 1e-3
+            && gradient.is_none()
+            && me.alpha >= 1.0 - 1e-3
+            && (me.tint[0] - 1.0).abs() <= 1e-3
+            && (me.tint[1] - 1.0).abs() <= 1e-3
+            && (me.tint[2] - 1.0).abs() <= 1e-3;
+        if direct_opaque_clip {
+            if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
             }
+            if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
+                self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+            }
+            let has_corner = corner.iter().any(|&rad| rad >= 0.5);
+            for mut m in meshes {
+                if has_corner {
+                    m = clip_mesh_rounded(m, rect, corner);
+                    if m.indices.is_empty() {
+                        continue;
+                    }
+                }
+                self.push_item(Shape::Mesh(m.into()), me);
+            }
+            return;
+        }
+
+        // Convert meshes to group-local coordinates `(0, 0)..rect.size()` and hash
+        // them (including nested CanvasGroup revisions and EditableImage / VideoFrame
+        // generations) so scrolling a `CanvasGroup` preserves both GPU offscreen
+        // targets (0 GPU render passes) and CPU fallback textures (0 software
+        // rasterization) while mutating nested content always invalidates the parent.
+        let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
+        let origin_shift = rect.min.to_vec2();
+        for m in &mut meshes {
+            for v in &mut m.vertices {
+                v.pos -= origin_shift;
+            }
+        }
+        let content_hash = self.gui.canvas_group_content_hash(&meshes);
+
+        // True GPU offscreen compositing for both ScreenGui and World GUI
+        // CanvasGroups whenever a wgpu RenderState is available: handles
+        // ViewportFrame, VideoFrame, nested CanvasGroups, UICorner SDF masking,
+        // and up to 4096 px targets with atomic group-alpha blending and zero
+        // CPU rasterization.
+        if let Some(rs) = self.input.render_state {
+            if let Some(old) = self.gui.canvas_groups.remove(&r) {
+                self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
+            }
+            let is_world = self.screen.is_none();
+            let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
+            let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
+            let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
+            let clamped = clamp_corner_radii(local_rect, corner);
+            let dynamic = meshes.iter().any(|m| match m.texture_id {
+                egui::TextureId::User(_) => self
+                    .gui
+                    .gpu_canvas_by_tex
+                    .get(&m.texture_id)
+                    .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                    .map_or(true, |t| t.job.dynamic),
+                _ => false,
+            });
+            let child_dirty = meshes.iter().any(|m| match m.texture_id {
+                egui::TextureId::User(_) => self
+                    .gui
+                    .gpu_canvas_by_tex
+                    .get(&m.texture_id)
+                    .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                    .is_some_and(|t| t.job.dirty.load(std::sync::atomic::Ordering::Acquire)),
+                _ => false,
+            });
+            let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
+            let cur_atlas_h = self.ctx.fonts(|f| f.font_image_size()[1]);
+            let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
+                Some(t) if t.size == [gw, gh] && t.world == is_world => {
+                    t.update_job(
+                        local_rect,
+                        clamped,
+                        arc_meshes,
+                        dynamic,
+                        child_dirty,
+                        content_hash,
+                        cur_atlas_h,
+                    );
+                    t.tex_id
+                }
+                _ => {
+                    if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
+                        self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+                    }
+                    let target = super::canvas_gpu::GpuCanvasTarget::new(
+                        rs,
+                        [gw, gh],
+                        local_rect,
+                        clamped,
+                        arc_meshes,
+                        dynamic,
+                        is_world,
+                        content_hash,
+                        cur_atlas_h,
+                    );
+                    let id = target.tex_id;
+                    self.gui.gpu_canvas_groups.insert(r, target);
+                    self.gui.gpu_canvas_by_tex.insert(id, r);
+                    id
+                }
+            };
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let mesh = match gradient {
+                Some(g) => {
+                    let gr = Grad::new(d, g, rect);
+                    let col_fn = |p: Pos2| {
+                        let (gc, gt) = gr.at(p);
+                        rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
+                    };
+                    gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
+                }
+                None => quad_mesh(rect, uv, tex_id, &|_| rgba(tint, a), 1),
+            };
+            self.push_item(Shape::Mesh(mesh.into()), me);
+            return;
         }
 
         // GPU-only textures (e.g. live `ViewportFrame` targets registered via
@@ -1231,10 +1538,16 @@ impl Walk<'_, '_> {
                     .get(&m.texture_id)
                     .is_some_and(|id| self.gui.images_cpu.contains_key(id))
                 && !self.gui.canvas_group_cpu.contains_key(&m.texture_id)
+                && !self
+                    .gui
+                    .shadow_lut
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.id() == m.texture_id)
         });
         if has_gpu_only_tex {
             if let Some(old) = self.gui.canvas_groups.remove(&r) {
                 self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
             }
             if a <= 1e-4 {
                 return;
@@ -1242,6 +1555,9 @@ impl Walk<'_, '_> {
             let has_corner = corner.iter().any(|&rad| rad >= 0.5);
             let grad = gradient.map(|g| Grad::new(d, g, rect));
             for mut m in meshes {
+                for v in &mut m.vertices {
+                    v.pos += origin_shift;
+                }
                 if has_corner {
                     m = clip_mesh_rounded(m, rect, corner);
                     if m.indices.is_empty() {
@@ -1267,73 +1583,89 @@ impl Walk<'_, '_> {
             return;
         }
 
-        let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
-        let mut font_img_cache: Option<egui::ColorImage> = None;
+        let clamped_local = clamp_corner_radii(local_rect, corner);
+        let cpu_key = ([bw, bh], clamped_local.map(f32::to_bits), content_hash);
+        let tex_id = if self.gui.canvas_group_cpu_key.get(&r) == Some(&cpu_key) {
+            self.gui.canvas_groups.get(&r).map(|h| h.id())
+        } else {
+            None
+        };
+        let tex_id = match tex_id {
+            Some(id) => id,
+            None => {
+                let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
+                let mut font_img_cache: Option<egui::ColorImage> = None;
 
-        for m in &meshes {
-            let is_font = m.texture_id == egui::TextureId::Managed(0);
-            let img_ref: Option<&egui::ColorImage> = if is_font {
-                let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
-                if has_non_white {
-                    Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
-                } else {
-                    None
+                for m in &meshes {
+                    let is_font = m.texture_id == egui::TextureId::Managed(0);
+                    let img_ref: Option<&egui::ColorImage> = if is_font {
+                        let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
+                        if has_non_white {
+                            Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
+                        } else {
+                            None
+                        }
+                    } else if let Some((_, img)) = self.gui.shadow_lut.as_ref().filter(|(h, _)| h.id() == m.texture_id) {
+                        Some(img.as_ref())
+                    } else {
+                        self.gui
+                            .tex_to_id
+                            .get(&m.texture_id)
+                            .and_then(|id| self.gui.images_cpu.get(id))
+                            .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
+                            .map(|arc| arc.as_ref())
+                    };
+
+                    rasterize_mesh_premul(m, Pos2::ZERO, sx, sy, bw, bh, img_ref, &mut pixels);
                 }
-            } else {
-                self.gui
-                    .tex_to_id
-                    .get(&m.texture_id)
-                    .and_then(|id| self.gui.images_cpu.get(id))
-                    .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
-                    .map(|arc| arc.as_ref())
-            };
-            rasterize_mesh_premul(m, rect.min, sx, sy, bw, bh, img_ref, &mut pixels);
-        }
 
-        // Apply per-pixel anti-aliased UICorner SDF mask to the composited buffer.
-        if corner.iter().any(|&rad| rad >= 0.5) {
-            let clamped = clamp_corner_radii(rect, corner);
-            let px_per_pt = sx.min(sy);
-            for py in 0..bh {
-                let wy = rect.min.y + (py as f32 + 0.5) / sy;
-                for px in 0..bw {
-                    let wx = rect.min.x + (px as f32 + 0.5) / sx;
-                    let sdf = rounded_rect_sdf(rect, clamped, Pos2::new(wx, wy));
-                    if sdf >= 0.5 / px_per_pt {
-                        pixels[py * bw + px] = Color32::TRANSPARENT;
-                    } else if sdf > -0.5 / px_per_pt {
-                        let cov = (0.5 - sdf * px_per_pt).clamp(0.0, 1.0);
-                        let p = pixels[py * bw + px];
-                        pixels[py * bw + px] = Color32::from_rgba_premultiplied(
-                            (p.r() as f32 * cov).round() as u8,
-                            (p.g() as f32 * cov).round() as u8,
-                            (p.b() as f32 * cov).round() as u8,
-                            (p.a() as f32 * cov).round() as u8,
-                        );
+                // Apply per-pixel anti-aliased UICorner SDF mask to the composited buffer.
+                if corner.iter().any(|&rad| rad >= 0.5) {
+                    let px_per_pt = sx.min(sy);
+                    for py in 0..bh {
+                        let wy = (py as f32 + 0.5) / sy;
+                        for px in 0..bw {
+                            let wx = (px as f32 + 0.5) / sx;
+                            let sdf = rounded_rect_sdf(local_rect, clamped_local, Pos2::new(wx, wy));
+                            if sdf >= 0.5 / px_per_pt {
+                                pixels[py * bw + px] = Color32::TRANSPARENT;
+                            } else if sdf > -0.5 / px_per_pt {
+                                let cov = (0.5 - sdf * px_per_pt).clamp(0.0, 1.0);
+                                let p = pixels[py * bw + px];
+                                pixels[py * bw + px] = Color32::from_rgba_premultiplied(
+                                    (p.r() as f32 * cov).round() as u8,
+                                    (p.g() as f32 * cov).round() as u8,
+                                    (p.b() as f32 * cov).round() as u8,
+                                    (p.a() as f32 * cov).round() as u8,
+                                );
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        let img = egui::ColorImage::new([bw, bh], pixels);
-        let cpu_img = Arc::new(img.clone());
-        let tex_id = match self.gui.canvas_groups.get_mut(&r) {
-            Some(h) => {
-                h.set(img, egui::TextureOptions::LINEAR);
-                h.id()
-            }
-            None => {
-                let h = self.ctx.load_texture(
-                    format!("canvas-group:{r:?}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                );
-                let id = h.id();
-                self.gui.canvas_groups.insert(r, h);
+                let img = egui::ColorImage::new([bw, bh], pixels);
+                let cpu_img = Arc::new(img.clone());
+                let id = match self.gui.canvas_groups.get_mut(&r) {
+                    Some(h) => {
+                        h.set(img, egui::TextureOptions::LINEAR);
+                        h.id()
+                    }
+                    None => {
+                        let h = self.ctx.load_texture(
+                            format!("canvas-group:{r:?}"),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        let id = h.id();
+                        self.gui.canvas_groups.insert(r, h);
+                        id
+                    }
+                };
+                self.gui.canvas_group_cpu.insert(id, cpu_img);
+                self.gui.canvas_group_cpu_key.insert(r, cpu_key);
                 id
             }
         };
-        self.gui.canvas_group_cpu.insert(tex_id, cpu_img);
 
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let mesh = match gradient {
@@ -1352,7 +1684,21 @@ impl Walk<'_, '_> {
 
     fn push_item(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
-        self.items.push(Item { shape, clip: dn.clip, rot_clips: self.gui.rot_clips_arc.clone(), aff: dn.aff, z: dn.z, seq: self.seq, by: self.cur, tess: Default::default() });
+        let local_bounds = shape.visual_bounding_rect();
+        let inner_clip = self.current_inner_clip();
+        self.items.push(Item {
+            shape,
+            local_bounds,
+            clip: dn.clip,
+            inner_clip,
+            rot_clips: self.gui.rot_clips_arc.clone(),
+            aff: dn.aff,
+            offset: egui::Vec2::ZERO,
+            z: dn.z,
+            seq: self.seq,
+            by: self.cur,
+            tess: Default::default(),
+        });
     }
 }
 
@@ -1593,6 +1939,73 @@ fn rasterize_mesh_premul(
     }
 }
 
+impl Gui {
+    /// Computes the content hash of local-space `CanvasGroup` child meshes,
+    /// mixing nested GPU/CPU `CanvasGroup` revisions and in-place-updated
+    /// `EditableImage` / `VideoFrame` generations so mutating nested content
+    /// always invalidates enclosing `CanvasGroup` caches even when `TextureId`
+    /// handles are reused in place.
+    pub(super) fn canvas_group_content_hash(&self, meshes: &[Mesh]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        meshes.len().hash(&mut h);
+        for m in meshes {
+            m.texture_id.hash(&mut h);
+            match m.texture_id {
+                egui::TextureId::User(_) => {
+                    if let Some(t) = self
+                        .gpu_canvas_by_tex
+                        .get(&m.texture_id)
+                        .and_then(|c| self.gpu_canvas_groups.get(c))
+                    {
+                        0xC6u8.hash(&mut h);
+                        t.content_hash.hash(&mut h);
+                        t.size.hash(&mut h);
+                        t.atlas_height.hash(&mut h);
+                        t.job.radii.map(f32::to_bits).hash(&mut h);
+                        t.job.dynamic.hash(&mut h);
+                    }
+                }
+                egui::TextureId::Managed(id) if id != 0 => {
+                    if self.canvas_group_cpu.contains_key(&m.texture_id) {
+                        0xC5u8.hash(&mut h);
+                        let child_key = self
+                            .canvas_groups
+                            .iter()
+                            .find(|(_, th)| th.id() == m.texture_id)
+                            .and_then(|(&cr, _)| self.canvas_group_cpu_key.get(&cr));
+                        child_key.hash(&mut h);
+                    }
+                    if let Some(et) = self
+                        .editable_images
+                        .iter()
+                        .flat_map(|map| map.values())
+                        .find(|et| et.handle.id() == m.texture_id)
+                    {
+                        0xE1u8.hash(&mut h);
+                        et.gen.hash(&mut h);
+                        et.size.hash(&mut h);
+                    }
+                }
+                _ => {}
+            }
+            m.indices.len().hash(&mut h);
+            m.vertices.len().hash(&mut h);
+            for v in &m.vertices {
+                v.pos.x.to_bits().hash(&mut h);
+                v.pos.y.to_bits().hash(&mut h);
+                v.uv.x.to_bits().hash(&mut h);
+                v.uv.y.to_bits().hash(&mut h);
+                v.color.to_array().hash(&mut h);
+            }
+            for &idx in &m.indices {
+                idx.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+}
+
 fn blur_supported(doc: &Document, mut node: Ref) -> bool {
     while let Some(inst) = doc.dom.get_by_ref(node) {
         match inst.class.as_str() {
@@ -1618,5 +2031,68 @@ mod blur_tests {
             let frame = d.insert(parent, InstanceBuilder::new("Frame"));
             assert_eq!(blur_supported(&d, frame), class == "Frame");
         }
+    }
+
+    #[test]
+    fn shadow_gaussian_lut_and_attenuation() {
+        assert!((erff(0.0)).abs() < 1e-6);
+        assert!((erff(std::f32::consts::FRAC_1_SQRT_2) - 0.682_689_5).abs() < 1e-5);
+        assert!((erff(-1.0) + erff(1.0)).abs() < 1e-6);
+
+        let img = build_shadow_lut_image();
+        assert_eq!(img.size, [SHADOW_LUT_SIZE, 1]);
+        assert_eq!(img.pixels[0].a(), 0);
+        assert_eq!(img.pixels[SHADOW_LUT_SIZE - 1].a(), 255);
+        // Symmetric around midpoint u = 0.5 -> ~127/128.
+        let mid = (img.pixels[127].a() as f32 + img.pixels[128].a() as f32) * 0.5;
+        assert!((mid - 127.5).abs() <= 1.0, "midpoint={mid}");
+        for i in 1..SHADOW_LUT_SIZE {
+            assert!(img.pixels[i].a() >= img.pixels[i - 1].a(), "monotone at {i}");
+            assert_eq!(img.pixels[i].r(), img.pixels[i].a(), "premultiplied white at {i}");
+        }
+
+        // Small blur: unattenuated (1.0).
+        assert!((shadow_attenuation(100.0, 100.0, 0.0) - 1.0).abs() < 1e-6);
+        assert!((shadow_attenuation(100.0, 100.0, 10.0) - 1.0).abs() < 1e-4);
+        // 100x100 with BlurRadius=100 (sigma=50): erf(1/sqrt2) * erf(sqrt2) ≈ 0.6516.
+        let k = shadow_attenuation(100.0, 100.0, 100.0);
+        assert!((k - 0.6516).abs() < 0.002, "k={k}");
+        // Huge blur on tiny box decays toward 0.
+        assert!(shadow_attenuation(10.0, 10.0, 200.0) < 0.05);
+        // Non-square box uses symmetric geometric mean across width and height.
+        let rect_k = shadow_attenuation(200.0, 40.0, 40.0);
+        assert!((rect_k - 0.8072).abs() < 0.002, "rect_k={rect_k}");
+        assert!((shadow_attenuation(40.0, 200.0, 40.0) - rect_k).abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_group_content_hash_tracks_editable_image_and_video_generations() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let img = egui::ColorImage::filled([4, 4], Color32::RED);
+        let handle = ctx.load_texture("editable-test", img, egui::TextureOptions::LINEAR);
+        let tex_id = handle.id();
+        gui.editable_images[0].insert(
+            "editable://test".to_string(),
+            EditableTex {
+                handle,
+                size: [4, 4],
+                base_bytes: 64,
+                gen: 1,
+            },
+        );
+        let mut mesh = Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(16.0, 16.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let h1 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_eq!(h1, gui.canvas_group_content_hash(&[mesh.clone()]));
+        // Advancing EditableImage / VideoFrame generation in place (same TextureId & mesh)
+        // must change the enclosing CanvasGroup content_hash.
+        gui.editable_images[0].get_mut("editable://test").unwrap().gen = 2;
+        let h2 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_ne!(h1, h2, "in-place EditableImage/VideoFrame gen bump must invalidate CanvasGroup hash");
     }
 }

@@ -46,7 +46,7 @@ fn plugin_claims() {
         code += "];\n";
     }
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("plugin_claims.rs");
-    std::fs::write(out, code).unwrap();
+    write_if_changed(&out, &code);
     println!("cargo:rerun-if-changed=src/plugin_host");
 }
 
@@ -177,13 +177,45 @@ fn engine_tables() {
     let code = list("ENGINE_READS", "Property names the engine reads", &reads)
         + &list("ENGINE_FIRES", "Event names the engine fires", &fires);
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("engine_reads.rs");
-    std::fs::write(out, code).unwrap();
+    write_if_changed(&out, &code);
+}
+
+/// Actual Cargo profile directory name (`debug`, `agent`, `web-fast`, `release`,
+/// `release-web`, `release-android`, `profiling`), read from `OUT_DIR` because
+/// Cargo's `PROFILE` env var collapses all `inherits = "release"` profiles to
+/// `"release"`.
+fn profile_dir() -> String {
+    std::env::var("OUT_DIR")
+        .ok()
+        .and_then(|out| {
+            Path::new(&out)
+                .parent()?
+                .parent()?
+                .parent()?
+                .file_name()?
+                .to_str()
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| std::env::var("PROFILE").unwrap_or_default())
 }
 
 /// RUSTUDIO_GIT_SHA: the commit being built (profiler captures carry it so
-/// a capture says which build made it). Rebuilt when HEAD moves, not on
-/// every edit; no git (a source archive): unset.
+/// a capture says which build made it). Only tracked in release/profiling/iOS
+/// builds (or when RUSTUDIO_EMBED_GIT_SHA=1) so git commits and rebases do not
+/// force a full recompile of the root crate during dev/agent iteration.
 fn git_sha() {
+    println!("cargo:rerun-if-env-changed=RUSTUDIO_EMBED_GIT_SHA");
+    let profile = profile_dir();
+    let is_ios = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios");
+    let embed_sha = std::env::var("RUSTUDIO_EMBED_GIT_SHA").as_deref() == Ok("1")
+        || is_ios
+        || matches!(
+            profile.as_str(),
+            "release" | "release-web" | "release-android" | "profiling"
+        );
+    if !embed_sha {
+        return;
+    }
     let git = |args: &[&str]| {
         std::process::Command::new("git")
             .args(args)
@@ -197,7 +229,7 @@ fn git_sha() {
     }
     // The Linux IPA launcher supplies HEAD even when the branch is packed.
     // Watching a missing loose ref would invalidate every cached iOS build.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+    if is_ios {
         println!("cargo:rerun-if-env-changed=RUSTUDIO_IOS_HEAD");
         if std::env::var_os("RUSTUDIO_IOS_HEAD").is_some() {
             return;
@@ -205,12 +237,25 @@ fn git_sha() {
     }
     // (a worktree's HEAD and its branch ref live in the git dirs git names)
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
-        println!("cargo:rerun-if-changed={dir}/HEAD");
+        let head = Path::new(&dir).join("HEAD");
+        if head.exists() {
+            println!("cargo:rerun-if-changed={}", head.display());
+        }
     }
     if let (Some(common), Some(r)) = (git(&["rev-parse", "--git-common-dir"]), git(&["symbolic-ref", "-q", "HEAD"])) {
         let common = std::path::Path::new(&common);
         let common = if common.is_absolute() { common.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(common) };
-        println!("cargo:rerun-if-changed={}", common.join(r).display());
+        let loose = common.join(r);
+        if loose.exists() {
+            println!("cargo:rerun-if-changed={}", loose.display());
+        } else {
+            // Packed branches have no loose ref file; watching a missing path
+            // marks build.rs permanently dirty on every Cargo invocation.
+            let packed = common.join("packed-refs");
+            if packed.exists() {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+        }
     }
 }
 

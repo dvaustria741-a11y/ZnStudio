@@ -13,7 +13,7 @@ use egui::{Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions
 pub fn is_active() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        if std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some() {
+        if rustudio_core::deterministic() {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]

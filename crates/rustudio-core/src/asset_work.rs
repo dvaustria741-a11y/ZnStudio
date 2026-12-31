@@ -41,6 +41,7 @@ static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
 /// main event loop so bursts of mesh parses / composites never spawn OS
 /// threads or freeze the browser tab).
 pub fn spawn(job: impl FnOnce() + Send + 'static) {
+    let job = crate::loading::counted(job);
     #[cfg(target_arch = "wasm32")]
     {
         use std::cell::RefCell;

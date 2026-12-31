@@ -1,7 +1,6 @@
-//! Tabler Icons (MIT, https://tabler.io/icons; app/assets/tabler, credited
-//! in CREDITS.md): the outline and filled icon fonts, drawn by name. Every
-//! ribbon, menu and Explorer icon comes from this one set so they read as
-//! one family; colours are rustudio's own.
+//! Tabler Icons (the fonts are in rustudio-fonts): the outline and filled icon
+//! fonts, drawn by name. Every ribbon, menu and Explorer icon comes from this
+//! one set so they read as one family; colours are rustudio's own.
 //!
 //! Declarative Icon Packs and Font Packs (Phase 1 addons) layer cleanly on top:
 //! - [`IconPackOverlay`] provides UI icon glyph/color remaps, custom PNG bitmaps
@@ -16,9 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Rect};
-
-const OUTLINE: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons.ttf");
-const FILLED: &[u8] = include_bytes!("../../../assets/tabler/tabler-icons-filled.ttf");
+use rustudio_fonts::{bundled_fonts, filled, outline};
 
 /// Active UI icon & custom icon-font overlay applied by an Icon Pack addon.
 #[derive(Clone, Debug, Default)]
@@ -86,25 +83,6 @@ pub fn clear_icon_overlay() {
         *guard = IconPackOverlay::default();
         ICON_PACK_REV.fetch_add(1, Ordering::Relaxed);
     }
-}
-
-fn table(text: &'static str) -> HashMap<&'static str, char> {
-    text.lines()
-        .filter_map(|l| {
-            let (n, c) = l.split_once(' ')?;
-            Some((n, char::from_u32(u32::from_str_radix(c, 16).ok()?)?))
-        })
-        .collect()
-}
-
-fn outline() -> &'static HashMap<&'static str, char> {
-    static T: OnceLock<HashMap<&'static str, char>> = OnceLock::new();
-    T.get_or_init(|| table(include_str!("../../../assets/tabler/codepoints.txt")))
-}
-
-fn filled() -> &'static HashMap<&'static str, char> {
-    static T: OnceLock<HashMap<&'static str, char>> = OnceLock::new();
-    T.get_or_init(|| table(include_str!("../../../assets/tabler/codepoints-filled.txt")))
 }
 
 /// rustudio's own drawn icons (not glyphs). `rs-model`: three coloured
@@ -246,14 +224,7 @@ pub fn glyph(name: &str) -> Option<(char, FontFamily)> {
             }
         }
     }
-    match name.strip_suffix("-filled") {
-        Some(n) => filled()
-            .get(n)
-            .map(|c| (*c, FontFamily::Name("tabler-filled".into()))),
-        None => outline()
-            .get(name)
-            .map(|c| (*c, FontFamily::Name("tabler".into()))),
-    }
+    rustudio_fonts::glyph(name)
 }
 
 /// A bundled icon for use as button or label text.
@@ -569,37 +540,6 @@ pub fn paint_with_instance_tint(
     );
 }
 
-/// Fonts available even without Studio content or system fonts.
-pub fn bundled_fonts() -> egui::FontDefinitions {
-    let mut defs = egui::FontDefinitions::default();
-    // Egui already embeds Hack for monospace. Reuse its arrows and symbols
-    // when the proportional and emoji faces have no matching glyph.
-    let symbols = defs.families[&FontFamily::Monospace][0].clone();
-    defs.families.entry(FontFamily::Proportional).or_default().push(symbols);
-    defs.font_data.insert(
-        "tabler".into(),
-        Arc::new(egui::FontData::from_static(OUTLINE)),
-    );
-    defs.font_data.insert(
-        "tabler-filled".into(),
-        Arc::new(egui::FontData::from_static(FILLED)),
-    );
-    defs.families
-        .insert(FontFamily::Name("tabler".into()), vec!["tabler".into()]);
-    defs.families.insert(
-        FontFamily::Name("tabler-filled".into()),
-        vec!["tabler-filled".into()],
-    );
-    // Custom addon icon font families default to falling back to Tabler.
-    defs.families
-        .insert(FontFamily::Name("addon-icon".into()), vec!["tabler".into()]);
-    defs.families.insert(
-        FontFamily::Name("addon-icon-filled".into()),
-        vec!["tabler-filled".into()],
-    );
-    defs
-}
-
 /// Builds `FontDefinitions` with optional addon font/icon-font overrides
 /// prepended ahead of Studio's Builder Sans / Builder Mono and fallback chains.
 pub fn build_font_definitions(overrides: &FontPackOverrides) -> egui::FontDefinitions {
@@ -662,11 +602,19 @@ pub fn build_font_definitions(overrides: &FontPackOverrides) -> egui::FontDefini
     );
 
     // 3. Symbols and scripts the faces lack (emoji, Arabic, CJK, Thai, ...):
-    //    the same shared fallback fonts as game fonts get. Monospace needs
-    //    them too — the Script Editor draws Thai (and every other script the
-    //    code font lacks) through this chain.
+    //    the shared Roblox fallback chain, followed by OS system symbol fonts
+    //    for editor UI chrome and the Script Editor (kept out of Roblox game
+    //    GUI `rbx:*` families so non-Roblox glyphs surface before publishing).
     for (i, bytes) in crate::gui::fallback_fonts().iter().enumerate() {
         let key = format!("rbx:fallback{i}");
+        defs.font_data
+            .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            defs.families.entry(family).or_default().push(key.clone());
+        }
+    }
+    for (i, bytes) in crate::gui::editor_extra_fallback_fonts().iter().enumerate() {
+        let key = format!("editor:fallback{i}");
         defs.font_data
             .insert(key.clone(), Arc::new(crate::gui::fallback_font_data(bytes)));
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -712,6 +660,7 @@ pub fn install(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustudio_fonts::{FILLED, OUTLINE};
 
     #[test]
     fn font_overrides_prepend_and_preserve_fallbacks() {
@@ -764,11 +713,12 @@ mod tests {
             .unwrap_or(false);
         let has_sys_cjk = rustudio_core::platform::cjk_fallback_font_file().is_some();
         if !has_studio_cjk && !has_sys_cjk {
+            rustudio_core::test_files::skip("a CJK font");
             return;
         }
         let ctx = egui::Context::default();
         ctx.set_fonts(build_font_definitions(&FontPackOverrides::default()));
-        // Chinese group name sample (constructed from codepoints so tests/ui_glyphs.rs
+        // Chinese group name sample (constructed from codepoints so rustudio-fonts' ui_glyphs test
         // does not require CJK glyphs in the bundled Latin UI font).
         let sample: String = [0x4E2Du32, 0x6587, 0x6D4B, 0x8BD5, 0x7FA4, 0x7EC4]
             .into_iter()

@@ -142,6 +142,64 @@ pub fn put_qvarint(v: &mut Vec<u8>, x: u64) {
     }
 }
 
+/// Decoded channel control-stream notice (carried on `TAG_CTRL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlNotice {
+    pub kind: u8,
+    pub channel: u64,
+    pub reason: u64,
+}
+
+/// Human-readable description for a disconnect reason code (application error
+/// `0x100_0000_0000 | code` or raw low-16-bit code).
+pub fn disconnect_reason_name(reason: u64) -> Option<&'static str> {
+    let code = if reason >> 32 == 0x100 {
+        reason & 0xffff_ffff
+    } else if reason < 0x1_0000 {
+        reason
+    } else {
+        return None;
+    };
+    Some(match code {
+        0x101 => "bad hash",
+        0x102 => "version mismatch",
+        0x103 => "protocol mismatch",
+        0x104 => "receive packet error",
+        0x105 => "receive packet stream error",
+        0x106 => "send packet error",
+        0x109 => "error processing ticket",
+        0x114 => "duplicate player",
+        _ => return None,
+    })
+}
+
+/// Decodes a `TAG_CTRL` channel close/disconnect notice.
+///
+/// Supports both the 10-byte big-endian close reason frame
+/// (`[0x01, 0x08, u64 BE reason]`) and QUIC-varint encoded notices
+/// (`[kind, qvarint channel, qvarint reason]`).
+pub fn decode_control_notice(frame: &[u8]) -> Option<ControlNotice> {
+    let kind = *frame.first()?;
+    if kind == 0x01 && frame.len() == 10 && frame[1] == 0x08 {
+        let reason = u64::from_be_bytes(frame[2..10].try_into().ok()?);
+        return Some(ControlNotice {
+            kind,
+            channel: 0,
+            reason,
+        });
+    }
+    let (channel, n1) = qvarint(frame.get(1..)?)?;
+    let (reason, n2) = qvarint(frame.get(1 + n1..)?)?;
+    if 1 + n1 + n2 != frame.len() {
+        return None;
+    }
+    Some(ControlNotice {
+        kind,
+        channel,
+        reason,
+    })
+}
+
 /// The 77-byte channel-6 ping Studio sends once a second [verified:
 /// capture]: `<u64 LE timestamp µs><u32 LE 64><u8 1><64 × 0x50>`. The server
 /// echoes it byte for byte.
@@ -169,5 +227,33 @@ mod tests {
         );
         assert_eq!(ping_message(0).len(), 77);
         assert_eq!(frame(&[1, 2]), vec![0x80, 0, 0, 2, 1, 2]);
+    }
+
+    #[test]
+    fn control_notice_decodes_disconnect_reason() {
+        let raw = [0x01, 0x08, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04];
+        let notice = decode_control_notice(&raw).unwrap();
+        assert_eq!(notice.kind, 1);
+        assert_eq!(notice.reason, 0x100_0000_0104);
+        assert_eq!(notice.reason, 1099511628036);
+        assert_eq!(
+            disconnect_reason_name(notice.reason),
+            Some("receive packet error")
+        );
+        assert_eq!(disconnect_reason_name(0x100_0000_0101), Some("bad hash"));
+        assert_eq!(disconnect_reason_name(0x100_0000_0114), Some("duplicate player"));
+
+        // QUIC-varint encoded channel + reason notice.
+        let mut varint_notice = vec![0x03];
+        put_qvarint(&mut varint_notice, 4);
+        put_qvarint(&mut varint_notice, 0x100_0000_0105);
+        let parsed = decode_control_notice(&varint_notice).unwrap();
+        assert_eq!(parsed.kind, 3);
+        assert_eq!(parsed.channel, 4);
+        assert_eq!(parsed.reason, 0x100_0000_0105);
+        assert_eq!(
+            disconnect_reason_name(parsed.reason),
+            Some("receive packet stream error")
+        );
     }
 }

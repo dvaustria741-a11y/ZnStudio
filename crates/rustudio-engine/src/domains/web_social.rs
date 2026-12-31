@@ -39,6 +39,8 @@ mod ads;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_http.rs"]
 mod http;
+#[cfg(not(target_arch = "wasm32"))]
+pub use http::is_waiting;
 #[cfg(target_arch = "wasm32")]
 #[path = "web_social_web.rs"]
 mod web_http;
@@ -122,9 +124,17 @@ pub const METHODS: &[(&str, &str)] = &[
     ("CreateReviewableContentKey", "ModerationService"),
     ("IsDisabled", "BadgeService"),
     ("IsLegal", "BadgeService"),
+    #[cfg(target_arch = "wasm32")]
     ("PromptVIPServerPurchase", "MarketplaceService"),
+    #[cfg(target_arch = "wasm32")]
     ("GetPassOwnershipAsync", "MarketplaceService"),
     ("CanUsersTransferRobuxAsync", "MarketplaceService"),
+    ("IsPurchaseSimulated", "MarketplaceService"),
+    ("PlayerCanMakePurchases", "MarketplaceService"),
+    ("ClearProductInfoCaches", "MarketplaceService"),
+    ("PerformPurchase", "MarketplaceService"),
+    ("PerformPurchaseV2", "MarketplaceService"),
+    ("PerformSubscriptionPurchaseWithRobuxAsync", "MarketplaceService"),
     ("ShowRewardedVideoAdAsync", "AdService"),
     ("CreateAdRewardFromDevProductId", "AdService"),
     ("AwardBadge", "BadgeService"),
@@ -174,9 +184,12 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("PromptProductPurchaseFinished", "MarketplaceService"),
     ("PromptBundlePurchaseFinished", "MarketplaceService"),
     ("PromptSubscriptionPurchaseFinished", "MarketplaceService"),
+    ("PromptBulkPurchaseFinished", "MarketplaceService"),
     // Current online CoreScripts route Premium through the Roblox Plus flow.
     ("PromptPremiumPurchaseFinished", "MarketplaceService"),
     ("PromptRobloxSubscriptionPurchaseFinished", "MarketplaceService"),
+    ("PromptCommerceProductPurchaseFinished", "CommerceService"),
+    ("PromptCommerceProductPurchaseRequested", "CommerceService"),
     ("TeleportInitFailed", "TeleportService"),
 ];
 
@@ -357,6 +370,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     group::install(lua)?;
     moderation::install(lua)?;
     purchase::install(lua)?;
+    bulk::install(lua)?;
     ads::install(lua)?;
     prompts::install(lua)?;
     social_prompts::install(lua)?;

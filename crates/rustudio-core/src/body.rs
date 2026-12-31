@@ -39,6 +39,17 @@ pub fn limb_of(name: &str) -> Option<Limb> {
     })
 }
 
+/// The CanCollide a Humanoid gives the character part of this name as it
+/// enters the Workspace: its torso collides, its arms and legs don't. None
+/// for the parts it leaves alone (Head, HumanoidRootPart, anything else).
+pub fn humanoid_can_collide(name: &str) -> Option<bool> {
+    match limb_of(name)? {
+        Limb::Head | Limb::Root => None,
+        Limb::Torso => Some(true),
+        Limb::LeftArm | Limb::RightArm | Limb::LeftLeg | Limb::RightLeg => Some(false),
+    }
+}
+
 /// Joint classes that can hold two parts rigidly together (one assembly).
 /// Note: `AnimationConstraint` is only rigid when `IsKinematic == true`;
 /// prefer [`is_rigid_joint_inst`] when a [`Document`] is available.
@@ -84,6 +95,40 @@ pub fn joint_enabled(doc: &Document, j: Ref) -> bool {
         _ if i.class == "WeldConstraint" => true,
         _ => !matches!(doc.prop(j, "Enabled"), Some(Variant::Bool(false))),
     }
+}
+
+/// Joint class priority for multi-anchor claiming and spanning-tree selection
+/// (adapted from roblox-engine-emulator src/world/joints.rs). The JointInstance
+/// welds share one rank: the later-made one wins between them (REE
+/// tools/parity/expected/assembly_roots.txt "k Weld-ManualWeld U=B").
+pub fn union_rank(class: &str) -> u8 {
+    match class {
+        "Weld" | "ManualWeld" | "Snap" | "Glue" | "ManualGlue" => 0,
+        "RigidConstraint" => 1,
+        "WeldConstraint" => 2,
+        "Motor" => 3,
+        "Motor6D" => 4,
+        "AnimationConstraint" => 5,
+        _ => 6,
+    }
+}
+
+/// Whether one of `incident` (the live rigid joints at one of `joint`'s parts)
+/// joins the same two parts and ranks ahead of `joint` (`union_rank`). That one
+/// then holds the parts, and `joint` moves neither of them. A Weld added
+/// between a Motor6D's two parts takes over in the same frame, even while the
+/// motor's Transform is still changing [Studio Play 2026-12-22, a dead R6
+/// character given a Weld beside its RootJoint: root and torso meet in that
+/// frame on the server and the client, and the Transform takes another 0.1 s to
+/// fade from 1.40 rad].
+pub fn outranked_joint(doc: &Document, joint: Ref, mut incident: impl Iterator<Item = Ref>) -> bool {
+    let Some(rank) = doc.class_of(joint).map(|c| union_rank(c.as_str())).filter(|r| *r > 0) else { return false };
+    let Some((a, b)) = joint_parts(doc, joint) else { return false };
+    incident.any(|j| {
+        j != joint
+            && doc.class_of(j).is_some_and(|c| union_rank(c.as_str()) < rank)
+            && joint_parts(doc, j).is_some_and(|ends| ends == (a, b) || ends == (b, a))
+    })
 }
 
 /// A saved ManualWeld can close a loop through a scripted Weld (the Racing
@@ -174,8 +219,30 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
     Some((refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
 }
 
+/// A `WeldConstraint`'s latched offset (`Part0⁻¹ · Part1`) if it has one:
+/// once a weld has been active, Roblox stores the offset in `CFrame0` and sets
+/// `State` bit 2 (saved: 3 enabled, 0 disabled; a weld that was never in the
+/// Workspace saves `State` 1 and an identity `CFrame0`, which holds nothing).
+/// A stored non-identity `CFrame0` counts too (the live wire carries `State` 1).
+pub fn weld_offset(doc: &Document, j: Ref) -> Option<Xform> {
+    let i = doc.dom.get_by_ref(j)?;
+    let stored = match i.properties.get(&crate::ukey!("CFrame0")) {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+        _ => None,
+    };
+    let active = matches!(i.properties.get(&crate::ukey!("State")), Some(Variant::Int32(s)) if s & 2 != 0);
+    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    match stored {
+        Some(x) if active => Some(x),
+        None if active => Some(ident),
+        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
+        _ => None,
+    }
+}
+
 /// Humanoid states this simulation produces (Enum.HumanoidStateType names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+
 pub enum State {
     Running,
     Jumping,

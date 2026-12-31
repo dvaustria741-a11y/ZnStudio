@@ -295,9 +295,13 @@ pub fn terrain_plane(t: &Voxels, origin: [i32; 3]) -> Option<Vec<u8>> {
         }
         for (z0, z1) in blocks(origin[2], nz) {
             for (x0, x1) in blocks(origin[0], nx) {
+                let ck = [x0 >> 5, y0 >> 5, z0 >> 5];
+                if !t.chunk_has_solid(ck) {
+                    continue;
+                }
                 for wy in y0..y1 {
                     // (no stored chunk: all Air)
-                    let Some((mat, occ)) = t.chunk_layer_bytes([x0 >> 5, y0 >> 5, z0 >> 5], (wy & 31) as usize) else {
+                    let Some((mat, occ)) = t.chunk_layer_bytes(ck, (wy & 31) as usize) else {
                         break;
                     };
                     let y = (wy - origin[1]) as usize;

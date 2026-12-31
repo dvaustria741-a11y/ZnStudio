@@ -26,6 +26,8 @@ use web_sys::{CloseEvent, ErrorEvent, Event, MessageEvent, VisibilityState, WebS
 
 use super::server::{handle_message, ClientInfo, Job, ReplySink, ToolResult};
 
+const MAX_AUTH_REQUESTS: usize = 32;
+
 /// Connection phase shown in the MCP top-bar button & panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebState {
@@ -472,14 +474,19 @@ impl WebTransport {
                     let client_id = msg.get("client_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     if !auth_id.is_empty() {
                         let mut st = inner_msg.borrow_mut();
-                        st.auth_requests.push_back(PendingAuth {
-                            auth_id,
-                            client_name,
-                            client_id,
-                            asked: Instant::now(),
-                        });
-                        if let Some(c) = &st.ctx {
-                            c.request_repaint();
+                        if !st.auth_requests.iter().any(|a| a.auth_id == auth_id) {
+                            while st.auth_requests.len() >= MAX_AUTH_REQUESTS {
+                                st.auth_requests.pop_front();
+                            }
+                            st.auth_requests.push_back(PendingAuth {
+                                auth_id,
+                                client_name,
+                                client_id,
+                                asked: Instant::now(),
+                            });
+                            if let Some(c) = &st.ctx {
+                                c.request_repaint();
+                            }
                         }
                     }
                 }

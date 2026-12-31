@@ -132,6 +132,7 @@ impl AssetManager {
                     for p in &mut self.places.places {
                         p.is_start_place = p.id == root;
                     }
+                    self.bump_data_gen();
                 }
             }
             self.ensure_places(u, false);
@@ -156,7 +157,7 @@ impl AssetManager {
         let total_rect = ui.available_rect_before_wrap();
         ui.painter().rect_filled(total_rect, 0.0, theme::panel());
 
-        let visible = self.visible_entries();
+        let visible = self.visible_entries_arc();
 
         // Top toolbar (mezzanine).
         let toolbar_h = 34.0;
@@ -1002,14 +1003,18 @@ impl AssetManager {
             Scope::Local => return,
             Scope::Experience => {
                 if visible.is_empty() && self.query.is_empty() && self.active_filter_count() == 0 {
-                    draw_empty_state(
-                        &mut child,
-                        "box",
-                        "No Assets Referenced in Place",
-                        "Meshes, images, sounds, animations, and packages used by instances in this place will appear here automatically.",
-                        Some(("Import Assets", Action::OpenImportDialog)),
-                        &mut self.actions,
-                    );
+                    if self.is_experience_scanning() {
+                        draw_loading_state(&mut child, "Scanning assets in place...");
+                    } else {
+                        draw_empty_state(
+                            &mut child,
+                            "box",
+                            "No Assets Referenced in Place",
+                            "Meshes, images, sounds, animations, and packages used by instances in this place will appear here automatically.",
+                            Some(("Import Assets", Action::OpenImportDialog)),
+                            &mut self.actions,
+                        );
+                    }
                     return;
                 }
             }
@@ -1083,7 +1088,7 @@ impl AssetManager {
         // Background context menu (Add New Place / New Folder / Import / Refresh).
         let bg_resp = child.interact(rect, child.id().with("am_bg_ctx"), Sense::click());
         if bg_resp.clicked() {
-            self.selected.clear();
+            self.clear_selected();
             self.anchor = None;
         }
         bg_resp.context_menu(|ui| {
@@ -1114,6 +1119,10 @@ impl AssetManager {
                 self.actions.push(Action::ReviewPermissions);
                 ui.close();
             }
+            if ui.button("Re-upload Animations...").clicked() {
+                self.actions.push(Action::ReuploadAnimations);
+                ui.close();
+            }
             if ui.button("Import Assets...").clicked() {
                 self.actions.push(Action::OpenImportDialog);
                 ui.close();
@@ -1123,6 +1132,47 @@ impl AssetManager {
                 ui.close();
             }
         });
+
+        // Quick action strip in "In Experience" so Desktop, Web, and Mobile users
+        // can launch animation re-uploading without needing a right-click menu.
+        if matches!(self.persist.scope, Scope::Experience) {
+            let anim_count = self.experience_anim_count;
+            egui::Frame::new()
+                .fill(theme::panel_dark())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .stroke(Stroke::new(1.0, theme::divider()))
+                .show(&mut child, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Re-upload Animations…").size(11.5))
+                                .on_hover_text(
+                                    "Download accessible animations and re-upload them under your account or group",
+                                )
+                                .clicked()
+                            {
+                                self.actions.push(Action::ReuploadAnimations);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let summary = if anim_count == 0 {
+                                    "Animations in scripts or instances".to_string()
+                                } else if anim_count == 1 {
+                                    "1 animation in place".to_string()
+                                } else {
+                                    format!("{anim_count} animations in place")
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary).size(11.5).color(theme::text_dim()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                    });
+                });
+        }
 
         match self.persist.view {
             ViewMode::Grid => self.draw_grid(&mut child, &subfolders, visible, dctx.universe_id),
@@ -1159,19 +1209,8 @@ impl AssetManager {
             let cols = (((avail_w + gap) / (tile_w + gap)).floor() as usize).max(1);
             let actual_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).min(tile_w + 24.0);
 
-            enum GridItem<'a> {
-                Folder(&'a Folder),
-                Asset(&'a AssetEntry),
-            }
-            let mut items: Vec<GridItem<'_>> = Vec::with_capacity(subfolders.len() + visible.len());
-            for f in subfolders {
-                items.push(GridItem::Folder(f));
-            }
-            for a in visible {
-                items.push(GridItem::Asset(a));
-            }
-
-            let rows = items.len().div_ceil(cols);
+            let total_items = subfolders.len() + visible.len();
+            let rows = total_items.div_ceil(cols);
             let row_h = tile_h + gap;
             let first = (((viewport.min.y - pad) / row_h).floor().max(0.0) as usize).min(rows);
             let last = ((((viewport.max.y - pad) / row_h).ceil().max(0.0) as usize) + 1).min(rows).max(first);
@@ -1182,10 +1221,12 @@ impl AssetManager {
                     ui.spacing_mut().item_spacing.x = gap;
                     for col in 0..cols {
                         let idx = row * cols + col;
-                        let Some(item) = items.get(idx) else { break };
-                        match item {
-                            GridItem::Folder(f) => self.draw_folder_card(ui, f, Vec2::new(actual_w, tile_h)),
-                            GridItem::Asset(a) => self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h), universe_id),
+                        if idx < subfolders.len() {
+                            self.draw_folder_card(ui, &subfolders[idx], Vec2::new(actual_w, tile_h));
+                        } else if let Some(a) = visible.get(idx - subfolders.len()) {
+                            self.draw_asset_card(ui, a, visible, Vec2::new(actual_w, tile_h), universe_id);
+                        } else {
+                            break;
                         }
                     }
                 });
@@ -1262,7 +1303,7 @@ impl AssetManager {
     }
 
     fn draw_asset_card(&mut self, ui: &mut egui::Ui, entry: &AssetEntry, visible: &[AssetEntry], size: Vec2, universe_id: Option<u64>) {
-        let selected = self.selected.contains(&entry.id);
+        let selected = self.is_selected(entry.id);
         let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
         let (r, resp) = ui.allocate_exact_size(
             size,
@@ -1378,6 +1419,7 @@ impl AssetManager {
             if ui.input(|i| i.modifiers.alt) {
                 egui::DragAndDrop::set_payload(ui.ctx(), FolderAssetDrag(entry.id));
             } else {
+                self.actions.push(Action::RegisterDragAsset(entry.clone()));
                 egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(entry.id));
             }
         }
@@ -1503,7 +1545,7 @@ impl AssetManager {
             ui.add_space(first as f32 * row_h);
             row_idx += first;
             for entry in &visible[first..last] {
-                let selected = self.selected.contains(&entry.id);
+                let selected = self.is_selected(entry.id);
                 let (r, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), row_h),
                     if mobile { Sense::click() } else { Sense::click_and_drag() },
@@ -1572,6 +1614,7 @@ impl AssetManager {
                     }
                 }
                 if resp.drag_started() && entry.kind != AssetKind::Place {
+                    self.actions.push(Action::RegisterDragAsset(entry.clone()));
                     egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(entry.id));
                 }
                 self.attach_asset_context_menu(&resp, entry, universe_id);
@@ -1629,7 +1672,17 @@ impl AssetManager {
             return;
         }
         let sel_id = self.selected.last().copied();
-        let entry = sel_id.and_then(|id| visible.iter().find(|a| a.id == id).cloned().or_else(|| self.find_entry(id)));
+        let owned_fallback;
+        let entry: Option<&AssetEntry> = match sel_id {
+            Some(id) => match visible.iter().find(|a| a.id == id) {
+                Some(found) => Some(found),
+                None => {
+                    owned_fallback = self.find_entry(id);
+                    owned_fallback.as_ref()
+                }
+            },
+            None => None,
+        };
 
         let Some(entry) = entry else {
             child.add_space(24.0);
@@ -1734,7 +1787,7 @@ impl AssetManager {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Usages in Place ({})", entry.usages.len())).font(medium(11.5)));
                     if ui.link(RichText::new("Select all").size(11.0).color(LINK)).clicked() {
-                        self.actions.push(Action::SelectInstances(entry.usages.clone()));
+                        self.actions.push(Action::SelectInstances(entry.usages.as_ref().clone()));
                     }
                 });
                 for &r in entry.usages.iter().take(20) {
@@ -1803,26 +1856,21 @@ impl AssetManager {
                 let b = visible.iter().position(|e| e.id == id);
                 if let (Some(i0), Some(i1)) = (a, b) {
                     let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
-                    self.selected = visible[lo..=hi].iter().map(|e| e.id).collect();
+                    self.set_selected(visible[lo..=hi].iter().map(|e| e.id).collect());
                     return;
                 }
             }
         }
         if mods.ctrl || mods.command {
-            if let Some(pos) = self.selected.iter().position(|x| *x == id) {
-                self.selected.remove(pos);
-            } else {
-                self.selected.push(id);
-            }
+            self.toggle_selected(id);
             self.anchor = Some(id);
         } else {
-            self.selected = vec![id];
+            self.set_selected(vec![id]);
             self.anchor = Some(id);
         }
     }
 
     fn attach_asset_context_menu(&mut self, resp: &egui::Response, entry: &AssetEntry, universe_id: Option<u64>) {
-        let entry = entry.clone();
         resp.context_menu(|ui| {
             if entry.kind == AssetKind::Place {
                 if ui.button("Open Place").clicked() {
@@ -1878,13 +1926,13 @@ impl AssetManager {
             }
             ui.separator();
             if ui.button("View Details").clicked() {
-                self.selected = vec![entry.id];
+                self.set_selected(vec![entry.id]);
                 self.persist.details_open = true;
                 self.mark_dirty();
                 ui.close();
             }
             if !entry.usages.is_empty() && ui.button(format!("Select Usages ({})", entry.usages.len())).clicked() {
-                self.actions.push(Action::SelectInstances(entry.usages.clone()));
+                self.actions.push(Action::SelectInstances(entry.usages.as_ref().clone()));
                 ui.close();
             }
             if let Some(root) = self.persist.scope.folder_root() {
@@ -2095,11 +2143,28 @@ impl AssetManager {
         let mut local_imports: Vec<(usize, std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
         let groups = self.groups.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
 
+        let screen = ctx.content_rect();
+        let safe = screen.shrink(12.0);
+        let def_size = Vec2::new(540.0, 380.0).min(safe.size().max(Vec2::new(280.0, 220.0)));
+        let def_pos = egui::pos2(
+            (screen.center().x - def_size.x * 0.5).max(safe.min.x),
+            (screen.center().y - def_size.y * 0.5).max(safe.min.y),
+        );
         egui::Window::new("Asset Manager — Bulk Import")
+            .id(egui::Id::new("asset_manager_bulk_import"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(540.0, 380.0))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .movable(true)
+            .constrain_to(safe)
+            .default_size(def_size)
+            .default_pos(def_pos)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0, theme::divider()))
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -2269,7 +2334,7 @@ impl AssetManager {
                     self.ensure_places(u, true);
                 }
             }
-            Scope::Local => self.local.stamp = None,
+            Scope::Local => self.local.invalidate(),
             Scope::Experience => {
                 self.experience_rev = u64::MAX;
             }
@@ -2427,4 +2492,119 @@ fn draw_error_state(ui: &mut egui::Ui, msg: &str, mut on_retry: impl FnMut()) {
             on_retry();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collect_text_y(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Vec<f32> {
+        let mut ys = Vec::new();
+        for cs in shapes {
+            fn walk(shape: &egui::Shape, needle: &str, ys: &mut Vec<f32>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        if t.galley.text().contains(needle) {
+                            ys.push(t.pos.y);
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, needle, ys);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&cs.shape, needle, &mut ys);
+        }
+        ys
+    }
+
+    #[test]
+    fn experience_quick_action_strip_does_not_swallow_asset_grid() {
+        let mut am = AssetManager::default();
+        am.persist.scope = Scope::Experience;
+        am.persist.view = ViewMode::Grid;
+        am.experience_assets = vec![
+            AssetEntry {
+                id: 14038853412,
+                name: "EquipAnim (14038853412)".into(),
+                kind: AssetKind::Animation,
+                creator_name: "In Experience".into(),
+                creator_id: 0,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: std::sync::Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+            AssetEntry {
+                id: 999,
+                name: "TreeMesh (999)".into(),
+                kind: AssetKind::MeshPart,
+                creator_name: "In Experience".into(),
+                creator_id: 0,
+                creator_verified: false,
+                created: String::new(),
+                updated: String::new(),
+                description: String::new(),
+                is_start_place: false,
+                usages: std::sync::Arc::default(),
+                is_creation: false,
+                raw: None,
+            },
+        ];
+
+        am.experience_anim_count = 1;
+        let visible = am.experience_assets.clone();
+        let dctx = DrawCtx {
+            project_name: "TestPlace",
+            universe_id: None,
+            place_id: None,
+            root_place_id: None,
+            instance_name: &|_| String::new(),
+        };
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_fonts::bundled_fonts());
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 420.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 420.0));
+                    am.draw_main(ui, rect, &visible, &dctx);
+                });
+        });
+        out.textures_delta.clear();
+
+        let strip_ys = collect_text_y(&out.shapes, "1 animation in place");
+        assert!(
+            !strip_ys.is_empty(),
+            "expected quick-action strip label to be drawn"
+        );
+        assert!(
+            strip_ys[0] < 48.0,
+            "quick-action strip should stay pinned at the top, got y={}",
+            strip_ys[0]
+        );
+
+        let tile_ys = collect_text_y(&out.shapes, "EquipAnim");
+        assert!(
+            !tile_ys.is_empty(),
+            "expected asset grid tiles to be visible below quick-action strip"
+        );
+        assert!(
+            tile_ys[0] < 360.0,
+            "expected first asset tile inside the visible panel, got y={}",
+            tile_ys[0]
+        );
+    }
 }

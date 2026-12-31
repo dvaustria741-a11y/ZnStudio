@@ -72,6 +72,22 @@ Bytecode dock panel.
 `luau_codegen_get_assembly` / `luau_codegen_free` expose `Luau::CodeGen::getAssembly`
 to inspect native IR and x86_64/ARM64 assembly in the Bytecode dock panel.
 
+## setfenv(0) sets the thread's Roblox-visible environment (2026-12-13)
+
+`luau/VM/src/lbaselib.cpp` `luaB_setfenv`: `setfenv(0, t)` records `t` as
+the running thread's entry in registry `rs_thread_envs`, the table
+`threadenv` reads for `getfenv(0)` and the engine copies to the threads a
+thread makes (task.spawn / defer / delay, coroutine.create / wrap:
+`crates/rustudio-engine/src/globals_parity.rs` `inherit_thread_env`). It
+no longer replaces the thread's globals.
+
+Why: in Roblox, `setfenv(0, T)` makes `getfenv(0)` answer `T` in that
+thread and in the threads it makes (REE thread_globals "A after
+setfenv(0, T): getfenv(0) T", "A's child of a setfenv(0) thread: T").
+rustudio's threads keep the host globals as their `LUA_GLOBALSINDEX`
+(engine code reads them through it), so the script-visible environment
+lives in `rs_thread_envs` instead.
+
 ## Earlier patches
 
 Also marked `rustudio:`: `lua_setcfunctionname` (a C closure's debug

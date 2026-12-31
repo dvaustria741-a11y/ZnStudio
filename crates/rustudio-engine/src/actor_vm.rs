@@ -48,7 +48,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set("__rs_actor_owns", lua.create_function(|lua, r: Option<LInst>| {
         Ok(match lua.app_data_ref::<Local>() {
             Some(a) => r.is_none_or(|r| r.0 == a.actor),
-            None => r.is_some_and(|r| !actor_scheduler::has_worker(lua, r.0)),
+            // (and only to a script under that Actor: REE actor_message_args
+            // "bind on a new Actor: false Calling BindToMessage ...")
+            None => r.is_some_and(|r| {
+                !actor_scheduler::has_worker(lua, r.0)
+                    && security::current_script(lua)
+                        .is_some_and(|s| world(lua).is_ok_and(|w| w.d().is_ancestor(r.0, s)))
+            }),
         })
     })?)?;
     // (The side's own VM has no phases: a script under an Actor that runs
@@ -199,10 +205,14 @@ pub(super) enum Serial {
     Event(Ref, String, Vec<actor_value::Payload>, u64),
     Resume,
     Timers(f64),
+    Tweens(f64),
     Stop(Vec<Ref>, bool),
 }
 
-pub(super) struct Pending { pub parallel: bool }
+pub(super) struct Pending {
+    pub parallel: bool,
+    pub tweens: bool,
+}
 
 pub(super) struct ParallelResult {
     pub output: Vec<(Level, String)>,
@@ -224,13 +234,17 @@ fn init_actor_rt(actor: Ref, resources: Resources) -> Result<Runtime, String> {
     Ok(rt)
 }
 
-fn exec_roots(rt: &Runtime) -> (Vec<Ref>, Vec<Ref>) {
+fn exec_fresh(rt: &Runtime) -> Vec<Ref> {
     crate::sharedtable::prune_originals(&rt.lua);
-    let Some(mut c) = rt.lua.app_data_mut::<Cache>() else { return (Vec::new(), Vec::new()) };
-    let Cache { weak, slots, fresh, .. } = &mut *c;
+    let Some(mut c) = rt.lua.app_data_mut::<Cache>() else { return Vec::new() };
+    std::mem::take(&mut c.fresh)
+}
+
+fn exec_roots(rt: &Runtime) -> Vec<Ref> {
+    let Some(mut c) = rt.lua.app_data_mut::<Cache>() else { return Vec::new() };
+    let Cache { weak, slots, .. } = &mut *c;
     slots.retain(|_, slot| weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(true)));
-    let roots = slots.keys().copied().collect();
-    (roots, std::mem::take(fresh))
+    slots.keys().copied().collect()
 }
 
 fn exec_serial(
@@ -258,6 +272,7 @@ fn exec_serial(
     *queues = q;
     let pending = Pending {
         parallel: rt.lua.app_data_ref::<Local>().is_some_and(|a| !a.parallel.is_empty()),
+        tweens: domains::anim::anim_tween::has_pending(&rt.lua),
     };
     (s, pending)
 }
@@ -329,7 +344,8 @@ impl<T> PendingResult<T> {
 enum Job {
     Serial(Box<SideState>, Serial, mpsc::Sender<(Option<Box<SideState>>, Option<Pending>)>),
     Parallel(Arc<Snapshot>, mpsc::Sender<ParallelResult>),
-    Roots(mpsc::Sender<(Vec<Ref>, Vec<Ref>)>),
+    Fresh(mpsc::Sender<Vec<Ref>>),
+    Roots(mpsc::Sender<Vec<Ref>>),
 }
 
 /// How a worker ended: `dead` once a job panicked (it takes no more jobs);
@@ -378,6 +394,12 @@ impl Worker {
             let mut bound = false;
             for job in rx {
                 match job {
+                    Job::Fresh(reply) => {
+                        match catch_unwind(AssertUnwindSafe(|| exec_fresh(&rt))) {
+                            Ok(fresh) => { let _ = reply.send(fresh); }
+                            Err(_) => { thread_health.fail(); break; }
+                        }
+                    }
                     Job::Roots(reply) => {
                         match catch_unwind(AssertUnwindSafe(|| exec_roots(&rt))) {
                             Ok(roots) => { let _ = reply.send(roots); }
@@ -470,7 +492,13 @@ impl Worker {
         PendingResult(rx)
     }
 
-    pub fn roots(&self) -> PendingResult<(Vec<Ref>, Vec<Ref>)> {
+    pub fn fresh(&self) -> PendingResult<Vec<Ref>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.send(Job::Fresh(tx));
+        PendingResult(rx)
+    }
+
+    pub fn roots(&self) -> PendingResult<Vec<Ref>> {
         let (tx, rx) = mpsc::channel();
         let _ = self.send(Job::Roots(tx));
         PendingResult(rx)
@@ -533,7 +561,11 @@ impl Worker {
         PendingResult(Some(exec_parallel(&self.rt, self.actor, &mut queues, s)))
     }
 
-    pub fn roots(&self) -> PendingResult<(Vec<Ref>, Vec<Ref>)> {
+    pub fn fresh(&self) -> PendingResult<Vec<Ref>> {
+        PendingResult(Some(exec_fresh(&self.rt)))
+    }
+
+    pub fn roots(&self) -> PendingResult<Vec<Ref>> {
         PendingResult(Some(exec_roots(&self.rt)))
     }
 }
@@ -549,7 +581,7 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
         }
         Serial::Message(m) => {
             let seq = world(lua)?.conn_seq;
-            let args = m.args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?;
+            let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>()?;
             let key = sig_key_name(lua, &format!("ActorMessage:{}", m.topic));
             signal_timing::deliver_deferred(lua, m.actor, key, args, seq, 0);
         }
@@ -559,8 +591,9 @@ fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
             signal_timing::deliver_deferred(lua, r, key, args, seq, 0);
         }
         Serial::Timers(dt) => rt.step_actor_timers(dt),
+        Serial::Tweens(dt) => domains::anim::anim_tween::step(lua, dt)?,
         Serial::Stop(ids, retired) => {
-            stop_script_callbacks(lua, &ids.into_iter().collect(), retired);
+            stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
         }
     }
     native_drain(lua);

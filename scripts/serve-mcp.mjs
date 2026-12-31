@@ -6,11 +6,19 @@ import { createMcpRelay } from "./mcp-relay.mjs";
 
 const relay = createMcpRelay({ publicOrigin: process.env.MCP_PUBLIC_ORIGIN });
 const server = http.createServer(relay.serveHttp);
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 30_000;
+// Cover the entire lifetime, including resets during HTTP parsing and
+// handoff to the WebSocket handler. One lost peer must only cost its socket.
+server.on("connection", (socket) => {
+  socket.on("error", () => socket.destroy());
+});
 server.on("upgrade", (req, socket, head) => {
   if (!relay.handleUpgrade(req, socket, head)) socket.destroy();
 });
-server.listen(Number(process.env.PORT || 8090), "127.0.0.1", () => {
-  console.log(`[rustudio-mcp] listening on 127.0.0.1:${server.address().port}`);
+const backlog = Math.max(511, Number(process.env.MCP_LISTEN_BACKLOG || 4096) || 4096);
+server.listen(Number(process.env.PORT || 8090), "127.0.0.1", backlog, () => {
+  console.log(`[rustudio-mcp] listening on 127.0.0.1:${server.address().port} (backlog=${backlog})`);
 });
 
 function shutdown() {

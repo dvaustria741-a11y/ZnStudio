@@ -55,6 +55,13 @@ pub struct Account {
     avatar: Option<rustudio_engine::avatar::AvatarLook>,
     avatar_requested: bool,
     avatar_loading: bool,
+    /// The avatar on its way was asked for as the person came back to the
+    /// window: they may have changed it on the website, so Play waits for it.
+    is_avatar_awaited: bool,
+    /// The in-flight avatar load is a background staleness refresh: it
+    /// updates the look for the next character without logging to Output
+    /// (focus/resume refetches otherwise spam the panel every TTL).
+    avatar_quiet: bool,
     avatar_fetched_at: Option<Instant>,
     avatar_revision: u64,
     /// The add-account form: the pasted `.ROBLOSECURITY` value (cleared as
@@ -109,6 +116,8 @@ impl Account {
             avatar: None,
             avatar_requested: false,
             avatar_loading: false,
+            is_avatar_awaited: false,
+            avatar_quiet: false,
             avatar_fetched_at: None,
             avatar_revision: 0,
             adding: false,
@@ -137,6 +146,7 @@ impl Account {
         copy.restored = self.restored;
         copy.avatar = self.avatar.clone();
         copy.avatar_requested = self.avatar_requested;
+        copy.avatar_quiet = self.avatar_quiet;
         copy.avatar_fetched_at = self.avatar_fetched_at;
         copy.avatar_revision = self.avatar_revision;
         copy.user = self.user;
@@ -164,9 +174,17 @@ impl Account {
         self.avatar_loading
     }
 
+    /// The person is back at rustudio's window. An avatar changed on the
+    /// website meanwhile is fetched now, for the next Play to start with.
+    pub fn window_shown(&mut self) {
+        let was_loading = self.avatar_loading;
+        self.refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.is_avatar_awaited |= self.avatar_loading && !was_loading;
+    }
+
     /// Re-fetches the signed-in user's avatar in the background if the cached
-    /// copy is older than `max_age`, so changes made on Roblox.com are picked
-    /// up on Play without blocking startup or spamming the API on rapid restarts.
+    /// copy is older than `max_age`. Play doesn't wait for it: it starts with
+    /// the cached one, and a changed one is there for the next.
     pub fn refresh_avatar_if_stale(&mut self, max_age: std::time::Duration) {
         if !self.signed_in() || self.avatar_loading {
             return;
@@ -175,7 +193,7 @@ impl Account {
             .avatar_fetched_at
             .is_none_or(|t| t.elapsed() >= max_age);
         if stale {
-            self.load_avatar();
+            self.load_avatar_inner(true);
         }
     }
 
@@ -198,16 +216,24 @@ impl Account {
 
     /// Fetches the avatar in the background (once per sign-in unless asked again).
     pub fn load_avatar(&mut self) {
+        self.load_avatar_inner(false);
+    }
+
+    fn load_avatar_inner(&mut self, quiet: bool) {
         if !self.signed_in() || self.avatar_loading {
             return;
         }
         self.avatar_requested = true;
         self.avatar_loading = true;
+        self.avatar_quiet = quiet;
+        self.is_avatar_awaited = false;
         #[cfg(not(target_arch = "wasm32"))]
-        self.spawn("Loading the avatar for Play", move |client, tx| {
+        self.spawn_quiet("Loading the avatar for Play", quiet, move |client, tx| {
             let txl = tx.clone();
             let mut log = |s: String| {
-                let _ = txl.send(Msg::Log(Level::Info, s));
+                if !quiet {
+                    let _ = txl.send(Msg::Log(Level::Info, s));
+                }
             };
             let snapshot = Arc::new(Mutex::new(Some(client_snapshot(client)?)));
             match rustudio_engine::avatar::load(&snapshot, &mut log) {
@@ -229,17 +255,21 @@ impl Account {
             };
             let snapshot = Arc::new(Mutex::new(Some(snap)));
             let tx = self.tx.clone();
-            self.spawn_async("Loading the avatar for Play", async move {
+            self.spawn_async_quiet("Loading the avatar for Play", quiet, async move {
                 match rustudio_engine::avatar::load_async(snapshot).await {
                     Ok((look, logs)) => {
-                        for s in logs {
-                            let _ = tx.send(Msg::Log(Level::Info, s));
+                        if !quiet {
+                            for s in logs {
+                                let _ = tx.send(Msg::Log(Level::Info, s));
+                            }
                         }
                         let _ = tx.send(Msg::Avatar(Box::new(look)));
                     }
                     Err(e) => {
                         let _ = tx.send(Msg::AvatarFailed);
-                        let _ = tx.send(Msg::Log(Level::Error, format!("Loading the avatar for Play failed: {e}")));
+                        if !quiet {
+                            let _ = tx.send(Msg::Log(Level::Error, format!("Loading the avatar for Play failed: {e}")));
+                        }
                     }
                 }
             });
@@ -257,6 +287,7 @@ impl Account {
         if let Ok(mut g) = self.client.lock() {
             *g = None;
         }
+        rustudio_core::assets::session_ready(None);
         self.state = SessionState::SignedOut("signed out (session closed for this run)".into());
     }
 
@@ -322,8 +353,11 @@ impl Account {
             let checking = matches!(self.state, SessionState::Checking(_)) && self.restored;
             let first_avatar_pending =
                 avatar && self.signed_in() && self.avatar.is_none() && (self.avatar_loading || self.busy());
-            let refresh_avatar_pending =
-                avatar && self.signed_in() && self.avatar.is_some() && self.avatar_loading && started.elapsed() < refresh_cap;
+            let refresh_avatar_pending = avatar
+                && self.signed_in()
+                && self.avatar_loading
+                && self.is_avatar_awaited
+                && started.elapsed() < refresh_cap;
             let ready = !(checking || first_avatar_pending || refresh_avatar_pending) || started.elapsed() >= max;
             (logs, ready)
         }
@@ -439,14 +473,16 @@ impl Account {
                     }
                 }
                 Msg::Avatar(look) => {
-                    logs.push((
-                        Level::Info,
-                        format!(
-                            "Avatar ready for Play (user {}, {}): the next character uses it",
-                            look.user_id,
-                            if look.r15 { "R15" } else { "R6" }
-                        ),
-                    ));
+                    if !std::mem::take(&mut self.avatar_quiet) {
+                        logs.push((
+                            Level::Info,
+                            format!(
+                                "Avatar ready for Play (user {}, {}): the next character uses it",
+                                look.user_id,
+                                if look.r15 { "R15" } else { "R6" }
+                            ),
+                        ));
+                    }
                     if self.user == Some(look.user_id) {
                         self.avatar = Some(*look);
                         self.avatar_fetched_at = Some(Instant::now());
@@ -455,6 +491,7 @@ impl Account {
                     self.avatar_loading = false;
                 }
                 Msg::AvatarFailed => {
+                    self.avatar_quiet = false;
                     self.avatar_loading = false;
                 }
                 Msg::Done => {
@@ -462,6 +499,7 @@ impl Account {
                     if self.jobs == 0 {
                         self.quick = None;
                         self.avatar_loading = false;
+                        self.avatar_quiet = false;
                     }
                 }
             }
@@ -496,14 +534,29 @@ impl Account {
             + Send
             + 'static,
     ) {
+        self.spawn_quiet(label, false, f);
+    }
+
+    fn spawn_quiet(
+        &mut self,
+        label: &str,
+        quiet: bool,
+        f: impl FnOnce(&Arc<Mutex<Option<Client>>>, &Sender<Msg>) -> rustudio_account::Result<()>
+            + Send
+            + 'static,
+    ) {
         self.jobs += 1;
         let tx = self.tx.clone();
         let client = self.client.clone();
         let label = label.to_string();
-        let _ = tx.send(Msg::Log(Level::Info, format!("{label}…")));
+        if !quiet {
+            let _ = tx.send(Msg::Log(Level::Info, format!("{label}…")));
+        }
         std::thread::spawn(move || {
             if let Err(e) = f(&client, &tx) {
-                let _ = tx.send(Msg::Log(Level::Error, format!("{label} failed: {e}")));
+                if !quiet {
+                    let _ = tx.send(Msg::Log(Level::Error, format!("{label} failed: {e}")));
+                }
             }
             let _ = tx.send(Msg::Done);
         });
@@ -514,9 +567,19 @@ impl Account {
     where
         F: std::future::Future<Output = ()> + 'static,
     {
+        self.spawn_async_quiet(label, false, f);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_async_quiet<F>(&mut self, label: &str, quiet: bool, f: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
         self.jobs += 1;
         let tx = self.tx.clone();
-        let _ = tx.send(Msg::Log(Level::Info, format!("{label}…")));
+        if !quiet {
+            let _ = tx.send(Msg::Log(Level::Info, format!("{label}…")));
+        }
         wasm_bindgen_futures::spawn_local(async move {
             f.await;
             let _ = tx.send(Msg::Done);
@@ -988,7 +1051,21 @@ mod tests {
     }
 
     #[test]
-    fn settle_for_play_waits_for_in_flight_avatar_refresh_even_when_cached() {
+    fn play_starts_with_the_cached_avatar_while_it_refreshes() {
+        let mut a = signed_in_account(7);
+        a.set_test_avatar(AvatarLook { user_id: 7, ..Default::default() });
+        a.avatar_loading = true;
+        let (_, is_ready) = a.poll_settle_for_play(Instant::now(), Duration::from_secs(5), true);
+        assert!(is_ready);
+        assert_eq!(a.avatar_revision(), 1);
+        // Without any look yet, Play waits for the first.
+        a.avatar = None;
+        let (_, is_ready) = a.poll_settle_for_play(Instant::now(), Duration::from_secs(5), true);
+        assert!(!is_ready);
+    }
+
+    #[test]
+    fn play_waits_for_an_avatar_fetched_on_return_to_the_window() {
         let mut a = signed_in_account(7);
         let mut old = AvatarLook::default();
         old.user_id = 7;
@@ -996,6 +1073,7 @@ mod tests {
         a.avatar = Some(old);
         a.avatar_revision = 1;
         a.avatar_loading = true;
+        a.is_avatar_awaited = true;
         let tx = a.tx.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
@@ -1017,5 +1095,45 @@ mod tests {
         a.force_refresh_avatar();
         assert!(a.avatar_fetched_at.is_none());
         assert!(a.avatar_loading());
+        assert!(!a.avatar_quiet, "a forced refresh is loud");
+    }
+
+    #[test]
+    fn stale_avatar_refresh_starts_quiet() {
+        let mut a = signed_in_account(7);
+        a.refresh_avatar_if_stale(Duration::from_secs(15));
+        assert!(a.avatar_loading());
+        assert!(a.avatar_quiet, "background staleness refreshes must not spam Output");
+    }
+
+    #[test]
+    fn quiet_avatar_arrival_logs_nothing_and_clears_the_flag() {
+        let mut a = signed_in_account(7);
+        a.avatar_loading = true;
+        a.avatar_quiet = true;
+        let mut look = AvatarLook::default();
+        look.user_id = 7;
+        look.r15 = true;
+        a.tx.send(Msg::Avatar(Box::new(look))).unwrap();
+        let logs = a.poll();
+        assert!(logs.iter().all(|(_, t)| !t.contains("Avatar ready")), "{logs:?}");
+        assert!(a.avatar().is_some_and(|l| l.r15));
+        assert!(!a.avatar_loading());
+        assert!(!a.avatar_quiet);
+    }
+
+    #[test]
+    fn loud_avatar_load_still_logs_ready() {
+        let mut a = signed_in_account(7);
+        a.avatar_loading = true;
+        let mut look = AvatarLook::default();
+        look.user_id = 7;
+        look.r15 = true;
+        a.tx.send(Msg::Avatar(Box::new(look))).unwrap();
+        let logs = a.poll();
+        assert!(
+            logs.iter().any(|(_, t)| t.contains("Avatar ready for Play (user 7, R15)")),
+            "{logs:?}"
+        );
     }
 }

@@ -12,8 +12,9 @@
 //! The pure-CPU renderer keeps this independent of the editor's wgpu scene.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use glam::{Mat4, Vec2, Vec3};
 
@@ -22,6 +23,38 @@ pub const MAX_TRIS: usize = 600_000;
 const MAX_RAW: u64 = 64 << 20;
 
 // ------------------------------------------------------------------------------------------------ scene
+
+/// An image from the scene (sRGB, bottom row first, like Blender's own pixels).
+#[derive(Debug)]
+pub struct Tex {
+    pub w: usize,
+    pub h: usize,
+    pub rgb: Vec<u8>,
+}
+
+/// Textures the viewer already holds, by the id the add-on gave them.
+pub type TexCache = HashMap<u64, Arc<Tex>>;
+
+impl Tex {
+    /// Bilinear, repeating; returns linear colour.
+    pub fn sample(&self, u: f32, v: f32) -> Vec3 {
+        let lut = decode_lut();
+        let fu = (u - u.floor()) * self.w as f32 - 0.5;
+        let fv = (v - v.floor()) * self.h as f32 - 0.5;
+        let (x0, y0) = (fu.floor(), fv.floor());
+        let (tx, ty) = (fu - x0, fv - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let at = |x: i64, y: i64| {
+            let x = x.rem_euclid(self.w as i64) as usize;
+            let y = y.rem_euclid(self.h as i64) as usize;
+            let o = (y * self.w + x) * 3;
+            Vec3::new(lut[self.rgb[o] as usize], lut[self.rgb[o + 1] as usize], lut[self.rgb[o + 2] as usize])
+        };
+        let top = at(x0, y0).lerp(at(x0 + 1, y0), tx);
+        let bot = at(x0, y0 + 1).lerp(at(x0 + 1, y0 + 1), tx);
+        top.lerp(bot, ty)
+    }
+}
 
 /// Triangle soup in Blender world space: three vertices and three normals per
 /// triangle, one colour per triangle.
@@ -35,6 +68,13 @@ pub struct Scene {
     pub cut: bool,
     pub min: Vec3,
     pub max: Vec3,
+    /// Three (u, v) per triangle, empty when nothing is textured.
+    pub uv: Vec<[f32; 2]>,
+    /// Per triangle: index into `tex`, or 255 for the flat colour.
+    pub tid: Vec<u8>,
+    pub tex: Vec<Arc<Tex>>,
+    /// Some image was referenced by id only and is not in the cache: ask for a full push.
+    pub missing_tex: bool,
 }
 
 impl Scene {
@@ -43,7 +83,7 @@ impl Scene {
     }
 
     pub fn empty() -> Scene {
-        Scene { pos: vec![], nrm: vec![], col: vec![], seen: 0, cut: false, min: Vec3::ZERO, max: Vec3::ZERO }
+        Scene { pos: vec![], nrm: vec![], col: vec![], seen: 0, cut: false, min: Vec3::ZERO, max: Vec3::ZERO, uv: vec![], tid: vec![], tex: vec![], missing_tex: false }
     }
 
     /// Centre and radius of the bounds (a unit sphere for an empty scene).
@@ -57,6 +97,12 @@ impl Scene {
 
     /// Reads the add-on's `pack_scene` output (zlib around the `ZSM1` layout).
     pub fn decode(zlib: &[u8]) -> Result<Scene, String> {
+        Scene::decode_with(zlib, &mut TexCache::new())
+    }
+
+    /// Like `decode`; images sent by id only are taken from `cache`, and new ones are added to it
+    /// (afterwards it holds exactly the images this scene uses).
+    pub fn decode_with(zlib: &[u8], cache: &mut TexCache) -> Result<Scene, String> {
         let mut raw = Vec::new();
         flate2::read::ZlibDecoder::new(zlib)
             .take(MAX_RAW)
@@ -73,7 +119,8 @@ impl Scene {
             return Err(format!("scene has {n} triangles (limit {MAX_TRIS})"));
         }
         let need = 16 + n * 36 + n * 9 + n * 3;
-        if raw.len() != need {
+        let textured = flags & 2 != 0;
+        if raw.len() < need || (!textured && raw.len() != need) {
             return Err(format!("scene is {} bytes, expected {need}", raw.len()));
         }
         let (po, no, co) = (16, 16 + n * 36, 16 + n * 36 + n * 9);
@@ -99,7 +146,61 @@ impl Scene {
             lo = Vec3::ZERO;
             hi = Vec3::ZERO;
         }
-        Ok(Scene { pos, nrm, col, seen, cut: flags & 1 != 0, min: lo, max: hi })
+        let (mut uv, mut tid, mut tex, mut missing_tex) = (vec![], vec![], vec![], false);
+        if textured && n > 0 {
+            let bad = || "texture section is cut short".to_string();
+            let mut o = need;
+            let take = |o: &mut usize, k: usize| -> Result<usize, String> {
+                let s = *o;
+                *o = s.checked_add(k).filter(|e| *e <= raw.len()).ok_or_else(|| bad())?;
+                Ok(s)
+            };
+            let at = take(&mut o, 4)?;
+            let count = rd(at) as usize;
+            if count > 64 {
+                return Err(format!("{count} textures (limit 64)"));
+            }
+            let mut fresh = TexCache::new();
+            let mut ids = Vec::with_capacity(count);
+            for _ in 0..count {
+                let h = take(&mut o, 12)?;
+                let id = u64::from_le_bytes(raw[h..h + 8].try_into().unwrap());
+                let (w, hh) = (u16::from_le_bytes([raw[h + 8], raw[h + 9]]) as usize, u16::from_le_bytes([raw[h + 10], raw[h + 11]]) as usize);
+                if w == 0 || hh == 0 {
+                    ids.push((id, cache.get(&id).cloned()));
+                } else {
+                    let b = take(&mut o, w * hh * 3)?;
+                    let t = Arc::new(Tex { w, h: hh, rgb: raw[b..b + w * hh * 3].to_vec() });
+                    fresh.insert(id, t.clone());
+                    ids.push((id, Some(t)));
+                }
+            }
+            let t0 = take(&mut o, n)?;
+            tid = raw[t0..t0 + n].to_vec();
+            let u0 = take(&mut o, n * 3 * 8)?;
+            uv = (0..n * 3).map(|i| [f(u0 + i * 8), f(u0 + i * 8 + 4)]).collect();
+            // Slots whose image we do not have draw flat.
+            for (i, (_, t)) in ids.iter().enumerate() {
+                if t.is_none() {
+                    missing_tex = true;
+                    for x in tid.iter_mut().filter(|x| **x as usize == i) {
+                        *x = 255;
+                    }
+                }
+            }
+            for x in tid.iter_mut() {
+                if *x != 255 && *x as usize >= ids.len() {
+                    *x = 255;
+                }
+            }
+            // Keep the cache to exactly what this scene references; missing slots stay empty.
+            let keep: TexCache = ids.iter().filter_map(|(id, t)| t.clone().map(|t| (*id, t))).collect();
+            *cache = keep;
+            tex = ids.into_iter().map(|(_, t)| t.unwrap_or_else(|| Arc::new(Tex { w: 1, h: 1, rgb: vec![200, 200, 200] }))).collect();
+        } else {
+            cache.clear();
+        }
+        Ok(Scene { pos, nrm, col, seen, cut: flags & 1 != 0, min: lo, max: hi, uv, tid, tex, missing_tex })
     }
 }
 
@@ -252,6 +353,9 @@ struct Tri {
     y: [f32; 3],
     d: [f32; 3],
     n: [Vec3; 3],
+    uv: [Vec2; 3],
+    /// Texture slot, 255 = flat colour `c`.
+    tex: u8,
     c: Vec3,
     inv_area: f32,
     x0: i32,
@@ -345,19 +449,22 @@ fn setup(scene: &Scene, cam: &Camera, rw: usize, rh: usize) -> (Vec<Tri>, Lights
         let avg = (vn[ix[0]] + vn[ix[1]] + vn[ix[2]]) * (1.0 / 3.0);
         let to_eye = if cam.ortho { Vec3::Z } else { -((vp[ix[0]] + vp[ix[1]] + vp[ix[2]]) * (1.0 / 3.0)) };
         let flip = if avg.dot(to_eye) < 0.0 { -1.0 } else { 1.0 };
-        let mut poly = [(Vec3::ZERO, Vec3::ZERO); 4];
+        let tri_tex = if scene.tid.is_empty() { 255 } else { scene.tid[t] };
+        let tuv = |i: usize| if tri_tex == 255 { Vec2::ZERO } else { Vec2::from(scene.uv[ix[i]]) };
+        let uvs = [tuv(0), tuv(1), tuv(2)];
+        let mut poly = [(Vec3::ZERO, Vec3::ZERO, Vec2::ZERO); 4];
         let mut m = 0;
         for i in 0..3 {
-            let (p0, n0) = (vp[ix[i]], vn[ix[i]] * flip);
-            let (p1, n1) = (vp[ix[(i + 1) % 3]], vn[ix[(i + 1) % 3]] * flip);
+            let (p0, n0, t0) = (vp[ix[i]], vn[ix[i]] * flip, uvs[i]);
+            let (p1, n1, t1) = (vp[ix[(i + 1) % 3]], vn[ix[(i + 1) % 3]] * flip, uvs[(i + 1) % 3]);
             let (in0, in1) = (-p0.z >= near, -p1.z >= near);
             if in0 {
-                poly[m] = (p0, n0);
+                poly[m] = (p0, n0, t0);
                 m += 1;
             }
             if in0 != in1 {
                 let k = (-near - p0.z) / (p1.z - p0.z);
-                poly[m] = (p0.lerp(p1, k), n0.lerp(n1, k));
+                poly[m] = (p0.lerp(p1, k), n0.lerp(n1, k), t0.lerp(t1, k));
                 m += 1;
             }
         }
@@ -400,6 +507,8 @@ fn setup(scene: &Scene, cam: &Camera, rw: usize, rh: usize) -> (Vec<Tri>, Lights
                 y: ys,
                 d: [sd[a], sd[b], sd[c]],
                 n: [poly[a].1, poly[b].1, poly[c].1],
+                uv: [poly[a].2, poly[b].2, poly[c].2],
+                tex: tri_tex,
                 c: alb,
                 inv_area: 1.0 / area,
                 x0,
@@ -413,7 +522,7 @@ fn setup(scene: &Scene, cam: &Camera, rw: usize, rh: usize) -> (Vec<Tri>, Lights
 }
 
 /// Draws the triangles that touch rows `row0..row0 + rows` of one band.
-fn raster_band(tris: &[Tri], lights: &Lights, persp: bool, w: usize, row0: usize, col: &mut [u32], depth: &mut [f32]) {
+fn raster_band(tris: &[Tri], texs: &[Arc<Tex>], lights: &Lights, persp: bool, w: usize, row0: usize, col: &mut [u32], depth: &mut [f32]) {
     let rows = col.len() / w;
     let (r0, r1) = (row0 as i32, (row0 + rows) as i32 - 1);
     const EPS: f32 = -1e-4;
@@ -453,7 +562,14 @@ fn raster_band(tris: &[Tri], lights: &Lights, persp: bool, w: usize, row0: usize
                 }
                 depth[i] = z;
                 let n = (t.n[0] * w0 + t.n[1] * w1 + t.n[2] * w2).normalize_or_zero();
-                col[i] = shade(n, t.c, lights);
+                let alb = match texs.get(t.tex as usize) {
+                    Some(tx) => {
+                        let uv = t.uv[0] * w0 + t.uv[1] * w1 + t.uv[2] * w2;
+                        tx.sample(uv.x, uv.y)
+                    }
+                    None => t.c,
+                };
+                col[i] = shade(n, alb, lights);
             }
         }
     }
@@ -595,7 +711,7 @@ pub fn render(scene: &Scene, cam: &Camera, o: &Opts) -> Image {
     let band_rows = rh.div_ceil(bands);
     let persp = !cam.ortho;
     let run = |row0: usize, c: &mut [u32], d: &mut [f32]| {
-        raster_band(&tris, &lights, persp, rw, row0, c, d);
+        raster_band(&tris, &scene.tex, &lights, persp, rw, row0, c, d);
         let rows = c.len() / rw;
         for ry in 0..rows {
             for x in 0..rw {
@@ -735,13 +851,64 @@ mod tests {
         cam.frame_now(c, r);
         let img = render(&s, &cam, &opts(64, 48, 2));
         assert_eq!((img.w, img.h, img.rgba.len()), (64, 48, 64 * 48 * 4));
-        let empty = Scene { pos: vec![], nrm: vec![], col: vec![], seen: 0, cut: false, min: Vec3::ZERO, max: Vec3::ZERO };
+        let empty = Scene::empty();
         let e = render(&empty, &Camera::default(), &opts(40, 30, 1));
         assert_eq!(e.rgba.len(), 40 * 30 * 4);
         // threads do not change the picture
         let one = render(&s, &cam, &Opts { threads: 1, ..opts(64, 48, 1) });
         let four = render(&s, &cam, &Opts { threads: 4, ..opts(64, 48, 1) });
         assert_eq!(one.rgba, four.rgba);
+    }
+
+    const TEXTURED: &[u8] = include_bytes!("testdata/textured.zsm");
+    const SLIM: &[u8] = include_bytes!("testdata/textured_slim.zsm");
+
+    #[test]
+    fn a_textured_scene_keeps_its_images_and_uvs() {
+        let mut cache = TexCache::new();
+        let s = Scene::decode_with(TEXTURED, &mut cache).unwrap();
+        assert_eq!((s.tris(), s.tex.len(), s.uv.len(), s.tid.len()), (14, 1, 42, 14));
+        assert_eq!((s.tex[0].w, s.tex[0].h, cache.len()), (2, 2, 1));
+        assert!(!s.missing_tex);
+        assert_eq!(s.tid.iter().filter(|t| **t == 0).count(), 12, "the cube is textured");
+        assert_eq!(s.tid.iter().filter(|t| **t == 255).count(), 2, "the plane stays flat");
+        // 2x2 image: red, green / blue, white (bottom row first), repeating
+        let red = s.tex[0].sample(0.25, 0.25);
+        let white = s.tex[0].sample(0.75, 0.75);
+        assert!(red.x > 0.99 && red.y < 0.01 && white.min_element() > 0.99);
+        assert_eq!(s.tex[0].sample(0.25, 0.25), s.tex[0].sample(1.25, -0.75));
+        // a later push that names the image by id only finds it in the cache
+        let s2 = Scene::decode_with(SLIM, &mut cache).unwrap();
+        assert!(!s2.missing_tex && s2.tid == s.tid);
+        // without the cache the slots draw flat and a full push is wanted
+        let s3 = Scene::decode(SLIM).unwrap();
+        assert!(s3.missing_tex && s3.tid.iter().all(|t| *t == 255));
+        // cut-short texture data is an error, not a panic
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(TEXTURED).read_to_end(&mut raw).unwrap();
+        raw.truncate(raw.len() - 20);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut z, &raw).unwrap();
+        assert!(Scene::decode(&z.finish().unwrap()).is_err());
+    }
+
+    #[test]
+    fn textures_show_up_in_the_render() {
+        let s = Scene::decode(TEXTURED).unwrap();
+        let flat = Scene { tid: vec![255; s.tid.len()], ..Scene::decode(TEXTURED).unwrap() };
+        let mut cam = Camera::default();
+        let (c, r) = s.center_radius();
+        cam.frame_now(c, r);
+        let (a, b) = (render(&s, &cam, &opts(160, 120, 1)), render(&flat, &cam, &opts(160, 120, 1)));
+        assert_ne!(a.rgba, b.rgba);
+        let distinct = |img: &Image| {
+            let mut set = std::collections::HashSet::new();
+            for p in img.rgba.chunks(4) {
+                set.insert([p[0] >> 5, p[1] >> 5, p[2] >> 5]);
+            }
+            set.len()
+        };
+        assert!(distinct(&a) > distinct(&b), "the image adds colours");
     }
 
     #[test]

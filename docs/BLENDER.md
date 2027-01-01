@@ -69,8 +69,10 @@ zs.bake(["Wall", "Barrel"], maps=("color", "normal"), size=1024)   # one texture
 Check with `blender_view(shading="material")` (image textures), `shading="rendered"` (Cycles) or
 `blender_view(image="Wall_color")` / `zs.uv_layout("Wall")` for the flat image. Roblox takes one
 texture per mesh, so bake before `blender_import`; the GLB carries the baked image and the MeshPart gets
-it as its TextureID. Works in headless cloud Blender too (no GPU needed). The viewer's own preview still
-shows flat colours; "Render shot" uses material shading and shows textures.
+it as its TextureID. Works in headless cloud Blender too (no GPU needed). The fullscreen viewer shows
+image textures live (UVs plus each material's Base Color image, shrunk to 512 px, up to 16 images; the
+Mapping scale/offset that `zs.material` adds is honoured). Procedural materials show as their flat colour
+until baked. "Render shot" gives the full Blender material look.
 
 ## The fullscreen viewer
 

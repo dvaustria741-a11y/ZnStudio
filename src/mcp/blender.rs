@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as J};
 
-use super::blender_view::Scene;
+use super::blender_view::{Scene, TexCache};
 use super::server::ToolResult;
 
 /// How long one `blender_bridge_poll` waits for a command.
@@ -73,6 +73,7 @@ enum Quiet {
 struct Hub {
     scene: Option<SceneSlot>,
     scene_seq: u64,
+    texcache: TexCache,
     asm: Option<SceneAsm>,
     quiet: HashMap<u64, Quiet>,
     next: u64,
@@ -363,11 +364,22 @@ fn store_scene_part(a: &J) -> Result<(), String> {
     drop(h);
     let b64: String = asm.parts.into_iter().flatten().collect();
     let raw = b64_decode(&b64).ok_or("the scene isn't base64")?;
-    let scene = Scene::decode(&raw)?;
+    let mut cache = std::mem::take(&mut hub().texcache);
+    let decoded = Scene::decode_with(&raw, &mut cache);
     let mut h = hub();
+    h.texcache = cache;
+    let scene = decoded?;
+    let missing = scene.missing_tex;
     h.scene_seq += 1;
     let seq = h.scene_seq;
     h.scene = Some(SceneSlot { seq, scene: Arc::new(scene), label: asm.label, at: Instant::now() });
+    drop(h);
+    if missing {
+        // The add-on sent some images by id only (we restarted or missed a push): ask for them all.
+        if let Ok(id) = enqueue("scene_mesh", json!({ "full": true })) {
+            hub().quiet.insert(id, Quiet::Scene);
+        }
+    }
     Ok(())
 }
 

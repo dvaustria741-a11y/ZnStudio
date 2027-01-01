@@ -1,7 +1,7 @@
 bl_info = {
     "name": "ZenStudio Bridge",
     "author": "ZenStudio",
-    "version": (1, 2, 0),
+    "version": (1, 3, 0),
     "blender": (3, 6, 0),
     "location": "3D View > Sidebar > ZenStudio",
     "description": "Lets an AI connected to your ZenStudio (rustudio) MCP endpoint build in Blender, shows the "
@@ -209,6 +209,7 @@ def _end_link():
     ev = _link.get("up")
     if ev is not None:
         ev.set()
+    _state["tex_sent"] = set()  # a new link starts with a viewer that has no textures
 
 
 def _pusher(c, stop, link_up):
@@ -903,15 +904,29 @@ def _capture(args):
 _MESHY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
 
-def pack_scene(pos, nrm, col, seen, truncated):
+def pack_scene(pos, nrm, col, seen, truncated, uv=None, tid=None, texs=None):
     """Triangle soup for ZenStudio's viewer, zlib-compressed. `pos` (3n,3) float, `nrm` (3n,3) unit
     vectors, `col` (n,3) 0-1 sRGB. Layout: b"ZSM1", u32 tris, u32 tris in the scene, u32 flags (1 = cut),
-    then float32 positions, int8 normals (x127) and uint8 colours."""
+    then float32 positions, int8 normals (x127) and uint8 colours.
+    Textured scenes set flag bit 1 and append: u32 texture count; per texture u64 id, u16 w, u16 h and
+    w*h*3 sRGB bytes (bottom row first; w = 0 means "you already have this id"); then one u8 texture
+    index per triangle (255 = none) and float32 u,v per vertex (3n pairs)."""
     n = int(len(col))
-    head = b"ZSM1" + struct.pack("<III", n, int(seen), 1 if truncated else 0)
+    textured = texs is not None and uv is not None and tid is not None and len(texs) > 0
+    head = b"ZSM1" + struct.pack("<III", n, int(seen), (1 if truncated else 0) | (2 if textured else 0))
     body = (np.ascontiguousarray(pos, dtype="<f4").tobytes()
             + np.clip(np.rint(nrm * 127.0), -127, 127).astype(np.int8).tobytes()
             + np.clip(np.rint(col * 255.0), 0, 255).astype(np.uint8).tobytes())
+    if textured:
+        ext = [struct.pack("<I", len(texs))]
+        for tex_id, w, h, rgb in texs:
+            if rgb is None:
+                ext.append(struct.pack("<QHH", tex_id, 0, 0))
+            else:
+                ext.append(struct.pack("<QHH", tex_id, w, h) + rgb)
+        ext.append(np.asarray(tid, dtype=np.uint8).tobytes())
+        ext.append(np.ascontiguousarray(uv, dtype="<f4").tobytes())
+        body += b"".join(ext)
     return zlib.compress(head + body, 4)
 
 
@@ -942,10 +957,76 @@ def _mat_rgb(mat, cache):
     return c
 
 
+TEX_MAX = 512      # longest side sent to the viewer
+TEX_SLOTS = 16     # textures per scene
+_texcache = {}     # image key -> (id, w, h, rgb bytes, mean rgb 0-1 sRGB)
+
+
+def _image_rgb(img):
+    """(id, w, h, rgb bytes bottom-row-first, mean colour) for an image, shrunk to TEX_MAX; None if unreadable."""
+    try:
+        w0, h0 = img.size
+        if w0 == 0 or h0 == 0:
+            return None
+        key = img.name
+        stamp = (w0, h0, img.source, img.filepath, img.is_dirty, len(img.packed_file.data) if img.packed_file else 0,
+                 img.colorspace_settings.name)
+        hit = _texcache.get(key)
+        if hit and hit[0] == stamp:
+            return hit[1]
+        px = np.empty(w0 * h0 * 4, np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(h0, w0, 4)[..., :3]
+        step = max(1, int(np.ceil(max(w0, h0) / TEX_MAX)))
+        if step > 1:  # box filter
+            h1, w1 = h0 // step, w0 // step
+            px = px[:h1 * step, :w1 * step].reshape(h1, step, w1, step, 3).mean(axis=(1, 3))
+        px = np.clip(px, 0.0, 1.0)
+        if img.is_float or img.colorspace_settings.name.lower().startswith("linear"):
+            px = np.power(px, 1.0 / 2.2)
+        rgb8 = np.clip(np.rint(px * 255.0), 0, 255).astype(np.uint8)
+        h, w = rgb8.shape[:2]
+        data = rgb8.tobytes()
+        import zlib as _z
+        tid = (_z.crc32(data) | (_z.crc32(key.encode()) << 32)) & 0xFFFFFFFFFFFFFFFF
+        out = (tid, w, h, data, tuple(float(x) for x in px.reshape(-1, 3).mean(axis=0)))
+        _texcache[key] = (stamp, out)
+        return out
+    except Exception:
+        return None
+
+
+def _mat_texture(mat):
+    """(Image, (su, sv), (ou, ov)) feeding a material's Base Color straight from an image, or None."""
+    try:
+        if mat is None or not mat.use_nodes or not mat.node_tree:
+            return None
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        sock = bsdf.inputs.get("Base Color") if bsdf else None
+        if sock is None or not sock.is_linked:
+            return None
+        node = sock.links[0].from_node
+        if node.type != "TEX_IMAGE" or node.image is None:
+            return None
+        scale, off = (1.0, 1.0), (0.0, 0.0)
+        vec = node.inputs.get("Vector")
+        if vec is not None and vec.is_linked and vec.links[0].from_node.type == "MAPPING":
+            mp = vec.links[0].from_node
+            if mp.vector_type in ("POINT", "TEXTURE") and not mp.inputs["Scale"].is_linked and not mp.inputs["Location"].is_linked:
+                sv, lv = mp.inputs["Scale"].default_value, mp.inputs["Location"].default_value
+                scale, off = (float(sv[0]), float(sv[1])), (float(lv[0]), float(lv[1]))
+        return node.image, scale, off
+    except Exception:
+        return None
+
+
+
 def _scene_arrays(limit=SCENE_TRIS):
-    """Everything visible in the viewport as world-space triangles: (pos, nrm, col, seen, cut)."""
+    """Everything visible in the viewport as world-space triangles: (pos, nrm, col, seen, cut, uv, tid, texs).
+    `texs` is a list of (id, w, h, rgb) for the images that the triangles' `tid` indices point at."""
     dg = bpy.context.evaluated_depsgraph_get()
-    P, N, C = [], [], []
+    P, N, C, UV, TID = [], [], [], [], []
+    tex_list, tex_index = [], {}   # [(id, w, h, rgb, mean)], image name -> slot
     total = seen = 0
     cut = False
     cache = {}
@@ -1002,21 +1083,69 @@ def _scene_arrays(limit=SCENE_TRIS):
             base = (0.8, 0.8, 0.8)
             lut = np.array([(c or base) for c in slots] + [base], dtype=np.float32)
             col = _srgb(lut[np.clip(mi, 0, len(lut) - 1)] if len(slots) else np.tile(np.array(base, np.float32), (n, 1)))
+            # image textures: a slot -> (texture index, uv scale, uv offset)
+            uvn = np.zeros((n * 3, 2), np.float32)
+            tid = np.full(n, 255, np.uint8)
+            uvl = me.uv_layers.active
+            if uvl is not None and len(slots):
+                slot_tex = []
+                for sl in ob.material_slots:
+                    mt = _mat_texture(sl.material)
+                    k = None
+                    if mt is not None:
+                        img, sc_, of_ = mt
+                        if img.name not in tex_index and len(tex_list) < TEX_SLOTS:
+                            got = _image_rgb(img)
+                            if got is not None:
+                                tex_index[img.name] = len(tex_list)
+                                tex_list.append(got)
+                        if img.name in tex_index:
+                            k = (tex_index[img.name], sc_, of_)
+                    slot_tex.append(k)
+                if any(slot_tex):
+                    try:
+                        uvall = np.empty(nl * 2, np.float32)
+                        uvl.uv.foreach_get("vector", uvall)
+                    except Exception:
+                        uvall = np.empty(nl * 2, np.float32)
+                        uvl.data.foreach_get("uv", uvall)
+                    uvall = uvall.reshape(-1, 2)
+                    uvn = uvall[tl]
+                    mi3 = np.repeat(np.clip(mi, 0, max(len(slot_tex) - 1, 0)), 3)
+                    for si, k in enumerate(slot_tex):
+                        if k is None:
+                            continue
+                        tris_sel = np.clip(mi, 0, len(slot_tex) - 1) == si
+                        tid[tris_sel] = k[0]
+                        vsel = mi3 == si
+                        uvn[vsel] = uvn[vsel] * np.array(k[1], np.float32) + np.array(k[2], np.float32)
+                        mean = np.array(tex_list[k[0]][4], np.float32)
+                        col[tris_sel] = mean
             P.append(p)
             N.append(nn)
             C.append(col)
+            UV.append(uvn)
+            TID.append(tid)
             total += n
         finally:
             ob.to_mesh_clear()
     if not P:
         z = np.zeros((0, 3), np.float32)
-        return z, z, z, 0, False
-    return np.concatenate(P), np.concatenate(N), np.concatenate(C), seen, cut
+        return z, z, z, 0, False, None, None, []
+    texs = [(t[0], t[1], t[2], t[3]) for t in tex_list]
+    return (np.concatenate(P), np.concatenate(N), np.concatenate(C), seen, cut,
+            np.concatenate(UV) if tex_list else None, np.concatenate(TID) if tex_list else None, texs)
 
 
-def _queue_scene():
-    pos, nrm, col, seen, cut = _scene_arrays()
-    raw = pack_scene(pos, nrm, col, seen, cut)
+def _queue_scene(full=False):
+    """`full` resends every texture image; otherwise the ones the viewer already has go as bare ids."""
+    pos, nrm, col, seen, cut, uv, tid, texs = _scene_arrays()
+    if full:
+        _state["tex_sent"] = set()
+    sent = _state.setdefault("tex_sent", set())
+    slim = [(i, w, h, (rgb if i not in sent else None)) for (i, w, h, rgb) in texs]
+    raw = pack_scene(pos, nrm, col, seen, cut, uv, tid, slim)
+    sent_now = {i for (i, *_r) in texs}
     b64 = base64.b64encode(raw).decode()
     parts = [b64[i:i + PART] for i in range(0, max(len(b64), 1), PART)]
     _state["sid"] += 1
@@ -1028,11 +1157,12 @@ def _queue_scene():
     except queue.Empty:
         pass
     _state["scenes"].put_nowait(msgs)
-    return {"tris": int(len(col)), "seen": int(seen), "cut": bool(cut), "bytes": len(raw)}
+    _state["tex_sent"] = sent_now
+    return {"textures": len(texs), "tris": int(len(col)), "seen": int(seen), "cut": bool(cut), "bytes": len(raw)}
 
 
-def _scene_mesh_cmd(_args):
-    return {"result": _queue_scene()}
+def _scene_mesh_cmd(args):
+    return {"result": _queue_scene(bool(args.get("full")))}
 
 
 _DIRS = {"front": (0, -1, 0), "back": (0, 1, 0), "left": (-1, 0, 0), "right": (1, 0, 0), "top": (0, 0, 1),
